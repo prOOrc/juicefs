@@ -652,6 +652,19 @@ func cloudDriveServe(c *cli.Context) error {
 	if stateDir == "" {
 		stateDir = cfprovider.DefaultStateDir(volume)
 	}
+	// Миграция видения (fix-cfapi-followups A6.2): state-dir переживает
+	// смену --subdir (апгрейд whole-volume → subdir-маунт живьём), а индекс
+	// и журнал хранят пути старого видения — populate вечно пропускает
+	// создание (inode известен под старым путём), reconcile ставит удаления
+	// несуществующих путей; вложенные записи не очищаются никогда. Сброс —
+	// единственная консистентная миграция (подробности в stateview.go).
+	reset, err := cfprovider.ResetStateIfViewChanged(stateDir, c.String("subdir"))
+	if err != nil {
+		return fmt.Errorf("provider state view check: %w", err)
+	}
+	if reset {
+		logger.Warnf("provider state reset: volume view changed (subdir %q); the index/journal of the previous view cannot be reconciled, namespaces will be repopulated", c.String("subdir"))
+	}
 	idx, err := cfprovider.NewIndex(stateDir)
 	if err != nil {
 		return err
