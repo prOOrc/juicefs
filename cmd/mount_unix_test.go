@@ -1,3 +1,6 @@
+//go:build !windows
+// +build !windows
+
 /*
  * JuiceFS, Copyright 2026 Juicedata, Inc.
  *
@@ -14,20 +17,37 @@
  * limitations under the License.
  */
 
+// Тесты unix-символов cmd (parseUIDGID живёт в mount_unix.go, !windows):
+// в нетегированном mount_test.go они ломали компиляцию/vet на Windows
+// (fix-cfapi-followups A6, попутный пре-существенный фикс).
 package cmd
 
-import (
-	"testing"
+import "testing"
 
-	"github.com/stretchr/testify/require"
-)
+func TestParseUIDGID(t *testing.T) {
+	tests := []struct {
+		input       string
+		defaultUid  uint32
+		defaultGid  uint32
+		expectedUid uint32
+		expectedGid uint32
+	}{
+		{"1000:1000", 65534, 65534, 1000, 1000},
+		{"1000:", 65534, 65534, 1000, 65534},
+		{":1000", 65534, 65534, 65534, 1000},
+		{"", 65534, 65534, 65534, 65534},
+		{"0:1000", 65534, 65534, 65534, 1000},
+		{"1000:0", 65534, 65534, 1000, 65534},
+	}
 
-// TestMountFlags_NoCompanyIDFlag (drive-sts-client, update-sts-proxy-path-
-// request): the mount command must not offer a --company-id flag — the STS
-// request is addressed by the mount root (--subdir) and the company is derived
-// server-side; a client that still passes --company-id gets an unknown flag.
-// The reencrypt/enable-encryption/render-mount commands keep their own
-// --company-id (AAD FEK crypto) and are not covered here.
+	for _, tt := range tests {
+		uid, gid := parseUIDGID(tt.input, tt.defaultUid, tt.defaultGid)
+		if uid != tt.expectedUid || gid != tt.expectedGid {
+			t.Errorf("parseUIDGID(%q) = (%d, %d), want (%d, %d)", tt.input, uid, gid, tt.expectedUid, tt.expectedGid)
+		}
+	}
+}
+
 func TestMountFlags_NoCompanyIDFlag(t *testing.T) {
 	cmd := cmdMount()
 	var names []string
