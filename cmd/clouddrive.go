@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -53,17 +54,23 @@ import (
 )
 
 // Константы регистрации AgioDrive (design.md D4). id провайдера в имени
-// ключа Explorer — строка, аккаунт — Agio. GUID провайдера — постоянный
+// ключа Explorer — строка, аккаунт — Agio (дефолт --account-id, задача 9.6:
+// ключ теперь на маунт — AgioDrive!<SID>!<accountId>, устранение
+// P-MULTIROOT — один ключ на все корни). GUID провайдера — постоянный
 // идентификатор CfAPI-регистрации. Ветка реестра — HKCU (проба U1; HKLM —
-// только если проба покажет необходимость). status <путь> — задачей 5.7.
+// только если проба покажет необходимость).
 const (
 	cloudDriveDisplayName  = "AgioDrive"
 	cloudDriveProviderID   = "AgioDrive"
 	cloudDriveAccountID    = "Agio"
 	cloudDriveProviderGUID = "{3F7A2C5D-8E41-4B6A-9C2D-5A7E1F0B8C4D}"
-
-	syncRootManagerKeyPath = `Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager`
 )
+
+// syncRootManagerKeyPath — корневая ветка Explorer. Переменная (не const):
+// тесты (clouddrive_windows_test.go) подменяют её временным подключом
+// `Software\Agio\clouddrive-test\<uuid>` и восстанавливают в t.Cleanup —
+// реальные ключи AgioDrive!* тестами не затрагиваются.
+var syncRootManagerKeyPath = `Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager`
 
 func cmdCloudDrive() *cli.Command {
 	// Флаги объявлены на родителе (как в quota/tier): reorderOptions
@@ -87,6 +94,23 @@ func cmdCloudDrive() *cli.Command {
 			&cli.StringFlag{
 				Name:  "state-dir",
 				Usage: "provider state directory (default: %LOCALAPPDATA%\\AgioDrive\\<volume>)",
+			},
+			&cli.StringFlag{
+				// Идентификатор аккаунта в имени ключа Explorer (задача 9.6,
+				// design.md D8.2 Тема 3): ключ на маунт —
+				// AgioDrive!<SID>!<accountId> (раньше один AgioDrive!<SID>!Agio
+				// на все корни — register последнего затирал UserSyncRoots
+				// предыдущих, unregister сносил ключ целиком). Дефолт Agio —
+				// прежнее поведение полностью сохраняется.
+				Name:  "account-id",
+				Value: cloudDriveAccountID,
+				Usage: "for register: account id in the Explorer sync root key name AgioDrive!<SID>!<account-id> (allowed: A-Z a-z 0-9 . _ -, max 64)",
+			},
+			&cli.StringFlag{
+				// Ресурс иконки sync root (register, задача 9.6): строка вида
+				// "<путь>,<индекс>". Дефолт — прежнее поведение: exe движка, 0.
+				Name:  "icon-resource",
+				Usage: `for register: icon resource of the sync root as "<path>,<index>" (default: this executable,0)`,
 			},
 			&cli.StringFlag{
 				// chroot тома (fix-cfapi-followups A6, семантика mount
@@ -301,6 +325,13 @@ func cloudDriveRequireNTFS(root string) error {
 func cloudDriveRegister(c *cli.Context) error {
 	setup(c, 0)
 	root := c.String("root")
+	// Санитизация accountId до любых Cf-операций и обращений к томам
+	// (задача 9.6, defense-in-depth design.md D8.2 Тема 3): мусорный
+	// --account-id — ошибка, не молчащая чистка.
+	accountID := c.String("account-id")
+	if err := validateCloudDriveAccountID(accountID); err != nil {
+		return fmt.Errorf("invalid --account-id: %w", err)
+	}
 
 	if err := cloudDriveRequireNTFS(root); err != nil {
 		return err
@@ -399,10 +430,10 @@ func cloudDriveRegister(c *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("current user SID: %w", err)
 	}
-	if err := writeSyncRootRegistry(root, sid); err != nil {
+	if err := writeSyncRootRegistry(root, sid, accountID, c.String("icon-resource")); err != nil {
 		return fmt.Errorf("cannot write Explorer registry key: %w", err)
 	}
-	logger.Infof("sync root %s registered", root)
+	logger.Infof("sync root %s registered (account %s)", root, accountID)
 	return nil
 }
 
@@ -420,10 +451,13 @@ func cloudDriveUnregister(c *cli.Context) error {
 }
 
 // cloudDriveUnregisterSyncRoot — общий хелпер снятия регистрации
-// (fix-cfapi-followups A4): CfUnregisterSyncRoot и чистка ключа реестра
-// Explorer. Используется командой unregister и движком cleanup (уровень
-// --unregister). Корень мог быть не зарегистрирован — реестр чистится
-// всё равно (отказ CfUnregisterSyncRoot — Warn, не ошибка).
+// (fix-cfapi-followups A4): CfUnregisterSyncRoot и чистка ключей реестра
+// Explorer, чей UserSyncRoots указывает на данный корень (задача 9.6:
+// ключи других корней не трогаются — раньше сносилось дерево единственного
+// ключа AgioDrive!<SID>!Agio целиком). Используется командой unregister и
+// движком cleanup (уровень --unregister). Корень мог быть не
+// зарегистрирован: отказ CfUnregisterSyncRoot — Warn, не ошибка; подходящих
+// ключей реестра нет — чистить нечего.
 func cloudDriveUnregisterSyncRoot(root string) error {
 	if err := cfapi.CfUnregisterSyncRoot(root); err != nil {
 		logger.Warnf("CfUnregisterSyncRoot(%s): %v; cleaning up registry key anyway", root, err)
@@ -432,7 +466,7 @@ func cloudDriveUnregisterSyncRoot(root string) error {
 	if err != nil {
 		return fmt.Errorf("current user SID: %w", err)
 	}
-	if err := deleteSyncRootRegistry(sid); err != nil {
+	if err := deleteSyncRootRegistry(root, sid); err != nil {
 		return fmt.Errorf("cannot delete Explorer registry key: %w", err)
 	}
 	return nil
@@ -476,13 +510,21 @@ func cloudDriveStatus(c *cli.Context) error {
 		return cloudDriveStatusPath(c, root, arg)
 	}
 
+	// Детект регистрации по пути среди ключей провайдера данного SID
+	// (задача 9.6): раньше сверялся один фиксированный ключ
+	// AgioDrive!<SID>!Agio — при маунтах с разными account-id статус чужого
+	// корня был неверным. Матчится любой AgioDrive!<SID>!<accountId>, чей
+	// UserSyncRoots\<SID> указывает на данный корень.
 	registered := "no"
-	keyPath := ""
+	var keyPaths []string
 	if sid, err := currentUserSIDStr(); err == nil {
-		keyPath = syncRootRegistryPath(sid)
-		if k, err := registry.OpenKey(registry.CURRENT_USER, keyPath, registry.QUERY_VALUE); err == nil {
-			k.Close()
+		matched, merr := syncRootKeysForRoot(root, sid)
+		if merr != nil {
+			logger.Warnf("enumerate Explorer sync root keys: %v", merr)
+		}
+		if len(matched) > 0 {
 			registered = "yes"
+			keyPaths = matched
 		}
 	}
 
@@ -517,8 +559,8 @@ func cloudDriveStatus(c *cli.Context) error {
 
 	fmt.Printf("Sync root:  %s\n", root)
 	fmt.Printf("Registered: %s\n", registered)
-	if keyPath != "" {
-		fmt.Printf("Registry:   HKCU\\%s\n", keyPath)
+	for _, kp := range keyPaths {
+		fmt.Printf("Registry:   HKCU\\%s\n", kp)
 	}
 	if policiesLine != "" {
 		fmt.Printf("Policies:   %s\n", policiesLine)
@@ -1149,15 +1191,168 @@ func currentUserSIDStr() (string, error) {
 	return sid.String(), nil
 }
 
-// syncRootRegistryPath — путь ключа Explorer для sync root пользователя.
-func syncRootRegistryPath(sid string) string {
-	return syncRootManagerKeyPath + `\` + cloudDriveProviderID + `!` + sid + `!` + cloudDriveAccountID
+// cloudDriveSyncRootKeyName — имя подключа SyncRootManager для sync root
+// пользователя и аккаунта: `<providerId>!<SID>!<accountId>` (задача 9.6,
+// design.md D8.2 Тема 3: ключ на маунт — устранение P-MULTIROOT).
+func cloudDriveSyncRootKeyName(sid, accountID string) string {
+	return cloudDriveProviderID + `!` + sid + `!` + accountID
+}
+
+// syncRootRegistryPath — путь ключа Explorer для sync root пользователя
+// и аккаунта.
+func syncRootRegistryPath(sid, accountID string) string {
+	return syncRootManagerKeyPath + `\` + cloudDriveSyncRootKeyName(sid, accountID)
+}
+
+// validateCloudDriveAccountID — санитизация accountId на движке
+// (defense-in-depth, задача 9.6, design.md D8.2 Тема 3): допустимы
+// [A-Za-z0-9._-], до 64 символов. Недопустимый id — ошибка, не молчащая
+// чистка: в имени ключа реестра недопустимы в первую очередь `!` (делит
+// providerId/SID/accountId) и `\` (делит путь ключа).
+func validateCloudDriveAccountID(accountID string) error {
+	if accountID == "" {
+		return errors.New("account id is empty")
+	}
+	if len(accountID) > 64 {
+		return fmt.Errorf("account id is longer than 64 characters")
+	}
+	for _, r := range accountID {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+		default:
+			return fmt.Errorf("account id contains unsupported character %q (allowed: A-Z a-z 0-9 . _ -)", string(r))
+		}
+	}
+	return nil
+}
+
+// cloudDrivePathsEqual — сравнение путей sync root по существу Windows:
+// без учёта регистра, с нормализацией разделителей и хвостовых сепараторов.
+func cloudDrivePathsEqual(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	na := filepath.ToSlash(filepath.Clean(strings.TrimSpace(a)))
+	nb := filepath.ToSlash(filepath.Clean(strings.TrimSpace(b)))
+	return strings.EqualFold(na, nb)
+}
+
+// listCloudDriveSyncRootKeys — ключи провайдера данного SID в ветке
+// SyncRootManager: accountId → путь ключа. Разбор строго `providerId!SID!
+// accountId` (три части, провайдер и SID совпадают, accountId санитизирован):
+// ключи чужого формата и чужие SID — не наши, пропускаются без изменений.
+func listCloudDriveSyncRootKeys(sid string) (map[string]string, error) {
+	keys := make(map[string]string)
+	base, err := registry.OpenKey(registry.CURRENT_USER, syncRootManagerKeyPath, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return keys, nil
+		}
+		return nil, fmt.Errorf("open HKCU\\%s: %w", syncRootManagerKeyPath, err)
+	}
+	subkeys, err := base.ReadSubKeyNames(-1)
+	base.Close()
+	if err != nil {
+		return nil, fmt.Errorf("enumerate HKCU\\%s: %w", syncRootManagerKeyPath, err)
+	}
+	for _, sk := range subkeys {
+		parts := strings.Split(sk, "!")
+		if len(parts) != 3 || parts[0] != cloudDriveProviderID || parts[1] != sid {
+			continue
+		}
+		if err := validateCloudDriveAccountID(parts[2]); err != nil {
+			continue
+		}
+		keys[parts[2]] = syncRootManagerKeyPath + `\` + sk
+	}
+	return keys, nil
+}
+
+// readSyncRootRegistryPath — значение UserSyncRoots\<SID> ключа (путь
+// корня, пишется register'ом). Отсутствующий подключ или значение —
+// пустая строка, не ошибка (такой ключ пути не задаёт).
+func readSyncRootRegistryPath(keyPath, sid string) (string, error) {
+	userRoots, err := registry.OpenKey(registry.CURRENT_USER, keyPath+`\UserSyncRoots`, registry.QUERY_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("open HKCU\\%s\\UserSyncRoots: %w", keyPath, err)
+	}
+	defer userRoots.Close()
+	root, _, err := userRoots.GetStringValue(sid)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read UserSyncRoots\\%s of HKCU\\%s: %w", sid, keyPath, err)
+	}
+	return root, nil
+}
+
+// syncRootKeysForRoot — ключи провайдера данного SID, чей
+// UserSyncRoots\<SID> указывает на данный корень (детект регистрации по
+// пути, задача 9.6). Список отсортирован — детерминированный вывод status.
+func syncRootKeysForRoot(root, sid string) ([]string, error) {
+	keys, err := listCloudDriveSyncRootKeys(sid)
+	if err != nil {
+		return nil, err
+	}
+	var matched []string
+	for _, keyPath := range keys {
+		regRoot, err := readSyncRootRegistryPath(keyPath, sid)
+		if err != nil {
+			return nil, err
+		}
+		if cloudDrivePathsEqual(regRoot, root) {
+			matched = append(matched, keyPath)
+		}
+	}
+	sort.Strings(matched)
+	return matched, nil
+}
+
+// migrateSyncRootRegistry — автоматическая миграция legacy-ключей (задача
+// 9.6, design.md D8.2 Тема 3): среди ключей `AgioDrive!<SID>!<accountId>`
+// данного SID с ЧУЖИМ accountId удаляются те, чей UserSyncRoots\<SID>
+// указывает на ТОТ ЖЕ путь корня (рукописный `...!Agio` на тот же корень
+// при первом register с новым id — иначе два ключа на один путь: у legacy
+// свой IconResource и путь, shell-интеграция двоится). Свои ключи (тот же
+// accountId) и ключи других путей не трогаются.
+func migrateSyncRootRegistry(root, sid, accountID string) error {
+	keys, err := listCloudDriveSyncRootKeys(sid)
+	if err != nil {
+		return err
+	}
+	for id, keyPath := range keys {
+		if id == accountID {
+			continue
+		}
+		regRoot, err := readSyncRootRegistryPath(keyPath, sid)
+		if err != nil {
+			return err
+		}
+		if !cloudDrivePathsEqual(regRoot, root) {
+			continue
+		}
+		if err := registryDeleteTree(registry.CURRENT_USER, keyPath); err != nil {
+			return fmt.Errorf("delete legacy sync root key HKCU\\%s: %w", keyPath, err)
+		}
+		logger.Infof("migrated legacy sync root key HKCU\\%s: account %s now owns %s", keyPath, accountID, root)
+	}
+	return nil
 }
 
 // writeSyncRootRegistry создаёт ключ реестра Explorer: DisplayName,
-// IconResource и UserSyncRoots\<SID> = путь корня.
-func writeSyncRootRegistry(root, sid string) error {
-	keyPath := syncRootRegistryPath(sid)
+// IconResource и UserSyncRoots\<SID> = путь корня (задача 9.6: ключ
+// AgioDrive!<SID>!<accountId> на маунт). Перед записью — миграция
+// legacy-ключей с тем же путём (migrateSyncRootRegistry). Пустой
+// iconResource — прежний дефолт `<exe движка>,0`.
+func writeSyncRootRegistry(root, sid, accountID, iconResource string) error {
+	if err := migrateSyncRootRegistry(root, sid, accountID); err != nil {
+		return err
+	}
+	keyPath := syncRootRegistryPath(sid, accountID)
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, keyPath, registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("create key HKCU\\%s: %w", keyPath, err)
@@ -1166,11 +1361,14 @@ func writeSyncRootRegistry(root, sid string) error {
 	if err := key.SetStringValue("DisplayName", cloudDriveDisplayName); err != nil {
 		return fmt.Errorf("set DisplayName: %w", err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		exe = ""
+	if iconResource == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			exe = ""
+		}
+		iconResource = exe + ",0"
 	}
-	if err := key.SetExpandStringValue("IconResource", exe+",0"); err != nil {
+	if err := key.SetExpandStringValue("IconResource", iconResource); err != nil {
 		return fmt.Errorf("set IconResource: %w", err)
 	}
 	userRoots, _, err := registry.CreateKey(registry.CURRENT_USER, keyPath+`\UserSyncRoots`, registry.SET_VALUE)
@@ -1181,10 +1379,20 @@ func writeSyncRootRegistry(root, sid string) error {
 	return userRoots.SetStringValue(sid, root)
 }
 
-// deleteSyncRootRegistry удаляет ключ реестра Explorer с под ключами
-// (UserSyncRoots); отсутствие ключа — успех.
-func deleteSyncRootRegistry(sid string) error {
-	return registryDeleteTree(registry.CURRENT_USER, syncRootRegistryPath(sid))
+// deleteSyncRootRegistry удаляет только ключи провайдера, чей
+// UserSyncRoots\<SID> указывает на данный корень (задача 9.6): ключи
+// других корней не трогаются. Отсутствие ключей — успех.
+func deleteSyncRootRegistry(root, sid string) error {
+	matched, err := syncRootKeysForRoot(root, sid)
+	if err != nil {
+		return err
+	}
+	for _, keyPath := range matched {
+		if err := registryDeleteTree(registry.CURRENT_USER, keyPath); err != nil {
+			return fmt.Errorf("delete sync root key HKCU\\%s: %w", keyPath, err)
+		}
+	}
+	return nil
 }
 
 // registryDeleteTree удаляет ключ реестра рекурсивно: registry.DeleteKey
