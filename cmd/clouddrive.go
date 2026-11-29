@@ -203,8 +203,10 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "for cleanup (with --apply): additionally remove only verified-reverted entries and empty reverted directories (no recursive removal)",
 			},
 			&cli.BoolFlag{
-				Name:  "unregister",
-				Usage: "for cleanup (with --apply): additionally unregister the sync root and clean the Explorer registry key before reverting",
+				Name: "unregister",
+				// Path-scoping как у unregister (задача 9.6): только ключи
+				// данного корня.
+				Usage: "for cleanup (with --apply): additionally unregister the sync root and clean only the Explorer registry keys pointing to this sync root before reverting",
 			},
 		}, nodeSTSFlags()...),
 		Description: `
@@ -245,13 +247,18 @@ $ juicefs clouddrive unregister
 $ juicefs clouddrive cleanup`,
 		Subcommands: []*cli.Command{
 			{
-				Name:   "register",
-				Usage:  "Register the sync root with the Cloud Files API",
+				Name: "register",
+				// Миграция legacy (задача 9.6): чужой ключ с тем же путём
+				// корня удаляется до записи своего — видимый в help
+				// побочный эффект register.
+				Usage:  "Register the sync root with the Cloud Files API (legacy Explorer keys pointing to this root migrate to the --account-id key)",
 				Action: cloudDriveRegister,
 			},
 			{
-				Name:   "unregister",
-				Usage:  "Unregister the sync root and remove the Explorer registry key",
+				Name: "unregister",
+				// Снос строго по пути (задача 9.6): только ключи, чей
+				// UserSyncRoots указывает на данный корень.
+				Usage:  "Unregister the sync root and remove only the Explorer registry keys pointing to this sync root (keys of other roots are kept)",
 				Action: cloudDriveUnregister,
 			},
 			{
