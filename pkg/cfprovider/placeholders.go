@@ -400,6 +400,13 @@ func (osStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.Transfer
 	return cfapi.AnswerDelete(conn, transferKey, requestKey, flags, status)
 }
 
+// AnswerDehydrate — ACK_DEHYDRATE на NOTIFY_DEHYDRATE (fix-cfapi-followups
+// 29.11; blocked-style как DELETE/RENAME — без ответа дегидратация
+// CfDehydratePlaceholder в вызывающем процессе висит навсегда).
+func (osStore) AnswerDehydrate(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
+	return cfapi.AnswerDehydrate(conn, transferKey, requestKey, flags, status)
+}
+
 // AnswerRename — ACK_RENAME на NOTIFY_RENAME (U19; blocked-style).
 func (osStore) AnswerRename(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return cfapi.AnswerRename(conn, transferKey, requestKey, flags, status)

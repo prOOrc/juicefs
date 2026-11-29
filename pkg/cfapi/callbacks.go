@@ -43,12 +43,19 @@ var logger = utils.GetLogger("cfapi")
 // CF_CALLBACK в cfapi.h — VOID-прототип: возврат фильтром игнорируется,
 // thunk всегда возвращает 0 (возврат ошибки из callback'а — проба U13).
 //
-// Десять точек диспетчеризации по таблице D5. CF_CALLBACK_TYPE не различает
-// файл/каталог: NOTIFY_RENAME и NOTIFY_DELETE несут флаг *_IS_DIRECTORY, по
-// нему thunk маршрутизирует в файловый или каталоговый метод. Отдельного
-// callback-типа создания каталога в cfapi.h нет (13 типов, U9): метод
-// OnNotifyDirectoryCreated существует в интерфейсе, но OS-обратного вызова
-// для него нет — источник задания определит проба U9/запасной механизм (D6).
+// Одиннадцать точек диспетчеризации по таблице D5 (fix-cfapi-followups
+// 29.11: +NOTIFY_DEHYDRATE — без регистрации этого типа cldflt в API-пути
+// дегидратации CfDehydratePlaceholder блокирует вызывающий процесс до
+// ACK_DEHYDRATE, которого никто не шлёт, — вечное зависание; расследование
+// 29.11, дефект «placeholder dehydrate виснет навсегда»). CF_CALLBACK_TYPE не
+// различает файл/каталог: NOTIFY_RENAME и NOTIFY_DELETE несут флаг
+// *_IS_DIRECTORY, по нему thunk маршрутизирует в файловый или каталоговый
+// метод. Отдельного callback-типа создания каталога в cfapi.h нет (13 типов,
+// U9): метод OnNotifyDirectoryCreated существует в интерфейсе, но
+// OS-обратного вызова для него нет — источник задания определит проба
+// U9/запасной механизм (D6). NOTIFY_DEHYDRATE_COMPLETION (тип 8) НЕ
+// регистрируется — информационный, по cfapi.h необязательный; фильтр шлёт
+// его после собственной дегидратации и ничего не ждёт в ответ.
 
 // Задания — копии параметров callback'ов; живут дольше callback'а, поэтому
 // содержат только скопированные значения, никаких указателей в память Windows.
@@ -133,6 +140,21 @@ type NotifyFileDeletedJob struct {
 	FileID        uint64
 }
 
+// NotifyDehydrateJob — NOTIFY_DEHYDRATE (fix-cfapi-followups 29.11):
+// blocked-style уведомление — вызывающий процесс CfDehydratePlaceholder
+// заблокирован фильтром до ACK_DEHYDRATE (обработка в провайдере обязана
+// ответить немедленно, без обращений в backend: контент уже там к моменту
+// in-sync — см. AnswerDehydrate).
+type NotifyDehydrateJob struct {
+	ConnectionKey ConnectionKey
+	TransferKey   TransferKey
+	RequestKey    RequestKey
+	Flags         uint32 // CF_CALLBACK_DEHYDRATE_FLAGS
+	Reason        uint32 // CF_CALLBACK_DEHYDRATION_REASON
+	Path          string
+	FileID        uint64
+}
+
 // NotifyDirectoryCreatedJob — создание каталога (design.md D5, шаг 6).
 // OS-обратного вызова нет (см. комментарий выше); источник заданий —
 // запасной механизм U9, доставка через Dispatcher.OnNotifyDirectoryCreated.
@@ -205,12 +227,14 @@ var (
 	notifyFileCloseCompletionThunk = syscall.NewCallback(notifyFileCloseCompletionCallback)
 	notifyRenameThunk              = syscall.NewCallback(notifyRenameCallback) // файл + каталог по флагу
 	notifyDeleteThunk              = syscall.NewCallback(notifyDeleteCallback) // файл + каталог по флагу
+	notifyDehydrateThunk           = syscall.NewCallback(notifyDehydrateCallback)
 )
 
 // CallbackTable возвращает таблицу регистрации callback'ов для
-// CfConnectSyncRoot: семь OS-типов покрывают десять точек диспетчеризации D5
-// (переименование/удаление файла и каталога различаются флагом); конец —
-// CF_CALLBACK_REGISTRATION_END.
+// CfConnectSyncRoot: восемь OS-типов покрывают одиннадцать точек
+// диспетчеризации D5 (переименование/удаление файла и каталога различаются
+// флагом; NOTIFY_DEHYDRATE_COMPLETION не регистрируется — информационный,
+// см. комментарий выше); конец — CF_CALLBACK_REGISTRATION_END.
 func CallbackTable() []CFCallbackRegistration {
 	return []CFCallbackRegistration{
 		{Type: CallbackTypeFetchData, Callback: fetchDataThunk},
@@ -220,6 +244,7 @@ func CallbackTable() []CFCallbackRegistration {
 		{Type: CallbackTypeNotifyFileCloseCompletion, Callback: notifyFileCloseCompletionThunk},
 		{Type: CallbackTypeNotifyRename, Callback: notifyRenameThunk},
 		{Type: CallbackTypeNotifyDelete, Callback: notifyDeleteThunk},
+		{Type: CallbackTypeNotifyDehydrate, Callback: notifyDehydrateThunk},
 		{Type: CallbackTypeNone, Callback: 0},
 	}
 }
@@ -384,6 +409,30 @@ func notifyDeleteCallback(info *CFCallbackInfo, params *CFCallbackParameters) ui
 				FileID:        fileIDOf(info.FileIdentity, info.FileIdentityLength),
 			})
 		}
+	}
+	return 0
+}
+
+// notifyDehydrateCallback — thunk NOTIFY_DEHYDRATE (fix-cfapi-followups
+// 29.11, дефект «placeholder dehydrate виснет навсегда»: без регистрации
+// этого типа фильтр блокирует вызывающий процесс CfDehydratePlaceholder до
+// ACK_DEHYDRATE, которого никто не шлёт). След вызова фильтром (трассировка
+// U19 — см. notifyDeleteCallback); только копии полей, I/O на стеке
+// callback'а нет.
+func notifyDehydrateCallback(info *CFCallbackInfo, params *CFCallbackParameters) uintptr {
+	p := params.DehydrateParams()
+	job := &NotifyDehydrateJob{
+		ConnectionKey: info.ConnectionKey,
+		TransferKey:   info.TransferKey,
+		RequestKey:    info.RequestKey,
+		Flags:         p.Flags,
+		Reason:        p.Reason,
+		Path:          utf16ToString(info.NormalizedPath), // только копирование памяти
+		FileID:        fileIDOf(info.FileIdentity, info.FileIdentityLength),
+	}
+	logger.Debugf("NOTIFY_DEHYDRATE callback: path=%q fileID=%d flags=%#x reason=%d", job.Path, job.FileID, job.Flags, job.Reason)
+	if d := dispatch(); d != nil {
+		_ = d.OnNotifyDehydrate(job)
 	}
 	return 0
 }

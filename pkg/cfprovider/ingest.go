@@ -235,6 +235,10 @@ type ingestStore interface {
 	// — тот же колбэк с флагом IS_DIRECTORY): ровно один ответ на уведомление,
 	// любой исход обработки.
 	AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error
+	// AnswerDehydrate — ACK_DEHYDRATE на уведомление NOTIFY_DEHYDRATE
+	// (fix-cfapi-followups 29.11; blocked-style как DELETE/RENAME — без
+	// ответа дегидратация вызывающего процесса висит навсегда).
+	AnswerDehydrate(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error
 	// AnswerRename — ACK_RENAME на уведомление NOTIFY_RENAME (U19).
 	AnswerRename(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error
 }
@@ -747,6 +751,12 @@ func (p *Provider) ingestRouter(ctx context.Context, db *ingestDebouncer, d *cfa
 			}
 			logger.Debugf("NOTIFY_FILE_DELETED: path=%q", job.Path)
 			p.notifyDeletePath(job.Path, job.FileID, false, job.ConnectionKey, job.TransferKey, job.RequestKey)
+		case job := <-d.Dehydrate():
+			if job == nil {
+				continue
+			}
+			logger.Debugf("NOTIFY_DEHYDRATE: path=%q flags=%#x reason=%d", job.Path, job.Flags, job.Reason)
+			p.notifyDehydrate(job)
 		case job := <-d.DirectoryCreated():
 			if job == nil {
 				continue
@@ -898,6 +908,34 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 		logger.Warnf("delete %s: %v; acknowledged with error (retry via user rm or next reconcile)", fsPath, eno)
 		status = cfapi.StatusFromErrno(eno)
 	}
+}
+
+// notifyDehydrate — NOTIFY_DEHYDRATE (fix-cfapi-followups 29.11, дефект
+// «placeholder dehydrate виснет навсегда»): дегидратация blocked-style —
+// фильтр блокирует вызывающий процесс CfDehydratePlaceholder до ACK_DEHYDRATE;
+// до регистрации этого callback'а провайдер не отвечал никогда и CLI вис
+// навсегда (расследование 29.11). Обработка тривиальна: РОВНО ОДИН
+// AnswerDehydrate (defer — инвариант) со StatusSuccess немедленно, БЕЗ
+// backend-действий. ACK безусловен — никаких веток readOnly/ib==nil (в
+// отличие от notifyDeletePath): фильтр дегидратацию выполняет сам, провайдеру
+// делать нечего даже в read-only (unpin не передаёт ничего в backend);
+// StatusSuccess семантически правилен без проверок — контент записи
+// гарантированно в backend к моменту, когда она могла стать in-sync
+// (инвариант U18-α: Flush подтверждён до дегидратации/замены), а
+// validate-политика не включается (DehydrationPolicy не задаётся) — терять
+// нечего, отказ не нужен никогда. fsPathOf/индекс не нужны: никакой
+// распространяемой операции уведомление не несёт.
+func (p *Provider) notifyDehydrate(job *cfapi.NotifyDehydrateJob) {
+	// Трассировка U19: вход задания и исход ack — по ним ретест отличает
+	// «фильтр не вызвал callback» от «hang внутри обработки».
+	status := cfapi.StatusSuccess
+	defer func() {
+		logger.Debugf("notify dehydrate %q: handled; ACK_DEHYDRATE status=0x%x", job.Path, status)
+		if err := p.istore.AnswerDehydrate(job.ConnectionKey, job.TransferKey, job.RequestKey, cfapi.OperationAckDehydrateFlagNone, status); err != nil {
+			logger.Warnf("ack dehydrate %q: %v", job.Path, err)
+		}
+	}()
+	logger.Debugf("notify dehydrate %q: fileID=%d flags=%#x reason=%d", job.Path, job.FileID, job.Flags, job.Reason)
 }
 
 // propagateRename — переименование известного плейсхолдера в backend и

@@ -177,6 +177,41 @@ func AnswerRename(conn ConnectionKey, transferKey TransferKey, requestKey Reques
 	return CfExecute(&opInfo, &opParams)
 }
 
+// AnswerDehydrate отвечает на уведомление NOTIFY_DEHYDRATE операцией
+// CF_OPERATION_TYPE_ACK_DEHYDRATE (fix-cfapi-followups 29.11, дефект
+// «placeholder dehydrate виснет навсегда»). Дегидратация через
+// CfDehydratePlaceholder — blocked-style, как NOTIFY_DELETE/RENAME (U19):
+// фильтр блокирует вызывающий процесс, пока провайдер не ответит ровно
+// одним ACK_DEHYDRATE; расследование 29.11 показало, что без ответа CLI
+// висит навсегда («60-секундный таймаут» cfapi сбрасывается любой операцией
+// провайдера — ожидание бесконечно). Флаги CF_OPERATION_ACK_DEHYDRATE_FLAG_
+// NONE; FileIdentity не заполняется (nil/0 — опциональное эхо identity в
+// cfapi.h, фильтр берёт его с записи). Немедленный StatusSuccess семантически
+// правелен без обращений в backend: к моменту, когда запись могла стать
+// in-sync, её контент уже выгружен (инвариант U18-α — Flush подтверждён до
+// финализации), а validate-политика не включается (DehydrationPolicy не
+// задаётся) — терять нечего, отказ не нужен никогда.
+//
+// Ответ обязателен на каждое уведомление ровно один раз — иначе дегидратация
+// в вызывающем процессе остаётся подвешенной навсегда.
+func AnswerDehydrate(conn ConnectionKey, transferKey TransferKey, requestKey RequestKey, flags uint32, status NTStatus) error {
+	opInfo := CFOperationInfo{
+		StructSize:    uint32(unsafe.Sizeof(CFOperationInfo{})),
+		Type:          OperationTypeAckDehydrate,
+		ConnectionKey: conn,
+		TransferKey:   transferKey,
+		RequestKey:    requestKey,
+	}
+	opParams := CFOperationParameters{
+		// ParamSize — размер union'а целиком (см. AnswerFetchPlaceholders).
+		ParamSize: uint32(unsafe.Sizeof(CFOperationParameters{})),
+	}
+	p := opParams.OperationAckDehydrate()
+	p.Flags = flags
+	p.CompletionStatus = status
+	return CfExecute(&opInfo, &opParams)
+}
+
 // CfOpenFileWithOplock открывает запись sync root хендлом, пригодным для
 // Cf-операций плейсхолдеров (cfapi.h:765): protected-хендл держит oplock
 // фильтра и переживает дегидратацию/гидрацию записи. Флаги —
@@ -350,9 +385,11 @@ func SetInSyncStateByPath(path string, inSyncState uint32) error {
 // Проба U5 (этап 4): рекурсивный pin каталога фильтр выполняет сам —
 // FETCH_DATA приходит в serve пачкой на все файлы поддерева и обслуживается
 // пулом гидратации (--hydration-workers); CLI-процесс не участвует.
-// Unpin (PinStateUnpinned): фильтр дешидратирует запись; callback
-// NOTIFY_DEHYDRATE не зарегистрирован (D5 — не среди 9 OS-точек), поэтому
-// уведомление протекает без ack — поведение по умолчанию допустимо.
+// Unpin (PinStateUnpinned): фильтр дешидратирует запись с уведомлением
+// NOTIFY_DEHYDRATE; callback зарегистрирован с fix-cfapi-followups 29.11
+// (дефект «placeholder dehydrate виснет навсегда»: без регистрации фильтр
+// блокирует unpin навсегда — см. AnswerDehydrate), провайдер отвечает
+// немедленным ACK_DEHYDRATE StatusSuccess без backend-действий.
 func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 	var h syscall.Handle
 	if err := CfOpenFileWithOplock(path, OpenFileFlagNone, &h); err != nil {

@@ -41,6 +41,7 @@ type fakeDispatcher struct {
 	closeJobs             []*NotifyFileCloseCompletionJob
 	fileRenamedJobs       []*NotifyFileRenamedJob
 	fileDeletedJobs       []*NotifyFileDeletedJob
+	dehydrateJobs         []*NotifyDehydrateJob
 	dirCreatedJobs        []*NotifyDirectoryCreatedJob
 	dirRenamedJobs        []*NotifyDirectoryRenamedJob
 	dirDeletedJobs        []*NotifyDirectoryDeletedJob
@@ -79,6 +80,11 @@ func (f *fakeDispatcher) OnNotifyFileRenamed(job *NotifyFileRenamedJob) error {
 
 func (f *fakeDispatcher) OnNotifyFileDeleted(job *NotifyFileDeletedJob) error {
 	f.fileDeletedJobs = append(f.fileDeletedJobs, job)
+	return nil
+}
+
+func (f *fakeDispatcher) OnNotifyDehydrate(job *NotifyDehydrateJob) error {
+	f.dehydrateJobs = append(f.dehydrateJobs, job)
 	return nil
 }
 
@@ -373,7 +379,8 @@ func TestDispatcherCancelPlaceholders(t *testing.T) {
 
 // TestDispatcherMarshalThunks — thunk'и копируют поля в задания и вызывают
 // диспетчер без I/O; NOTIFY_RENAME/NOTIFY_DELETE маршрутизируют файл/каталог
-// по флагам IS_DIRECTORY. cldapi.dll не вызывается (фейковый диспетчер).
+// по флагам IS_DIRECTORY; NOTIFY_DEHYDRATE копирует Flags/Reason
+// (fix-cfapi-followups 29.11). cldapi.dll не вызывается (фейковый диспетчер).
 func TestDispatcherMarshalThunks(t *testing.T) {
 	fake := &fakeDispatcher{}
 	SetDispatcher(fake)
@@ -507,6 +514,25 @@ func TestDispatcherMarshalThunks(t *testing.T) {
 		t.Errorf("маршрутизация DELETE каталога неверна: file=%d dir=%d", len(fake.fileDeletedJobs), len(fake.dirDeletedJobs))
 	}
 
+	// NOTIFY_DEHYDRATE (fix-cfapi-followups 29.11): параметры скопированы,
+	// задание дошло до диспетчера.
+	info.NormalizedPath = utf16TestPtr(t, `C:\sync\deh.txt`)
+	var dehParams CFCallbackParameters
+	dhp := dehParams.DehydrateParams()
+	dhp.Flags = CallbackDehydrateFlagNone
+	dhp.Reason = CallbackDehydrationReasonUserManual
+	notifyDehydrateCallback(&info, &dehParams)
+	if len(fake.dehydrateJobs) != 1 {
+		t.Fatalf("dehydrateJobs = %d, ожидается 1", len(fake.dehydrateJobs))
+	}
+	dhj := fake.dehydrateJobs[0]
+	if dhj.Path != `C:\sync\deh.txt` || dhj.FileID != 0x1234 || dhj.Flags != CallbackDehydrateFlagNone || dhj.Reason != CallbackDehydrationReasonUserManual {
+		t.Errorf("параметры NOTIFY_DEHYDRATE не совпали: %+v", dhj)
+	}
+	if dhj.ConnectionKey != info.ConnectionKey || dhj.TransferKey != 11 || dhj.RequestKey != 22 {
+		t.Error("ключи задания дегидратации не совпали")
+	}
+
 	if fake.ioOps != 0 {
 		t.Errorf("счётчик I/O подменной реализации = %d, ожидается 0", fake.ioOps)
 	}
@@ -518,12 +544,15 @@ func TestDispatcherMarshalThunks(t *testing.T) {
 	}
 }
 
-// TestCallbackTable — таблица регистрации покрывает семь OS-типов D5 и
-// завершается CF_CALLBACK_REGISTRATION_END.
+// TestCallbackTable — таблица регистрации покрывает восемь OS-типов D5
+// (fix-cfapi-followups 29.11: + NOTIFY_DEHYDRATE — без него дегидратация
+// блокирует вызывающий процесс навсегда; NOTIFY_DEHYDRATE_COMPLETION не
+// регистрируется — информационный) и завершается
+// CF_CALLBACK_REGISTRATION_END.
 func TestCallbackTable(t *testing.T) {
 	table := CallbackTable()
-	if len(table) != 8 {
-		t.Fatalf("таблица = %d записей, ожидается 7 callback'ов + END", len(table))
+	if len(table) != 9 {
+		t.Fatalf("таблица = %d записей, ожидается 8 callback'ов + END", len(table))
 	}
 	wantTypes := []uint32{
 		CallbackTypeFetchData,
@@ -533,14 +562,52 @@ func TestCallbackTable(t *testing.T) {
 		CallbackTypeNotifyFileCloseCompletion,
 		CallbackTypeNotifyRename,
 		CallbackTypeNotifyDelete,
+		CallbackTypeNotifyDehydrate,
 		CallbackTypeNone,
 	}
 	for i, w := range wantTypes {
 		if table[i].Type != w {
 			t.Errorf("table[%d].Type = %d, ожидается %d", i, table[i].Type, w)
 		}
-		if i < 7 && table[i].Callback == 0 {
+		if i < 8 && table[i].Callback == 0 {
 			t.Errorf("table[%d].Callback пуст", i)
 		}
+	}
+}
+
+// TestDispatcherNotifyDehydrateQueue — очередь NOTIFY_DEHYDRATE (по образцу
+// TestDispatcherOverflow): постановка успехом, переполнение — ErrQueueFull
+// без блокировки, задание не теряется из канала.
+func TestDispatcherNotifyDehydrateQueue(t *testing.T) {
+	opts := DefaultQueueOptions()
+	opts.Dehydrate = 2
+	d := NewDispatcher(opts)
+	if got := d.QueueCapacity().Dehydrate; got != 2 {
+		t.Fatalf("ёмкость Dehydrate = %d, ожидается 2 (mirror QueueCapacity)", got)
+	}
+	job1 := &NotifyDehydrateJob{Path: `C:\sync\a.txt`, Reason: CallbackDehydrationReasonUserManual}
+	job2 := &NotifyDehydrateJob{Path: `C:\sync\b.txt`}
+	if err := d.OnNotifyDehydrate(job1); err != nil {
+		t.Fatalf("OnNotifyDehydrate(1): %v", err)
+	}
+	if err := d.OnNotifyDehydrate(job2); err != nil {
+		t.Fatalf("OnNotifyDehydrate(2): %v", err)
+	}
+	if err := d.OnNotifyDehydrate(&NotifyDehydrateJob{Path: `C:\sync\c.txt`}); !errors.Is(err, ErrQueueFull) {
+		t.Errorf("переполнение вернуло %v, ожидается ErrQueueFull", err)
+	}
+	if d.Dropped() != 1 {
+		t.Errorf("Dropped = %d, ожидается 1", d.Dropped())
+	}
+	if got := <-d.Dehydrate(); got != job1 {
+		t.Error("из очереди Dehydrate вышло не первое задание")
+	}
+	if got := <-d.Dehydrate(); got != job2 {
+		t.Error("из очереди Dehydrate вышло не второе задание")
+	}
+	select {
+	case j := <-d.Dehydrate():
+		t.Errorf("лишнее задание в очереди: %+v", j)
+	default:
 	}
 }

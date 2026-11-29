@@ -301,13 +301,18 @@ func (f *fakeStore) SetInSync(path string) error {
 	return nil
 }
 
-// AnswerDelete/AnswerRename — no-op заглушки ACK-ответов (U19) для
-// ingestStore-интерфейса в walk-тестах; факты ack проверяются fakeIngestStore.
+// AnswerDelete/AnswerRename/AnswerDehydrate — no-op заглушки ACK-ответов
+// (U19 и fix-cfapi-followups 29.11) для ingestStore-интерфейса в walk-тестах;
+// факты ack проверяются fakeIngestStore.
 func (f *fakeStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return nil
 }
 
 func (f *fakeStore) AnswerRename(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
+	return nil
+}
+
+func (f *fakeStore) AnswerDehydrate(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return nil
 }
 
@@ -404,6 +409,7 @@ func newTestProvider(t *testing.T, root string, backend backendLister, store pla
 		StandardInfo(string) (*cfapi.CFPlaceholderStandardInfo, error)
 		SetInSync(string) error
 		AnswerDelete(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
+		AnswerDehydrate(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerRename(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 	}); ok {
 		p.istore = s

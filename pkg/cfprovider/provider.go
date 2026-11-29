@@ -694,6 +694,11 @@ func (loggingDispatcher) OnNotifyFileDeleted(job *cfapi.NotifyFileDeletedJob) er
 	return nil
 }
 
+func (loggingDispatcher) OnNotifyDehydrate(job *cfapi.NotifyDehydrateJob) error {
+	logger.Debugf("drop NOTIFY_DEHYDRATE: path=%q", job.Path)
+	return nil
+}
+
 func (loggingDispatcher) OnNotifyDirectoryCreated(job *cfapi.NotifyDirectoryCreatedJob) error {
 	logger.Debugf("drop NOTIFY_DIRECTORY_CREATED: path=%q", job.Path)
 	return nil

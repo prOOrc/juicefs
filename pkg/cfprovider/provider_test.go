@@ -154,8 +154,11 @@ func TestProviderStartStop(t *testing.T) {
 	// Контракт времени жизни (P2-2): провайдер подключается с полной таблицей
 	// callback'ов, удерживаемой объектом Connection (cfapi.Connect копирует
 	// срез в поля соединения).
-	if len(api.lastTable) != 8 || api.lastTable[7].Type != cfapi.CallbackTypeNone {
-		t.Errorf("таблица callback'ов: %d записей, ожидается 7 callback'ов + END", len(api.lastTable))
+	if len(api.lastTable) != 9 || api.lastTable[8].Type != cfapi.CallbackTypeNone {
+		t.Errorf("таблица callback'ов: %d записей, ожидается 8 callback'ов + END", len(api.lastTable))
+	}
+	if api.lastTable[7].Type != cfapi.CallbackTypeNotifyDehydrate || api.lastTable[7].Callback == 0 {
+		t.Errorf("table[7] = {Type:%d Callback:%d}, ожидается NOTIFY_DEHYDRATE с ненулевым thunk (fix 29.11: без него дегидратация висит навсегда)", api.lastTable[7].Type, api.lastTable[7].Callback)
 	}
 
 	if err := p.Stop(); err != nil {

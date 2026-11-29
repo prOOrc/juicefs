@@ -355,6 +355,7 @@ type fakeIngestStore struct {
 	setSyncs         []string
 	deleteAcks       []fakeAck
 	renameAcks       []fakeAck
+	dehydrateAcks    []fakeAck
 }
 
 // fakeAck — фиксация ответа на blocked-уведомление (U19).
@@ -421,8 +422,16 @@ func (s *fakeIngestStore) AnswerRename(conn cfapi.ConnectionKey, transferKey cfa
 	return nil
 }
 
-// deleteAckCount/lastDeleteAck/renameAckCount/lastRenameAck — синхронизация
-// тестов (ровно один ack на job, статус исхода).
+func (s *fakeIngestStore) AnswerDehydrate(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dehydrateAcks = append(s.dehydrateAcks, fakeAck{conn: conn, transferKey: transferKey, requestKey: requestKey, status: status})
+	return nil
+}
+
+// deleteAckCount/lastDeleteAck/renameAckCount/lastRenameAck/
+// dehydrateAckCount/lastDehydrateAck — синхронизация тестов (ровно один ack
+// на job, статус исхода).
 func (s *fakeIngestStore) deleteAckCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -445,6 +454,18 @@ func (s *fakeIngestStore) lastRenameAck() fakeAck {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.renameAcks[len(s.renameAcks)-1]
+}
+
+func (s *fakeIngestStore) dehydrateAckCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.dehydrateAcks)
+}
+
+func (s *fakeIngestStore) lastDehydrateAck() fakeAck {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dehydrateAcks[len(s.dehydrateAcks)-1]
 }
 
 func (s *fakeIngestStore) stateOf(path string) uint32 {
@@ -1592,6 +1613,81 @@ func TestNotifyDeleteOfflineAcksError(t *testing.T) {
 	}
 	if n := len(j.Ops()); n != 0 {
 		t.Errorf("журнал = %+v, ожидается пуст (локальный rm не удался — распространять нечего)", j.Ops())
+	}
+}
+
+// TestNotifyDehydrateAcksSuccessOnce — NOTIFY_DEHYDRATE (fix-cfapi-followups
+// 29.11, дефект «placeholder dehydrate виснет навсегда»): обработка
+// тривиальна — ровно один ACK_DEHYDRATE StatusSuccess с ключами уведомления;
+// backend/индекс/журнал не тронуты (дегидратацию фильтр выполняет сам,
+// контент в backend к моменту in-sync — терять нечего).
+func TestNotifyDehydrateAcksSuccessOnce(t *testing.T) {
+	p, backend, store, _, idx, j, _ := notifyJournalTestProvider(t)
+	if err := idx.Put(50, "/deh.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/deh.txt"] = []byte("backend copy")
+	backend.inodes["/deh.txt"] = 50
+	backend.mu.Unlock()
+
+	p.notifyDehydrate(&cfapi.NotifyDehydrateJob{
+		ConnectionKey: testConn,
+		TransferKey:   testTransfer,
+		RequestKey:    testRequest,
+		Flags:         cfapi.CallbackDehydrateFlagNone,
+		Reason:        cfapi.CallbackDehydrationReasonUserManual,
+		Path:          filepath.Join(p.root, "deh.txt"),
+		FileID:        50,
+	})
+
+	// РОВНО ОДИН ack со статусом успеха и ключами уведомления.
+	if n := store.dehydrateAckCount(); n != 1 {
+		t.Fatalf("ack'ов = %d, ожидается ровно 1", n)
+	}
+	ack := store.lastDehydrateAck()
+	if ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+	if ack.conn != testConn || ack.transferKey != testTransfer || ack.requestKey != testRequest {
+		t.Errorf("ack ключи = %+v, ожидаются тестовые", ack)
+	}
+	// Backend и индекс не тронуты (уведомление не несёт распространяемой
+	// операции).
+	if backend.deletes != 0 || backend.rmdirs != 0 {
+		t.Errorf("backend затронут: deletes=%d rmdirs=%d, ожидается 0/0", backend.deletes, backend.rmdirs)
+	}
+	if len(backend.content("/deh.txt")) == 0 {
+		t.Error("backend-запись пропала")
+	}
+	if _, ok := idx.Path(50); !ok {
+		t.Error("индекс потерял запись")
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пуст", j.Ops())
+	}
+}
+
+// TestNotifyDehydrateReadOnlyStillAcks — ACK безусловен (в отличие от
+// delete/rename ветки readOnly нет): в --read-only дегидратацию фильтр
+// выполняет сам, но ответ обязателен — иначе unpin пользователя висит
+// навсегда (дефект 29.11).
+func TestNotifyDehydrateReadOnlyStillAcks(t *testing.T) {
+	p, _, store, _, _, _, _ := notifyJournalTestProvider(t)
+	p.readOnly = true
+
+	p.notifyDehydrate(&cfapi.NotifyDehydrateJob{
+		ConnectionKey: testConn,
+		TransferKey:   testTransfer,
+		RequestKey:    testRequest,
+		Path:          filepath.Join(p.root, "ro.txt"),
+	})
+
+	if n := store.dehydrateAckCount(); n != 1 {
+		t.Fatalf("ack'ов = %d, ожидается ровно 1 (ACK безусловен)", n)
+	}
+	if ack := store.lastDehydrateAck(); ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
 	}
 }
 

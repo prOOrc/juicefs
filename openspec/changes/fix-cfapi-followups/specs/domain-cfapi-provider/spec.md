@@ -190,3 +190,25 @@ Verified-by: pkg/cfprovider/cleanup_test.go::TestCleanupUnregisterAfterRevert
 Verified-by: pkg/cfprovider/cleanup_test.go::TestCleanupDehydratedFallbackDirectRemove
 Verified-by: pkg/cfprovider/cleanup_test.go::TestCleanupHydratedRevertFailureKeepsError
 Verified-by: pkg/cfprovider/cleanup_test.go::TestCleanupIdempotentSecondRun
+
+### Requirement: Дегидратация по API-пути (NOTIFY_DEHYDRATE)
+
+Провайдер SHALL регистрировать `CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE` в таблице колбэков `CfConnectSyncRoot`: фильтр в API-пути дегидратации (`CfDehydratePlaceholder`) посылает провайдеру уведомление и блокирует вызывающий процесс до `CF_OPERATION_TYPE_ACK_DEHYDRATE`, поэтому отсутствие регистрации и ACK блокирует дегидратацию навсегда (расследование 29.11: таймаут 60 с сбрасывается любой операцией провайдера на соединении). `CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION` SHALL NOT регистрироваться (информационный, optional по cfapi.h).
+
+Обработчик уведомления SHALL отвечать ровно одним ACK с `CompletionStatus=StatusSuccess` и без действий в backend: к моменту in-sync контент записи уже в backend (инвариант выгрузки), DehydrationPolicy при регистрации не задаётся, validate-политики нет. ACK SHALL быть безусловным, в том числе в read-only-режиме провайдера (дегидратацию выполняет фильтр, провайдеру распространять нечего). Переполнение очереди задания трактуется как в остальных notify-классах: задание отбрасывается без блокировки колбэка (blocked-style уведомление при этом остаётся без ответа — известный trade-off этапа 1, принятый для всех notify-очередей единообразно).
+
+#### Scenario: CLI dehydrate завершается
+- **WHEN** выполняется `placeholder dehydrate` по in-sync плейсхолдеру под корнем живого провайдера
+- **THEN** `CfDehydratePlaceholder` завершается за доли секунды: провайдер отвечает ACK_DEHYDRATE немедленно
+- **AND** запись остаётся плейсхолдером с контентом в backend (RECALL_ON_DATA_ACCESS, UNPINNED)
+
+#### Scenario: Ровно один ACK, backend нетронут
+- **WHEN** диспетчер доставляет задание NOTIFY_DEHYDRATE
+- **THEN** отправляется ровно один ACK_DEHYDRATE со StatusSuccess, независимо от режима провайдера
+- **AND** backend, индекс и журнал не затрагиваются
+
+Verified-by: pkg/cfapi/dispatcher_test.go::TestDispatcherNotifyDehydrateQueue
+Verified-by: pkg/cfprovider/ingest_test.go::TestNotifyDehydrateAcksSuccessOnce
+Verified-by: pkg/cfprovider/ingest_test.go::TestNotifyDehydrateReadOnlyStillAcks
+Verified-by: pkg/cfapi/dispatcher_test.go::TestCallbackTable
+Verified-by: pkg/cfprovider/provider_test.go::TestProviderStartStop

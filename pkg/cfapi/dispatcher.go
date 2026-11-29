@@ -36,7 +36,7 @@ var dispatcherLogger = utils.GetLogger("cfapi")
 // либо реализует интерфейс сам (подменная реализация в тестах — без
 // cldapi.dll, спека «Движок проверяется без Cloud Files API»).
 //
-// Десять методов — по таблице callback'ов design.md D5. Методы вызываются
+// Одиннадцать методов — по таблице callback'ов design.md D5. Методы вызываются
 // на стеке callback'а: implementations must not block on I/O — только
 // постановка в очередь; переполнение — ошибка без блокировки (U13).
 type CallbackDispatcher interface {
@@ -47,6 +47,7 @@ type CallbackDispatcher interface {
 	OnNotifyFileCloseCompletion(job *NotifyFileCloseCompletionJob) error
 	OnNotifyFileRenamed(job *NotifyFileRenamedJob) error
 	OnNotifyFileDeleted(job *NotifyFileDeletedJob) error
+	OnNotifyDehydrate(job *NotifyDehydrateJob) error
 	OnNotifyDirectoryCreated(job *NotifyDirectoryCreatedJob) error
 	OnNotifyDirectoryRenamed(job *NotifyDirectoryRenamedJob) error
 	OnNotifyDirectoryDeleted(job *NotifyDirectoryDeletedJob) error
@@ -63,6 +64,7 @@ type QueueOptions struct {
 	CloseCompletion   int // NOTIFY_FILE_CLOSE_COMPLETION (выгрузка)
 	FileRenamed       int
 	FileDeleted       int
+	Dehydrate         int // NOTIFY_DEHYDRATE (blocked-style — ack обязателен, fix-cfapi-followups 29.11)
 	DirectoryCreated  int // без OS-callback'а; источник — запасной механизм U9
 	DirectoryRenamed  int
 	DirectoryDeleted  int
@@ -82,6 +84,7 @@ func DefaultQueueOptions() QueueOptions {
 		CloseCompletion:   4096,
 		FileRenamed:       1024,
 		FileDeleted:       1024,
+		Dehydrate:         1024,
 		DirectoryCreated:  256,
 		DirectoryRenamed:  512,
 		DirectoryDeleted:  512,
@@ -112,6 +115,7 @@ type Dispatcher struct {
 	closeCompletion   chan *NotifyFileCloseCompletionJob
 	fileRenamed       chan *NotifyFileRenamedJob
 	fileDeleted       chan *NotifyFileDeletedJob
+	dehydrate         chan *NotifyDehydrateJob
 	directoryCreated  chan *NotifyDirectoryCreatedJob
 	directoryRenamed  chan *NotifyDirectoryRenamedJob
 	directoryDeleted  chan *NotifyDirectoryDeletedJob
@@ -141,6 +145,7 @@ func NewDispatcher(opts QueueOptions) *Dispatcher {
 		closeCompletion:   make(chan *NotifyFileCloseCompletionJob, minCap(opts.CloseCompletion)),
 		fileRenamed:       make(chan *NotifyFileRenamedJob, minCap(opts.FileRenamed)),
 		fileDeleted:       make(chan *NotifyFileDeletedJob, minCap(opts.FileDeleted)),
+		dehydrate:         make(chan *NotifyDehydrateJob, minCap(opts.Dehydrate)),
 		directoryCreated:  make(chan *NotifyDirectoryCreatedJob, minCap(opts.DirectoryCreated)),
 		directoryRenamed:  make(chan *NotifyDirectoryRenamedJob, minCap(opts.DirectoryRenamed)),
 		directoryDeleted:  make(chan *NotifyDirectoryDeletedJob, minCap(opts.DirectoryDeleted)),
@@ -171,6 +176,11 @@ func (d *Dispatcher) FileRenamed() <-chan *NotifyFileRenamedJob { return d.fileR
 
 // FileDeleted — очередь удалений файлов.
 func (d *Dispatcher) FileDeleted() <-chan *NotifyFileDeletedJob { return d.fileDeleted }
+
+// Dehydrate — очередь уведомлений о дегидратации (NOTIFY_DEHYDRATE,
+// blocked-style: провайдер обязан ответить ACK_DEHYDRATE на каждое задание —
+// fix-cfapi-followups 29.11).
+func (d *Dispatcher) Dehydrate() <-chan *NotifyDehydrateJob { return d.dehydrate }
 
 // DirectoryCreated — очередь создания каталогов (наполняется запасным
 // механизмом U9, OS-callback отсутствует).
@@ -314,6 +324,23 @@ func (d *Dispatcher) OnNotifyFileDeleted(job *NotifyFileDeletedJob) error {
 	}
 }
 
+// OnNotifyDehydrate ставит уведомление о дегидратации в очередь
+// (fix-cfapi-followups 29.11): дегидратация blocked-style — вызывающий
+// процесс CfDehydratePlaceholder ждёт ACK_DEHYDRATE; потеря задания при
+// переполнении подвешивает дегидратацию до отмены пользователем (поток
+// уведомлений редкий — ёмкость как у прочих NOTIFY-очередей).
+func (d *Dispatcher) OnNotifyDehydrate(job *NotifyDehydrateJob) error {
+	dispatcherLogger.Debugf("NOTIFY_DEHYDRATE queued: path=%q fileID=%d flags=%#x reason=%d", job.Path, job.FileID, job.Flags, job.Reason)
+	select {
+	case d.dehydrate <- job:
+		d.enqueued.Add(1)
+		return nil
+	default:
+		d.dropped.Add(1)
+		return ErrQueueFull
+	}
+}
+
 // OnNotifyDirectoryCreated ставит создание каталога в очередь (источник —
 // запасной механизм U9; OS-callback для этого типа отсутствует).
 func (d *Dispatcher) OnNotifyDirectoryCreated(job *NotifyDirectoryCreatedJob) error {
@@ -398,6 +425,7 @@ func (d *Dispatcher) QueueCapacity() QueueOptions {
 		CloseCompletion:   cap(d.closeCompletion),
 		FileRenamed:       cap(d.fileRenamed),
 		FileDeleted:       cap(d.fileDeleted),
+		Dehydrate:         cap(d.dehydrate),
 		DirectoryCreated:  cap(d.directoryCreated),
 		DirectoryRenamed:  cap(d.directoryRenamed),
 		DirectoryDeleted:  cap(d.directoryDeleted),

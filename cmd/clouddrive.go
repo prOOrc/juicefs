@@ -1111,8 +1111,10 @@ func cloudDrivePin(c *cli.Context) error {
 
 // cloudDriveUnpin — спека «Unpin»: CfSetPinState(Unpinned); фильтр
 // дешидратирует плейсхолдер — занятый объём возвращается, запись остаётся
-// в каталоге. Callback NOTIFY_DEHYDRATE не зарегистрирован (design.md D5 —
-// не среди 9 OS-точек), поэтому уведомление протекает без ack (optional).
+// в каталоге. Callback NOTIFY_DEHYDRATE зарегистрирован с fix-cfapi-followups
+// 29.11 (дефект «placeholder dehydrate виснет навсегда»: уведомление
+// blocked-style, без ACK_DEHYDRATE от провайдера unpin висит навсегда);
+// этот CLI-процесс ответа не ждёт — ACK шлёт serve-процесс провайдера.
 func cloudDriveUnpin(c *cli.Context) error {
 	return cloudDriveSetPinState(c, cfapi.PinStateUnpinned, "unpin")
 }
