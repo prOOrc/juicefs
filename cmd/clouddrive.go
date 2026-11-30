@@ -229,10 +229,11 @@ $ juicefs clouddrive register
 $ juicefs clouddrive status
 
 # Serve the sync root (single instance, Ctrl+C to stop)
-$ juicefs clouddrive serve grpc://meta-proxy:9900?tls=1 --sts-enabled --company-id <uuid>
+$ juicefs clouddrive serve grpc://meta-proxy:9900?tls=1 --subdir companies/<code>
 
-# Serve a company directory of the volume instead of the whole volume
-$ juicefs clouddrive serve grpc://meta-proxy:9900?tls=1 --sts-enabled --company-id <uuid> --subdir companies/<code>
+# Serve with short-lived STS credentials via the meta proxy (encrypted volumes
+# only; the STS request is addressed by the mount path from --subdir)
+$ juicefs clouddrive serve grpc://meta-proxy:9900?tls=1 --sts-enabled --subdir companies/<code>
 
 # List a backend directory (same entries Explorer shows under the sync root; relative to --subdir when set)
 $ juicefs clouddrive ls grpc://meta-proxy:9900?tls=1 /docs
@@ -797,6 +798,17 @@ type cloudDriveStack struct {
 	refresher *stsRefresher // nil без --sts-enabled
 }
 
+// warnIgnoredCompanyID — legacy-совместимость serve (change clouddrive-sts-
+// mount-root, D3): заданный --company-id игнорируется с warning — сборка STS
+// адресуется путём маунта (--subdir), компанию платформа резолвит серверно.
+// Флаг не удаляется: argv действующего приложения остаётся валидным до его
+// релиза (парный app change engine-argv-sts-mount-root).
+func warnIgnoredCompanyID(opts *stsNodeOptions) {
+	if opts != nil && opts.companyID != "" {
+		logger.Warn("--company-id is ignored on clouddrive serve; the company is derived from --subdir")
+	}
+}
+
 // buildCloudDriveStack собирает data path. Последовательность и обработка
 // ошибок повторяют mount: каждый отказ закрывает уже созданные ресурсы.
 func buildCloudDriveStack(metaURI string, sts *stsNodeOptions, subdir string) (*cloudDriveStack, error) {
@@ -848,10 +860,21 @@ func buildCloudDriveStack(metaURI string, sts *stsNodeOptions, subdir string) (*
 			_ = metaCli.Shutdown()
 			return nil, errors.New("--sts-enabled requires an encrypted volume")
 		}
-		if sts.companyID == "" {
+		// Legacy-совместимость (change clouddrive-sts-mount-root, D3): флаг
+		// --company-id остаётся зарегистрированным на serve (nodeSTSFlags
+		// общий с render-веткой enable_encryption/reencrypt/KEK), значение
+		// игнорируется — компания адресуется путём маунта (--subdir) и
+		// резолвится серверно (update-sts-credentials-path-resolved-company).
+		warnIgnoredCompanyID(sts)
+		// Адрес STS-запроса — общий с mount хелпер (update-sts-proxy-path-
+		// request): пустой --subdir — fail-fast с его текстом до старта
+		// сессии, иначе нормализованный абсолютный путь — единственный
+		// адрес запроса.
+		mountRoot, err := stsMountRoot(subdir)
+		if err != nil {
 			object.Shutdown(blob)
 			_ = metaCli.Shutdown()
-			return nil, errors.New("--company-id is required with --sts-enabled")
+			return nil, err
 		}
 		if !strings.HasPrefix(metaURI, "grpc://") {
 			object.Shutdown(blob)
@@ -874,7 +897,7 @@ func buildCloudDriveStack(metaURI string, sts *stsNodeOptions, subdir string) (*
 		}
 		provider := &platformSTSProvider{
 			stsProxy:  stsProxy.StsProxyClient(),
-			companyID: sts.companyID,
+			mountRoot: mountRoot,
 		}
 		// Маргон опроса привязан к meta-связи (design configure-sts-refresh-ttl
 		// D4); не-gRPC клиенты держат дефолт.

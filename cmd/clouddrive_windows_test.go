@@ -20,6 +20,7 @@
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -435,5 +436,28 @@ func TestCloudDriveRegisterShellRegistrationNonFatal(t *testing.T) {
 	}
 	if !strings.Contains(out, "WARN shell registration:") {
 		t.Fatalf("stdout must contain \"WARN shell registration:\", got %q", out)
+	}
+}
+
+// TestCloudDriveServe_IgnoresCompanyIDWarning (change clouddrive-sts-mount-
+// root, D3): legacy --company-id на serve игнорируется с warning в журнал;
+// без флага журнал пуст. Хелпер windows-only (живёт в clouddrive.go), сам
+// тест без cldapi/реестра; перехват журнала — SetOutput, как captureStdout,
+// но для logrus.
+func TestCloudDriveServe_IgnoresCompanyIDWarning(t *testing.T) {
+	var buf bytes.Buffer
+	orig := logger.Out
+	logger.SetOutput(&buf)
+	defer logger.SetOutput(orig)
+
+	warnIgnoredCompanyID(&stsNodeOptions{companyID: "00000000-0000-0000-0000-000000000000"})
+	if !strings.Contains(buf.String(), "--company-id is ignored on clouddrive serve; the company is derived from --subdir") {
+		t.Fatalf("journal must record the ignored --company-id warning, got %q", buf.String())
+	}
+
+	buf.Reset()
+	warnIgnoredCompanyID(&stsNodeOptions{})
+	if buf.Len() != 0 {
+		t.Fatalf("without --company-id no warning must be logged, got %q", buf.String())
 	}
 }
