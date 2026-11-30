@@ -21,6 +21,18 @@ import (
 	"testing"
 )
 
+func TestOutboxTrimMaxLenUsageUnchanged(t *testing.T) {
+	specs := flagSpecs(cmdOutbox().Flags)
+	spec, ok := specs["trim-max-len"]
+	if !ok {
+		t.Fatal("outbox command must register --trim-max-len")
+	}
+	const want = "Maximum length of the Redis stream (0 to disable trimming)"
+	if spec.usage != want {
+		t.Fatalf("--trim-max-len usage changed, want verbatim %q, got %q", want, spec.usage)
+	}
+}
+
 func TestValidateSinkFlags(t *testing.T) {
 	cases := []struct {
 		name         string
