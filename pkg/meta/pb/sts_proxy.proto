@@ -26,11 +26,15 @@ option go_package = "./pb";
 service StsProxyService {
   // GetSTSCredentials returns volume-scoped short-lived S3 credentials for the
   // authenticated session (FR-REV-3, ADR-003). The proxy fills user_id from the
-  // authenticated OIDC session; any client-supplied identity is ignored.
+  // authenticated OIDC session and forwards the mount-root path unchanged; any
+  // client-supplied identity is ignored.
   rpc GetSTSCredentials(StsCredentialsRequest) returns (StsCredentialsResponse);
 }
 
-message StsCredentialsRequest { string company_id = 1; }
+message StsCredentialsRequest {
+  reserved 1;  // company_id — removed: company is derived server-side from the path
+  string path = 2;  // absolute mount-root path in the volume, e.g. /companies/<code>
+}
 
 message StsCredentialsResponse {
   string access_key_id = 1;

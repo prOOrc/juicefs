@@ -806,7 +806,7 @@ func TestInterceptor_StsProxyService(t *testing.T) {
 			called = true
 			return &pb.StsCredentialsResponse{}, nil
 		}
-		_, err := ai.UnaryInterceptor()(ctx, &pb.StsCredentialsRequest{CompanyId: "comp-1"},
+		_, err := ai.UnaryInterceptor()(ctx, &pb.StsCredentialsRequest{Path: "/companies/comp-1"},
 			&grpc.UnaryServerInfo{FullMethod: "/pb.StsProxyService/GetSTSCredentials"}, handler)
 
 		assert.NoError(t, err)
@@ -822,7 +822,7 @@ func TestInterceptor_StsProxyService(t *testing.T) {
 			t.Fatal("handler must not be called")
 			return nil, nil
 		}
-		_, err := ai.UnaryInterceptor()(context.Background(), &pb.StsCredentialsRequest{CompanyId: "comp-1"},
+		_, err := ai.UnaryInterceptor()(context.Background(), &pb.StsCredentialsRequest{Path: "/companies/comp-1"},
 			&grpc.UnaryServerInfo{FullMethod: "/pb.StsProxyService/GetSTSCredentials"}, handler)
 
 		assert.Error(t, err)

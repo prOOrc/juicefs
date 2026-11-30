@@ -276,11 +276,11 @@ func TestSTSRefresher_IntervalClampedBeforeExpiry(t *testing.T) {
 }
 
 // TestPlatformSTSProvider verifies the user-mode provider (task 7.12, ADR-003):
-// the request goes through the proxy's StsProxyService carrying only the
-// company ID — the proxy fills user_id from the authenticated session itself —
-// and the response fields are mapped into stsCredentials; the delivered
-// working_dir is kept for the mount-time ensure. Proxy errors are propagated
-// (fail-fast).
+// the request goes through the proxy's StsProxyService addressed by the mount
+// root path only — the proxy fills user_id from the authenticated session
+// itself — and the response fields are mapped into stsCredentials; the
+// delivered working_dir is kept for the mount-time ensure. Proxy errors are
+// propagated (fail-fast).
 func TestPlatformSTSProvider(t *testing.T) {
 	proxy := &fakeStsProxyClient{resp: &pb.StsCredentialsResponse{
 		AccessKeyId:     "AK-P",
@@ -289,20 +289,20 @@ func TestPlatformSTSProvider(t *testing.T) {
 		ExpirationUnix:  time.Now().Add(time.Hour).Unix(),
 		WorkingDir:      "companies/acme",
 	}}
-	p := &platformSTSProvider{stsProxy: proxy, companyID: "comp-1"}
+	p := &platformSTSProvider{stsProxy: proxy, mountRoot: "/companies/comp-1"}
 	cred, err := p.Credentials(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "AK-P", cred.AccessKey)
 	require.Equal(t, "SK-P", cred.SecretKey)
 	require.Equal(t, "TOK-P", cred.SessionToken)
 	require.True(t, cred.Expiry.After(time.Now()))
-	require.Equal(t, "comp-1", proxy.lastCompanyID)
+	require.Equal(t, "/companies/comp-1", proxy.lastPath)
 	require.Equal(t, "companies/acme", p.WorkingDir(), "the delivered working_dir must be available for the ensure")
 
 	// An older platform that does not send the field keeps the mount behavior.
 	p2 := &platformSTSProvider{stsProxy: &fakeStsProxyClient{resp: &pb.StsCredentialsResponse{
 		ExpirationUnix: time.Now().Add(time.Hour).Unix(),
-	}}, companyID: "comp-1"}
+	}}, mountRoot: "/companies/comp-1"}
 	_, err = p2.Credentials(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, p2.WorkingDir(), "no delivered working_dir means no ensure")
@@ -310,6 +310,24 @@ func TestPlatformSTSProvider(t *testing.T) {
 	proxy.err = errors.New("proxy down")
 	_, err = p.Credentials(context.Background())
 	require.Error(t, err, "a proxy failure must surface (fail-fast)")
+}
+
+// TestPlatformSTSProvider_SendsMountRootPath (drive-sts-client, "STS request is
+// addressed by the mount path"): with --subdir companies/acme the request
+// carries the cleaned absolute mount root (/companies/acme) and nothing else —
+// the wire message has no company identifier field at all.
+func TestPlatformSTSProvider_SendsMountRootPath(t *testing.T) {
+	root, err := stsMountRoot("companies/acme")
+	require.NoError(t, err)
+	require.Equal(t, "/companies/acme", root, "the mount root must be the cleaned absolute path")
+
+	proxy := &fakeStsProxyClient{resp: &pb.StsCredentialsResponse{
+		ExpirationUnix: time.Now().Add(time.Hour).Unix(),
+	}}
+	p := &platformSTSProvider{stsProxy: proxy, mountRoot: root}
+	_, err = p.Credentials(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "/companies/acme", proxy.lastPath, "the request path must be the mount root")
 }
 
 // TestPlatformNodeSTSProvider verifies the render-node provider (task 7.11,
@@ -356,13 +374,13 @@ func (p *staticTokenProvider) Token(ctx context.Context) (string, error) {
 // fakeStsProxyClient is a minimal StsProxyService client for the user-mode
 // provider test.
 type fakeStsProxyClient struct {
-	resp          *pb.StsCredentialsResponse
-	err           error
-	lastCompanyID string
+	resp     *pb.StsCredentialsResponse
+	err      error
+	lastPath string
 }
 
 func (f *fakeStsProxyClient) GetSTSCredentials(ctx context.Context, req *pb.StsCredentialsRequest, opts ...grpc.CallOption) (*pb.StsCredentialsResponse, error) {
-	f.lastCompanyID = req.GetCompanyId()
+	f.lastPath = req.GetPath()
 	return f.resp, f.err
 }
 
@@ -389,7 +407,7 @@ func TestPrefixPolicies(t *testing.T) {
 type stubKeyManager struct {
 	stsResp         *kmpb.GetSTSCredentialsResponse
 	lastSTSUser     string
-	lastSTSCompany  string
+	lastSTSPath     string
 	lastNodeID      string
 	lastNodeCompany string
 }
@@ -416,7 +434,7 @@ func (s *stubKeyManager) GetPermissionGeneration(ctx context.Context, req *kmpb.
 
 func (s *stubKeyManager) GetSTSCredentials(ctx context.Context, req *kmpb.GetSTSCredentialsRequest) (*kmpb.GetSTSCredentialsResponse, error) {
 	s.lastSTSUser = req.UserId
-	s.lastSTSCompany = req.CompanyId
+	s.lastSTSPath = req.Path
 	return s.stsResp, nil
 }
 

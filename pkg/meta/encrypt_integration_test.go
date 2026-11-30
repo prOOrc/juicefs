@@ -86,8 +86,11 @@ type fakeKeyManager struct {
 	lastRotateID string
 
 	// Stage 7.12: the user_id the last GetSTSCredentials saw (STS pass-through
-	// test: the proxy must fill it from the authenticated session).
-	lastSTSUser string
+	// test: the proxy must fill it from the authenticated session), plus the
+	// path and volume_name the proxy forwarded (update-sts-proxy-path-request).
+	lastSTSUser       string
+	lastSTSPath       string
+	lastSTSVolumeName string
 }
 
 var _ KeyManagerClient = (*fakeKeyManager)(nil)
@@ -206,12 +209,17 @@ func (f *fakeKeyManager) GetPermissionGeneration(ctx context.Context, req *kmpb.
 	return &kmpb.GetPermissionGenerationResponse{Generation: f.generation}, nil
 }
 
+// GetSTSCredentials mimics the platform's path-resolved company derivation
+// (update-sts-credentials-path-resolved-company): the company comes from the
+// mount-root path, never from a request field.
 func (f *fakeKeyManager) GetSTSCredentials(ctx context.Context, req *kmpb.GetSTSCredentialsRequest) (*kmpb.GetSTSCredentialsResponse, error) {
-	if req.CompanyId != testCompanyID {
+	if req.GetPath() != "/companies/"+testCompanyID {
 		return nil, status.Error(codes.NotFound, "unknown company")
 	}
 	f.mu.Lock()
 	f.lastSTSUser = req.UserId
+	f.lastSTSPath = req.GetPath()
+	f.lastSTSVolumeName = req.GetVolumeName()
 	f.mu.Unlock()
 	return &kmpb.GetSTSCredentialsResponse{
 		AccessKeyId:     "STS-FAKE",
@@ -226,7 +234,7 @@ func (f *fakeKeyManager) GetNodeSTSCredentials(ctx context.Context, req *kmpb.Ge
 	if req.CompanyId != testCompanyID {
 		return nil, status.Error(codes.NotFound, "unknown company")
 	}
-	return f.GetSTSCredentials(ctx, &kmpb.GetSTSCredentialsRequest{UserId: req.NodeId, CompanyId: req.CompanyId})
+	return f.GetSTSCredentials(ctx, &kmpb.GetSTSCredentialsRequest{UserId: req.NodeId, Path: "/companies/" + req.CompanyId})
 }
 
 // RotateFileFEK simulates the platform handler (task 7.5): a fresh FEK wrapped

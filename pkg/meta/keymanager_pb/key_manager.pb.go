@@ -34,6 +34,58 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// S3GatewayKeyOwnerType discriminates the owner recorded on the gateway key
+// row (openspec change add-facility-owned-gateway-keys, design D3). USER is
+// the zero value on purpose: a response without the field (an older platform,
+// the wire default) reads as a user-owned key, exactly what every row before
+// the owner_type column was — the gateway must reject any value beyond the
+// two enum members instead of defaulting to USER.
+type S3GatewayKeyOwnerType int32
+
+const (
+	S3GatewayKeyOwnerType_S3_GATEWAY_KEY_OWNER_USER     S3GatewayKeyOwnerType = 0 // per-user key (user_id set, the pre-existing shape)
+	S3GatewayKeyOwnerType_S3_GATEWAY_KEY_OWNER_FACILITY S3GatewayKeyOwnerType = 1 // facility service key (user_id empty)
+)
+
+// Enum value maps for S3GatewayKeyOwnerType.
+var (
+	S3GatewayKeyOwnerType_name = map[int32]string{
+		0: "S3_GATEWAY_KEY_OWNER_USER",
+		1: "S3_GATEWAY_KEY_OWNER_FACILITY",
+	}
+	S3GatewayKeyOwnerType_value = map[string]int32{
+		"S3_GATEWAY_KEY_OWNER_USER":     0,
+		"S3_GATEWAY_KEY_OWNER_FACILITY": 1,
+	}
+)
+
+func (x S3GatewayKeyOwnerType) Enum() *S3GatewayKeyOwnerType {
+	p := new(S3GatewayKeyOwnerType)
+	*p = x
+	return p
+}
+
+func (x S3GatewayKeyOwnerType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (S3GatewayKeyOwnerType) Descriptor() protoreflect.EnumDescriptor {
+	return file_key_manager_proto_enumTypes[0].Descriptor()
+}
+
+func (S3GatewayKeyOwnerType) Type() protoreflect.EnumType {
+	return &file_key_manager_proto_enumTypes[0]
+}
+
+func (x S3GatewayKeyOwnerType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use S3GatewayKeyOwnerType.Descriptor instead.
+func (S3GatewayKeyOwnerType) EnumDescriptor() ([]byte, []int) {
+	return file_key_manager_proto_rawDescGZIP(), []int{0}
+}
+
 // CreateFileKeyRequest carries the file identity and the AAD components needed to
 // wrap the FEK. The AAD is volume_uuid || company_id || drive_file_id || inode ||
 // fek_version (byte encoding pinned by cross-repo known-answer vectors).
@@ -682,12 +734,14 @@ func (x *GetBulkFileFEKResponse) GetResults() []*FileFEKResult {
 	return nil
 }
 
-// FetchCompanyKEKRequest identifies the calling render node. The YC IAM token is
-// carried in the gRPC metadata and verified by the interceptor, not here.
+// FetchCompanyKEKRequest identifies the calling render node. The authentication
+// credential (YC IAM token or, in the node-token mode, the platform node
+// credential) is carried in the gRPC metadata and verified by the interceptor,
+// not here.
 type FetchCompanyKEKRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CompanyId     string                 `protobuf:"bytes,1,opt,name=company_id,json=companyId,proto3" json:"company_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // render node identity (from the verified IAM token)
+	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // render node identity (from the verified credential)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -974,10 +1028,13 @@ func (x *GetPermissionGenerationResponse) GetGeneration() uint64 {
 	return 0
 }
 
+// GetSTSCredentialsRequest: the company is derived server-side from the
+// mount-root path (see CreateFileKeyRequest), not carried by the caller.
 type GetSTSCredentialsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	CompanyId     string                 `protobuf:"bytes,2,opt,name=company_id,json=companyId,proto3" json:"company_id,omitempty"`
+	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`             // from OIDC token 'sub' claim (UUID)
+	Path          string                 `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`                               // absolute client mount-root path, e.g. /companies/company-abc
+	VolumeName    string                 `protobuf:"bytes,4,opt,name=volume_name,json=volumeName,proto3" json:"volume_name,omitempty"` // JuiceFS volume name — resolves the companies prefix
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1019,9 +1076,211 @@ func (x *GetSTSCredentialsRequest) GetUserId() string {
 	return ""
 }
 
-func (x *GetSTSCredentialsRequest) GetCompanyId() string {
+func (x *GetSTSCredentialsRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *GetSTSCredentialsRequest) GetVolumeName() string {
+	if x != nil {
+		return x.VolumeName
+	}
+	return ""
+}
+
+// GetNodeSTSCredentialsRequest identifies the calling render node. The YC IAM token
+// is carried in the gRPC metadata and verified by the interceptor, not here.
+type GetNodeSTSCredentialsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CompanyId     string                 `protobuf:"bytes,1,opt,name=company_id,json=companyId,proto3" json:"company_id,omitempty"`
+	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // render node identity (audit fallback from the verified IAM token)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetNodeSTSCredentialsRequest) Reset() {
+	*x = GetNodeSTSCredentialsRequest{}
+	mi := &file_key_manager_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetNodeSTSCredentialsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetNodeSTSCredentialsRequest) ProtoMessage() {}
+
+func (x *GetNodeSTSCredentialsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_key_manager_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetNodeSTSCredentialsRequest.ProtoReflect.Descriptor instead.
+func (*GetNodeSTSCredentialsRequest) Descriptor() ([]byte, []int) {
+	return file_key_manager_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *GetNodeSTSCredentialsRequest) GetCompanyId() string {
 	if x != nil {
 		return x.CompanyId
+	}
+	return ""
+}
+
+func (x *GetNodeSTSCredentialsRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+// GetNodeStorageCredentialsRequest identifies the calling render node and the
+// company whose static pair it mounts. The caller is authenticated by the
+// mode-dependent interceptor guard (YC IAM token or platform node credential,
+// carried in the gRPC metadata), not here.
+type GetNodeStorageCredentialsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CompanyId     string                 `protobuf:"bytes,1,opt,name=company_id,json=companyId,proto3" json:"company_id,omitempty"`
+	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // render node identity (audit fallback from the verified credential)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetNodeStorageCredentialsRequest) Reset() {
+	*x = GetNodeStorageCredentialsRequest{}
+	mi := &file_key_manager_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetNodeStorageCredentialsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetNodeStorageCredentialsRequest) ProtoMessage() {}
+
+func (x *GetNodeStorageCredentialsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_key_manager_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetNodeStorageCredentialsRequest.ProtoReflect.Descriptor instead.
+func (*GetNodeStorageCredentialsRequest) Descriptor() ([]byte, []int) {
+	return file_key_manager_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *GetNodeStorageCredentialsRequest) GetCompanyId() string {
+	if x != nil {
+		return x.CompanyId
+	}
+	return ""
+}
+
+func (x *GetNodeStorageCredentialsRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+// GetNodeStorageCredentialsResponse carries the company's active static S3 key
+// pair (over TLS) plus the volume/bucket/endpoint scope resolved from the
+// facility storage config. The pair lives until rotated or revoked; the node
+// re-fetches it at every bootstrap and must not persist it beyond the mount
+// session. It is never logged by the platform.
+type GetNodeStorageCredentialsResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	AccessKeyId     string                 `protobuf:"bytes,1,opt,name=access_key_id,json=accessKeyId,proto3" json:"access_key_id,omitempty"`
+	SecretAccessKey string                 `protobuf:"bytes,2,opt,name=secret_access_key,json=secretAccessKey,proto3" json:"secret_access_key,omitempty"`
+	VolumeName      string                 `protobuf:"bytes,3,opt,name=volume_name,json=volumeName,proto3" json:"volume_name,omitempty"`
+	Bucket          string                 `protobuf:"bytes,4,opt,name=bucket,proto3" json:"bucket,omitempty"`
+	// S3 endpoint of the company's storage (e.g. "https://s3.ru-7.storage.selcloud.ru"):
+	// canonical form without a trailing slash and without the bucket name — the
+	// client joins the bucket onto it ("https://endpoint/bucket", the form the
+	// JuiceFS volume format carries). The server never delivers an empty endpoint.
+	Endpoint      string `protobuf:"bytes,5,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetNodeStorageCredentialsResponse) Reset() {
+	*x = GetNodeStorageCredentialsResponse{}
+	mi := &file_key_manager_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetNodeStorageCredentialsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetNodeStorageCredentialsResponse) ProtoMessage() {}
+
+func (x *GetNodeStorageCredentialsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_key_manager_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetNodeStorageCredentialsResponse.ProtoReflect.Descriptor instead.
+func (*GetNodeStorageCredentialsResponse) Descriptor() ([]byte, []int) {
+	return file_key_manager_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *GetNodeStorageCredentialsResponse) GetAccessKeyId() string {
+	if x != nil {
+		return x.AccessKeyId
+	}
+	return ""
+}
+
+func (x *GetNodeStorageCredentialsResponse) GetSecretAccessKey() string {
+	if x != nil {
+		return x.SecretAccessKey
+	}
+	return ""
+}
+
+func (x *GetNodeStorageCredentialsResponse) GetVolumeName() string {
+	if x != nil {
+		return x.VolumeName
+	}
+	return ""
+}
+
+func (x *GetNodeStorageCredentialsResponse) GetBucket() string {
+	if x != nil {
+		return x.Bucket
+	}
+	return ""
+}
+
+func (x *GetNodeStorageCredentialsResponse) GetEndpoint() string {
+	if x != nil {
+		return x.Endpoint
 	}
 	return ""
 }
@@ -1044,7 +1303,7 @@ type GetSTSCredentialsResponse struct {
 
 func (x *GetSTSCredentialsResponse) Reset() {
 	*x = GetSTSCredentialsResponse{}
-	mi := &file_key_manager_proto_msgTypes[15]
+	mi := &file_key_manager_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1056,7 +1315,7 @@ func (x *GetSTSCredentialsResponse) String() string {
 func (*GetSTSCredentialsResponse) ProtoMessage() {}
 
 func (x *GetSTSCredentialsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_key_manager_proto_msgTypes[15]
+	mi := &file_key_manager_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1069,7 +1328,7 @@ func (x *GetSTSCredentialsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSTSCredentialsResponse.ProtoReflect.Descriptor instead.
 func (*GetSTSCredentialsResponse) Descriptor() ([]byte, []int) {
-	return file_key_manager_proto_rawDescGZIP(), []int{15}
+	return file_key_manager_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *GetSTSCredentialsResponse) GetAccessKeyId() string {
@@ -1107,61 +1366,6 @@ func (x *GetSTSCredentialsResponse) GetWorkingDir() string {
 	return ""
 }
 
-// GetNodeSTSCredentialsRequest identifies the calling render node; the YC IAM
-// token travels in the gRPC metadata and is verified by the interceptor
-// (FetchCompanyKEK trust model), not here.
-type GetNodeSTSCredentialsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CompanyId     string                 `protobuf:"bytes,1,opt,name=company_id,json=companyId,proto3" json:"company_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // render node identity (audit fallback from the verified IAM token)
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetNodeSTSCredentialsRequest) Reset() {
-	*x = GetNodeSTSCredentialsRequest{}
-	mi := &file_key_manager_proto_msgTypes[16]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetNodeSTSCredentialsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetNodeSTSCredentialsRequest) ProtoMessage() {}
-
-func (x *GetNodeSTSCredentialsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_key_manager_proto_msgTypes[16]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetNodeSTSCredentialsRequest.ProtoReflect.Descriptor instead.
-func (*GetNodeSTSCredentialsRequest) Descriptor() ([]byte, []int) {
-	return file_key_manager_proto_rawDescGZIP(), []int{16}
-}
-
-func (x *GetNodeSTSCredentialsRequest) GetCompanyId() string {
-	if x != nil {
-		return x.CompanyId
-	}
-	return ""
-}
-
-func (x *GetNodeSTSCredentialsRequest) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
 // RotateFileFEKRequest: the company is derived server-side from the path (the caller
 // is an org admin acting on a file, not on a company).
 type RotateFileFEKRequest struct {
@@ -1179,7 +1383,7 @@ type RotateFileFEKRequest struct {
 
 func (x *RotateFileFEKRequest) Reset() {
 	*x = RotateFileFEKRequest{}
-	mi := &file_key_manager_proto_msgTypes[17]
+	mi := &file_key_manager_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1191,7 +1395,7 @@ func (x *RotateFileFEKRequest) String() string {
 func (*RotateFileFEKRequest) ProtoMessage() {}
 
 func (x *RotateFileFEKRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_key_manager_proto_msgTypes[17]
+	mi := &file_key_manager_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1204,7 +1408,7 @@ func (x *RotateFileFEKRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateFileFEKRequest.ProtoReflect.Descriptor instead.
 func (*RotateFileFEKRequest) Descriptor() ([]byte, []int) {
-	return file_key_manager_proto_rawDescGZIP(), []int{17}
+	return file_key_manager_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RotateFileFEKRequest) GetUserId() string {
@@ -1269,7 +1473,7 @@ type RotateFileFEKResponse struct {
 
 func (x *RotateFileFEKResponse) Reset() {
 	*x = RotateFileFEKResponse{}
-	mi := &file_key_manager_proto_msgTypes[18]
+	mi := &file_key_manager_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1281,7 +1485,7 @@ func (x *RotateFileFEKResponse) String() string {
 func (*RotateFileFEKResponse) ProtoMessage() {}
 
 func (x *RotateFileFEKResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_key_manager_proto_msgTypes[18]
+	mi := &file_key_manager_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1294,7 +1498,7 @@ func (x *RotateFileFEKResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateFileFEKResponse.ProtoReflect.Descriptor instead.
 func (*RotateFileFEKResponse) Descriptor() ([]byte, []int) {
-	return file_key_manager_proto_rawDescGZIP(), []int{18}
+	return file_key_manager_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RotateFileFEKResponse) GetWrappedFek() []byte {
@@ -1342,7 +1546,7 @@ type RotateCompanyKEKRequest struct {
 
 func (x *RotateCompanyKEKRequest) Reset() {
 	*x = RotateCompanyKEKRequest{}
-	mi := &file_key_manager_proto_msgTypes[19]
+	mi := &file_key_manager_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1354,7 +1558,7 @@ func (x *RotateCompanyKEKRequest) String() string {
 func (*RotateCompanyKEKRequest) ProtoMessage() {}
 
 func (x *RotateCompanyKEKRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_key_manager_proto_msgTypes[19]
+	mi := &file_key_manager_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1367,7 +1571,7 @@ func (x *RotateCompanyKEKRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateCompanyKEKRequest.ProtoReflect.Descriptor instead.
 func (*RotateCompanyKEKRequest) Descriptor() ([]byte, []int) {
-	return file_key_manager_proto_rawDescGZIP(), []int{19}
+	return file_key_manager_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *RotateCompanyKEKRequest) GetCompanyId() string {
@@ -1394,7 +1598,7 @@ type RotateCompanyKEKResponse struct {
 
 func (x *RotateCompanyKEKResponse) Reset() {
 	*x = RotateCompanyKEKResponse{}
-	mi := &file_key_manager_proto_msgTypes[20]
+	mi := &file_key_manager_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1406,7 +1610,7 @@ func (x *RotateCompanyKEKResponse) String() string {
 func (*RotateCompanyKEKResponse) ProtoMessage() {}
 
 func (x *RotateCompanyKEKResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_key_manager_proto_msgTypes[20]
+	mi := &file_key_manager_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1419,7 +1623,7 @@ func (x *RotateCompanyKEKResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateCompanyKEKResponse.ProtoReflect.Descriptor instead.
 func (*RotateCompanyKEKResponse) Descriptor() ([]byte, []int) {
-	return file_key_manager_proto_rawDescGZIP(), []int{20}
+	return file_key_manager_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *RotateCompanyKEKResponse) GetNewKekVersion() uint32 {
@@ -1434,6 +1638,136 @@ func (x *RotateCompanyKEKResponse) GetRetiringKekVersion() uint32 {
 		return x.RetiringKekVersion
 	}
 	return 0
+}
+
+// ResolveS3GatewayCredentialsRequest names the access key half of a per-user
+// S3 gateway key pair. The caller is authenticated by the node credential
+// guard (x-node-credential metadata, verified before this method runs), not
+// here.
+type ResolveS3GatewayCredentialsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AccessKey     string                 `protobuf:"bytes,1,opt,name=access_key,json=accessKey,proto3" json:"access_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveS3GatewayCredentialsRequest) Reset() {
+	*x = ResolveS3GatewayCredentialsRequest{}
+	mi := &file_key_manager_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveS3GatewayCredentialsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveS3GatewayCredentialsRequest) ProtoMessage() {}
+
+func (x *ResolveS3GatewayCredentialsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_key_manager_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveS3GatewayCredentialsRequest.ProtoReflect.Descriptor instead.
+func (*ResolveS3GatewayCredentialsRequest) Descriptor() ([]byte, []int) {
+	return file_key_manager_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ResolveS3GatewayCredentialsRequest) GetAccessKey() string {
+	if x != nil {
+		return x.AccessKey
+	}
+	return ""
+}
+
+// ResolveS3GatewayCredentialsResponse carries the plaintext secret paired with
+// the access key (over TLS only), the owner the key pair belongs to and the
+// facility it is issued for, plus the key status. Only an active key resolves:
+// an unknown access key answers NotFound and a revoked one PermissionDenied,
+// both without any key material. The gateway holds the secret in RAM for its
+// SigV4 verification cache only; the platform does not cache it between calls.
+type ResolveS3GatewayCredentialsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Secret        string                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`                                                                                  // plaintext secret paired with the access key
+	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`                                                                    // the user the key pair belongs to (empty for a facility key)
+	FacilityId    string                 `protobuf:"bytes,3,opt,name=facility_id,json=facilityId,proto3" json:"facility_id,omitempty"`                                                        // the facility the key is issued for
+	Status        string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`                                                                                  // key status, "active" (only active keys resolve)
+	OwnerType     S3GatewayKeyOwnerType  `protobuf:"varint,5,opt,name=owner_type,json=ownerType,proto3,enum=agio.platform.drive.crypto.v1.S3GatewayKeyOwnerType" json:"owner_type,omitempty"` // key owner; USER is the zero value, so an absent field reads as a user key
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) Reset() {
+	*x = ResolveS3GatewayCredentialsResponse{}
+	mi := &file_key_manager_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveS3GatewayCredentialsResponse) ProtoMessage() {}
+
+func (x *ResolveS3GatewayCredentialsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_key_manager_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveS3GatewayCredentialsResponse.ProtoReflect.Descriptor instead.
+func (*ResolveS3GatewayCredentialsResponse) Descriptor() ([]byte, []int) {
+	return file_key_manager_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) GetSecret() string {
+	if x != nil {
+		return x.Secret
+	}
+	return ""
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) GetFacilityId() string {
+	if x != nil {
+		return x.FacilityId
+	}
+	return ""
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *ResolveS3GatewayCredentialsResponse) GetOwnerType() S3GatewayKeyOwnerType {
+	if x != nil {
+		return x.OwnerType
+	}
+	return S3GatewayKeyOwnerType_S3_GATEWAY_KEY_OWNER_USER
 }
 
 var File_key_manager_proto protoreflect.FileDescriptor
@@ -1533,22 +1867,34 @@ const file_key_manager_proto_rawDesc = "" +
 	"\x1fGetPermissionGenerationResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x04R\n" +
-	"generation\"R\n" +
+	"generation\"n\n" +
 	"\x18GetSTSCredentialsRequest\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1d\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x12\n" +
+	"\x04path\x18\x03 \x01(\tR\x04path\x12\x1f\n" +
+	"\vvolume_name\x18\x04 \x01(\tR\n" +
+	"volumeNameJ\x04\b\x02\x10\x03\"V\n" +
+	"\x1cGetNodeSTSCredentialsRequest\x12\x1d\n" +
 	"\n" +
-	"company_id\x18\x02 \x01(\tR\tcompanyId\"\xda\x01\n" +
+	"company_id\x18\x01 \x01(\tR\tcompanyId\x12\x17\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"Z\n" +
+	" GetNodeStorageCredentialsRequest\x12\x1d\n" +
+	"\n" +
+	"company_id\x18\x01 \x01(\tR\tcompanyId\x12\x17\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"\xc8\x01\n" +
+	"!GetNodeStorageCredentialsResponse\x12\"\n" +
+	"\raccess_key_id\x18\x01 \x01(\tR\vaccessKeyId\x12*\n" +
+	"\x11secret_access_key\x18\x02 \x01(\tR\x0fsecretAccessKey\x12\x1f\n" +
+	"\vvolume_name\x18\x03 \x01(\tR\n" +
+	"volumeName\x12\x16\n" +
+	"\x06bucket\x18\x04 \x01(\tR\x06bucket\x12\x1a\n" +
+	"\bendpoint\x18\x05 \x01(\tR\bendpoint\"\xda\x01\n" +
 	"\x19GetSTSCredentialsResponse\x12\"\n" +
 	"\raccess_key_id\x18\x01 \x01(\tR\vaccessKeyId\x12*\n" +
 	"\x11secret_access_key\x18\x02 \x01(\tR\x0fsecretAccessKey\x12#\n" +
 	"\rsession_token\x18\x03 \x01(\tR\fsessionToken\x12'\n" +
 	"\x0fexpiration_unix\x18\x04 \x01(\x03R\x0eexpirationUnix\x12\x1f\n" +
 	"\vworking_dir\x18\x05 \x01(\tR\n" +
-	"workingDir\"V\n" +
-	"\x1cGetNodeSTSCredentialsRequest\x12\x1d\n" +
-	"\n" +
-	"company_id\x18\x01 \x01(\tR\tcompanyId\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"\xf5\x01\n" +
+	"workingDir\"\xf5\x01\n" +
 	"\x14RotateFileFEKRequest\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1f\n" +
 	"\vvolume_uuid\x18\x03 \x01(\tR\n" +
@@ -1575,8 +1921,21 @@ const file_key_manager_proto_rawDesc = "" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\"t\n" +
 	"\x18RotateCompanyKEKResponse\x12&\n" +
 	"\x0fnew_kek_version\x18\x01 \x01(\rR\rnewKekVersion\x120\n" +
-	"\x14retiring_kek_version\x18\x02 \x01(\rR\x12retiringKekVersion2\xcf\n" +
+	"\x14retiring_kek_version\x18\x02 \x01(\rR\x12retiringKekVersion\"C\n" +
+	"\"ResolveS3GatewayCredentialsRequest\x12\x1d\n" +
 	"\n" +
+	"access_key\x18\x01 \x01(\tR\taccessKey\"\xe4\x01\n" +
+	"#ResolveS3GatewayCredentialsResponse\x12\x16\n" +
+	"\x06secret\x18\x01 \x01(\tR\x06secret\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x1f\n" +
+	"\vfacility_id\x18\x03 \x01(\tR\n" +
+	"facilityId\x12\x16\n" +
+	"\x06status\x18\x04 \x01(\tR\x06status\x12S\n" +
+	"\n" +
+	"owner_type\x18\x05 \x01(\x0e24.agio.platform.drive.crypto.v1.S3GatewayKeyOwnerTypeR\townerType*Y\n" +
+	"\x15S3GatewayKeyOwnerType\x12\x1d\n" +
+	"\x19S3_GATEWAY_KEY_OWNER_USER\x10\x00\x12!\n" +
+	"\x1dS3_GATEWAY_KEY_OWNER_FACILITY\x10\x012\x97\r\n" +
 	"\x16DriveKeyManagerService\x12z\n" +
 	"\rCreateFileKey\x123.agio.platform.drive.crypto.v1.CreateFileKeyRequest\x1a4.agio.platform.drive.crypto.v1.CreateFileKeyResponse\x12q\n" +
 	"\n" +
@@ -1586,9 +1945,11 @@ const file_key_manager_proto_rawDesc = "" +
 	"\x13ProvisionCompanyKEK\x129.agio.platform.drive.crypto.v1.ProvisionCompanyKEKRequest\x1a:.agio.platform.drive.crypto.v1.ProvisionCompanyKEKResponse\x12\x98\x01\n" +
 	"\x17GetPermissionGeneration\x12=.agio.platform.drive.crypto.v1.GetPermissionGenerationRequest\x1a>.agio.platform.drive.crypto.v1.GetPermissionGenerationResponse\x12\x86\x01\n" +
 	"\x11GetSTSCredentials\x127.agio.platform.drive.crypto.v1.GetSTSCredentialsRequest\x1a8.agio.platform.drive.crypto.v1.GetSTSCredentialsResponse\x12\x8e\x01\n" +
-	"\x15GetNodeSTSCredentials\x12;.agio.platform.drive.crypto.v1.GetNodeSTSCredentialsRequest\x1a8.agio.platform.drive.crypto.v1.GetSTSCredentialsResponse\x12z\n" +
+	"\x15GetNodeSTSCredentials\x12;.agio.platform.drive.crypto.v1.GetNodeSTSCredentialsRequest\x1a8.agio.platform.drive.crypto.v1.GetSTSCredentialsResponse\x12\x9e\x01\n" +
+	"\x19GetNodeStorageCredentials\x12?.agio.platform.drive.crypto.v1.GetNodeStorageCredentialsRequest\x1a@.agio.platform.drive.crypto.v1.GetNodeStorageCredentialsResponse\x12z\n" +
 	"\rRotateFileFEK\x123.agio.platform.drive.crypto.v1.RotateFileFEKRequest\x1a4.agio.platform.drive.crypto.v1.RotateFileFEKResponse\x12\x83\x01\n" +
-	"\x10RotateCompanyKEK\x126.agio.platform.drive.crypto.v1.RotateCompanyKEKRequest\x1a7.agio.platform.drive.crypto.v1.RotateCompanyKEKResponseB5Z3github.com/juicedata/juicefs/pkg/meta/keymanager_pbb\x06proto3"
+	"\x10RotateCompanyKEK\x126.agio.platform.drive.crypto.v1.RotateCompanyKEKRequest\x1a7.agio.platform.drive.crypto.v1.RotateCompanyKEKResponse\x12\xa4\x01\n" +
+	"\x1bResolveS3GatewayCredentials\x12A.agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsRequest\x1aB.agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsResponseB5Z3github.com/juicedata/juicefs/pkg/meta/keymanager_pbb\x06proto3"
 
 var (
 	file_key_manager_proto_rawDescOnce sync.Once
@@ -1602,58 +1963,69 @@ func file_key_manager_proto_rawDescGZIP() []byte {
 	return file_key_manager_proto_rawDescData
 }
 
-var file_key_manager_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_key_manager_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_key_manager_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_key_manager_proto_goTypes = []any{
-	(*CreateFileKeyRequest)(nil),            // 0: agio.platform.drive.crypto.v1.CreateFileKeyRequest
-	(*CreateFileKeyResponse)(nil),           // 1: agio.platform.drive.crypto.v1.CreateFileKeyResponse
-	(*GetFileFEKRequest)(nil),               // 2: agio.platform.drive.crypto.v1.GetFileFEKRequest
-	(*GetFileFEKResponse)(nil),              // 3: agio.platform.drive.crypto.v1.GetFileFEKResponse
-	(*FileFEKEntry)(nil),                    // 4: agio.platform.drive.crypto.v1.FileFEKEntry
-	(*GetBulkFileFEKRequest)(nil),           // 5: agio.platform.drive.crypto.v1.GetBulkFileFEKRequest
-	(*FileFEKResult)(nil),                   // 6: agio.platform.drive.crypto.v1.FileFEKResult
-	(*GetBulkFileFEKResponse)(nil),          // 7: agio.platform.drive.crypto.v1.GetBulkFileFEKResponse
-	(*FetchCompanyKEKRequest)(nil),          // 8: agio.platform.drive.crypto.v1.FetchCompanyKEKRequest
-	(*FetchCompanyKEKResponse)(nil),         // 9: agio.platform.drive.crypto.v1.FetchCompanyKEKResponse
-	(*ProvisionCompanyKEKRequest)(nil),      // 10: agio.platform.drive.crypto.v1.ProvisionCompanyKEKRequest
-	(*ProvisionCompanyKEKResponse)(nil),     // 11: agio.platform.drive.crypto.v1.ProvisionCompanyKEKResponse
-	(*GetPermissionGenerationRequest)(nil),  // 12: agio.platform.drive.crypto.v1.GetPermissionGenerationRequest
-	(*GetPermissionGenerationResponse)(nil), // 13: agio.platform.drive.crypto.v1.GetPermissionGenerationResponse
-	(*GetSTSCredentialsRequest)(nil),        // 14: agio.platform.drive.crypto.v1.GetSTSCredentialsRequest
-	(*GetSTSCredentialsResponse)(nil),       // 15: agio.platform.drive.crypto.v1.GetSTSCredentialsResponse
-	(*GetNodeSTSCredentialsRequest)(nil),    // 16: agio.platform.drive.crypto.v1.GetNodeSTSCredentialsRequest
-	(*RotateFileFEKRequest)(nil),            // 17: agio.platform.drive.crypto.v1.RotateFileFEKRequest
-	(*RotateFileFEKResponse)(nil),           // 18: agio.platform.drive.crypto.v1.RotateFileFEKResponse
-	(*RotateCompanyKEKRequest)(nil),         // 19: agio.platform.drive.crypto.v1.RotateCompanyKEKRequest
-	(*RotateCompanyKEKResponse)(nil),        // 20: agio.platform.drive.crypto.v1.RotateCompanyKEKResponse
+	(S3GatewayKeyOwnerType)(0),                  // 0: agio.platform.drive.crypto.v1.S3GatewayKeyOwnerType
+	(*CreateFileKeyRequest)(nil),                // 1: agio.platform.drive.crypto.v1.CreateFileKeyRequest
+	(*CreateFileKeyResponse)(nil),               // 2: agio.platform.drive.crypto.v1.CreateFileKeyResponse
+	(*GetFileFEKRequest)(nil),                   // 3: agio.platform.drive.crypto.v1.GetFileFEKRequest
+	(*GetFileFEKResponse)(nil),                  // 4: agio.platform.drive.crypto.v1.GetFileFEKResponse
+	(*FileFEKEntry)(nil),                        // 5: agio.platform.drive.crypto.v1.FileFEKEntry
+	(*GetBulkFileFEKRequest)(nil),               // 6: agio.platform.drive.crypto.v1.GetBulkFileFEKRequest
+	(*FileFEKResult)(nil),                       // 7: agio.platform.drive.crypto.v1.FileFEKResult
+	(*GetBulkFileFEKResponse)(nil),              // 8: agio.platform.drive.crypto.v1.GetBulkFileFEKResponse
+	(*FetchCompanyKEKRequest)(nil),              // 9: agio.platform.drive.crypto.v1.FetchCompanyKEKRequest
+	(*FetchCompanyKEKResponse)(nil),             // 10: agio.platform.drive.crypto.v1.FetchCompanyKEKResponse
+	(*ProvisionCompanyKEKRequest)(nil),          // 11: agio.platform.drive.crypto.v1.ProvisionCompanyKEKRequest
+	(*ProvisionCompanyKEKResponse)(nil),         // 12: agio.platform.drive.crypto.v1.ProvisionCompanyKEKResponse
+	(*GetPermissionGenerationRequest)(nil),      // 13: agio.platform.drive.crypto.v1.GetPermissionGenerationRequest
+	(*GetPermissionGenerationResponse)(nil),     // 14: agio.platform.drive.crypto.v1.GetPermissionGenerationResponse
+	(*GetSTSCredentialsRequest)(nil),            // 15: agio.platform.drive.crypto.v1.GetSTSCredentialsRequest
+	(*GetNodeSTSCredentialsRequest)(nil),        // 16: agio.platform.drive.crypto.v1.GetNodeSTSCredentialsRequest
+	(*GetNodeStorageCredentialsRequest)(nil),    // 17: agio.platform.drive.crypto.v1.GetNodeStorageCredentialsRequest
+	(*GetNodeStorageCredentialsResponse)(nil),   // 18: agio.platform.drive.crypto.v1.GetNodeStorageCredentialsResponse
+	(*GetSTSCredentialsResponse)(nil),           // 19: agio.platform.drive.crypto.v1.GetSTSCredentialsResponse
+	(*RotateFileFEKRequest)(nil),                // 20: agio.platform.drive.crypto.v1.RotateFileFEKRequest
+	(*RotateFileFEKResponse)(nil),               // 21: agio.platform.drive.crypto.v1.RotateFileFEKResponse
+	(*RotateCompanyKEKRequest)(nil),             // 22: agio.platform.drive.crypto.v1.RotateCompanyKEKRequest
+	(*RotateCompanyKEKResponse)(nil),            // 23: agio.platform.drive.crypto.v1.RotateCompanyKEKResponse
+	(*ResolveS3GatewayCredentialsRequest)(nil),  // 24: agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsRequest
+	(*ResolveS3GatewayCredentialsResponse)(nil), // 25: agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsResponse
 }
 var file_key_manager_proto_depIdxs = []int32{
-	4,  // 0: agio.platform.drive.crypto.v1.GetBulkFileFEKRequest.entries:type_name -> agio.platform.drive.crypto.v1.FileFEKEntry
-	6,  // 1: agio.platform.drive.crypto.v1.GetBulkFileFEKResponse.results:type_name -> agio.platform.drive.crypto.v1.FileFEKResult
-	0,  // 2: agio.platform.drive.crypto.v1.DriveKeyManagerService.CreateFileKey:input_type -> agio.platform.drive.crypto.v1.CreateFileKeyRequest
-	2,  // 3: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetFileFEK:input_type -> agio.platform.drive.crypto.v1.GetFileFEKRequest
-	5,  // 4: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetBulkFileFEK:input_type -> agio.platform.drive.crypto.v1.GetBulkFileFEKRequest
-	8,  // 5: agio.platform.drive.crypto.v1.DriveKeyManagerService.FetchCompanyKEK:input_type -> agio.platform.drive.crypto.v1.FetchCompanyKEKRequest
-	10, // 6: agio.platform.drive.crypto.v1.DriveKeyManagerService.ProvisionCompanyKEK:input_type -> agio.platform.drive.crypto.v1.ProvisionCompanyKEKRequest
-	12, // 7: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetPermissionGeneration:input_type -> agio.platform.drive.crypto.v1.GetPermissionGenerationRequest
-	14, // 8: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetSTSCredentials:input_type -> agio.platform.drive.crypto.v1.GetSTSCredentialsRequest
-	16, // 9: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetNodeSTSCredentials:input_type -> agio.platform.drive.crypto.v1.GetNodeSTSCredentialsRequest
-	17, // 10: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateFileFEK:input_type -> agio.platform.drive.crypto.v1.RotateFileFEKRequest
-	19, // 11: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateCompanyKEK:input_type -> agio.platform.drive.crypto.v1.RotateCompanyKEKRequest
-	1,  // 12: agio.platform.drive.crypto.v1.DriveKeyManagerService.CreateFileKey:output_type -> agio.platform.drive.crypto.v1.CreateFileKeyResponse
-	3,  // 13: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetFileFEK:output_type -> agio.platform.drive.crypto.v1.GetFileFEKResponse
-	7,  // 14: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetBulkFileFEK:output_type -> agio.platform.drive.crypto.v1.GetBulkFileFEKResponse
-	9,  // 15: agio.platform.drive.crypto.v1.DriveKeyManagerService.FetchCompanyKEK:output_type -> agio.platform.drive.crypto.v1.FetchCompanyKEKResponse
-	11, // 16: agio.platform.drive.crypto.v1.DriveKeyManagerService.ProvisionCompanyKEK:output_type -> agio.platform.drive.crypto.v1.ProvisionCompanyKEKResponse
-	13, // 17: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetPermissionGeneration:output_type -> agio.platform.drive.crypto.v1.GetPermissionGenerationResponse
-	15, // 18: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetSTSCredentials:output_type -> agio.platform.drive.crypto.v1.GetSTSCredentialsResponse
-	15, // 19: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetNodeSTSCredentials:output_type -> agio.platform.drive.crypto.v1.GetSTSCredentialsResponse
-	18, // 20: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateFileFEK:output_type -> agio.platform.drive.crypto.v1.RotateFileFEKResponse
-	20, // 21: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateCompanyKEK:output_type -> agio.platform.drive.crypto.v1.RotateCompanyKEKResponse
-	12, // [12:22] is the sub-list for method output_type
-	2,  // [2:12] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	5,  // 0: agio.platform.drive.crypto.v1.GetBulkFileFEKRequest.entries:type_name -> agio.platform.drive.crypto.v1.FileFEKEntry
+	7,  // 1: agio.platform.drive.crypto.v1.GetBulkFileFEKResponse.results:type_name -> agio.platform.drive.crypto.v1.FileFEKResult
+	0,  // 2: agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsResponse.owner_type:type_name -> agio.platform.drive.crypto.v1.S3GatewayKeyOwnerType
+	1,  // 3: agio.platform.drive.crypto.v1.DriveKeyManagerService.CreateFileKey:input_type -> agio.platform.drive.crypto.v1.CreateFileKeyRequest
+	3,  // 4: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetFileFEK:input_type -> agio.platform.drive.crypto.v1.GetFileFEKRequest
+	6,  // 5: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetBulkFileFEK:input_type -> agio.platform.drive.crypto.v1.GetBulkFileFEKRequest
+	9,  // 6: agio.platform.drive.crypto.v1.DriveKeyManagerService.FetchCompanyKEK:input_type -> agio.platform.drive.crypto.v1.FetchCompanyKEKRequest
+	11, // 7: agio.platform.drive.crypto.v1.DriveKeyManagerService.ProvisionCompanyKEK:input_type -> agio.platform.drive.crypto.v1.ProvisionCompanyKEKRequest
+	13, // 8: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetPermissionGeneration:input_type -> agio.platform.drive.crypto.v1.GetPermissionGenerationRequest
+	15, // 9: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetSTSCredentials:input_type -> agio.platform.drive.crypto.v1.GetSTSCredentialsRequest
+	16, // 10: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetNodeSTSCredentials:input_type -> agio.platform.drive.crypto.v1.GetNodeSTSCredentialsRequest
+	17, // 11: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetNodeStorageCredentials:input_type -> agio.platform.drive.crypto.v1.GetNodeStorageCredentialsRequest
+	20, // 12: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateFileFEK:input_type -> agio.platform.drive.crypto.v1.RotateFileFEKRequest
+	22, // 13: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateCompanyKEK:input_type -> agio.platform.drive.crypto.v1.RotateCompanyKEKRequest
+	24, // 14: agio.platform.drive.crypto.v1.DriveKeyManagerService.ResolveS3GatewayCredentials:input_type -> agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsRequest
+	2,  // 15: agio.platform.drive.crypto.v1.DriveKeyManagerService.CreateFileKey:output_type -> agio.platform.drive.crypto.v1.CreateFileKeyResponse
+	4,  // 16: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetFileFEK:output_type -> agio.platform.drive.crypto.v1.GetFileFEKResponse
+	8,  // 17: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetBulkFileFEK:output_type -> agio.platform.drive.crypto.v1.GetBulkFileFEKResponse
+	10, // 18: agio.platform.drive.crypto.v1.DriveKeyManagerService.FetchCompanyKEK:output_type -> agio.platform.drive.crypto.v1.FetchCompanyKEKResponse
+	12, // 19: agio.platform.drive.crypto.v1.DriveKeyManagerService.ProvisionCompanyKEK:output_type -> agio.platform.drive.crypto.v1.ProvisionCompanyKEKResponse
+	14, // 20: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetPermissionGeneration:output_type -> agio.platform.drive.crypto.v1.GetPermissionGenerationResponse
+	19, // 21: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetSTSCredentials:output_type -> agio.platform.drive.crypto.v1.GetSTSCredentialsResponse
+	19, // 22: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetNodeSTSCredentials:output_type -> agio.platform.drive.crypto.v1.GetSTSCredentialsResponse
+	18, // 23: agio.platform.drive.crypto.v1.DriveKeyManagerService.GetNodeStorageCredentials:output_type -> agio.platform.drive.crypto.v1.GetNodeStorageCredentialsResponse
+	21, // 24: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateFileFEK:output_type -> agio.platform.drive.crypto.v1.RotateFileFEKResponse
+	23, // 25: agio.platform.drive.crypto.v1.DriveKeyManagerService.RotateCompanyKEK:output_type -> agio.platform.drive.crypto.v1.RotateCompanyKEKResponse
+	25, // 26: agio.platform.drive.crypto.v1.DriveKeyManagerService.ResolveS3GatewayCredentials:output_type -> agio.platform.drive.crypto.v1.ResolveS3GatewayCredentialsResponse
+	15, // [15:27] is the sub-list for method output_type
+	3,  // [3:15] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_key_manager_proto_init() }
@@ -1666,13 +2038,14 @@ func file_key_manager_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_key_manager_proto_rawDesc), len(file_key_manager_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   21,
+			NumEnums:      1,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_key_manager_proto_goTypes,
 		DependencyIndexes: file_key_manager_proto_depIdxs,
+		EnumInfos:         file_key_manager_proto_enumTypes,
 		MessageInfos:      file_key_manager_proto_msgTypes,
 	}.Build()
 	File_key_manager_proto = out.File
