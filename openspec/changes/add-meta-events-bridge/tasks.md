@@ -1,0 +1,148 @@
+# Tasks — add-meta-events-bridge
+
+Зависит от `add-watch-events-rpc` (сгенерированные типы `Watch*`).
+
+## 0. Propose
+
+- [x] 0.1 Предложение готово: proposal, design, specs, tasks записаны
+- [ ] 0.2 [OWNER-GATE] GO владельца на реализацию
+
+## 1. Флаги и конфигурация
+
+- [ ] 1.1 Добавить `eventsFlags()` в `cmd/flags.go` после `outboxFlags()` (:288-302):
+      `--events-enabled` (bool, false), `--events-max-subscriptions` (int, 600).
+      Файлы: `cmd/flags.go`.
+      Проверка: `go build ./... && go vet ./cmd/...`.
+- [ ] 1.2 Подключить `eventsFlags()` только к команде `meta-proxy` (рядом с `cmd/meta_proxy.go:228`);
+      проверка `--events-max-subscriptions >= 1` до начала обслуживания соединений.
+      Файлы: `cmd/meta_proxy.go`, `cmd/flags_events_test.go`, `cmd/meta_proxy_events_test.go`.
+      Проверка: `go test ./cmd/ -run 'TestEventsFlagsDefaultsAndScope|TestMetaProxyEvents' -count=1`.
+
+## 2. Ядро моста: кольцо, reader, fan-out
+
+- [ ] 2.1 `EventsBridgeOptions`, `NewEventsBridge` (без соединений и горутин), `NewEventsRedisClient`
+      (отдельный пул из URL meta-backend; TLS-опции как `pkg/meta/redis.go:141-185`), `Close`,
+      константы, `WatchEventsProtocolVersion`.
+      Файлы: `pkg/meta/events_bridge.go`.
+      Проверка: `go build ./...`.
+- [ ] 2.2 `eventsRecord`, `eventsRing`: один писатель, много читателей, `Get` с проверкой `seq`.
+      Файлы: `pkg/meta/events_bridge_ring.go`.
+      Проверка: `go vet ./pkg/meta/...`.
+- [ ] 2.3 Ленивый reader: preload `XREVRANGE`, цикл `XREAD BLOCK 5000`, decode
+      (`msg.Values["data"]` → `JuiceFsEvent` → `eventsRecord`, маппинг design F0), fan-out через
+      `select/default`, остановка при 0 подписок, retry с паузой от 1 с до 30 с.
+      Файлы: `pkg/meta/events_bridge_reader.go`.
+      Проверка: `go vet ./pkg/meta/...`.
+- [ ] 2.4 Счётчики `juicefs_events_*` по списку в design (Integration Points).
+      Файлы: `pkg/meta/events_bridge_metrics.go`.
+      Проверка: `go build ./...`.
+
+## 3. Фильтры
+
+- [ ] 3.1 `subtreeRel` (по `proxySession.root`, НЕ по `chroot`), `isAncestorOrEqual`, классификация
+      записи и синтез удаления/создания по алгоритму design (блок «Алгоритм на запись»).
+      Файлы: `pkg/meta/events_bridge_filter.go`.
+      Проверка: `go vet ./pkg/meta/...`.
+- [ ] 3.2 Выделить из `filterEntriesByAuthz` (`pkg/meta/grpc_server_fuse.go:954`) общий предикат
+      `pathsVisibleByAuthz` (получатель `*MetaProxyServer`); `Readdir` продолжает вызывать его же,
+      поведение не меняется.
+      Файлы: `pkg/meta/grpc_server_fuse.go`, существующие тесты `Readdir`/authz.
+      Проверка: `go test ./pkg/meta/ -run 'Readdir|Authz' -count=1`.
+
+## 4. Серверный клей
+
+- [ ] 4.1 Поле `events *EventsBridge` (nil = выключен) и `SetEventsBridge`.
+      Файлы: `pkg/meta/grpc_server.go`.
+      Проверка: `go build ./...`.
+- [ ] 4.2 Sentinel-статусы по таблице design (D-18).
+      Файлы: `pkg/meta/events_bridge_status.go`.
+      Проверка: `go vet ./pkg/meta/...`.
+- [ ] 4.3 `(*MetaProxyServer).WatchEvents`: порядок проверок A.1–A.5 (сеанс — `sessionFromContext`,
+      версия, authz root + базовое поколение через `s.keyManager.GetPermissionGeneration`), регистрация
+      с замещением, `classifyCursor`, `WatchStarted`, цикл `serve` (heartbeat, перепроверка
+      поколений, pump с темпированием), `Unsubscribe` при любом выходе. Создание и остановка моста
+      в `cmd/meta_proxy.go` (после `:273`; `Volume` — `format.Name` после `Load`, `:245-252`).
+      Файлы: `pkg/meta/events_bridge_server.go`, `cmd/meta_proxy.go`.
+      Проверка: `go build ./... && go vet ./...`.
+- [ ] 4.4 Юнит- и gRPC-тесты (Redis-тесты — реальный Redis `127.0.0.1:6379/8-15`, как
+      `grpc_integration_test.go`, пропуск при `-short`; gRPC-паттерн —
+      `NewMetaProxyServer(m, 100, passThroughFactory(m))`).
+      Файлы и имена (эталон для `Verified-by` в спеках):
+      - `pkg/meta/events_bridge_test.go`: `TestEventsBridgeSingleReaderPerProcess`,
+        `TestEventsBridgeIdleNoRedisCommands`, `TestEventsBridgeRingSizeFollowsTrimMaxLen`,
+        `TestEventsBridgePreloadTakesNewestEntries`, `TestEventsBridgeDoesNotTouchRelayGroup`,
+        `TestEventsBridgeSourceHasNoGroupOrAckCommands`, `TestEventsBridgeDeliveryOrder`,
+        `TestEventsBridgeResumeFromCursor`, `TestEventsBridgeFreshSubscriptionStartsAtTail`,
+        `TestEventsBridgeCursorZeroStartAccepted`, `TestEventsBridgeCursorExpired`,
+        `TestEventsBridgeCursorInvalid`, `TestEventsBridgeSlowConsumerDropped`,
+        `TestEventsBridgeReaderNotBlockedBySlowSubscriber`, `TestEventsBridgeCatchupPacing`,
+        `TestEventsBridgeUnknownTypeIgnored`, `TestEventsBridgeMalformedEntryIgnored`,
+        `TestEventsBridgeReaderErrorRetried`, `TestEventsBridgeMetrics`,
+        `TestEventsBridgeLoad600Subscribers`.
+      - `pkg/meta/events_bridge_filter_test.go`: `TestEventsBridgeFilterInsideSubtree`,
+        `TestEventsBridgeFilterOutsideSubtree`, `TestEventsBridgeFilterMoveOutSynthesizesDelete`,
+        `TestEventsBridgeFilterMoveInSynthesizesCreate`,
+        `TestEventsBridgeFilterMoveBothOutsideDropped`,
+        `TestEventsBridgeFilterMountRootMovedAway`, `TestEventsBridgeFilterEmptyPathDropped`,
+        `TestEventsBridgeFilterAuthzInvisibleDropped`,
+        `TestEventsBridgeFilterAuthzRenameSynthesizesDelete`,
+        `TestEventsBridgeFilterAuthzErrorFailClosed`,
+        `TestEventsBridgeFilterOtherVolumeDropped`, `TestEventsBridgeFilterNoOutsidePathLeak`.
+      - `pkg/meta/events_bridge_server_test.go`: `TestWatchEventsUnimplementedWhenDisabled`,
+        `TestWatchEventsNoSessionFailsClosed`, `TestWatchEventsRootAuthzDenied`,
+        `TestWatchEventsProtocolVersionRejected`, `TestWatchEventsHeartbeat`,
+        `TestWatchEventsPermissionRevoked`, `TestWatchEventsSubscriptionLimit`,
+        `TestWatchEventsSupersedesOldStream`,
+        `TestWatchEventsReaderErrorDoesNotAffectOtherRPCs`,
+        `TestWatchEventsLogsContainNoPathsOrSecrets`.
+      Проверка: `go test ./pkg/meta/ -run 'TestEventsBridge|TestWatchEvents' -count=1`.
+
+## 5. Тестовый gRPC-клиент
+
+- [ ] 5.1 `tools/events-probe` (каталог `tools/` существует): подключается к прокси так же, как
+      движок-`grpcMeta` — dial `grpc://addr?tls=1[&tls-ca=...]` + заголовки `authorization`
+      (bearer OIDC) и `x-session-id` (как `grpc_client.go:523-545`), опционально `NewSession`
+      (`grpc_client_lifecycle.go:69-71`) — сеанс уже привязан в `TagConn` на соединение; затем
+      `WatchEvents` на том же conn; печатает кадры JSON-строками, при закрытии стрима — код и
+      сообщение статуса. Флаги: `-addr`, `-protocol-version`, `-cursor-file`, `-max-frames`,
+      `-timeout`, плюс флаги TLS/OIDC подключения.
+      Файлы: `tools/events-probe/main.go`.
+      Проверка: `go build -o bin/events-probe ./tools/events-probe && go vet ./tools/...`.
+
+## 6. Верификация B2 (тест-клиент, без движка)
+
+- [ ] 6.1 Фильтрация поддеревом: сеансы с root `/u/1` и `/u/2`; событие в `/u/1/docs/a.txt`
+      видит только первая, с относительным путём.
+- [ ] 6.2 Authz-пост-фильтр: пользователь без `View` на `/u/1/hidden` не получает события внутри.
+- [ ] 6.3 Перенос через границу: `/u/1/docs` → `/u/2/docs` даёт удаление `/docs` без чужого пути.
+- [ ] 6.4 Порядок и курсор: 1000 записей, переподключение с курсором последнего батча — без дублей
+      до курсора и без пропусков после.
+- [ ] 6.5 Heartbeat: без событий кадр приходит каждые 30 с.
+- [ ] 6.6 `CursorRejected`: `EXPIRED` (курсор старше окна), `INVALID` (`abc` и курсор из будущего).
+- [ ] 6.7 Fail-closed без сеанса: не-OK статус, ноль кадров.
+- [ ] 6.8 Релей не затронут: `last-delivered-id` группы релея и `XLEN` не изменились за время
+      работы моста.
+- [ ] 6.9 0 подписчиков: после закрытия последнего стрима прокси не отправляет новых команд Redis.
+
+## 7. Регрессия v2 и флаг выключен
+
+- [ ] 7.1 Прокси без `--events-enabled` обслуживает движок прежней версии: все существующие RPC
+      без изменений, `WatchEvents` → `Unimplemented`.
+- [ ] 7.2 Чарт в дефолтных values рендерится без отличий (конвенция f80b1317; проверка компаньона
+      agio-cloud).
+- [ ] 7.3 `make test.meta.core` и `go test ./pkg/meta/... ./cmd/... -count=1` зелёные.
+
+## 8. Компаньон в agio-cloud (отдельный change, вне DoD)
+
+- [ ] 8.1 После слияния F1 и появления образа — propose `add-drive-meta-proxy-events-bridge`
+      (спека `drive-meta-proxy-deploy`, values по договору в design Integration Points).
+
+## Definition of Done
+
+- `go build ./...` — зелёный.
+- `go vet ./...` — зелёный.
+- `go test ./pkg/meta/... ./cmd/... -count=1` — зелёный; `make test.meta.core` — зелёный.
+- `golangci-lint run ./pkg/meta/... ./cmd/... ./tools/...` — без новых замечаний.
+- `openspec validate add-meta-events-bridge --strict` — зелёный.
+- `grep -nE 'XAck|XReadGroup|XGroup|XAutoClaim|XPending|XDel|XTrimMaxLen|XAdd' pkg/meta/events_bridge*.go`
+  — пусто.
