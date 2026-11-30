@@ -21,6 +21,8 @@ package cmd
 
 import (
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -70,6 +72,47 @@ func requireKeyMissing(t *testing.T, keyPath string) {
 	if _, err := registry.OpenKey(registry.CURRENT_USER, keyPath, registry.QUERY_VALUE); !errors.Is(err, registry.ErrNotExist) {
 		t.Fatalf("key HKCU\\%s must be deleted, got err %v", keyPath, err)
 	}
+}
+
+// cloudDriveTestContext — cli.Context с флагами родителя clouddrive (root,
+// account-id и т.д.), собранный как в render_mount_test.go: action уровня
+// app перехватывает контекст.
+func cloudDriveTestContext(t *testing.T, args ...string) *cli.Context {
+	t.Helper()
+	var ctx *cli.Context
+	app := &cli.App{
+		Flags: cmdCloudDrive().Flags,
+		Action: func(c *cli.Context) error {
+			ctx = c
+			return nil
+		},
+	}
+	if err := app.Run(append([]string{"juicefs"}, args...)); err != nil {
+		t.Fatalf("build cli context: %v", err)
+	}
+	return ctx
+}
+
+// captureStdout — перехват fmt.Printf (stdout) на время fn: WARN-строка
+// register идёт в stdout, а не в logrus (stderr).
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		r.Close()
+		done <- string(data)
+	}()
+	fn()
+	w.Close()
+	os.Stdout = orig
+	return <-done
 }
 
 // (а)(б) задача 9.6: два register с разными account-id → два ключа со
@@ -287,5 +330,110 @@ func TestCloudDriveAccountFlagsPresent(t *testing.T) {
 	}
 	if iconResource.Value != "" {
 		t.Fatalf("--icon-resource default = %q, want empty (computed at register time as <exe>,0)", iconResource.Value)
+	}
+}
+
+// (а)(б) change fix-sync-root-shell-registration: полная форма ключа —
+// тройка значений задачи 9.6 (DisplayName SZ, IconResource EXPAND_SZ,
+// UserSyncRoots\<SID> SZ) плюс Version (DWORD 2) и IconOverlays
+// (SZ PlaceholdersOnly) — без двух последних Explorer не рисует системные
+// облачные оверлеи (проба A 30.11). Повторный register идемпотентен: тот
+// же набор значений, перезапись без изменений формы.
+func TestCloudDriveSyncRootKeyFullForm(t *testing.T) {
+	withTestSyncRootBase(t)
+	sid, err := currentUserSIDStr()
+	if err != nil {
+		t.Fatalf("current user SID: %v", err)
+	}
+	root := cloudDriveTestRoot("root-full")
+	keyPath := syncRootRegistryPath(sid, "Agio")
+
+	register := func() {
+		t.Helper()
+		if err := writeSyncRootRegistry(root, sid, "Agio", `C:\icons\full.exe,0`); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+	}
+	requireFullForm := func() {
+		t.Helper()
+		key, err := registry.OpenKey(registry.CURRENT_USER, keyPath, registry.QUERY_VALUE)
+		if err != nil {
+			t.Fatalf("open HKCU\\%s: %v", keyPath, err)
+		}
+		defer key.Close()
+		// Ровно четыре значения на ключе; пятое (UserSyncRoots\<SID>) — в подключе.
+		names, err := key.ReadValueNames(-1)
+		if err != nil {
+			t.Fatalf("read value names of HKCU\\%s: %v", keyPath, err)
+		}
+		want := map[string]bool{"DisplayName": true, "IconResource": true, "Version": true, "IconOverlays": true}
+		if len(names) != len(want) {
+			t.Fatalf("values of HKCU\\%s = %v, want exactly %v", keyPath, names, want)
+		}
+		for _, n := range names {
+			if !want[n] {
+				t.Fatalf("unexpected value %q of HKCU\\%s, want only %v", n, keyPath, want)
+			}
+		}
+		// DisplayName: SZ = AgioDrive.
+		if name, vt, err := key.GetStringValue("DisplayName"); err != nil || vt != registry.SZ || name != cloudDriveDisplayName {
+			t.Fatalf("DisplayName of HKCU\\%s = (%q, type %d, err %v), want (SZ, %q)", keyPath, name, vt, err, cloudDriveDisplayName)
+		}
+		// IconResource: EXPAND_SZ, пишется как задан.
+		if icon, vt, err := key.GetStringValue("IconResource"); err != nil || vt != registry.EXPAND_SZ || icon != `C:\icons\full.exe,0` {
+			t.Fatalf("IconResource of HKCU\\%s = (%q, type %d, err %v), want (EXPAND_SZ, C:\\icons\\full.exe,0)", keyPath, icon, vt, err)
+		}
+		// Version: DWORD 2 — системные облачные оверлеи (проба A).
+		if v, vt, err := key.GetIntegerValue("Version"); err != nil || vt != registry.DWORD || v != uint64(shellRegistrationVersion) {
+			t.Fatalf("Version of HKCU\\%s = (%d, type %d, err %v), want (DWORD, %d)", keyPath, v, vt, err, shellRegistrationVersion)
+		}
+		// IconOverlays: SZ PlaceholdersOnly.
+		if o, vt, err := key.GetStringValue("IconOverlays"); err != nil || vt != registry.SZ || o != shellIconOverlays {
+			t.Fatalf("IconOverlays of HKCU\\%s = (%q, type %d, err %v), want (SZ, %q)", keyPath, o, vt, err, shellIconOverlays)
+		}
+		// UserSyncRoots\<SID>: SZ = путь корня.
+		requireSyncRootPath(t, keyPath, sid, root)
+	}
+
+	register()
+	requireFullForm()
+	// (б) Идемпотентность: повторный register — та же полная форма.
+	register()
+	requireFullForm()
+}
+
+// (в) change fix-sync-root-shell-registration: отказ записи shell-ключа
+// не фатален для register — действие завершается успехом (код выхода 0),
+// WARN-строка печатается в stdout (журналируется приложением через
+// pkg/v3/mounts.go). Запись ломается подменой ветки на невозможное имя
+// подключа (>255 символов — предел имени ключа реестра); сам register
+// проходит целиком (реальный CfRegisterSyncRoot на NTFS-каталоге), поэтому
+// в cleanup снимается и CfAPI-регистрация.
+func TestCloudDriveRegisterShellRegistrationNonFatal(t *testing.T) {
+	base := withTestSyncRootBase(t)
+	root := t.TempDir()
+	// CfAPI-регистрация снимается ПОСЛЕ восстановления пути тестовой базы
+	// (порядок cleanup LIFO): реестр сломанный register не менял.
+	t.Cleanup(func() {
+		if err := cloudDriveUnregisterSyncRoot(root); err != nil {
+			t.Errorf("cleanup: unregister sync root: %v", err)
+		}
+	})
+	hostile := base + `\` + strings.Repeat("w", 300)
+	orig := syncRootManagerKeyPath
+	syncRootManagerKeyPath = hostile
+	t.Cleanup(func() {
+		syncRootManagerKeyPath = orig
+	})
+
+	var regErr error
+	out := captureStdout(t, func() {
+		regErr = cloudDriveRegister(cloudDriveTestContext(t, "--root", root, "--account-id", "Agio"))
+	})
+	if regErr != nil {
+		t.Fatalf("register must succeed when only the shell key write fails, got %v", regErr)
+	}
+	if !strings.Contains(out, "WARN shell registration:") {
+		t.Fatalf("stdout must contain \"WARN shell registration:\", got %q", out)
 	}
 }

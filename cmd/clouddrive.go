@@ -72,6 +72,15 @@ const (
 // реальные ключи AgioDrive!* тестами не затрагиваются.
 var syncRootManagerKeyPath = `Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager`
 
+// Значения shell-ключа сверх минимальной тройки (change
+// fix-sync-root-shell-registration, проба A 30.11): без Version и
+// IconOverlays Explorer не рисует системные облачные оверлеи (форма из
+// UWP-пути StorageProviderSyncRootInfo.Register; в Win32-доке не описана).
+const (
+	shellRegistrationVersion uint32 = 2
+	shellIconOverlays               = "PlaceholdersOnly"
+)
+
 func cmdCloudDrive() *cli.Command {
 	// Флаги объявлены на родителе (как в quota/tier): reorderOptions
 	// валидирует опции против флагов верхнеуровневой команды, значения
@@ -437,8 +446,12 @@ func cloudDriveRegister(c *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("current user SID: %w", err)
 	}
+	// Отказ записи shell-ключа не фатален (design.md D4): CfConnectSyncRoot
+	// от ключа не зависит, монтирование важнее оверлеев. Register успешен,
+	// если CfRegisterSyncRoot прошёл; WARN печатается в stdout и попадает
+	// в журнал приложения (pkg/v3/mounts.go при вызовах Add/Connect).
 	if err := writeSyncRootRegistry(root, sid, accountID, c.String("icon-resource")); err != nil {
-		return fmt.Errorf("cannot write Explorer registry key: %w", err)
+		fmt.Printf("WARN shell registration: %v\n", err)
 	}
 	logger.Infof("sync root %s registered (account %s)", root, accountID)
 	return nil
@@ -1354,9 +1367,13 @@ func migrateSyncRootRegistry(root, sid, accountID string) error {
 
 // writeSyncRootRegistry создаёт ключ реестра Explorer: DisplayName,
 // IconResource и UserSyncRoots\<SID> = путь корня (задача 9.6: ключ
-// AgioDrive!<SID>!<accountId> на маунт). Перед записью — миграция
-// legacy-ключей с тем же путём (migrateSyncRootRegistry). Пустой
-// iconResource — прежний дефолт `<exe движка>,0`.
+// AgioDrive!<SID>!<accountId> на маунт), плюс Version (DWORD 2) и
+// IconOverlays (SZ PlaceholdersOnly) — без них Explorer не рисует
+// системные облачные оверлеи (change fix-sync-root-shell-registration,
+// проба A 30.11). Запись идемпотентна: повторный register перезаписывает
+// те же значения. Перед записью — миграция legacy-ключей с тем же путём
+// (migrateSyncRootRegistry). Пустой iconResource — прежний дефолт
+// `<exe движка>,0`.
 func writeSyncRootRegistry(root, sid, accountID, iconResource string) error {
 	if err := migrateSyncRootRegistry(root, sid, accountID); err != nil {
 		return err
@@ -1385,7 +1402,16 @@ func writeSyncRootRegistry(root, sid, accountID, iconResource string) error {
 		return fmt.Errorf("create UserSyncRoots: %w", err)
 	}
 	defer userRoots.Close()
-	return userRoots.SetStringValue(sid, root)
+	if err := userRoots.SetStringValue(sid, root); err != nil {
+		return fmt.Errorf("set UserSyncRoots\\%s: %w", sid, err)
+	}
+	if err := key.SetDWordValue("Version", shellRegistrationVersion); err != nil {
+		return fmt.Errorf("set Version: %w", err)
+	}
+	if err := key.SetStringValue("IconOverlays", shellIconOverlays); err != nil {
+		return fmt.Errorf("set IconOverlays: %w", err)
+	}
+	return nil
 }
 
 // deleteSyncRootRegistry удаляет только ключи провайдера, чей
