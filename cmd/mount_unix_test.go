@@ -19,10 +19,34 @@
 
 // Тесты unix-символов cmd (parseUIDGID живёт в mount_unix.go, !windows):
 // в нетегированном mount_test.go они ломали компиляцию/vet на Windows
-// (fix-cfapi-followups A6, попутный пре-существенный фикс).
+// (fix-cfapi-followups A6, попутный пре-существенный фикс). Сюда же помещены
+// STS-тесты mount из update-sts-proxy-path-request (v2-адаптация,
+// cherry-pick 41ba385cd): cmdMount кросс-платформенный, а объединённый файл
+// остаётся невидимым Windows-хосту — кросс-вет GOOS=linux vet.
 package cmd
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// TestMountFlags_NoCompanyIDFlag (drive-sts-client, update-sts-proxy-path-
+// request): the mount command must not offer a --company-id flag — the STS
+// request is addressed by the mount root (--subdir) and the company is derived
+// server-side; a client that still passes --company-id gets an unknown flag.
+// The reencrypt/enable-encryption/render-mount commands keep their own
+// --company-id (AAD FEK crypto) and are not covered here.
+func TestMountFlags_NoCompanyIDFlag(t *testing.T) {
+	cmd := cmdMount()
+	var names []string
+	for _, f := range cmd.Flags {
+		names = append(names, f.Names()...)
+	}
+	require.NotContains(t, names, "company-id", "the mount command must not declare --company-id")
+	require.Contains(t, names, "sts-enabled", "the STS surface itself must stay on the mount command")
+	require.Contains(t, names, "subdir", "--subdir must remain available (the STS request address)")
+}
 
 func TestParseUIDGID(t *testing.T) {
 	tests := []struct {
