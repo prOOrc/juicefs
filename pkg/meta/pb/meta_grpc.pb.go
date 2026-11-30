@@ -108,6 +108,7 @@ const (
 	MetaService_CleanupDetachedNodesBefore_FullMethodName = "/pb.MetaService/CleanupDetachedNodesBefore"
 	MetaService_ScanDeletedObject_FullMethodName          = "/pb.MetaService/ScanDeletedObject"
 	MetaService_ScanChangelog_FullMethodName              = "/pb.MetaService/ScanChangelog"
+	MetaService_WatchEvents_FullMethodName                = "/pb.MetaService/WatchEvents"
 	MetaService_NewDirHandler_FullMethodName              = "/pb.MetaService/NewDirHandler"
 	MetaService_DirHandlerList_FullMethodName             = "/pb.MetaService/DirHandlerList"
 	MetaService_DirHandlerInsert_FullMethodName           = "/pb.MetaService/DirHandlerInsert"
@@ -206,6 +207,10 @@ type MetaServiceClient interface {
 	CleanupDetachedNodesBefore(ctx context.Context, in *CleanupDetachedNodesBeforeRequest, opts ...grpc.CallOption) (*CleanupDetachedNodesBeforeResponse, error)
 	ScanDeletedObject(ctx context.Context, in *ScanDeletedObjectRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ScanDeletedObjectResponse], error)
 	ScanChangelog(ctx context.Context, in *ScanChangelogRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ScanChangelogResponse], error)
+	// Push-канал событий outbox для одного сеанса (одного маунта).
+	// Не более одного активного стрима на сеанс: новый стрим того же сеанса
+	// замещает прежний. Отвечает UNIMPLEMENTED, пока мост не включён флагом.
+	WatchEvents(ctx context.Context, in *WatchEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchEventsResponse], error)
 	// --- DirHandler (stateful) ---
 	NewDirHandler(ctx context.Context, in *NewDirHandlerRequest, opts ...grpc.CallOption) (*NewDirHandlerResponse, error)
 	DirHandlerList(ctx context.Context, in *DirHandlerListRequest, opts ...grpc.CallOption) (*DirHandlerListResponse, error)
@@ -994,6 +999,25 @@ func (c *metaServiceClient) ScanChangelog(ctx context.Context, in *ScanChangelog
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type MetaService_ScanChangelogClient = grpc.ServerStreamingClient[ScanChangelogResponse]
 
+func (c *metaServiceClient) WatchEvents(ctx context.Context, in *WatchEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchEventsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[3], MetaService_WatchEvents_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[WatchEventsRequest, WatchEventsResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MetaService_WatchEventsClient = grpc.ServerStreamingClient[WatchEventsResponse]
+
 func (c *metaServiceClient) NewDirHandler(ctx context.Context, in *NewDirHandlerRequest, opts ...grpc.CallOption) (*NewDirHandlerResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(NewDirHandlerResponse)
@@ -1046,7 +1070,7 @@ func (c *metaServiceClient) DirHandlerClose(ctx context.Context, in *DirHandlerC
 
 func (c *metaServiceClient) DumpMeta(ctx context.Context, in *DumpMetaRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DumpMetaChunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[3], MetaService_DumpMeta_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[4], MetaService_DumpMeta_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1065,7 +1089,7 @@ type MetaService_DumpMetaClient = grpc.ServerStreamingClient[DumpMetaChunk]
 
 func (c *metaServiceClient) LoadMeta(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[LoadMetaChunk, LoadMetaResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[4], MetaService_LoadMeta_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[5], MetaService_LoadMeta_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1078,7 +1102,7 @@ type MetaService_LoadMetaClient = grpc.ClientStreamingClient[LoadMetaChunk, Load
 
 func (c *metaServiceClient) DumpMetaV2(ctx context.Context, in *DumpMetaV2Request, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DumpMetaV2Chunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[5], MetaService_DumpMetaV2_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[6], MetaService_DumpMetaV2_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1097,7 +1121,7 @@ type MetaService_DumpMetaV2Client = grpc.ServerStreamingClient[DumpMetaV2Chunk]
 
 func (c *metaServiceClient) LoadMetaV2(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[LoadMetaV2Chunk, LoadMetaV2Response], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[6], MetaService_LoadMetaV2_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &MetaService_ServiceDesc.Streams[7], MetaService_LoadMetaV2_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1195,6 +1219,10 @@ type MetaServiceServer interface {
 	CleanupDetachedNodesBefore(context.Context, *CleanupDetachedNodesBeforeRequest) (*CleanupDetachedNodesBeforeResponse, error)
 	ScanDeletedObject(*ScanDeletedObjectRequest, grpc.ServerStreamingServer[ScanDeletedObjectResponse]) error
 	ScanChangelog(*ScanChangelogRequest, grpc.ServerStreamingServer[ScanChangelogResponse]) error
+	// Push-канал событий outbox для одного сеанса (одного маунта).
+	// Не более одного активного стрима на сеанс: новый стрим того же сеанса
+	// замещает прежний. Отвечает UNIMPLEMENTED, пока мост не включён флагом.
+	WatchEvents(*WatchEventsRequest, grpc.ServerStreamingServer[WatchEventsResponse]) error
 	// --- DirHandler (stateful) ---
 	NewDirHandler(context.Context, *NewDirHandlerRequest) (*NewDirHandlerResponse, error)
 	DirHandlerList(context.Context, *DirHandlerListRequest) (*DirHandlerListResponse, error)
@@ -1437,6 +1465,9 @@ func (UnimplementedMetaServiceServer) ScanDeletedObject(*ScanDeletedObjectReques
 }
 func (UnimplementedMetaServiceServer) ScanChangelog(*ScanChangelogRequest, grpc.ServerStreamingServer[ScanChangelogResponse]) error {
 	return status.Error(codes.Unimplemented, "method ScanChangelog not implemented")
+}
+func (UnimplementedMetaServiceServer) WatchEvents(*WatchEventsRequest, grpc.ServerStreamingServer[WatchEventsResponse]) error {
+	return status.Error(codes.Unimplemented, "method WatchEvents not implemented")
 }
 func (UnimplementedMetaServiceServer) NewDirHandler(context.Context, *NewDirHandlerRequest) (*NewDirHandlerResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method NewDirHandler not implemented")
@@ -2797,6 +2828,17 @@ func _MetaService_ScanChangelog_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type MetaService_ScanChangelogServer = grpc.ServerStreamingServer[ScanChangelogResponse]
 
+func _MetaService_WatchEvents_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(WatchEventsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(MetaServiceServer).WatchEvents(m, &grpc.GenericServerStream[WatchEventsRequest, WatchEventsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MetaService_WatchEventsServer = grpc.ServerStreamingServer[WatchEventsResponse]
+
 func _MetaService_NewDirHandler_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(NewDirHandlerRequest)
 	if err := dec(in); err != nil {
@@ -3249,6 +3291,11 @@ var MetaService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "ScanChangelog",
 			Handler:       _MetaService_ScanChangelog_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "WatchEvents",
+			Handler:       _MetaService_WatchEvents_Handler,
 			ServerStreams: true,
 		},
 		{

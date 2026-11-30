@@ -157,23 +157,31 @@ rename `:2793-2795` (`publishDirMovedToPipe`/`publishFileMovedToPipe`), write `:
 
 ## Команда генерации
 
-Из корня репозитория:
+Из корня репозитория (проверена на apply 30.11; proto_path — каталог `pkg/meta/pb`, как
+в оригинале — по шапке `source: meta.proto`; M-флаги НЕ нужны: `go_package "./pb"` у всех
+файлов каталога, а явный M-флаг порождает посторонний импорт `pb "./pb"` и квалификацию
+`*pb.MetaContext` по всему файлу):
 
 ```sh
 go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
 go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-protoc \
-  --go_out=. --go_opt=paths=source_relative \
-  --go_opt=Mpkg/meta/pb/meta.proto=github.com/juicedata/juicefs/pkg/meta/pb \
-  --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-  --go-grpc_opt=Mpkg/meta/pb/meta.proto=github.com/juicedata/juicefs/pkg/meta/pb \
-  pkg/meta/pb/meta.proto
+PATH="$(go env GOPATH)/bin:$PATH" protoc \
+  -I pkg/meta/pb \
+  --go_out=pkg/meta/pb --go_opt=paths=source_relative \
+  --go-grpc_out=pkg/meta/pb --go-grpc_opt=paths=source_relative \
+  meta.proto
 ```
 
 Исходная команда protoc v7.35.1 нигде не зафиксирована (CI/docs/Makefile — grep пуст); версия
-protoc берётся локально доступная ≥ совместимой, критерий приёмки независим от неё: дифф
-сгенерированных файлов содержит только добавления с префиксом `Watch*`, шапки обновляются
-теми же версиями плагинов (`protoc-gen-go v1.36.11`, `protoc-gen-go-grpc v1.6.2`).
+protoc берётся локально доступная ≥ совместимой. Критерий приёмки (уточнён по факту apply
+30.11): в `meta.proto` — только добавленные строки; в сгенерированных файлах — все новые
+объявления с префиксом `Watch*`, переименований/удалений объявлений нет; кроме того
+допустима механическая перезапись protoc при любом аддитивном изменении: байтовый блоб
+`file_meta_proto_rawDesc` (сдвиг дескрипторов) и перенумерация внутренних индексов таблиц
+(`msgTypes`, `type_name` импортированных типов, `Streams[i]` клиента из-за позиции вставки
+rpc) — wire-имена `/pb.MetaService/*`, номера полей и семантика существующих методов не
+меняются. Шапки обновляются теми же версиями плагинов (`protoc-gen-go v1.36.11`,
+`protoc-gen-go-grpc v1.6.2`).
 
 ## Execution Flow
 
