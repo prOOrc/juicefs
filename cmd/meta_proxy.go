@@ -225,6 +225,15 @@ func cmdMetaProxy() *cli.Command {
 				Usage: "Maximum concurrent proxy sessions (gRPC connections); 0 = unlimited",
 				Value: 256,
 			},
+			// Redis pool metrics (add-redis-pool-metrics): scrape-time export
+			// of go-redis PoolStats of every live engine; an empty value
+			// disables the endpoint.
+			&cli.StringFlag{
+				Name:     "metrics",
+				Usage:    "address to export metrics, empty disables the metrics endpoint",
+				Value:    "127.0.0.1:9567",
+				Category: "METRICS",
+			},
 		}, outboxFlags()...),
 		Action: func(c *cli.Context) error {
 			setup(c, 0)
@@ -273,6 +282,20 @@ func cmdMetaProxy() *cli.Command {
 			server := meta.NewMetaProxyServer(m, cacheMaxSize, newEngine)
 			server.SetMaxSessions(maxSessions)
 			loggerProxy.Infof("Proxy session limit: %d (0 = unlimited)", maxSessions)
+
+			// Redis pool metrics endpoint (add-redis-pool-metrics). The
+			// registry holds only the pool collector — general meta metrics of
+			// the engines stay out (non-goal), and the engines are NOT
+			// registered via InitMetrics here: their descriptors would collide
+			// with the multi-collector's.
+			if metricsAddr := c.String("metrics"); metricsAddr != "" {
+				registerer, registry := wrapRegister(c, "meta-proxy", c.String("authz-volume-name"))
+				if err := registerer.Register(meta.NewRedisPoolCollector(server.RedisPoolSamples)); err != nil {
+					loggerProxy.Warnf("Register Redis connection pool metrics: %s", err)
+				}
+				exposeMetrics(c, registerer, registry)
+				loggerProxy.Infof("Metrics endpoint: %s", metricsAddr)
+			}
 
 			opts := []gRPC.ServerOption{
 				gRPC.MaxRecvMsgSize(maxRecvMsgSize),

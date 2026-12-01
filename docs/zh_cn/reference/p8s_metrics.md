@@ -91,6 +91,24 @@ sidebar_position: 4
 
 元数据操作变慢时，等待指标可用于判断是否存在连接池争用。Counter 在客户端连接池的生命周期内累计，可用 `rate()` 或 `increase()` 查看指定时间窗口内的变化。
 
+### Redis 连接池
+
+使用 Redis 元数据引擎时，以下指标反映 go-redis 连接池的客户端统计。采集时直接从客户端读取，不向 Redis 发起查询。每个指标带有额外标签 `engine`：`base` 表示进程的基础引擎（mount、gateway 或 meta-proxy 的基础引擎），其余取值为 meta-proxy 连接池的键（即 chroot 子目录）。`stale_conns_total` 统计从池中移除的连接，语义来自 JuiceFS 的 go-redis 分支实现。
+
+| 名称 | 类型 | 描述 |
+| ---- | ---- | ---- |
+| `juicefs_go_redis_pool_hits_total` | Counter | 从池中成功取得空闲连接的累计次数 |
+| `juicefs_go_redis_pool_misses_total` | Counter | 池中无空闲连接的累计次数 |
+| `juicefs_go_redis_pool_timeouts_total` | Counter | 等待获取连接超时的累计次数 |
+| `juicefs_go_redis_pool_wait_count_total` | Counter | 等待获取连接的累计次数 |
+| `juicefs_go_redis_pool_wait_duration_seconds_total` | Counter | 等待获取连接的累计时间，单位为秒 |
+| `juicefs_go_redis_pool_stale_conns_total` | Counter | 从池中移除的连接总数 |
+| `juicefs_go_redis_pool_total_conns` | Gauge | 池中的连接总数 |
+| `juicefs_go_redis_pool_idle_conns` | Gauge | 池中的空闲连接数 |
+| `juicefs_go_redis_pool_pending_requests` | Gauge | 等待获取连接的挂起请求数 |
+
+Counter 在引擎连接池的生命周期内累计，引擎重建时清零（例如 meta-proxy 的 chroot 引擎被回收）；可用 `rate()` 或 `increase()` 查看指定时间窗口内的变化。在 Redis 集群拓扑下客户端不聚合各节点的等待统计，等待指标和 `pending_requests` 可能偏小。
+
 ## FUSE {#fuse}
 
 ### 标签

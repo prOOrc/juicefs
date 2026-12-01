@@ -91,6 +91,24 @@ For MySQL, PostgreSQL, and SQLite metadata engines, the following metrics descri
 
 The wait counters help identify pool contention when metadata operations slow down. Counters accumulate over the lifetime of the client's pool; use `rate()` or `increase()` to observe changes over a time window.
 
+### Redis connection pool
+
+For the Redis metadata engine, the following metrics describe the client-side statistics of the go-redis connection pool. They are read on scrape from the client itself, without querying Redis. Every metric carries an additional `engine` label: `base` for the process's base engine (a mount, a gateway, or the meta-proxy's base engine), or the pool key (the chroot subdirectory) of a pooled meta-proxy engine. `stale_conns_total` counts connections removed from the pool, as implemented in the JuiceFS go-redis fork.
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| `juicefs_go_redis_pool_hits_total` | Counter | Total number of times a free connection was found in the pool |
+| `juicefs_go_redis_pool_misses_total` | Counter | Total number of times a free connection was NOT found in the pool |
+| `juicefs_go_redis_pool_timeouts_total` | Counter | Total number of times a wait for a connection timed out |
+| `juicefs_go_redis_pool_wait_count_total` | Counter | Total number of times a connection was waited for |
+| `juicefs_go_redis_pool_wait_duration_seconds_total` | Counter | Total time spent waiting for a connection, in seconds |
+| `juicefs_go_redis_pool_stale_conns_total` | Counter | Total number of connections removed from the pool |
+| `juicefs_go_redis_pool_total_conns` | Gauge | Number of total connections in the pool |
+| `juicefs_go_redis_pool_idle_conns` | Gauge | Number of idle connections in the pool |
+| `juicefs_go_redis_pool_pending_requests` | Gauge | Number of pending requests waiting for a connection |
+
+The counters accumulate over the lifetime of the engine's pool and reset when the engine is recreated (for example, when a meta-proxy chroot engine is torn down); use `rate()` or `increase()` to observe changes over a time window. On a Redis cluster topology the client does not aggregate wait statistics across nodes, so the wait counters and `pending_requests` may undercount.
+
 ## FUSE {#fuse}
 
 ### Labels

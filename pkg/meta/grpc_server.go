@@ -53,9 +53,12 @@ type MetaProxyServer struct {
 	pb.UnimplementedStsProxyServiceServer
 
 	// Session-aware engine pool (fix-meta-proxy-per-session-chroot): handlers
-	// reach engines only through engineFor (I8); the base engine lives only in
-	// pathResolver (its constructor argument).
+	// reach engines only through engineFor (I8). baseEngine keeps the
+	// constructor's engine besides pathResolver (add-redis-pool-metrics): the
+	// pool-metrics snapshot reads its statistics as engine="base"; it stays
+	// out of every RPC path.
 	pool         *enginePool
+	baseEngine   Meta
 	sessions     *sessionRegistry
 	maxSessions  int
 	authzEnabled bool
@@ -97,12 +100,14 @@ type fileCryptoSetter interface {
 
 // NewMetaProxyServer creates a new MetaProxyServer.
 // cacheMaxSize sets the maximum inode→path mappings (0 = unlimited). m is the
-// base engine, kept only for pathResolver (inode→path recovery); newEngine is
-// the factory the pool uses to build chrooted engines (NewClient + Load(true),
-// no session) — it may be nil only when no RPC ever reaches engineFor.
+// base engine, kept for pathResolver (inode→path recovery) and for the Redis
+// pool metrics snapshot; newEngine is the factory the pool uses to build
+// chrooted engines (NewClient + Load(true), no session) — it may be nil only
+// when no RPC ever reaches engineFor.
 func NewMetaProxyServer(m Meta, cacheMaxSize int, newEngine EngineFactory) *MetaProxyServer {
 	s := &MetaProxyServer{
 		pool:           newEnginePool(newEngine),
+		baseEngine:     m,
 		sessions:       newSessionRegistry(),
 		inodePathCache: NewInodePathCache(cacheMaxSize),
 		rotateRate:     defaultRotateRate,
@@ -118,6 +123,45 @@ func (s *MetaProxyServer) SetMaxSessions(n int) {
 	s.sessions.mu.Lock()
 	s.sessions.max = n
 	s.sessions.mu.Unlock()
+}
+
+// RedisPoolSamples snapshots the client-side redis pool statistics of every
+// live engine (add-redis-pool-metrics): the base engine as engine="base" and
+// every pooled engine under its pool key — the volume-root entry, key "", is
+// the base engine itself. Engines without a go-redis backend (grpc, memkv,
+// entries still being created) are skipped; the base engine wins over a pooled
+// entry resolving to the same engine value, so no engine value repeats.
+func (s *MetaProxyServer) RedisPoolSamples(ctx context.Context) []RedisPoolSample {
+	var samples []RedisPoolSample
+	if p, ok := s.baseEngine.(redisPoolStatsProvider); ok {
+		if st := p.RedisPoolStats(); st != nil {
+			samples = append(samples, RedisPoolSample{Engine: EngineBase, Stats: st})
+		}
+	}
+	seen := make(map[string]bool, len(samples)+1)
+	for _, sm := range samples {
+		seen[sm.Engine] = true
+	}
+	s.pool.forEachEngine(func(key string, e Engine) {
+		engine := key
+		if engine == "" {
+			engine = EngineBase // the volume-root entry is the base engine
+		}
+		if seen[engine] {
+			return
+		}
+		p, ok := e.(redisPoolStatsProvider)
+		if !ok {
+			return
+		}
+		st := p.RedisPoolStats()
+		if st == nil {
+			return
+		}
+		seen[engine] = true
+		samples = append(samples, RedisPoolSample{Engine: engine, Stats: st})
+	})
+	return samples
 }
 
 // SetAuthzInterceptor configures the authorization interceptor and wires the
