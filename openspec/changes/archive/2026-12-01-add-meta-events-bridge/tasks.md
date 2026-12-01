@@ -113,24 +113,24 @@
 
 - [x] 6.1 Фильтрация поддеревом: сеансы с root `/u/1` и `/u/2`; событие в `/u/1/docs/a.txt`
       видит только первая, с относительным путём.
-- [ ] 6.2 Authz-пост-фильтр: пользователь без `View` на `/u/1/hidden` не получает события внутри.
+- [x] 6.2 Authz-пост-фильтр: пользователь без `View` на `/u/1/hidden` не получает события внутри.
 - [x] 6.3 Перенос через границу: `/u/1/docs` → `/u/2/docs` даёт удаление `/docs` без чужого пути.
 - [x] 6.4 Порядок и курсор: 1000 записей, переподключение с курсором последнего батча — без дублей
       до курсора и без пропусков после.
 - [x] 6.5 Heartbeat: без событий кадр приходит каждые 30 с.
 - [x] 6.6 `CursorRejected`: `EXPIRED` (курсор старше окна), `INVALID` (`abc` и курсор из будущего).
-- [ ] 6.7 Fail-closed без сеанса: не-OK статус, ноль кадров.
+- [x] 6.7 Fail-closed без сеанса: не-OK статус, ноль кадров.
 - [x] 6.8 Релей не затронут: `last-delivered-id` группы релея и `XLEN` не изменились за время
       работы моста.
 - [x] 6.9 0 подписчиков: после закрытия последнего стрима прокси не отправляет новых команд Redis.
 
 ## 7. Регрессия v2 и флаг выключен
 
-- [ ] 7.1 Прокси без `--events-enabled` обслуживает движок прежней версии: все существующие RPC
+- [x] 7.1 Прокси без `--events-enabled` обслуживает движок прежней версии: все существующие RPC
       без изменений, `WatchEvents` → `Unimplemented`.
-- [ ] 7.2 Чарт в дефолтных values рендерится без отличий (конвенция f80b1317; проверка компаньона
+- [x] 7.2 Чарт в дефолтных values рендерится без отличий (конвенция f80b1317; проверка компаньона
       agio-cloud).
-- [ ] 7.3 `make test.meta.core` и `go test ./pkg/meta/... ./cmd/... -count=1` зелёные.
+- [x] 7.3 `make test.meta.core` и `go test ./pkg/meta/... ./cmd/... -count=1` зелёные.
 
 ## 8. Компаньон в agio-cloud (отдельный change, вне DoD)
 
@@ -186,3 +186,42 @@ platform-Outbox change живой кадр от собственного мау�
 authorization на NewSession/Chroot тоже (stage-прокси за OIDC отвечал Unauthenticated
 на голый handshake; локальный стенд без OIDC этого не проявлял) — коммит следом за этим
 файлом.
+
+ПОПРАВКА 01.12 вечер (поздний вердикт владельца, проверка firsthand: kubectl live + код):
+FINDING-атрибуция выше ОПРОВЕРГНУТА — наблюдение «кадр не пришёл после клиентской записи»
+остаётся фактом того сеанса, но его причина НЕ «у прокси нет продюсера». Живо: ОБА stage-прокси
+(drive-meta-proxy-vector-stage, drive-meta-proxy-hector-stage, ns stage) несут ОБА флага
+`--outbox-enabled --events-enabled`; продюсер на прокси включён с 28.11 (values ab873ea5,
+chart 0.1.8), мост с 01.12 (values 94a8d209, chart 0.1.9, образ agio-v1.4.4_20261201a_228ef757d,
+компаньон-чарт `add-drive-meta-proxy-events-bridge` в agio-cloud исполнен и задеплоен — задача
+8.1 закрыта платформенной сессией, не ждёт ничего). Код: базовый и пул-движки прокси создаются
+`meta.NewClient(url, outboxConfFromContext(c))` (cmd/meta_proxy.go:264/:286) → `redisMeta`
+с продюсером `NewRedisOutbox` (pkg/meta/redis.go:298); гейт публикации — только `Enabled()`
+(+trash-skip), pkg/meta/redis_event.go:38; `redis_client.go` — парсер Redis-опций, к продюсеру
+отношения не имеет; локальный e2e 6.3 доказал продюсер прокси-движков (mv → кадры DIR_*).
+Настоящий D8-зазор — платформенный серверный клиент (juicefs_meta_fs, издатель OFF) — предмет
+platform-Outbox change, к прокси не относится. Причина ненаблюдаемого кадра 01.12 не установлена
+(XLEN до/после записи не снялся) — вопрос воспроизводим живьём: events-probe + клиентская запись
++ XLEN на sigma-meta-redis.
+
+Примечание к гейтам (верификация 01.12, Windows-машина владельца, go1.26.5, redis
+7-alpine в Docker Desktop; независимый перепрогон, не применителя): 6.2/6.7/7.1 —
+юнит/gRPC-тесты прогнаны зелёным локально (TestEventsBridgeFilterAuthz*,
+TestWatchEventsNoSessionFailsClosed, TestWatchEventsRootAuthzDenied,
+TestWatchEventsPermissionRevoked, TestWatchEventsUnimplementedWhenDisabled);
+TestOutboxTrimMaxLen* зелёные. 7.2 — agio-cloud этой волной не тронут (git log/status
+чист, events-флагов в чарте нет) — дефолтный рендер неизменен тривиально; полная
+проверка рендера остаётся за компаньоном 8.1 (helm локально недоступен). 7.3 —
+полный pkg/meta сьют средово падает на ОБОИХ платформах вне change (mac — смерть
+процесса идентична baseline 27ec5cc7d, A/B применителя; Windows — `<FATAL> Invalid
+meta driver: sqlite3` в TestDumpMetaV2RecordsSourcesqlite3 + cmd `unknown option:
+--enable-xattr`, пре-существенно); целевые наборы зелёные на mac и Windows. НОВОЕ
+(средовой дефект тестовой машины, не change): 5 delivery-тестов
+(DeliveryOrder, ResumeFromCursor, FreshSubscriptionStartsAtTail,
+ReaderNotBlockedBySlowSubscriber, UnknownTypeIgnored) падают на Windows+Docker-NAT
+и без -race; изолировано пробниками — блокирующий XREAD prOOrc-go-redis v9.18.1 не
+просыпается на запись, добавленную в момент блокировки (upstream go-redis v9.18.0
+через тот же сервер и путь доставляет мгновенно; повторный опрос тем же клиентом
+видит записи; на mac и stage — зелёные). Продакшену не вредит: reader моста
+перепрашивает каждые ≤5с, эффект ограничен лагом ≤ одного окна XREAD; Relay на
+Linux/k8s не затронут.

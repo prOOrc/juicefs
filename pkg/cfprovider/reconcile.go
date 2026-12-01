@@ -67,6 +67,9 @@ func (p *Provider) standardOnce(local string) (isPlaceholder, inSync bool, err e
 // entries — записи hub каталога (листинг walk), presentNames — локальные
 // имена (нижний регистр → оригинал). Записи журнала — через journalAdd
 // (дедупликация по ключу; исполнение — replayer с нарастающей паузой).
+// Мутации записей гейтятся журналом касаний (walkSkipTouched — design.md
+// D15, задача 7.1); при включённой подписке плейсхолдер, отсутствующий в
+// успешном листинге своего каталога, проверяется как призрак (removeGhost).
 func reconcileDir(ctx context.Context, p *Provider, dir string, entries []BackendEntry, presentNames map[string]string) {
 	if p.idx == nil || p.readOnly {
 		return
@@ -80,6 +83,13 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 		e, inHub := hub[low]
 		rel := fsJoin(dir, orig)
 		local := localJoin(p.root, rel)
+		// Журнал касаний: запись мутирована применителем после старта
+		// обхода — очереди (выгрузка/удаление) и призрак не трогаются
+		// (design.md D15: обход ставит в выгрузку файл, который применитель
+		// только что заменил плейсхолдером, — гонка закрыта гейтом).
+		if p.walkSkipTouched(rel) {
+			continue
+		}
 		if inHub {
 			// Имя занято записью hub: выгрузка — только для НАШЕГО
 			// плейсхолдера вне in-sync (конфликтные локальные файлы walk
@@ -104,9 +114,11 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 		}
 		// Имени нет в hub: локальный plain-файл без записи backend
 		// (потерянные события watcher'а) — выгрузка; плейсхолдер без записи
-		// backend — stale (U16, решение за владельцем) — не трогаем.
+		// backend — при выключенной подписке stale (U16) — не трогаем, при
+		// включённой — кандидат в призраки (design.md D15, задача 7.1).
 		isPh, _, err := p.standardOnce(local)
 		if err == nil && isPh {
+			p.removeGhost(ctx, rel, local)
 			continue
 		}
 		if fi, serr := os.Stat(local); serr == nil && !fi.IsDir() {
@@ -122,6 +134,9 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 		} else if !os.IsNotExist(err) {
 			logger.Warnf("reconcile %s: stat: %v", ie.Path, err)
 			continue
+		}
+		if p.walkSkipTouched(ie.Path) {
+			continue // путь мутирован применителем после старта обхода
 		}
 		if p.journal != nil && p.journal.HasPending(OpDelete, ie.Path) {
 			continue // повтор уже ведёт replayer

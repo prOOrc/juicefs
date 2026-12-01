@@ -212,3 +212,55 @@ func TestIndexLookupPath(t *testing.T) {
 		t.Error("LookupPath нашёл несуществующий путь")
 	}
 }
+
+// TestIndexAfterBackendDirRename — перенос записей индекса каталога на новый
+// префикс (add-cfapi-events-consumer, задача 4.1, design.md D3/D5; образец —
+// indexAfterBackendRename): сам каталог (включая его запись) и все потомки
+// переименованы, inode сохранены (локальный os.Rename их не меняет), чужие
+// пути не тронуты. Регистронезависимо — семантика RenamePrefix.
+func TestIndexAfterBackendDirRename(t *testing.T) {
+	root := t.TempDir()
+	p, idx := newTestProvider(t, root, &fakeBackend{}, &fakeStore{local: map[string]bool{}})
+	for _, rec := range []struct {
+		ino  uint64
+		path string
+	}{
+		{10, "/a"},
+		{11, "/a/child.txt"},
+		{12, "/a/sub/deep.bin"},
+		{13, "/b/other.txt"},
+	} {
+		if err := idx.Put(rec.ino, rec.path); err != nil {
+			t.Fatalf("Put %d %s: %v", rec.ino, rec.path, err)
+		}
+	}
+
+	if err := p.indexAfterBackendDirRename("/a", "/z"); err != nil {
+		t.Fatalf("indexAfterBackendDirRename: %v", err)
+	}
+
+	for _, tc := range []struct {
+		ino  uint64
+		want string
+	}{
+		{10, "/z"},
+		{11, "/z/child.txt"},
+		{12, "/z/sub/deep.bin"},
+	} {
+		if got, ok := idx.Path(tc.ino); !ok || got != tc.want {
+			t.Errorf("Path(%d) = (%q, %v), ожидается %q", tc.ino, got, ok, tc.want)
+		}
+		if low, ok := idx.LookupPath(tc.want); !ok || low != tc.ino {
+			t.Errorf("LookupPath(%q) = (%d, %v), ожидается (%d, true)", tc.want, low, ok, tc.ino)
+		}
+	}
+	if _, ok := idx.LookupPath("/a"); ok {
+		t.Error("старая запись каталога /a осталась в индексе")
+	}
+	if _, ok := idx.LookupPath("/a/child.txt"); ok {
+		t.Error("старая запись потомка /a/child.txt осталась в индексе")
+	}
+	if got, ok := idx.Path(13); !ok || got != "/b/other.txt" {
+		t.Errorf("чужая запись изменилась: Path(13) = (%q, %v)", got, ok)
+	}
+}

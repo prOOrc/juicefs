@@ -641,3 +641,70 @@ func TestPermanentJournalErrnoExdev(t *testing.T) {
 		t.Fatal("EIO классифицирован перманентным — недоступный hub должен ретраиться")
 	}
 }
+
+// TestJournalHasOpsForAndUnder — гарды применителя событий
+// (add-cfapi-events-consumer, задача 4.1, design.md D3/D4): HasOpsFor —
+// ЛЮБАЯ операция журнала по пути (регистр не учитывается — ключи журнала в
+// нижнем регистре), HasOpsUnder — операция на каталог, сам этот путь или
+// потомков (семантика префикса RenamePrefix/DeletePrefix: каталог включён).
+func TestJournalHasOpsForAndUnder(t *testing.T) {
+	dir := t.TempDir()
+	j, err := NewJournal(dir)
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	defer j.Close()
+	for _, op := range []JournalOp{
+		{Type: OpUpload, Path: "/a/b.txt"},
+		{Type: OpDelete, Path: "/dir/child"},
+		{Type: OpMkdir, Path: "/other"},
+	} {
+		if err := j.Add(op); err != nil {
+			t.Fatalf("Add %s %s: %v", op.Type, op.Path, err)
+		}
+	}
+
+	// HasOpsFor: любой тип по пути, регистронезависимо.
+	if !j.HasOpsFor("/a/b.txt") {
+		t.Error("HasOpsFor не нашёл выгрузку /a/b.txt")
+	}
+	if !j.HasOpsFor("/A/B.TXT") {
+		t.Error("HasOpsFor чувствителен к регистру пути")
+	}
+	if !j.HasOpsFor("/dir/child") {
+		t.Error("HasOpsFor не нашёл удаление /dir/child")
+	}
+	if j.HasOpsFor("/a") {
+		t.Error("HasOpsFor нашёл путь-префикс /a (нужно точное совпадение)")
+	}
+	if j.HasOpsFor("/a/b.txt.lock") {
+		t.Error("HasOpsFor нашёл чужой путь с тем же префиксом")
+	}
+
+	// HasOpsUnder: каталог, сам путь и потомки.
+	if !j.HasOpsUnder("/dir") {
+		t.Error("HasOpsUnder не нашёл операцию под /dir")
+	}
+	if !j.HasOpsUnder("/DIR") {
+		t.Error("HasOpsUnder чувствителен к регистру префикса")
+	}
+	if !j.HasOpsUnder("/dir/child") {
+		t.Error("HasOpsUnder не включает сам путь")
+	}
+	if !j.HasOpsUnder("/") {
+		t.Error("HasOpsUnder(/) не нашёл ни одной операции")
+	}
+	if j.HasOpsUnder("/a/b") {
+		t.Error("HasOpsUnder нашёл операцию, не попадающую в префикс")
+	}
+
+	// Пустой журнал — оба гарда отрицательны.
+	empty, err := NewJournal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewJournal empty: %v", err)
+	}
+	defer empty.Close()
+	if empty.HasOpsFor("/a/b.txt") || empty.HasOpsUnder("/") {
+		t.Error("пустой журнал дал положительный гард")
+	}
+}

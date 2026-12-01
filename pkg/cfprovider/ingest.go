@@ -1003,6 +1003,26 @@ func (p *Provider) notifyRenamePaths(ctx context.Context, sourcePath, targetPath
 	if oldFsPath == newFsPath {
 		return // no-op переименование (потерянная пара dir-событий)
 	}
+	// Супрессия собственных событий (FR-RACE-005, design.md D5 риск 1):
+	// перенос каталога применителем событий (DIR_MOVED) виден watcher'у
+	// парой RENAMED_OLD/NEW_NAME и приходит сюда; markSelfEvent стоит ДО
+	// os.Rename применителя, поэтому окно ловит эхо при любом порядке
+	// доставки. Без консультации в гонке (событие раньше переноса индекса
+	// применителем) известный плейсхолдер передавался бы в backend вторично:
+	// hub уже перенёс запись (источник события) → ENOENT → idx.Delete по
+	// inode снял бы запись индекса с НОВОГО пути. Реальный mv пользователя
+	// в 10-с окно после мутации тех же путей применителем восполняет
+	// сверка (тот же компромисс, что D11 для close-completion).
+	if isDir {
+		if suppressed, _ := p.selfEventSuppressed(strings.ToLower(oldFsPath)); suppressed {
+			logger.Debugf("dir rename %s -> %s: self event suppressed (dir move window)", oldFsPath, newFsPath)
+			return
+		}
+		if suppressed, _ := p.selfEventSuppressed(strings.ToLower(newFsPath)); suppressed {
+			logger.Debugf("dir rename %s -> %s: self event suppressed (dir move window)", oldFsPath, newFsPath)
+			return
+		}
+	}
 	ino, known := p.knownPlaceholder(fileID, oldFsPath)
 	if !known {
 		logger.Debugf("rename %s -> %s: not a known placeholder; ignored", oldFsPath, newFsPath)

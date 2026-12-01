@@ -478,6 +478,42 @@ func (j *Journal) HasDeleteFor(ino uint64) bool {
 	return false
 }
 
+// HasOpsFor — есть ли ЛЮБАЯ ожидающая операция журнала (любого типа) по
+// пути rel (гард применителя событий: путь с незавершённой операцией
+// backend откладывается до её исполнения — add-cfapi-events-consumer,
+// design.md D3/D4/D11). Сравнение пути — в нижнем регистре, как ключи
+// журнала (JournalOp.Key — Windows-семантика).
+func (j *Journal) HasOpsFor(rel string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	low := strings.ToLower(rel)
+	for _, op := range j.ops {
+		if strings.ToLower(op.Path) == low {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOpsUnder — есть ли ожидающая операция журнала на каталог prefix, сам
+// этот путь или потомков (семантика префикса — как RenamePrefix/DeletePrefix
+// индекса: каталог включён; гард применителя для DIR_DELETED/DIR_MOVED —
+// design.md D3/D4). Сравнение в нижнем регистре; корень ("/") — любая
+// операция считается под ним.
+func (j *Journal) HasOpsUnder(prefix string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	low := strings.ToLower(strings.TrimSuffix(prefix, "/"))
+	prefixLow := low + "/"
+	for _, op := range j.ops {
+		opLow := strings.ToLower(op.Path)
+		if opLow == low || strings.HasPrefix(opLow, prefixLow) {
+			return true
+		}
+	}
+	return false
+}
+
 // Close закрывает журнал.
 func (j *Journal) Close() error {
 	j.mu.Lock()
@@ -824,6 +860,21 @@ func (p *Provider) indexAfterBackendRename(mctx meta.Context, oldFsPath, newFsPa
 		if _, err := p.idx.RenamePrefix(oldFsPath, newFsPath); err != nil {
 			logger.Warnf("journal rename %s: index prefix: %v", oldFsPath, err)
 		}
+	}
+	return nil
+}
+
+// indexAfterBackendDirRename — перенос записей индекса каталога oldRel и
+// его потомков на префикс newRel (применитель событий DIR_MOVED,
+// add-cfapi-events-consumer design.md D3/D5, задача 4.1; образец —
+// indexAfterBackendRename выше). Локальный os.Rename каталога не меняет
+// inode записей, поэтому пере-резолва через backend Stat нет: переносится
+// сам каталог (включая его запись — семантика RenamePrefix) и все потомки.
+// Отказ переноса не прерывает применителя (Warn, как у образца): рассинхрон
+// индекса исправит следующая сверка.
+func (p *Provider) indexAfterBackendDirRename(oldRel, newRel string) error {
+	if _, err := p.idx.RenamePrefix(oldRel, newRel); err != nil {
+		logger.Warnf("dir rename %s: index prefix: %v", oldRel, err)
 	}
 	return nil
 }

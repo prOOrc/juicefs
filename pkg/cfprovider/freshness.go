@@ -123,35 +123,35 @@ type freshCheck struct {
 }
 
 // checkFreshness — сверка свежести записи-файла (fix-cfapi-followups A2):
-// StatOf → compareVersion; каталоги и stat-ошибки — без вердикта (ноль
-// действий); equal — ноль STANDARD-запросов (идемпотентность тёплого
-// рестарта). При разошедшейся версии — STANDARD-запрос гейтов (pin,
-// in-sync) и ДЕЙСТВИЯ вердикта (2.3): localNewer — очередь выгрузки
-// (read-only → Warn; out-of-sync → ветка за reconcileDir); backendNewer —
-// markSelfEvent + Update(VerifyInSync|Dehydrate) (pinned/out-of-sync →
-// skip + Warn); ambiguous — skip + Warn. Ошибка STANDARD-запроса —
-// консервативный skip без действий и без счётчика (повтор на следующем
-// walk: ревалидация на недоказанном состоянии могла бы задеть pinned).
+// оценка вынесена в assessFreshness (localstate.go, design.md D3, задача
+// 4.1 — поведение и запросы прежние), здесь — выбор действия. Каталоги и
+// stat-ошибки — без вердикта (ноль действий); equal — ноль
+// STANDARD-запросов (идемпотентность тёплого рестарта). При разошедшейся
+// версии — состояние STANDARD-записи (identity, pin, in-sync из
+// assessFreshness) и ДЕЙСТВИЯ вердикта (2.3): localNewer — очередь
+// выгрузки (read-only → Warn; out-of-sync → ветка за reconcileDir);
+// backendNewer — markSelfEvent + Update(VerifyInSync|Dehydrate)
+// (pinned/out-of-sync → skip + Warn); ambiguous — skip + Warn. Ошибка
+// STANDARD-запроса — консервативный skip без действий и без счётчика
+// (повтор на следующем walk: ревалидация на недоказанном состоянии могла
+// бы задеть pinned).
 func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCheck {
 	var fc freshCheck
-	size, mtime, isDir, err := p.store.StatOf(localPath)
+	assess, err := p.assessFreshness(e, rel, localPath)
 	if err != nil {
 		fc.statErr = err
 		return fc
 	}
-	if isDir {
-		fc.isDir = true
-		return fc
-	}
-	fc.verdict = compareVersion(size, mtime, e)
+	fc.isDir = assess.isDir
+	fc.verdict = assess.verdict
 	if fc.verdict == freshEqual {
 		return fc
 	}
-	// Состояние STANDARD-записи (гейты pin/in-sync). Недоказанное состояние —
+	// Состояние STANDARD-записи. Недоказанное состояние (ошибка запроса или
+	// не плейсхолдер — прежде inline-проверка «serr/isPh/info») —
 	// консервативный skip без действий и без счётчика (см. шапку функции).
-	info, isPh, serr := p.store.StandardInfoOf(localPath)
-	if serr != nil || !isPh || info == nil {
-		logger.Debugf("walk fresh: %s: state unavailable (%v); skipped", rel, serr)
+	if assess.identity == identityUnknown || assess.identity == identityPlain {
+		logger.Debugf("walk fresh: %s: state unavailable (%v); skipped", rel, assess.stateErr)
 		return fc
 	}
 	switch fc.verdict {
@@ -160,7 +160,7 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		// выгрузки сверки (reconcileDir ставит её в очередь — дедупликация),
 		// без Warn (design.md A2); read-only — только Warn; иначе — очередь
 		// выгрузки тем же механизмом, что reconcileDir.
-		if info.InSyncState != cfapi.InSyncStateInSync {
+		if !assess.inSync {
 			fc.counts.outOfSync++
 			logger.Debugf("walk fresh: %s: local newer, out-of-sync; left to reconcile queue", rel)
 			return fc
@@ -170,17 +170,30 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 			logger.Warnf("walk fresh: %s: local newer; read-only mode, upload not queued", rel)
 			return fc
 		}
+		// Предохранитель устаревшего листинга (design.md D15, задача 7.1;
+		// спека «Устаревший листинг не вызывает выгрузку», только при
+		// включённой подписке — события применяются параллельно с обходом):
+		// own-плейсхолдер in-sync без операций журнала не выгружается — его
+		// «новизна» против листинга могла возникнуть из отставания листинга
+		// от применённых событий (обход откатил бы метаданные/контент на
+		// версию устаревшего листинга). При events == nil ветка неактивна.
+		if p.events != nil && assess.identity == identityOwn && (p.journal == nil || !p.journal.HasOpsFor(rel)) {
+			p.events.incCounter(cntStaleListing)
+			eventsStaleListing.Inc() // cfapi_events_stale_listing_skipped_total (задача 9.1)
+			logger.Debugf("walk fresh: %s: local newer on in-sync placeholder without journal ops; stale listing, upload skipped", rel)
+			return fc
+		}
 		logger.Debugf("walk fresh: %s: local newer; upload queued", rel)
 		fc.counts.queuedUpload++
 		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
 	case freshBackendNewer:
 		// Backend новее: гейты — skip + Warn (design.md A2).
-		if info.PinState == cfapi.PinStatePinned {
+		if assess.pinned {
 			fc.counts.pinned++
 			logger.Warnf("walk fresh: %s: pinned stale (backend newer); skipped", rel)
 			return fc
 		}
-		if info.InSyncState != cfapi.InSyncStateInSync {
+		if !assess.inSync {
 			fc.counts.outOfSync++
 			logger.Warnf("walk fresh: %s: backend newer, out-of-sync (both sides edited); skipped", rel)
 			return fc

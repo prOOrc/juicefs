@@ -661,6 +661,14 @@ func populateDirectory(ctx context.Context, p *Provider, dir string, entries []B
 	for _, e := range entries {
 		rel := fsJoin(dir, e.Name)
 		localPath := localJoin(p.root, rel)
+		// Журнал касаний (design.md D15, задача 7.1): путь или родитель-
+		// каталог мутирован применителем после старта обхода — все мутации
+		// walk по записи пропускаются (создание, усыновление, индекс, сверка
+		// свежести), листинг и спуск это не касается. Вне обхода и при
+		// выключенной подписке гейт всегда false.
+		if p.walkSkipTouched(rel) {
+			continue
+		}
 		if _, isPresent := present[strings.ToLower(e.Name)]; isPresent {
 			classifyOccupied(p, res, e, rel, localPath, true, &failedExamples)
 			continue

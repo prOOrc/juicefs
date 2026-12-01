@@ -138,6 +138,13 @@ type Provider struct {
 	selfEventMu    sync.Mutex
 	selfEventUntil map[string]time.Time
 
+	// Подписчик на серверные события hub (add-cfapi-events-consumer,
+	// design.md D2/D13; ставится WithEvents из serve после WithJournal):
+	// конфиг P1–P14, клиент меты (EventsMeta), курсор events.cursor, кольцо
+	// дедупликации, буфер событий. nil — подписка выключена (флаг
+	// --events-subscription не задан): поведение без изменений (design.md D13).
+	events *Events
+
 	// Старт пула выгрузки (StartIngest из serve после маркера готовности;
 	// guard — как у walk): ingestMu/ingestStarted.
 	ingestMu      sync.Mutex
@@ -164,12 +171,22 @@ type Provider struct {
 	// листинга (транзиентные ошибки — backoff) и интервала прогресса;
 	// тесты сокращают. rootSubdirs — стартовая очередь из populateTopLevel;
 	// walkStarted исключает второй walk на запуск провайдера.
+	// Точки входа обхода (design.md D14, задача 6.1): walkRunning —
+	// эксклюзивность BFS (RunWalk возвращает ErrWalkRunning вторым
+	// параллельным вызовом; ставится и StartWalk). walkTouchSince — снимок
+	// seq журнала касаний на время BFS (design.md D15, задача 7.1;
+	// walkTouchDisabled — вне обхода): обходы эксклюзивны (walkRunning) и
+	// populateTopLevel завершается до старта walk (design.md D13), поле
+	// читается/пишется под walkMu. Тесты зовут runWalk/populateDirectory
+	// напрямую — снимок передаётся полем, а не параметром.
 	walkRetryDelay       time.Duration
 	walkRetryMax         time.Duration
 	walkProgressInterval time.Duration
 	walkMu               sync.Mutex
 	rootSubdirs          []string
 	walkStarted          bool
+	walkRunning          bool
+	walkTouchSince       uint64
 
 	mu      sync.Mutex
 	running bool
@@ -216,6 +233,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		walkRetryDelay:       time.Second,
 		walkRetryMax:         30 * time.Second,
 		walkProgressInterval: 5 * time.Second,
+		walkTouchSince:       walkTouchDisabled,
 	}
 }
 

@@ -191,6 +191,16 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "for serve: do not upload local changes to the volume (notifications of file closes are ignored)",
 			},
 			&cli.BoolFlag{
+				// Подписка на события backend (serve, change add-cfapi-events-
+				// consumer, design.md D13/D20): живые обновления namespace из
+				// серверного стрима WatchEvents — правки с других машин
+				// подтягиваются без рестарта; полные обходы остаются только
+				// на старте/сверках по расписанию подписчика. Выключенный
+				// флаг — прежний старт-обход, поведение не меняется.
+				Name:  "events-subscription",
+				Usage: "for serve: subscribe to backend change events (WatchEvents) and apply them live (namespace updates without restart)",
+			},
+			&cli.BoolFlag{
 				// pin/unpin (задача 4.1): CF_SET_PIN_FLAG_RECURSE — состояние
 				// pin на всё поддерево каталога. На родителе (как все флаги
 				// этой команды): reorderOptions в cmd/main.go валидирует
@@ -753,6 +763,34 @@ func cloudDriveServe(c *cli.Context) error {
 	// (этап 3, замер M2); --read-only отключает выгрузку локальных
 	// изменений и распространение операций в backend (задача 5.6).
 	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithReadOnly(c.Bool("read-only"))
+
+	// Подписка на события hub (change add-cfapi-events-consumer, design.md
+	// D13): до provider.Start — провайдер должен знать о подписке до старта.
+	// Отсутствие у движка стрима WatchEvents — программная ошибка
+	// конфигурации: команда завершается ошибкой ДО старта провайдера (канал
+	// событий не пишет ни слова, на которое реагирует супервизор, ни
+	// экстренного выхода из процесса — design.md D7/D21
+	// супервизор-невмешательство). Метрики канала (design.md D19): реестра
+	// прометея в cmd нет — InitEventsMetrics не вызывается (nil-реестр →
+	// no-op по умолчанию).
+	var events *cfprovider.Events
+	if c.Bool("events-subscription") {
+		streamer, ok := stack.metaCli.(cfprovider.EventsMeta)
+		if !ok {
+			return errors.New("--events-subscription requires an engine with the WatchEvents stream (grpc meta proxy)")
+		}
+		// Хук обхода (design.md D13): подписка просит локальную часть сверки
+		// (листинг hub не нужен) или полный обход — обе точки входа
+		// реентерабельны и не требуют Stop.
+		walkHook := func(ctx context.Context, need cfprovider.WalkNeed, reason cfprovider.WalkReason) error {
+			if need == cfprovider.NeedLocalScan {
+				return provider.RunLocalScan(ctx)
+			}
+			return provider.RunWalk(ctx)
+		}
+		provider.WithEvents(streamer, cfprovider.DefaultEventsConfig(), cfprovider.EventsHooks{Walk: walkHook})
+		events = provider.Events()
+	}
 	if err := provider.Start(ctx); err != nil {
 		return err
 	}
@@ -772,13 +810,24 @@ func cloudDriveServe(c *cli.Context) error {
 			return
 		}
 		provider.StartIngest(ctx)
-		provider.StartWalk(ctx)
+		if events == nil {
+			provider.StartWalk(ctx) // без подписки — прежний PoC-путь (design.md D13)
+			return
+		}
+		// Подписка сама решает, какой обход нужен (старт/сверка/пик-часы),
+		// и вызывает Walk-хук; Run блокируется до отмены ctx serve.
+		_ = events.Run(ctx)
 	}()
 	defer func() {
 		<-poolStarted // Stop дождался пулов; сигнальная горутина вышла
 	}()
 
 	<-ctx.Done()
+	if events != nil {
+		// Курсор фиксируется и применитель завершается до Release
+		// (design.md D7/D13: Shutdown строго до provider.Stop).
+		events.Shutdown(5 * time.Second)
+	}
 	logger.Info("shutting down: disconnecting sync root and releasing the instance mutex")
 	return provider.Stop()
 }

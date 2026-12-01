@@ -25,6 +25,10 @@
 // идентификатор и для сверки не используется.
 package cfprovider
 
+import (
+	"github.com/juicedata/juicefs/pkg/cfapi"
+)
+
 // identityKind — вид занятого локального имени по STANDARD-запросу
 // идентичности.
 type identityKind int
@@ -58,6 +62,15 @@ func (k identityKind) String() string {
 // идентичность или длина ≠ 8 — foreign.
 func classifyIdentity(store placeholderStore, localPath string, inode uint64) identityKind {
 	info, isPlaceholder, err := store.StandardInfoOf(localPath)
+	return classifyIdentityInfo(info, isPlaceholder, err, inode)
+}
+
+// classifyIdentityInfo — чистая классификация готового STANDARD-ответа
+// (add-cfapi-events-consumer 4.1: тот же ответ переиспользуют вызовы, уже
+// сделавшие единственный STANDARD-запрос, — localPlaceholderState в
+// localstate.go). Семантика — как у classifyIdentity: ошибка — unknown,
+// не плейсхолдер — plain, чужая/короткая identity — foreign, иначе own.
+func classifyIdentityInfo(info *cfapi.CFPlaceholderStandardInfo, isPlaceholder bool, err error, inode uint64) identityKind {
 	if err != nil {
 		return identityUnknown
 	}

@@ -114,6 +114,12 @@ type grpcMeta struct {
 	offlineTimeout time.Duration
 	onWipe         func() // VFS hook (SetOnWipe): InvalidateAllKeys
 	onReconnect    func() // VFS hook (SetOnReconnect): ReplayWriteJournal
+	// onAuthzChange is the events-subscriber hook (SetOnAuthzGenerationChange,
+	// design D17): fired when the heartbeat sees an increased permission
+	// generation so the WatchEvents stream is re-established under the new
+	// authorization. Deliberately a separate slot from onReconnect, which VFS
+	// owns for the write journal replay.
+	onAuthzChange func()
 
 	// Permission generation (stage 7, task 7.3): last generation seen on the
 	// heartbeat; -1 until the first successful beat. Only the heartbeat
@@ -445,6 +451,17 @@ func (m *grpcMeta) SetOnReconnect(cb func()) {
 	m.onReconnect = cb
 }
 
+// SetOnAuthzGenerationChange installs the callback fired when the heartbeat
+// observes an increased permission generation (design D17): the events
+// subscriber cancels its WatchEvents stream, reopens it with the applied
+// cursor and schedules an authz walk. Separate slot from SetOnReconnect, which
+// VFS owns for the write journal replay. A nil callback is a no-op.
+func (m *grpcMeta) SetOnAuthzGenerationChange(cb func()) {
+	m.hubMu.Lock()
+	defer m.hubMu.Unlock()
+	m.onAuthzChange = cb
+}
+
 // offlineEvents counts transitions of the hub state into offline-connected
 // (the first lost contact of an outage, not every failed heartbeat; task 10.4).
 var offlineEvents = prometheus.NewCounter(prometheus.CounterOpts{
@@ -751,6 +768,16 @@ func (m *grpcMeta) applyPermissionGeneration(gen uint64) bool {
 	m.hubMu.Unlock()
 	if cb != nil {
 		cb() // VFS.InvalidateAllKeys: stale handles fail with EIO on next use
+	}
+	// The generation changed (design D17): tell the events subscriber to
+	// re-establish its WatchEvents stream under the new authorization and
+	// schedule an authz walk. Fired in a goroutine so the heartbeat is never
+	// blocked; a nil slot is a no-op.
+	m.hubMu.Lock()
+	authz := m.onAuthzChange
+	m.hubMu.Unlock()
+	if authz != nil {
+		go authz()
 	}
 	return true
 }
