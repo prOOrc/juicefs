@@ -713,3 +713,89 @@ Verified-by: pkg/meta/grpc_server_sts_test.go::TestProxySTS_KeyManagerNotConfigu
 
 - **WHEN** выполняется scrape прокси с несколькими движками
 - **THEN** никакие две серии одного инстанса не имеют одинакового значения `engine`
+
+
+### Requirement: MetaService exports WatchEvents
+
+`pb.MetaService` SHALL экспортировать server-streaming RPC `WatchEvents(WatchEventsRequest) returns (stream WatchEventsResponse)`. `MetaProxyServer` SHALL отвечать на него статусом `Unimplemented` до реализации моста: код и сообщение ответа SHALL совпадать с ответом встроенной заглушки `pb.UnimplementedMetaServiceServer`.
+
+#### Scenario: Unimplemented by default
+
+- **WHEN** клиент открывает `WatchEvents` на `MetaProxyServer` без моста
+- **THEN** стрим завершается со статусом `Unimplemented`
+- **AND** сообщение статуса совпадает с сообщением `pb.UnimplementedMetaServiceServer` для `WatchEvents`
+- **AND** клиент не получает ни одного кадра
+
+#### Scenario: Existing methods preserved
+
+- **WHEN** прочитан дескриптор `pb.MetaService` после изменения
+- **THEN** множество имён методов содержит все методы, существовавшие до изменения
+- **AND** добавлен ровно один метод `WatchEvents` с `ServerStreams = true` и `ClientStreams = false`
+
+#### Scenario: Generated files change only via codegen
+
+- **WHEN** выполняется генерация после правки `meta.proto`
+- **THEN** `git diff` `pkg/meta/pb/meta.pb.go` и `pkg/meta/pb/meta_grpc.pb.go` содержит только добавления с префиксом `WatchEvents` / `WatchEvent` / `WatchStarted` / `WatchHeartbeat` / `WatchCursorRejected`
+
+Verified-by: pkg/meta/grpc_server_watch_events_test.go::TestWatchEventsUnimplementedByDefault
+Verified-by: pkg/meta/pb/meta_contract_test.go::TestMetaServiceExistingMethodsPreserved
+
+### Requirement: WatchEvents frame contract
+
+`WatchEventsRequest` SHALL содержать поле `uint32 protocol_version = 1` и поле `bytes cursor = 2`. `WatchEventsResponse` SHALL содержать ровно один `oneof frame` с четырьмя ветвями: `WatchStarted started = 1`, `WatchEventBatch events = 2`, `WatchCursorRejected cursor_rejected = 3`, `WatchHeartbeat heartbeat = 4`. `WatchEventType` SHALL содержать нулевое значение `WATCH_EVENT_TYPE_UNKNOWN = 0` и ровно семь значений с номерами 1–7. `WatchEvent` SHALL содержать поля `type`, `inode`, `parent`, `name`, `path`, `old_path`, `size`, `mtime_ns`, `mode`, `uuid`, `xattrs`. Исходником SHALL быть только `pkg/meta/pb/meta.proto`; версия протокола 1 SHALL определять форму всех кадров и `WatchEvent`.
+
+#### Scenario: Contract shape
+
+- **WHEN** тест читает дескрипторы `WatchEventsRequest`, `WatchEventsResponse`, `WatchEvent`, `WatchEventType`
+- **THEN** имена, номера и типы полей совпадают с design-блоком «Proto-фрагмент»
+- **AND** `WatchEventsResponse` содержит ровно четыре ветви oneof
+
+Verified-by: pkg/meta/pb/meta_contract_test.go::TestWatchEventsContractShape
+
+
+
+### Requirement: Meta-proxy events bridge flags
+
+Команда `meta-proxy` SHALL регистрировать флаги `--events-enabled` (bool, по умолчанию `false`) и `--events-max-subscriptions` (int, по умолчанию `600`) через отдельный регистратор `eventsFlags()`. Эти флаги SHALL NOT регистрироваться в остальных командах. При `--events-max-subscriptions < 1` команда `meta-proxy` SHALL завершаться с ошибкой до начала обслуживания соединений.
+
+#### Scenario: Defaults
+
+- **WHEN** `meta-proxy` запущен без флагов моста
+- **THEN** `events-enabled` равен false, `events-max-subscriptions` равен 600
+
+#### Scenario: Flags scoped to meta-proxy
+
+- **WHEN** прочитаны наборы флагов команд `outbox`, `mount`, `format`
+- **THEN** ни один из них не содержит `events-enabled` и `events-max-subscriptions`
+
+#### Scenario: Non-positive limit rejected
+
+- **WHEN** `meta-proxy` запущен с `--events-max-subscriptions 0`
+- **THEN** команда завершается с ошибкой до начала обслуживания соединений
+
+Verified-by: cmd/flags_events_test.go::TestEventsFlagsDefaultsAndScope
+Verified-by: cmd/flags_events_test.go::TestMetaProxyEventsMaxSubscriptionsValidation
+
+### Requirement: Events channel failure does not affect other proxy RPCs
+
+Если мост включён и чтение потока завершается ошибкой, процесс прокси SHALL продолжать работу и SHALL отвечать на прочие RPC сеанса как раньше.
+
+#### Scenario: Stream unavailable
+
+- **WHEN** Redis возвращает ошибку на `XREAD` моста
+- **THEN** RPC `Readdir` и `FlushSession` того же прокси отвечают успешно
+- **AND** процесс прокси не завершается
+
+Verified-by: pkg/meta/events_bridge_server_test.go::TestWatchEventsReaderErrorDoesNotAffectOtherRPCs
+
+### Requirement: Rollback by disabling the flag
+
+Если `meta-proxy` перезапущен без `--events-enabled`, все RPC, кроме `WatchEvents`, SHALL отвечать так же, как прокси до этого change, а `WatchEvents` SHALL отвечать `Unimplemented`.
+
+#### Scenario: v2 regression with the flag off
+
+- **WHEN** прокси без `--events-enabled` обслуживает движок прежней версии
+- **THEN** все существующие RPC отвечают без изменений
+- **AND** ответ `WatchEvents` — `Unimplemented`
+
+Verified-by: pkg/meta/events_bridge_server_test.go::TestWatchEventsUnimplementedWhenDisabled

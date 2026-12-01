@@ -94,7 +94,9 @@ func (o *RedisOutbox) AddEvent(ctx context.Context, event *JuiceFsEvent) error {
 			"data": string(data),
 		},
 	})
-	pipe.XTrimMaxLen(ctx, o.stream, o.config.TrimMaxLen)
+	if o.config.TrimMaxLen > 0 {
+		pipe.XTrimMaxLen(ctx, o.stream, o.config.TrimMaxLen)
+	}
 	_, err = pipe.Exec(ctx)
 	return err
 }
@@ -119,7 +121,9 @@ func (o *RedisOutbox) AddEventToPipe(ctx context.Context, pipe redis.Pipeliner, 
 		},
 	})
 	// Add XTRIM to keep stream bounded
-	pipe.XTrimMaxLen(ctx, o.stream, o.config.TrimMaxLen)
+	if o.config.TrimMaxLen > 0 {
+		pipe.XTrimMaxLen(ctx, o.stream, o.config.TrimMaxLen)
+	}
 }
 
 // InitConsumerGroup initializes the consumer group if it doesn't exist

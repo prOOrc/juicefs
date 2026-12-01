@@ -126,6 +126,11 @@ service MetaService {
   rpc ScanDeletedObject(ScanDeletedObjectRequest) returns (stream ScanDeletedObjectResponse);
   rpc ScanChangelog(ScanChangelogRequest) returns (stream ScanChangelogResponse);
 
+  // Push-канал событий outbox для одного сеанса (одного маунта).
+  // Не более одного активного стрима на сеанс: новый стрим того же сеанса
+  // замещает прежний. Отвечает UNIMPLEMENTED, пока мост не включён флагом.
+  rpc WatchEvents(WatchEventsRequest) returns (stream WatchEventsResponse);
+
   // --- DirHandler (stateful) ---
   rpc NewDirHandler(NewDirHandlerRequest) returns (NewDirHandlerResponse);
   rpc DirHandlerList(DirHandlerListRequest) returns (DirHandlerListResponse);
@@ -494,4 +499,94 @@ message RotateFileKeysByPathsResponse {
   repeated string rotated_paths = 2;
   repeated string skipped_paths = 3; // "path: reason"
   int64 next_checkpoint = 4;
+}
+
+// =============================================================================
+// AGIO Drive v3, phase B: live events channel (outbox -> meta-proxy -> client).
+// Additive to MetaService; wire-compatible with existing clients.
+// =============================================================================
+
+// File-system event taken from the outbox. `path` is always expressed in the
+// session's coordinate system: it starts with "/" and is relative to the
+// mount root (the session chroot).
+message WatchEvent {
+  WatchEventType type = 1;
+  // Inode of the file or directory (after the operation).
+  uint64 inode = 2;
+  // Parent inode and name in the new location; 0 and "" for a synthesized deletion.
+  uint64 parent = 3;
+  string name = 4;
+  // Path in the session's coordinate system.
+  string path = 5;
+  // Previous path; set only for a rename/move fully inside the session subtree.
+  string old_path = 6;
+  uint64 size = 7;
+  int64 mtime_ns = 8;
+  // st_mode: file type bits and permission bits.
+  uint32 mode = 9;
+  // Deduplication key; carries the outbox event uuid verbatim.
+  string uuid = 10;
+  // Only the xattrs allowed by the producer whitelist.
+  map<string, bytes> xattrs = 11;
+}
+
+enum WatchEventType {
+  // Reserved. This server version never sends it; clients MUST ignore such events.
+  WATCH_EVENT_TYPE_UNKNOWN = 0;
+  WATCH_EVENT_TYPE_FILE_CREATED = 1;
+  WATCH_EVENT_TYPE_DIR_CREATED = 2;
+  WATCH_EVENT_TYPE_FILE_DELETED = 3;
+  WATCH_EVENT_TYPE_DIR_DELETED = 4;
+  WATCH_EVENT_TYPE_FILE_RENAMED = 5;
+  WATCH_EVENT_TYPE_DIR_MOVED = 6;
+  WATCH_EVENT_TYPE_FILE_WRITTEN = 7;
+}
+
+message WatchEventsRequest {
+  // Protocol version spoken by the client. The only version supported by this
+  // server is 1.
+  uint32 protocol_version = 1;
+  // Opaque cursor from the last WatchStarted / WatchEventBatch / WatchHeartbeat
+  // frame. Empty bytes: start at the tail (new events only).
+  bytes cursor = 2;
+}
+
+message WatchStarted {
+  // Resume point: the id of the newest retained record, or "0-0" when none.
+  bytes cursor = 1;
+  // Server heartbeat period; the client treats the channel as broken after
+  // three missed frames.
+  uint32 heartbeat_interval_ms = 2;
+}
+
+message WatchEventBatch {
+  repeated WatchEvent events = 1;
+  // Id of the last CONSIDERED stream record of this batch, filtered ones included.
+  bytes cursor = 2;
+}
+
+enum WatchCursorRejectReason {
+  WATCH_CURSOR_REJECT_REASON_UNSPECIFIED = 0;
+  // The cursor is older than the start of the retained window: replay data is gone.
+  WATCH_CURSOR_REJECT_REASON_EXPIRED = 1;
+  // The cursor does not parse, does not exist in the stream, or is ahead of its tail.
+  WATCH_CURSOR_REJECT_REASON_INVALID = 2;
+}
+
+message WatchCursorRejected {
+  WatchCursorRejectReason reason = 1;
+}
+
+message WatchHeartbeat {
+  // Id of the last considered stream record at the moment of the frame.
+  bytes cursor = 1;
+}
+
+message WatchEventsResponse {
+  oneof frame {
+    WatchStarted started = 1;
+    WatchEventBatch events = 2;
+    WatchCursorRejected cursor_rejected = 3;
+    WatchHeartbeat heartbeat = 4;
+  }
 }

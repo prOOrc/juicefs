@@ -315,6 +315,165 @@ func TestMoveToDeadQueueAcksOriginal(t *testing.T) {
 	}
 }
 
+// trimTestEvent builds a minimal event for the TrimMaxLen guard tests
+func trimTestEvent(i int) *JuiceFsEvent {
+	return &JuiceFsEvent{
+		Type:      FileCreated,
+		Timestamp: time.Now(),
+		Volume:    "test-vol",
+		Inode:     Ino(i),
+		Parent:    1,
+		Name:      fmt.Sprintf("trim-file-%d", i),
+	}
+}
+
+// addTrimTestEvents publishes n events through the outbox and returns the
+// first publish error, if any
+func addTrimTestEvents(t *testing.T, outbox *RedisOutbox, ctx context.Context, n int) {
+	t.Helper()
+	for i := 1; i <= n; i++ {
+		if err := outbox.AddEvent(ctx, trimTestEvent(i)); err != nil {
+			t.Fatalf("AddEvent %d failed: %v", i, err)
+		}
+	}
+}
+
+// prefillStream adds n records to the stream directly (bypassing the outbox)
+func prefillStream(t *testing.T, client redis.UniversalClient, ctx context.Context, stream string, n int) {
+	t.Helper()
+	for i := 1; i <= n; i++ {
+		if _, err := client.XAdd(ctx, &redis.XAddArgs{
+			Stream: stream,
+			Values: map[string]interface{}{"data": fmt.Sprintf(`{"seed":%d}`, i)},
+		}).Result(); err != nil {
+			t.Fatalf("seed xadd %d: %v", i, err)
+		}
+	}
+}
+
+func TestOutboxTrimMaxLenZeroKeepsStream(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping redis test in short mode")
+	}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: 15})
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Skipf("Redis not available: %v", err)
+	}
+
+	stream := "test:outbox:trimzero"
+	// Clean leftovers from previous runs (keys may survive if a previous
+	// test aborted before its cleanup)
+	client.Del(ctx, stream)
+
+	outbox := NewRedisOutbox(client, OutboxConfig{
+		Enabled:       true,
+		StreamName:    stream,
+		ConsumerGroup: "testgroup",
+		TrimMaxLen:    0,
+	})
+	t.Cleanup(func() {
+		client.Del(ctx, stream)
+		client.Close()
+	})
+
+	// The stream already holds 5 records before the outbox publishes
+	prefillStream(t, client, ctx, stream, 5)
+
+	// TrimMaxLen=0 must disable trimming: no XTRIM in the publish pipeline
+	addTrimTestEvents(t, outbox, ctx, 5)
+
+	n, err := client.XLen(ctx, stream).Result()
+	if err != nil {
+		t.Fatalf("xlen: %v", err)
+	}
+	if n != 10 {
+		t.Fatalf("expected XLEN=10 (5 pre-existing + 5 published), got %d", n)
+	}
+}
+
+func TestOutboxTrimMaxLenZeroBatchKeepsStream(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping redis test in short mode")
+	}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: 15})
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Skipf("Redis not available: %v", err)
+	}
+
+	stream := "test:outbox:trimzerobatch"
+	// Clean leftovers from previous runs (keys may survive if a previous
+	// test aborted before its cleanup)
+	client.Del(ctx, stream)
+
+	outbox := NewRedisOutbox(client, OutboxConfig{
+		Enabled:       true,
+		StreamName:    stream,
+		ConsumerGroup: "testgroup",
+		TrimMaxLen:    0,
+	})
+	t.Cleanup(func() {
+		client.Del(ctx, stream)
+		client.Close()
+	})
+
+	// Batch publish through AddEventToPipe — no XTRIM in the pipeline
+	pipe := client.Pipeline()
+	for i := 1; i <= 5; i++ {
+		outbox.AddEventToPipe(ctx, pipe, trimTestEvent(i))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("batch exec: %v", err)
+	}
+
+	n, err := client.XLen(ctx, stream).Result()
+	if err != nil {
+		t.Fatalf("xlen: %v", err)
+	}
+	if n != 5 {
+		t.Fatalf("expected XLEN=5 (exactly the published records), got %d", n)
+	}
+}
+
+func TestOutboxTrimMaxLenPositiveTrims(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping redis test in short mode")
+	}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: 15})
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Skipf("Redis not available: %v", err)
+	}
+
+	stream := "test:outbox:trimpos"
+	// Clean leftovers from previous runs (keys may survive if a previous
+	// test aborted before its cleanup)
+	client.Del(ctx, stream)
+
+	outbox := NewRedisOutbox(client, OutboxConfig{
+		Enabled:       true,
+		StreamName:    stream,
+		ConsumerGroup: "testgroup",
+		TrimMaxLen:    2,
+	})
+	t.Cleanup(func() {
+		client.Del(ctx, stream)
+		client.Close()
+	})
+
+	// TrimMaxLen=2 must keep trimming as before
+	addTrimTestEvents(t, outbox, ctx, 5)
+
+	n, err := client.XLen(ctx, stream).Result()
+	if err != nil {
+		t.Fatalf("xlen: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected XLEN=2 after publishing 5 events with TrimMaxLen=2, got %d", n)
+	}
+}
+
 func TestParseRedisClientOptionsDefaults(t *testing.T) {
 	result, err := parseRedisClientOptions("redis://localhost:6379/0")
 	if err != nil {

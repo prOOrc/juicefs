@@ -1,0 +1,1219 @@
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Применитель серверных событий (add-cfapi-events-consumer, design.md D4,
+// задача 5.1): один последовательный применитель — события из буфера по
+// одному, в порядке получения; дедупликация до применения; неизвестный тип
+// игнорируется. Мутации — строго по таблице design.md D4 (первая
+// сработавшая проверка завершает), переиспользуют walk-примитивы:
+// createEntry, store.Update(VerifyInSync|Dehydrate), markSelfEvent перед
+// каждой мутацией, порядок «файл → индекс» при удалении, инвалидация
+// fs.InvalidateEntry/InvalidateAttr после мутаций. В журнал выгрузки
+// применитель не пишет ни в одном режиме (design.md D18); xattrs
+// игнорируются. Строки журнала — без путей: корреляция по типу и inode.
+package cfprovider
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/cfapi"
+	"github.com/juicedata/juicefs/pkg/fs"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/meta/pb"
+	"github.com/juicedata/juicefs/pkg/utils"
+)
+
+// eventsRootInode — inode корня меты (meta.RootInode): родитель записей
+// верхнего уровня для InvalidateEntry.
+const eventsRootInode = 1
+
+// Ошибки достройки родительской цепочки DIR_CREATED/DIR_MOVED (без путей:
+// компонент и причина — в журнале не нужны, корреляция по inode).
+var (
+	errEventsForeignParent = errors.New("events: parent occupied by a foreign record")
+	errEventsParentCreate  = errors.New("events: parent create rejected (occupied)")
+	errEventsParentMissing = errors.New("events: parent missing in meta")
+)
+
+// evCounter — счётчики применителя и читателя: строка `[events] stats`
+// (design.md D7) плюс счётчики проверок спеки (истечение отложенных,
+// невалидные пути, root_moved и т.д.).
+type evCounter int
+
+const (
+	cntApplied evCounter = iota
+	cntNoop
+	cntConflict
+	cntPinned
+	cntJournal      // отложено по журналу (stats journal=…)
+	cntBusy         // отложено по занятости
+	cntDeferExpired // отложенные с истёкшим сроком
+	cntDeferDropped // снятые с отложения из-за переполнения очереди
+	cntDedup
+	cntUnknown
+	cntInvalid   // невалидные пути событий
+	cntRootMoved // DIR_DELETED пути "/" (design.md D6)
+	cntOutOfSync // skip: запись вне in-sync
+	cntReconnects
+	// Счётчики согласования обхода с применителем (design.md D15, задача
+	// 7.1): пропуск мутации walk по журналу касаний, предохранитель
+	// устаревшего листинга, переполнение журнала касаний (метрики — 9.1,
+	// cfapi_events_walk_skipped_touched_total / cfapi_events_stale_listing_skipped_total).
+	cntWalkSkippedTouched
+	cntStaleListing
+	cntWalkTouchOverflow
+	evCountLast
+)
+
+// incCounter/counter — инкремент и чтение счётчика (пишут применитель и
+// Run, читает строка stats и тесты).
+func (e *Events) incCounter(k evCounter) {
+	e.cntMu.Lock()
+	e.cnt[k]++
+	e.cntMu.Unlock()
+}
+
+func (e *Events) counter(k evCounter) int64 {
+	e.cntMu.Lock()
+	defer e.cntMu.Unlock()
+	return e.cnt[k]
+}
+
+// applyVerdict — исход применения события (учёт отложенных: запись покидает
+// очередь при любом исходе, кроме повторного отложения).
+type applyVerdict int
+
+const (
+	verdictApplied  applyVerdict = iota // мутация исполнена
+	verdictNoop                         // без действий (состояние уже верное)
+	verdictSkipped                      // skip + Warn (конфликт/pinned/журнал/ошибка)
+	verdictDeferred                     // отложено (busy/journal — events_defer.go)
+	verdictIgnored                      // игнор без Warn (unknown/невалидный путь)
+)
+
+// eventsInvalidator — минимальная поверхность инвалидации кэша pkg/fs
+// (design.md D4): вызовы после мутаций применителя. Реальная реализация —
+// fsEventsInvalidator на p.fsys (ставится в newEvents); подменная — в
+// тестах (fs.FileSystem в юнит-тестах не строится).
+type eventsInvalidator interface {
+	InvalidateEntry(parentIno uint64, name string)
+	InvalidateAttr(ino uint64)
+}
+
+// fsEventsInvalidator — eventsInvalidator на fs.FileSystem (типы Ino
+// pkg/meta).
+type fsEventsInvalidator struct{ fsys *fs.FileSystem }
+
+func (f fsEventsInvalidator) InvalidateEntry(parentIno uint64, name string) {
+	f.fsys.InvalidateEntry(meta.Ino(parentIno), name)
+}
+
+func (f fsEventsInvalidator) InvalidateAttr(ino uint64) {
+	f.fsys.InvalidateAttr(meta.Ino(ino))
+}
+
+// startApplier — запустить применителя (design.md D2: ОДИН последовательный
+// применитель): feeder переносит события из буфера (Cond-очередь не встаёт
+// в select) в канал, применитель разбирает их по одному в порядке
+// получения; тикер — опрос отложенных (design.md D12). Завершение — отмена
+// ctx: недоставленное событие повторится после рестарта (его позиция не
+// успела стать применённой).
+func (e *Events) startApplier(ctx context.Context) {
+	items := make(chan eventsBufferItem, 64)
+	go func() {
+		for {
+			it, ok := e.buf.pop()
+			if !ok {
+				close(items)
+				return
+			}
+			select {
+			case items <- it:
+			case <-ctx.Done():
+				close(items)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer close(e.applyStop)
+		poll := e.cfg.DeferredPoll
+		if poll <= 0 {
+			poll = DefaultEventsConfig().DeferredPoll
+		}
+		ticker := time.NewTicker(poll)
+		defer ticker.Stop()
+		for {
+			select {
+			case it, ok := <-items:
+				if !ok {
+					return
+				}
+				e.applyItem(ctx, it)
+			case <-ticker.C:
+				e.syncEventGauges() // gauges буфера/отложенных (задача 9.1)
+				e.retryDeferred(ctx)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// applyItem — применить одно событие буфера (design.md D4/D10): дедуп до
+// применения (drop + счётчик), неизвестный тип — игнор + счётчик; позиция
+// курсора двигается при любом исходе (MarkApplied троттлит запись).
+func (e *Events) applyItem(ctx context.Context, it eventsBufferItem) {
+	ev := it.ev
+	if ev == nil {
+		e.markCursorApplied(it.cursor)
+		return
+	}
+	if e.dedup.Seen(ev.GetUuid()) {
+		e.incCounter(cntDedup)
+		e.markCursorApplied(it.cursor)
+		return
+	}
+	e.applyWatchEvent(ctx, ev)
+	e.markCursorApplied(it.cursor)
+}
+
+// applyWatchEvent — точка применения события с журналом касаний (design.md
+// D15, задача 7.1): после исполненной мутации путь события (и старый путь
+// переносов) пишется в журнал касаний, пока идёт обход — walk пропустит
+// свои мутации этих путей по снимку seq. Вне обхода add — no-op (журнал
+// пуст). Сама таблица мутаций — dispatchWatchEvent (без изменений).
+func (e *Events) applyWatchEvent(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	start := e.nowFn()
+	verdict := e.dispatchWatchEvent(ctx, ev)
+	// Метрики применителя (design.md D19, задача 9.1): длительность и исход
+	// с метками типа и вердикта — без путей; вид над учётом вердиктов.
+	eventsApplySeconds.Observe(e.nowFn().Sub(start).Seconds())
+	eventsAppliedTotal.WithLabelValues(eventTypeToken(ev.GetType()), verdictToken(verdict)).Inc()
+	if verdict == verdictApplied {
+		e.touchRecord(ev)
+	}
+	return verdict
+}
+
+// touchRecord — записать мутированные пути события в журнал касаний.
+func (e *Events) touchRecord(ev *pb.WatchEvent) {
+	if rel, ok := eventPathOf(ev.GetPath()); ok {
+		e.touch.add(rel)
+	}
+	if old := ev.GetOldPath(); old != "" {
+		if oldRel, ok := eventPathOf(old); ok {
+			e.touch.add(oldRel)
+		}
+	}
+}
+
+// dispatchWatchEvent — диспетчер таблицы design.md D4: семь типов и UNKNOWN.
+func (e *Events) dispatchWatchEvent(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	switch ev.GetType() {
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN:
+		return e.applyFileWritten(ctx, ev)
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED:
+		return e.applyFileCreated(ctx, ev)
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED:
+		return e.applyFileDeleted(ctx, ev)
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED:
+		return e.applyFileRenamed(ctx, ev)
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_CREATED:
+		return e.applyDirCreated(ctx, ev)
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED:
+		return e.applyDirDeleted(ctx, ev)
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED:
+		return e.applyDirMoved(ctx, ev)
+	default:
+		// UNKNOWN(0) и типы вне 1..7: игнор + счётчик, стрим жив (design.md D4).
+		e.incCounter(cntUnknown)
+		return verdictIgnored
+	}
+}
+
+// markCursorApplied — сообщить применённую позицию (ошибка записи курсора
+// не останавливает применителя: повтор батча гарантируется сохранённой
+// позицией, дегидратация записи — Warn).
+func (e *Events) markCursorApplied(cursor []byte) {
+	if err := e.cursor.MarkApplied(cursor); err != nil {
+		logger.Warnf("events cursor: %v", err)
+	}
+}
+
+// eventTypeToken — токен типа события для строк журнала (корреляция по
+// типу и inode — строки канала без путей, design.md D7).
+func eventTypeToken(t pb.WatchEventType) string {
+	switch t {
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED:
+		return "FILE_CREATED"
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_CREATED:
+		return "DIR_CREATED"
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED:
+		return "FILE_DELETED"
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED:
+		return "DIR_DELETED"
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED:
+		return "FILE_RENAMED"
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED:
+		return "DIR_MOVED"
+	case pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN:
+		return "FILE_WRITTEN"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// isDeleteEventType — событие удаления (повтор отложенного: применение
+// только при отсутствии записи в мете — design.md D12).
+func isDeleteEventType(t pb.WatchEventType) bool {
+	return t == pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED ||
+		t == pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED
+}
+
+// eventPathOf — валидация и нормализация пути события (спека «Инварианты
+// применителя»): только fs-стиль относительно корня ("/a/b"), без "..",
+// обратных слэшей, Windows-томов (":") и пустого пути. "/" — корень
+// (легитимен только для DIR_DELETED — root_moved, design.md D6). Компоненты
+// "." и пустые схлопываются; ".." — отказ ДО схлопывания (иначе "/../x"
+// очистился бы до "/x" и вышел бы за root незамеченным).
+func eventPathOf(p string) (string, bool) {
+	if p == "" || strings.ContainsAny(p, "\\:") || !strings.HasPrefix(p, "/") {
+		return "", false
+	}
+	parts := strings.Split(p[1:], "/")
+	clean := make([]string, 0, len(parts))
+	for _, part := range parts {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			return "", false // выход за root — игнор + счётчик
+		default:
+			clean = append(clean, part)
+		}
+	}
+	if len(clean) == 0 {
+		return "/", true
+	}
+	return "/" + strings.Join(clean, "/"), true
+}
+
+// splitEventPath — родитель и имя записи по fs-пути ("/a/b" → "/", "b";
+// "/" → "", "").
+func splitEventPath(rel string) (string, string) {
+	if rel == "/" {
+		return "", ""
+	}
+	i := strings.LastIndexByte(rel, '/')
+	if i <= 0 {
+		return "/", rel[1:]
+	}
+	return rel[:i], rel[i+1:]
+}
+
+// entryFromEvent — BackendEntry из полей события (design.md D3): size,
+// mtime_ns → Sec+Nsec, mode — контроль «файл/каталог» (бит S_IFDIR, когда
+// producer его несёт, обязан совпадать с типом события: DIR_* — каталог),
+// inode — identity. ok=false — путь невалиден или записи не согласованы.
+// Read-only атрибут — тем же путём, что walk: makeFsMetadata ставит
+// Directory/Normal, права mode на запись плейсхолдера walk не переносит.
+func entryFromEvent(ev *pb.WatchEvent) (BackendEntry, bool) {
+	if ev == nil {
+		return BackendEntry{}, false
+	}
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok || rel == "/" {
+		return BackendEntry{}, false
+	}
+	var isDir bool
+	switch ev.GetType() {
+	case pb.WatchEventType_WATCH_EVENT_TYPE_DIR_CREATED, pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED:
+		isDir = true
+	default:
+		isDir = false
+	}
+	if mt := ev.GetMode() & syscall.S_IFMT; mt != 0 && (mt == syscall.S_IFDIR) != isDir {
+		return BackendEntry{}, false // тип события противоречит режиму
+	}
+	_, name := splitEventPath(rel)
+	ns := ev.GetMtimeNs()
+	return BackendEntry{
+		Name:      name,
+		Inode:     ev.GetInode(),
+		Size:      int64(ev.GetSize()),
+		MtimeSec:  ns / int64(time.Second),
+		MtimeNsec: uint32(ns % int64(time.Second)),
+		IsDir:     isDir,
+	}, ev.GetInode() != 0 // identity без inode невозможна
+}
+
+// parentInoOf — inode родителя для InvalidateEntry: индекс, затем backend
+// Stat (Lookup-цепочка — design.md D6: синтетические удаления инвалидации
+// по path определяют родителя ДО мутации). 0 — не резолвится (инвалидация
+// входа пропускается).
+func (e *Events) parentInoOf(ctx context.Context, parentRel string) uint64 {
+	if parentRel == "" {
+		return 0
+	}
+	if parentRel == "/" {
+		return eventsRootInode
+	}
+	if ino, ok := e.p.idx.LookupPath(parentRel); ok {
+		return ino
+	}
+	if e.p.ibackend == nil {
+		return 0
+	}
+	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	defer mctx.Cancel()
+	if ino, _, errno := e.p.ibackend.Stat(mctx, parentRel); errno == 0 {
+		return ino
+	}
+	return 0
+}
+
+// invalidateEntry/invalidateAttr — инвалидация кэша pkg/fs после мутаций
+// (design.md D4); inv == nil (юнит-тесты) — no-op.
+func (e *Events) invalidateEntry(parentIno uint64, name string) {
+	if e.inv == nil || parentIno == 0 || name == "" {
+		return
+	}
+	e.inv.InvalidateEntry(parentIno, name)
+}
+
+func (e *Events) invalidateAttr(ino uint64) {
+	if e.inv == nil || ino == 0 {
+		return
+	}
+	e.inv.InvalidateAttr(ino)
+}
+
+// journalHolds/journalHoldsUnder — nil-безопасные гейты журнала выгрузки
+// (HasOpsFor/HasOpsUnder; design.md D4/D11).
+func (e *Events) journalHolds(rel string) bool {
+	return e.p.journal != nil && e.p.journal.HasOpsFor(rel)
+}
+
+func (e *Events) journalHoldsUnder(rel string) bool {
+	return e.p.journal != nil && e.p.journal.HasOpsUnder(rel)
+}
+
+// deferEvent — снять событие в отложенные (design.md D12): ключ lower(path),
+// новое заменяет старое; срок по причине (busy 60с, journal 600с). Курсор
+// при этом НЕ удерживается (позиция сообщена в обычном порядке).
+func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	ttl := e.cfg.BusyDeferTTL
+	if reason == deferReasonJournal {
+		ttl = e.cfg.JournalDeferTTL
+	}
+	if ttl <= 0 {
+		ttl = DefaultEventsConfig().BusyDeferTTL
+	}
+	if !e.defq.put(deferredEvent{
+		typ:    eventTypeToken(ev.GetType()),
+		path:   rel,
+		low:    strings.ToLower(rel),
+		ino:    ev.GetInode(),
+		reason: reason,
+		until:  time.Now().Add(ttl),
+		ev:     ev,
+	}) {
+		e.incCounter(cntDeferDropped)
+		logger.Warnf("events apply %s: deferred queue overflow; skipped (inode %d)", eventTypeToken(ev.GetType()), ev.GetInode())
+		return verdictSkipped
+	}
+	if reason == deferReasonBusy {
+		e.incCounter(cntBusy)
+	} else {
+		e.incCounter(cntJournal)
+	}
+	return verdictDeferred
+}
+
+// lookupBackendEntry — Lookup записи меты по родителю/имени (design.md D12
+// «перечитывается из меты»): один листинг каталога backend. err != nil —
+// ответа нет (листинг не удался): вызывающий оставляет событие отложенным;
+// found=false — запись в мете отсутствует (листинг успешен).
+func (e *Events) lookupBackendEntry(ctx context.Context, rel string) (BackendEntry, bool, error) {
+	if e.p.backend == nil || rel == "" || rel == "/" {
+		return BackendEntry{}, false, nil
+	}
+	parentRel, name := splitEventPath(rel)
+	entries, err := e.p.backend.List(ctx, parentRel)
+	if err != nil {
+		return BackendEntry{}, false, err
+	}
+	for _, en := range entries {
+		if en.Name == name {
+			return en, true, nil
+		}
+	}
+	return BackendEntry{}, false, nil
+}
+
+// metaEventOf — пересобрать событие с атрибутами записи меты: повтор
+// отложенного применяет состояние Lookup, а не поля исходного кадра
+// (design.md D12). Тип, путь, uuid исходные (дедуп-окно неповреждённо).
+func metaEventOf(ev *pb.WatchEvent, en BackendEntry) *pb.WatchEvent {
+	return &pb.WatchEvent{
+		Type:    ev.GetType(),
+		Inode:   en.Inode,
+		Parent:  ev.GetParent(),
+		Name:    en.Name,
+		Path:    ev.GetPath(),
+		OldPath: ev.GetOldPath(),
+		Size:    uint64(en.Size),
+		MtimeNs: en.MtimeSec*int64(time.Second) + int64(en.MtimeNsec),
+		Mode:    ev.GetMode(),
+		Uuid:    ev.GetUuid(),
+	}
+}
+
+// retryDeferred — один проход опроса отложенных (вызывается применителем
+// раз в cfg.DeferredPoll): истёкшие снимаются с Warn и счётчиком;
+// освободившиеся — перечитываются из меты и применяются (design.md D12).
+func (e *Events) retryDeferred(ctx context.Context) {
+	now := time.Now()
+	for _, d := range e.defq.snapshot() {
+		if ctx.Err() != nil {
+			return
+		}
+		if now.After(d.until) {
+			if _, ok := e.defq.pop(d.low); ok {
+				e.incCounter(cntDeferExpired)
+				logger.Warnf("events apply %s: deferred %s expired; skipped (inode %d)", d.typ, d.reason, d.ino)
+			}
+			continue
+		}
+		if d.reason == deferReasonJournal && e.journalHolds(d.path) {
+			continue // операция журнала ещё в работе — ждём дальше
+		}
+		e.retryDeferredItem(ctx, d)
+	}
+}
+
+// retryDeferredItem — повтор одного отложенного события: Lookup из меты
+// решает, что делать (удаление — только если записи в мете нет; создание/
+// запись/перенос — по атрибутам меты). Неудавшийся Lookup и повторное
+// отложение оставляют запись в очереди — до истечения срока.
+func (e *Events) retryDeferredItem(ctx context.Context, d deferredEvent) {
+	ev := d.ev
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok {
+		e.defq.pop(d.low)
+		return
+	}
+	entry, found, lerr := e.lookupBackendEntry(ctx, rel)
+	if lerr != nil {
+		return // мета недоступна — ждём следующего опроса
+	}
+	if isDeleteEventType(ev.GetType()) {
+		if found {
+			// запись в мете есть: hub запись вернул — удалять локальную нельзя
+			// (design.md D12); отложенное неактуально
+			e.defq.pop(d.low)
+			logger.Debugf("events apply %s: deferred %s released, record exists in meta; dropped (inode %d)", d.typ, d.reason, d.ino)
+			return
+		}
+	} else {
+		if !found {
+			// в мете записи больше нет — применять нечего
+			e.defq.pop(d.low)
+			logger.Debugf("events apply %s: deferred %s released, record gone from meta; dropped (inode %d)", d.typ, d.reason, d.ino)
+			return
+		}
+		ev = metaEventOf(ev, entry)
+	}
+	if e.applyWatchEvent(ctx, ev) != verdictDeferred {
+		e.defq.pop(d.low) // применено/пропущено/проигнорировано — из очереди
+	}
+}
+
+// applyFileWritten — FILE_WRITTEN по таблице design.md D4: записи нет или
+// inode другой → как FILE_CREATED; plain/foreign/unknown → конфликт;
+// pinned → skip; вне in-sync → skip; журнал → отложить; размер и mtime в
+// допуске → без действий; иначе markSelfEvent → Update(VerifyInSync|
+// Dehydrate) → InvalidateAttr. Расхождение размера при mtime в допуске и
+// mtime события старше локального — расхождение (применяется).
+func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	entry, ok := entryFromEvent(ev)
+	if !ok {
+		e.incCounter(cntInvalid)
+		logger.Warnf("events apply FILE_WRITTEN: inconsistent event; ignored (inode %d)", ev.GetInode())
+		return verdictIgnored
+	}
+	local := localJoin(e.p.root, rel)
+	// «локальной записи нет или её inode отличен» — по записи индекса
+	// (identity-первая свёрка walk): нет записи или другой inode — ветка
+	// FILE_CREATED (там решат занятое имя и identity).
+	if ino, known := e.p.idx.LookupPath(rel); !known || ino != ev.GetInode() {
+		return e.applyFileCreated(ctx, ev)
+	}
+	// Один STANDARD-запрос (localPlaceholderState — localstate.go): identity,
+	// pin и in-sync из одного ответа.
+	st := e.p.localPlaceholderState(local, ev.GetInode())
+	if st.identity != identityOwn {
+		// plain/foreign/unknown — конфликт без мутаций
+		e.incCounter(cntConflict)
+		logger.Warnf("events apply FILE_WRITTEN: %s record; conflict, skipped (inode %d)", st.identity, ev.GetInode())
+		return verdictSkipped
+	}
+	if st.pinned {
+		e.incCounter(cntPinned)
+		logger.Warnf("events apply FILE_WRITTEN: pinned; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if !st.inSync {
+		e.incCounter(cntOutOfSync)
+		logger.Warnf("events apply FILE_WRITTEN: out-of-sync; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if e.journalHolds(rel) {
+		return e.deferEvent(ev, deferReasonJournal)
+	}
+	// Один StatOf (как assessFreshness): файл исчез — пересоздание веткой
+	// FILE_CREATED; прочая stat-ошибка — состояние недоказано, skip.
+	size, mtime, isDir, serr := e.p.store.StatOf(local)
+	if serr != nil {
+		if os.IsNotExist(serr) {
+			return e.applyFileCreated(ctx, ev)
+		}
+		logger.Warnf("events apply FILE_WRITTEN: local state unavailable; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if isDir {
+		logger.Warnf("events apply FILE_WRITTEN: local record is a directory; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	// «не новее → нет действий» = размер и mtime совпадают в допуске
+	// (уточнение design.md D4); любое расхождение применяется.
+	evMtime := time.Unix(0, ev.GetMtimeNs())
+	slack := e.cfg.MtimeSlack
+	if size == entry.Size && !mtime.Before(evMtime.Add(-slack)) && !mtime.After(evMtime.Add(slack)) {
+		e.incCounter(cntNoop)
+		return verdictNoop
+	}
+	// Ревалидация как walk fresh: супрессия ДО Update обязательна (сбой
+	// Update или снятие in-sync фильтром иначе родили бы выгрузку
+	// устаревшего контента поверх новой версии backend).
+	e.p.markSelfEvent(strings.ToLower(rel))
+	if err := e.p.store.Update(local, makeFsMetadata(entry), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate); err != nil {
+		logger.Warnf("events apply FILE_WRITTEN: update failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	// Видимость в проводнике (design.md D22, best-effort): Update —
+	// CfUpdatePlaceholder, метаданные изменились БЕЗ файлового события —
+	// строка свойств может не перерисоваться без F5. Создание/удаление/
+	// перенос идут файловыми API — для них вызов не дублируется.
+	notifyShellUpdate(local)
+	e.invalidateAttr(ev.GetInode())
+	// Латентность доставки (design.md D19, задача 9.1): приближение по
+	// mtime события (времени коммита сервера в кадре нет), отрицательное — 0.
+	lat := e.nowFn().Sub(time.Unix(0, ev.GetMtimeNs()))
+	if lat < 0 {
+		lat = 0
+	}
+	eventsDeliveryLatency.WithLabelValues("mtime").Observe(lat.Seconds())
+	e.incCounter(cntApplied)
+	return verdictApplied
+}
+
+// applyFileCreated — FILE_CREATED по таблице design.md D4. Операция журнала
+// на путь откладывает событие до её исполнения (спека «Операция журнала на
+// имя»: после — состояние записи из меты). Имя свободно → createEntry
+// (identity = inode, MARK_IN_SYNC|DEHYDRATE — как walk; примитив сам ставит
+// супрессию на путь); plain/foreign/unknown → конфликт; own с тем же inode
+// → без действий; own с другим inode у чистого старого → identity-first
+// замена (удалить старый файл → индекс, создать новый); в остальных
+// состояниях → конфликт.
+func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	entry, ok := entryFromEvent(ev)
+	if !ok {
+		e.incCounter(cntInvalid)
+		logger.Warnf("events apply FILE_CREATED: inconsistent event; ignored (inode %d)", ev.GetInode())
+		return verdictIgnored
+	}
+	if e.journalHolds(rel) {
+		return e.deferEvent(ev, deferReasonJournal)
+	}
+	local := localJoin(e.p.root, rel)
+	parentRel, _ := splitEventPath(rel)
+	if ino, known := e.p.idx.LookupPath(rel); !known {
+		return e.createRecord(ctx, parentRel, rel, local, entry)
+	} else if ino == ev.GetInode() {
+		// own с тем же inode — без действий (identity — тот же inode);
+		// файл под записью исчез (repair после сбоя) — пересоздание веткой
+		// создания, записи индекса это не меняет
+		if _, _, _, serr := e.p.store.StatOf(local); serr != nil && os.IsNotExist(serr) {
+			return e.createRecord(ctx, parentRel, rel, local, entry)
+		}
+		e.incCounter(cntNoop)
+		return verdictNoop
+	} else {
+		// запись с другим inode: решает её состояние
+		st := e.p.localPlaceholderState(local, ino)
+		if st.identity != identityOwn {
+			e.incCounter(cntConflict)
+			logger.Warnf("events apply FILE_CREATED: %s record; conflict, skipped (inode %d)", st.identity, ev.GetInode())
+			return verdictSkipped
+		}
+		if st.pinned || !st.inSync {
+			// замена допустима только у чистого старого (in-sync, не pinned)
+			e.incCounter(cntConflict)
+			logger.Warnf("events apply FILE_CREATED: old record pinned or edited; conflict, skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		// identity-first замена: удалить старый (файл → индекс), создать новый
+		e.p.markSelfEvent(strings.ToLower(rel))
+		if err := e.p.remover.Remove(local); err != nil && !os.IsNotExist(err) {
+			if isSharingViolation(err) {
+				return e.deferEvent(ev, deferReasonBusy)
+			}
+			logger.Warnf("events apply FILE_CREATED: old record removal failed; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		if err := e.p.idx.Delete(ino); err != nil {
+			logger.Warnf("events apply FILE_CREATED: index delete failed: %v", err)
+		}
+		return e.createRecord(ctx, parentRel, rel, local, entry)
+	}
+}
+
+// createRecord — ветка «создать запись»: createEntry + запись индекса +
+// инвалидация входа. createEntry сам ставит окно супрессии до мутации
+// (placeholders.go). Занятое имя (EEXIST) переклассифицируется по
+// идентичности, как classifyOccupied walk: своя — усвоена (без действий),
+// прочая — конфликт.
+func (e *Events) createRecord(ctx context.Context, parentRel, rel, local string, entry BackendEntry) applyVerdict {
+	kind, _ := createEntry(e.p, parentRel, entry)
+	switch kind {
+	case resultCreated:
+		if err := e.p.idx.Put(entry.Inode, rel); err != nil {
+			logger.Warnf("events apply: index put failed: %v", err)
+		}
+		e.invalidateEntry(e.parentInoOf(ctx, parentRel), entry.Name)
+		e.incCounter(cntApplied)
+		return verdictApplied
+	case resultExists:
+		if classifyIdentity(e.p.store, local, entry.Inode) == identityOwn {
+			e.incCounter(cntNoop)
+			return verdictNoop // наш плейсхолдер с той же identity — усвоен
+		}
+		e.incCounter(cntConflict)
+		logger.Warnf("events apply %s: name occupied by another record; conflict (inode %d)", eventTypeToken(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED), entry.Inode)
+		return verdictSkipped
+	default:
+		logger.Warnf("events apply %s: create failed; skipped (inode %d)", eventTypeToken(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED), entry.Inode)
+		return verdictSkipped
+	}
+}
+
+// applyFileDeleted — FILE_DELETED по таблице design.md D4: записи нет →
+// без действий; own in-sync, не pinned, без журнала → markSelfEvent →
+// удалить файл → удалить запись индекса → InvalidateEntry; правки/pinned/
+// журнал/plain/foreign → skip + Warn; busy → отложить. Файл удаляется
+// раньше записи индекса (design.md D3: сбой между шагами оставляет запись
+// индекса без файла — её уберёт очередь удаления при следующей сверке).
+func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	ino, known := e.p.idx.LookupPath(rel)
+	if !known {
+		e.incCounter(cntNoop)
+		return verdictNoop // записи нет — без действий
+	}
+	local := localJoin(e.p.root, rel)
+	parentRel, name := splitEventPath(rel)
+	parentIno := e.parentInoOf(ctx, parentRel) // до мутации (design.md D6)
+	st := e.p.localPlaceholderState(local, ino)
+	if st.identity != identityOwn {
+		// plain/foreign/unknown — не трогаем
+		logger.Warnf("events apply FILE_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
+		return verdictSkipped
+	}
+	if st.pinned {
+		e.incCounter(cntPinned)
+		logger.Warnf("events apply FILE_DELETED: pinned; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if !st.inSync {
+		e.incCounter(cntOutOfSync)
+		logger.Warnf("events apply FILE_DELETED: out-of-sync; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if e.journalHolds(rel) {
+		logger.Warnf("events apply FILE_DELETED: journal operation pending; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	e.p.markSelfEvent(strings.ToLower(rel))
+	if err := e.p.remover.Remove(local); err != nil {
+		if os.IsNotExist(err) {
+			// файла уже нет (пользователь удалил) — доводим индекс до диска
+		} else if isSharingViolation(err) {
+			return e.deferEvent(ev, deferReasonBusy)
+		} else {
+			logger.Warnf("events apply FILE_DELETED: remove failed; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+	}
+	if err := e.p.idx.Delete(ino); err != nil {
+		logger.Warnf("events apply FILE_DELETED: index delete failed: %v", err)
+	}
+	e.invalidateEntry(parentIno, name)
+	e.incCounter(cntApplied)
+	return verdictApplied
+}
+
+// applyFileRenamed — FILE_RENAMED по таблице design.md D4: old_path пуст
+// или записи по old_path нет → как FILE_CREATED(new_path); новое имя
+// занято, журнал на старом или новом, старый pinned/вне in-sync → skip +
+// Warn (запись остаётся на старом пути); иначе markSelfEvent на оба пути →
+// os.Rename (identity сохраняется) → indexAfterBackendRename → инвалидация
+// обоих входов и атрибута; busy → отложить.
+func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	newRel, ok := eventPathOf(ev.GetPath())
+	oldRel, oldOK := eventPathOf(ev.GetOldPath())
+	if !ok || newRel == "/" || (ev.GetOldPath() != "" && !oldOK) || (oldOK && oldRel == "/") {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	if ev.GetOldPath() == "" || !oldOK {
+		return e.applyFileCreated(ctx, ev) // старого нет — как FILE_CREATED
+	}
+	oldIno, known := e.p.idx.LookupPath(oldRel)
+	if !known {
+		return e.applyFileCreated(ctx, ev)
+	}
+	newLocal := localJoin(e.p.root, newRel)
+	oldLocal := localJoin(e.p.root, oldRel)
+	_, newName := splitEventPath(newRel)
+	_, oldName := splitEventPath(oldRel)
+	newParentRel, _ := splitEventPath(newRel)
+	oldParentRel, _ := splitEventPath(oldRel)
+	newParentIno := e.parentInoOf(ctx, newParentRel) // до мутации
+	oldParentIno := e.parentInoOf(ctx, oldParentRel)
+	// Гейты skip + Warn: новое имя занято (запись индекса или локальная
+	// запись), журнал на любом из путей, старый pinned/вне in-sync.
+	if _, occupied := e.p.idx.LookupPath(newRel); occupied {
+		logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if exists, _, err := e.p.store.StateOf(newLocal); err == nil && exists {
+		logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if e.journalHolds(oldRel) || e.journalHolds(newRel) {
+		logger.Warnf("events apply FILE_RENAMED: journal operation pending; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	st := e.p.localPlaceholderState(oldLocal, oldIno)
+	if st.identity != identityOwn {
+		logger.Warnf("events apply FILE_RENAMED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
+		return verdictSkipped
+	}
+	if st.pinned || !st.inSync {
+		logger.Warnf("events apply FILE_RENAMED: source pinned or edited; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	e.p.markSelfEvent(strings.ToLower(oldRel))
+	e.p.markSelfEvent(strings.ToLower(newRel))
+	if err := e.renameFn(oldLocal, newLocal); err != nil {
+		if isSharingViolation(err) {
+			return e.deferEvent(ev, deferReasonBusy)
+		}
+		logger.Warnf("events apply FILE_RENAMED: rename failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	e.reindexAfterRename(ctx, oldRel, newRel, oldIno, false)
+	e.invalidateEntry(oldParentIno, oldName)
+	e.invalidateEntry(newParentIno, newName)
+	e.invalidateAttr(ev.GetInode())
+	e.incCounter(cntApplied)
+	return verdictApplied
+}
+
+// reindexAfterRename — проводка индекса после успешного переноса
+// (indexAfterBackendRename с пере-резолвом через backend Stat; без
+// write-API — этап 1/юнит-тесты — перенос напрямую: Put нового пути,
+// RenamePrefix префикса каталога).
+func (e *Events) reindexAfterRename(ctx context.Context, oldRel, newRel string, ino uint64, isDir bool) {
+	if e.p.ibackend != nil {
+		mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+		defer mctx.Cancel()
+		if err := e.p.indexAfterBackendRename(mctx, oldRel, newRel, ino, isDir); err != nil {
+			logger.Warnf("events apply: index rename: %v", err)
+		}
+		return
+	}
+	if got, ok := e.p.idx.LookupPath(oldRel); ok {
+		ino = got
+	}
+	if err := e.p.idx.Put(ino, newRel); err != nil {
+		logger.Warnf("events apply: index put failed: %v", err)
+	}
+	if isDir {
+		if _, err := e.p.idx.RenamePrefix(oldRel, newRel); err != nil {
+			logger.Warnf("events apply: index prefix rename: %v", err)
+		}
+	}
+}
+
+// applyDirCreated — DIR_CREATED по таблице design.md D4: запись существует
+// → без действий; занято plain-записью или журнал на пути → skip + Warn;
+// иначе достроить отсутствующих родителей (Lookup меты по компонентам от
+// корня) и создать каталог плейсхолдером createEntry.
+func (e *Events) applyDirCreated(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok || rel == "/" {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	entry, ok := entryFromEvent(ev)
+	if !ok {
+		e.incCounter(cntInvalid)
+		logger.Warnf("events apply DIR_CREATED: inconsistent event; ignored (inode %d)", ev.GetInode())
+		return verdictIgnored
+	}
+	if _, known := e.p.idx.LookupPath(rel); known {
+		e.incCounter(cntNoop)
+		return verdictNoop // существует — без действий
+	}
+	local := localJoin(e.p.root, rel)
+	parentRel, name := splitEventPath(rel)
+	if e.journalHolds(rel) {
+		logger.Warnf("events apply DIR_CREATED: journal operation pending; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if exists, _, err := e.p.store.StateOf(local); err == nil && exists {
+		// имя занято локально без записи индекса: своя — усвоена, прочая — конфликт
+		if classifyIdentity(e.p.store, local, ev.GetInode()) == identityOwn {
+			if err := e.p.idx.Put(entry.Inode, rel); err != nil {
+				logger.Warnf("events apply: index put failed: %v", err)
+			}
+			e.incCounter(cntNoop)
+			return verdictNoop
+		}
+		e.incCounter(cntConflict)
+		logger.Warnf("events apply DIR_CREATED: name occupied; conflict, skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if err := e.ensureParents(ctx, parentRel); err != nil {
+		logger.Warnf("events apply DIR_CREATED: parent chain failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	// Лист цепочки — из Lookup меты (спека «Родителя нет»: созданы a, a/b,
+	// a/b/c с identity inode из меты; для a/b/c — третий запрос Lookup).
+	// Листинг отстал и записи нет — остаётся поле события (единственный
+	// источник: событие свежее листинга).
+	if metaEntry, found, lerr := e.lookupBackendEntry(ctx, rel); lerr == nil && found {
+		if metaEntry.IsDir {
+			metaEntry.Name = name // имя пути — на случай расхождения регистра
+			entry = metaEntry
+		}
+	}
+	kind, _ := createEntry(e.p, parentRel, entry)
+	switch kind {
+	case resultCreated:
+		if err := e.p.idx.Put(entry.Inode, rel); err != nil {
+			logger.Warnf("events apply: index put failed: %v", err)
+		}
+		e.invalidateEntry(e.parentInoOf(ctx, parentRel), name)
+		e.incCounter(cntApplied)
+		return verdictApplied
+	case resultExists:
+		e.incCounter(cntNoop) // создан параллельно (walk/усвоение)
+		return verdictNoop
+	default:
+		logger.Warnf("events apply DIR_CREATED: create failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+}
+
+// ensureParents — достроить цепочку родителей dirRel (design.md D4
+// DIR_CREATED «родителя нет»): для каждого отсутствующего компонента —
+// один Lookup меты (листинг каталога backend), создать createEntry и
+// записать индекс. Локально существующий компонент без записи индекса
+// считается чужим занятым именем — ошибка (конфликт решит walk).
+func (e *Events) ensureParents(ctx context.Context, dirRel string) error {
+	if e.p.backend == nil || dirRel == "" || dirRel == "/" {
+		return nil
+	}
+	cur := "/"
+	for _, comp := range strings.Split(strings.TrimPrefix(dirRel, "/"), "/") {
+		next := fsJoin(cur, comp)
+		if _, known := e.p.idx.LookupPath(next); known {
+			cur = next
+			continue
+		}
+		if exists, _, err := e.p.store.StateOf(localJoin(e.p.root, next)); err == nil && exists {
+			return errEventsForeignParent
+		}
+		entries, err := e.p.backend.List(ctx, cur)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, en := range entries {
+			if en.Name == comp {
+				kind, cerr := createEntry(e.p, cur, en)
+				if kind != resultCreated {
+					if cerr != nil {
+						return cerr
+					}
+					return errEventsParentCreate
+				}
+				if perr := e.p.idx.Put(en.Inode, next); perr != nil {
+					logger.Warnf("events apply: index put failed: %v", perr)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errEventsParentMissing
+		}
+		cur = next
+	}
+	return nil
+}
+
+// applyDirDeleted — DIR_DELETED по таблице design.md D4 и design.md D6
+// (path "/" — root_moved: chroot сеанса привязан к inode, sync root
+// удалять нельзя): нет → без действий; пуст и нет операций журнала под ним
+// → markSelfEvent → rmdir → индекс → InvalidateEntry; непуст, но все дети —
+// own-плейсхолдеры с отложенным busy-удалением → отложить; иначе skip +
+// Warn.
+func (e *Events) applyDirDeleted(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	rel, ok := eventPathOf(ev.GetPath())
+	if !ok {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	if rel == "/" {
+		// перенесён сам корень маунта (design.md D6): игнор + Warn + счётчик
+		e.incCounter(cntRootMoved)
+		logger.Warnf("events apply DIR_DELETED: mount root moved; ignored")
+		return verdictSkipped
+	}
+	ino, known := e.p.idx.LookupPath(rel)
+	if !known {
+		e.incCounter(cntNoop)
+		return verdictNoop // нет — без действий
+	}
+	local := localJoin(e.p.root, rel)
+	parentRel, name := splitEventPath(rel)
+	parentIno := e.parentInoOf(ctx, parentRel) // до мутации (design.md D6)
+	names, lerr := e.p.local.ListNames(local)
+	if lerr != nil {
+		logger.Warnf("events apply DIR_DELETED: local listing failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	journaled := e.journalHoldsUnder(rel)
+	if len(names) == 0 && !journaled {
+		return e.removeDirRecord(ctx, rel, local, ino, parentIno, name, ev)
+	}
+	if len(names) > 0 {
+		// все дети — own-плейсхолдеры с отложенным busy-удалением → отложить
+		allDeferred := true
+		for _, n := range names {
+			childRel := fsJoin(rel, n)
+			childIno, childKnown := e.p.idx.LookupPath(childRel)
+			if !childKnown {
+				allDeferred = false
+				break
+			}
+			st := e.p.localPlaceholderState(localJoin(e.p.root, childRel), childIno)
+			if st.identity != identityOwn || !e.defq.hasBusyDeleteFor(strings.ToLower(childRel)) {
+				allDeferred = false
+				break
+			}
+		}
+		if allDeferred {
+			return e.deferEvent(ev, deferReasonBusy)
+		}
+		logger.Warnf("events apply DIR_DELETED: directory not empty; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	// пуст, но журнал под ним — skip + Warn (первый гейт требует !HasOpsUnder)
+	logger.Warnf("events apply DIR_DELETED: journal operation pending; skipped (inode %d)", ev.GetInode())
+	return verdictSkipped
+}
+
+// removeDirRecord — удалить пустой каталог и его запись (общий хвост
+// DIR_DELETED: файл раньше индекса, инвалидация после; busy — отложить
+// исходное событие).
+func (e *Events) removeDirRecord(ctx context.Context, rel, local string, ino, parentIno uint64, name string, ev *pb.WatchEvent) applyVerdict {
+	st := e.p.localPlaceholderState(local, ino)
+	if st.identity != identityOwn {
+		logger.Warnf("events apply DIR_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
+		return verdictSkipped
+	}
+	if st.pinned {
+		e.incCounter(cntPinned)
+		logger.Warnf("events apply DIR_DELETED: pinned; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	e.p.markSelfEvent(strings.ToLower(rel))
+	if err := e.p.remover.Remove(local); err != nil {
+		if os.IsNotExist(err) {
+			// каталога уже нет — доводим индекс до диска
+		} else if isSharingViolation(err) {
+			return e.deferEvent(ev, deferReasonBusy)
+		} else {
+			logger.Warnf("events apply DIR_DELETED: remove failed; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+	}
+	if err := e.p.idx.Delete(ino); err != nil {
+		logger.Warnf("events apply DIR_DELETED: index delete failed: %v", err)
+	}
+	e.invalidateEntry(parentIno, name)
+	e.incCounter(cntApplied)
+	return verdictApplied
+}
+
+// applyDirMoved — DIR_MOVED по таблице design.md D4/D5: old_path пуст или
+// записи по old_path нет → как DIR_CREATED(new_path); old_path и new_path
+// существуют → новое авторитетно: удалить старое поддерево (нет журнала
+// под old_path, нет pinned, нет занятых дескрипторов — иначе skip + Warn);
+// old_path есть, new_path нет, под old_path журнал → skip + Warn; иначе —
+// достроить родителей new_path → markSelfEvent на оба пути → os.Rename →
+// indexAfterBackendDirRename → инвалидация обоих входов и атрибута; busy →
+// отложить.
+func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
+	newRel, ok := eventPathOf(ev.GetPath())
+	oldRel, oldOK := eventPathOf(ev.GetOldPath())
+	if !ok || newRel == "/" || (ev.GetOldPath() != "" && !oldOK) {
+		e.incCounter(cntInvalid)
+		return verdictIgnored
+	}
+	if ev.GetOldPath() == "" || !oldOK {
+		return e.applyDirCreated(ctx, ev) // старого нет — как DIR_CREATED
+	}
+	oldIno, knownOld := e.p.idx.LookupPath(oldRel)
+	oldLocal := localJoin(e.p.root, oldRel)
+	newLocal := localJoin(e.p.root, newRel)
+	// «существуют» — локально (спека DIR_MOVED: индекс может указывать
+	// только на новый путь, если walk уже построил поддерево N записью
+	// того же inode — Put перезаписывает прежний путь записи).
+	_, oldExists, _ := e.p.store.StateOf(oldLocal)
+	_, newExists, _ := e.p.store.StateOf(newLocal)
+	if ev.GetOldPath() != "" && oldOK && !knownOld && !oldExists {
+		return e.applyDirCreated(ctx, ev)
+	}
+	_, oldName := splitEventPath(oldRel)
+	_, newName := splitEventPath(newRel)
+	oldParentRel, _ := splitEventPath(oldRel)
+	newParentRel, _ := splitEventPath(newRel)
+	oldParentIno := e.parentInoOf(ctx, oldParentRel) // до мутации
+	newParentIno := e.parentInoOf(ctx, newParentRel)
+
+	if oldExists && newExists {
+		// «новое поддерево уже построено»: новое авторитетно, старое долой
+		if e.journalHoldsUnder(oldRel) || e.hasPinnedUnder(oldRel) {
+			logger.Warnf("events apply DIR_MOVED: old subtree journaled or pinned; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		e.p.markSelfEvent(strings.ToLower(oldRel))
+		if err := e.removeAllFn(oldLocal); err != nil {
+			if isSharingViolation(err) {
+				return e.deferEvent(ev, deferReasonBusy)
+			}
+			logger.Warnf("events apply DIR_MOVED: old subtree removal failed; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		// Запись индекса самого каталога снимается, только если она всё ещё
+		// указывает под старый префикс (Put нового пути мог её перезаписать).
+		if knownOld {
+			if cur, _ := e.p.idx.Path(oldIno); cur == "" || strings.HasPrefix(strings.ToLower(cur), strings.ToLower(oldRel)) {
+				if err := e.p.idx.Delete(oldIno); err != nil {
+					logger.Warnf("events apply DIR_MOVED: index delete failed: %v", err)
+				}
+			}
+		}
+		if _, err := e.p.idx.DeletePrefix(oldRel); err != nil {
+			logger.Warnf("events apply DIR_MOVED: index prefix delete: %v", err)
+		}
+		e.invalidateEntry(oldParentIno, oldName)
+		e.incCounter(cntApplied)
+		return verdictApplied
+	}
+	// старый есть, нового нет
+	if e.journalHoldsUnder(oldRel) || e.journalHolds(newRel) {
+		logger.Warnf("events apply DIR_MOVED: journal operation pending; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if err := e.ensureParents(ctx, newParentRel); err != nil {
+		logger.Warnf("events apply DIR_MOVED: parent chain failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	e.p.markSelfEvent(strings.ToLower(oldRel))
+	e.p.markSelfEvent(strings.ToLower(newRel))
+	if err := e.renameFn(oldLocal, newLocal); err != nil {
+		if isSharingViolation(err) {
+			return e.deferEvent(ev, deferReasonBusy)
+		}
+		logger.Warnf("events apply DIR_MOVED: rename failed; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	if err := e.p.indexAfterBackendDirRename(oldRel, newRel); err != nil {
+		logger.Warnf("events apply DIR_MOVED: index rename: %v", err)
+	}
+	e.invalidateEntry(oldParentIno, oldName)
+	e.invalidateEntry(newParentIno, newName)
+	e.invalidateAttr(ev.GetInode())
+	e.incCounter(cntApplied)
+	return verdictApplied
+}
+
+// hasPinnedUnder — есть ли pinned записи в каталоге rel или под ним
+// (гейт DIR_MOVED «новое поддерево уже построено»).
+func (e *Events) hasPinnedUnder(rel string) bool {
+	entries := e.p.idx.PathsInDir(rel)
+	if ino, ok := e.p.idx.LookupPath(rel); ok {
+		entries = append(entries, IndexPathEntry{Ino: ino, Path: rel})
+	}
+	for _, en := range entries {
+		if st := e.p.localPlaceholderState(localJoin(e.p.root, en.Path), en.Ino); st.pinned {
+			return true
+		}
+	}
+	return false
+}

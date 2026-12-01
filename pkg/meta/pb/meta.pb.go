@@ -36,6 +36,122 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type WatchEventType int32
+
+const (
+	// Reserved. This server version never sends it; clients MUST ignore such events.
+	WatchEventType_WATCH_EVENT_TYPE_UNKNOWN      WatchEventType = 0
+	WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED WatchEventType = 1
+	WatchEventType_WATCH_EVENT_TYPE_DIR_CREATED  WatchEventType = 2
+	WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED WatchEventType = 3
+	WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED  WatchEventType = 4
+	WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED WatchEventType = 5
+	WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED    WatchEventType = 6
+	WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN WatchEventType = 7
+)
+
+// Enum value maps for WatchEventType.
+var (
+	WatchEventType_name = map[int32]string{
+		0: "WATCH_EVENT_TYPE_UNKNOWN",
+		1: "WATCH_EVENT_TYPE_FILE_CREATED",
+		2: "WATCH_EVENT_TYPE_DIR_CREATED",
+		3: "WATCH_EVENT_TYPE_FILE_DELETED",
+		4: "WATCH_EVENT_TYPE_DIR_DELETED",
+		5: "WATCH_EVENT_TYPE_FILE_RENAMED",
+		6: "WATCH_EVENT_TYPE_DIR_MOVED",
+		7: "WATCH_EVENT_TYPE_FILE_WRITTEN",
+	}
+	WatchEventType_value = map[string]int32{
+		"WATCH_EVENT_TYPE_UNKNOWN":      0,
+		"WATCH_EVENT_TYPE_FILE_CREATED": 1,
+		"WATCH_EVENT_TYPE_DIR_CREATED":  2,
+		"WATCH_EVENT_TYPE_FILE_DELETED": 3,
+		"WATCH_EVENT_TYPE_DIR_DELETED":  4,
+		"WATCH_EVENT_TYPE_FILE_RENAMED": 5,
+		"WATCH_EVENT_TYPE_DIR_MOVED":    6,
+		"WATCH_EVENT_TYPE_FILE_WRITTEN": 7,
+	}
+)
+
+func (x WatchEventType) Enum() *WatchEventType {
+	p := new(WatchEventType)
+	*p = x
+	return p
+}
+
+func (x WatchEventType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (WatchEventType) Descriptor() protoreflect.EnumDescriptor {
+	return file_meta_proto_enumTypes[0].Descriptor()
+}
+
+func (WatchEventType) Type() protoreflect.EnumType {
+	return &file_meta_proto_enumTypes[0]
+}
+
+func (x WatchEventType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use WatchEventType.Descriptor instead.
+func (WatchEventType) EnumDescriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{0}
+}
+
+type WatchCursorRejectReason int32
+
+const (
+	WatchCursorRejectReason_WATCH_CURSOR_REJECT_REASON_UNSPECIFIED WatchCursorRejectReason = 0
+	// The cursor is older than the start of the retained window: replay data is gone.
+	WatchCursorRejectReason_WATCH_CURSOR_REJECT_REASON_EXPIRED WatchCursorRejectReason = 1
+	// The cursor does not parse, does not exist in the stream, or is ahead of its tail.
+	WatchCursorRejectReason_WATCH_CURSOR_REJECT_REASON_INVALID WatchCursorRejectReason = 2
+)
+
+// Enum value maps for WatchCursorRejectReason.
+var (
+	WatchCursorRejectReason_name = map[int32]string{
+		0: "WATCH_CURSOR_REJECT_REASON_UNSPECIFIED",
+		1: "WATCH_CURSOR_REJECT_REASON_EXPIRED",
+		2: "WATCH_CURSOR_REJECT_REASON_INVALID",
+	}
+	WatchCursorRejectReason_value = map[string]int32{
+		"WATCH_CURSOR_REJECT_REASON_UNSPECIFIED": 0,
+		"WATCH_CURSOR_REJECT_REASON_EXPIRED":     1,
+		"WATCH_CURSOR_REJECT_REASON_INVALID":     2,
+	}
+)
+
+func (x WatchCursorRejectReason) Enum() *WatchCursorRejectReason {
+	p := new(WatchCursorRejectReason)
+	*p = x
+	return p
+}
+
+func (x WatchCursorRejectReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (WatchCursorRejectReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_meta_proto_enumTypes[1].Descriptor()
+}
+
+func (WatchCursorRejectReason) Type() protoreflect.EnumType {
+	return &file_meta_proto_enumTypes[1]
+}
+
+func (x WatchCursorRejectReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use WatchCursorRejectReason.Descriptor instead.
+func (WatchCursorRejectReason) EnumDescriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{1}
+}
+
 // ScanChangelog messages
 type ScanChangelogRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -3807,6 +3923,507 @@ func (x *RotateFileKeysByPathsResponse) GetNextCheckpoint() int64 {
 	return 0
 }
 
+// File-system event taken from the outbox. `path` is always expressed in the
+// session's coordinate system: it starts with "/" and is relative to the
+// mount root (the session chroot).
+type WatchEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Type  WatchEventType         `protobuf:"varint,1,opt,name=type,proto3,enum=pb.WatchEventType" json:"type,omitempty"`
+	// Inode of the file or directory (after the operation).
+	Inode uint64 `protobuf:"varint,2,opt,name=inode,proto3" json:"inode,omitempty"`
+	// Parent inode and name in the new location; 0 and "" for a synthesized deletion.
+	Parent uint64 `protobuf:"varint,3,opt,name=parent,proto3" json:"parent,omitempty"`
+	Name   string `protobuf:"bytes,4,opt,name=name,proto3" json:"name,omitempty"`
+	// Path in the session's coordinate system.
+	Path string `protobuf:"bytes,5,opt,name=path,proto3" json:"path,omitempty"`
+	// Previous path; set only for a rename/move fully inside the session subtree.
+	OldPath string `protobuf:"bytes,6,opt,name=old_path,json=oldPath,proto3" json:"old_path,omitempty"`
+	Size    uint64 `protobuf:"varint,7,opt,name=size,proto3" json:"size,omitempty"`
+	MtimeNs int64  `protobuf:"varint,8,opt,name=mtime_ns,json=mtimeNs,proto3" json:"mtime_ns,omitempty"`
+	// st_mode: file type bits and permission bits.
+	Mode uint32 `protobuf:"varint,9,opt,name=mode,proto3" json:"mode,omitempty"`
+	// Deduplication key; carries the outbox event uuid verbatim.
+	Uuid string `protobuf:"bytes,10,opt,name=uuid,proto3" json:"uuid,omitempty"`
+	// Only the xattrs allowed by the producer whitelist.
+	Xattrs        map[string][]byte `protobuf:"bytes,11,rep,name=xattrs,proto3" json:"xattrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchEvent) Reset() {
+	*x = WatchEvent{}
+	mi := &file_meta_proto_msgTypes[61]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchEvent) ProtoMessage() {}
+
+func (x *WatchEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[61]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchEvent.ProtoReflect.Descriptor instead.
+func (*WatchEvent) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{61}
+}
+
+func (x *WatchEvent) GetType() WatchEventType {
+	if x != nil {
+		return x.Type
+	}
+	return WatchEventType_WATCH_EVENT_TYPE_UNKNOWN
+}
+
+func (x *WatchEvent) GetInode() uint64 {
+	if x != nil {
+		return x.Inode
+	}
+	return 0
+}
+
+func (x *WatchEvent) GetParent() uint64 {
+	if x != nil {
+		return x.Parent
+	}
+	return 0
+}
+
+func (x *WatchEvent) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *WatchEvent) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *WatchEvent) GetOldPath() string {
+	if x != nil {
+		return x.OldPath
+	}
+	return ""
+}
+
+func (x *WatchEvent) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *WatchEvent) GetMtimeNs() int64 {
+	if x != nil {
+		return x.MtimeNs
+	}
+	return 0
+}
+
+func (x *WatchEvent) GetMode() uint32 {
+	if x != nil {
+		return x.Mode
+	}
+	return 0
+}
+
+func (x *WatchEvent) GetUuid() string {
+	if x != nil {
+		return x.Uuid
+	}
+	return ""
+}
+
+func (x *WatchEvent) GetXattrs() map[string][]byte {
+	if x != nil {
+		return x.Xattrs
+	}
+	return nil
+}
+
+type WatchEventsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Protocol version spoken by the client. The only version supported by this
+	// server is 1.
+	ProtocolVersion uint32 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	// Opaque cursor from the last WatchStarted / WatchEventBatch / WatchHeartbeat
+	// frame. Empty bytes: start at the tail (new events only).
+	Cursor        []byte `protobuf:"bytes,2,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchEventsRequest) Reset() {
+	*x = WatchEventsRequest{}
+	mi := &file_meta_proto_msgTypes[62]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchEventsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchEventsRequest) ProtoMessage() {}
+
+func (x *WatchEventsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[62]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchEventsRequest.ProtoReflect.Descriptor instead.
+func (*WatchEventsRequest) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{62}
+}
+
+func (x *WatchEventsRequest) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *WatchEventsRequest) GetCursor() []byte {
+	if x != nil {
+		return x.Cursor
+	}
+	return nil
+}
+
+type WatchStarted struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Resume point: the id of the newest retained record, or "0-0" when none.
+	Cursor []byte `protobuf:"bytes,1,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	// Server heartbeat period; the client treats the channel as broken after
+	// three missed frames.
+	HeartbeatIntervalMs uint32 `protobuf:"varint,2,opt,name=heartbeat_interval_ms,json=heartbeatIntervalMs,proto3" json:"heartbeat_interval_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *WatchStarted) Reset() {
+	*x = WatchStarted{}
+	mi := &file_meta_proto_msgTypes[63]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchStarted) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchStarted) ProtoMessage() {}
+
+func (x *WatchStarted) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[63]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchStarted.ProtoReflect.Descriptor instead.
+func (*WatchStarted) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{63}
+}
+
+func (x *WatchStarted) GetCursor() []byte {
+	if x != nil {
+		return x.Cursor
+	}
+	return nil
+}
+
+func (x *WatchStarted) GetHeartbeatIntervalMs() uint32 {
+	if x != nil {
+		return x.HeartbeatIntervalMs
+	}
+	return 0
+}
+
+type WatchEventBatch struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Events []*WatchEvent          `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
+	// Id of the last CONSIDERED stream record of this batch, filtered ones included.
+	Cursor        []byte `protobuf:"bytes,2,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchEventBatch) Reset() {
+	*x = WatchEventBatch{}
+	mi := &file_meta_proto_msgTypes[64]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchEventBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchEventBatch) ProtoMessage() {}
+
+func (x *WatchEventBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[64]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchEventBatch.ProtoReflect.Descriptor instead.
+func (*WatchEventBatch) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{64}
+}
+
+func (x *WatchEventBatch) GetEvents() []*WatchEvent {
+	if x != nil {
+		return x.Events
+	}
+	return nil
+}
+
+func (x *WatchEventBatch) GetCursor() []byte {
+	if x != nil {
+		return x.Cursor
+	}
+	return nil
+}
+
+type WatchCursorRejected struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Reason        WatchCursorRejectReason `protobuf:"varint,1,opt,name=reason,proto3,enum=pb.WatchCursorRejectReason" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchCursorRejected) Reset() {
+	*x = WatchCursorRejected{}
+	mi := &file_meta_proto_msgTypes[65]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchCursorRejected) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchCursorRejected) ProtoMessage() {}
+
+func (x *WatchCursorRejected) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[65]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchCursorRejected.ProtoReflect.Descriptor instead.
+func (*WatchCursorRejected) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{65}
+}
+
+func (x *WatchCursorRejected) GetReason() WatchCursorRejectReason {
+	if x != nil {
+		return x.Reason
+	}
+	return WatchCursorRejectReason_WATCH_CURSOR_REJECT_REASON_UNSPECIFIED
+}
+
+type WatchHeartbeat struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Id of the last considered stream record at the moment of the frame.
+	Cursor        []byte `protobuf:"bytes,1,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchHeartbeat) Reset() {
+	*x = WatchHeartbeat{}
+	mi := &file_meta_proto_msgTypes[66]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchHeartbeat) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchHeartbeat) ProtoMessage() {}
+
+func (x *WatchHeartbeat) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[66]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchHeartbeat.ProtoReflect.Descriptor instead.
+func (*WatchHeartbeat) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{66}
+}
+
+func (x *WatchHeartbeat) GetCursor() []byte {
+	if x != nil {
+		return x.Cursor
+	}
+	return nil
+}
+
+type WatchEventsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Frame:
+	//
+	//	*WatchEventsResponse_Started
+	//	*WatchEventsResponse_Events
+	//	*WatchEventsResponse_CursorRejected
+	//	*WatchEventsResponse_Heartbeat
+	Frame         isWatchEventsResponse_Frame `protobuf_oneof:"frame"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchEventsResponse) Reset() {
+	*x = WatchEventsResponse{}
+	mi := &file_meta_proto_msgTypes[67]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchEventsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchEventsResponse) ProtoMessage() {}
+
+func (x *WatchEventsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_meta_proto_msgTypes[67]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchEventsResponse.ProtoReflect.Descriptor instead.
+func (*WatchEventsResponse) Descriptor() ([]byte, []int) {
+	return file_meta_proto_rawDescGZIP(), []int{67}
+}
+
+func (x *WatchEventsResponse) GetFrame() isWatchEventsResponse_Frame {
+	if x != nil {
+		return x.Frame
+	}
+	return nil
+}
+
+func (x *WatchEventsResponse) GetStarted() *WatchStarted {
+	if x != nil {
+		if x, ok := x.Frame.(*WatchEventsResponse_Started); ok {
+			return x.Started
+		}
+	}
+	return nil
+}
+
+func (x *WatchEventsResponse) GetEvents() *WatchEventBatch {
+	if x != nil {
+		if x, ok := x.Frame.(*WatchEventsResponse_Events); ok {
+			return x.Events
+		}
+	}
+	return nil
+}
+
+func (x *WatchEventsResponse) GetCursorRejected() *WatchCursorRejected {
+	if x != nil {
+		if x, ok := x.Frame.(*WatchEventsResponse_CursorRejected); ok {
+			return x.CursorRejected
+		}
+	}
+	return nil
+}
+
+func (x *WatchEventsResponse) GetHeartbeat() *WatchHeartbeat {
+	if x != nil {
+		if x, ok := x.Frame.(*WatchEventsResponse_Heartbeat); ok {
+			return x.Heartbeat
+		}
+	}
+	return nil
+}
+
+type isWatchEventsResponse_Frame interface {
+	isWatchEventsResponse_Frame()
+}
+
+type WatchEventsResponse_Started struct {
+	Started *WatchStarted `protobuf:"bytes,1,opt,name=started,proto3,oneof"`
+}
+
+type WatchEventsResponse_Events struct {
+	Events *WatchEventBatch `protobuf:"bytes,2,opt,name=events,proto3,oneof"`
+}
+
+type WatchEventsResponse_CursorRejected struct {
+	CursorRejected *WatchCursorRejected `protobuf:"bytes,3,opt,name=cursor_rejected,json=cursorRejected,proto3,oneof"`
+}
+
+type WatchEventsResponse_Heartbeat struct {
+	Heartbeat *WatchHeartbeat `protobuf:"bytes,4,opt,name=heartbeat,proto3,oneof"`
+}
+
+func (*WatchEventsResponse_Started) isWatchEventsResponse_Frame() {}
+
+func (*WatchEventsResponse_Events) isWatchEventsResponse_Frame() {}
+
+func (*WatchEventsResponse_CursorRejected) isWatchEventsResponse_Frame() {}
+
+func (*WatchEventsResponse_Heartbeat) isWatchEventsResponse_Frame() {}
+
 var File_meta_proto protoreflect.FileDescriptor
 
 const file_meta_proto_rawDesc = "" +
@@ -4078,7 +4695,56 @@ const file_meta_proto_rawDesc = "" +
 	"\x05errno\x18\x01 \x01(\rR\x05errno\x12#\n" +
 	"\rrotated_paths\x18\x02 \x03(\tR\frotatedPaths\x12#\n" +
 	"\rskipped_paths\x18\x03 \x03(\tR\fskippedPaths\x12'\n" +
-	"\x0fnext_checkpoint\x18\x04 \x01(\x03R\x0enextCheckpoint2\xfb&\n" +
+	"\x0fnext_checkpoint\x18\x04 \x01(\x03R\x0enextCheckpoint\"\xeb\x02\n" +
+	"\n" +
+	"WatchEvent\x12&\n" +
+	"\x04type\x18\x01 \x01(\x0e2\x12.pb.WatchEventTypeR\x04type\x12\x14\n" +
+	"\x05inode\x18\x02 \x01(\x04R\x05inode\x12\x16\n" +
+	"\x06parent\x18\x03 \x01(\x04R\x06parent\x12\x12\n" +
+	"\x04name\x18\x04 \x01(\tR\x04name\x12\x12\n" +
+	"\x04path\x18\x05 \x01(\tR\x04path\x12\x19\n" +
+	"\bold_path\x18\x06 \x01(\tR\aoldPath\x12\x12\n" +
+	"\x04size\x18\a \x01(\x04R\x04size\x12\x19\n" +
+	"\bmtime_ns\x18\b \x01(\x03R\amtimeNs\x12\x12\n" +
+	"\x04mode\x18\t \x01(\rR\x04mode\x12\x12\n" +
+	"\x04uuid\x18\n" +
+	" \x01(\tR\x04uuid\x122\n" +
+	"\x06xattrs\x18\v \x03(\v2\x1a.pb.WatchEvent.XattrsEntryR\x06xattrs\x1a9\n" +
+	"\vXattrsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"W\n" +
+	"\x12WatchEventsRequest\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x16\n" +
+	"\x06cursor\x18\x02 \x01(\fR\x06cursor\"Z\n" +
+	"\fWatchStarted\x12\x16\n" +
+	"\x06cursor\x18\x01 \x01(\fR\x06cursor\x122\n" +
+	"\x15heartbeat_interval_ms\x18\x02 \x01(\rR\x13heartbeatIntervalMs\"Q\n" +
+	"\x0fWatchEventBatch\x12&\n" +
+	"\x06events\x18\x01 \x03(\v2\x0e.pb.WatchEventR\x06events\x12\x16\n" +
+	"\x06cursor\x18\x02 \x01(\fR\x06cursor\"J\n" +
+	"\x13WatchCursorRejected\x123\n" +
+	"\x06reason\x18\x01 \x01(\x0e2\x1b.pb.WatchCursorRejectReasonR\x06reason\"(\n" +
+	"\x0eWatchHeartbeat\x12\x16\n" +
+	"\x06cursor\x18\x01 \x01(\fR\x06cursor\"\xf3\x01\n" +
+	"\x13WatchEventsResponse\x12,\n" +
+	"\astarted\x18\x01 \x01(\v2\x10.pb.WatchStartedH\x00R\astarted\x12-\n" +
+	"\x06events\x18\x02 \x01(\v2\x13.pb.WatchEventBatchH\x00R\x06events\x12B\n" +
+	"\x0fcursor_rejected\x18\x03 \x01(\v2\x17.pb.WatchCursorRejectedH\x00R\x0ecursorRejected\x122\n" +
+	"\theartbeat\x18\x04 \x01(\v2\x12.pb.WatchHeartbeatH\x00R\theartbeatB\a\n" +
+	"\x05frame*\x9e\x02\n" +
+	"\x0eWatchEventType\x12\x1c\n" +
+	"\x18WATCH_EVENT_TYPE_UNKNOWN\x10\x00\x12!\n" +
+	"\x1dWATCH_EVENT_TYPE_FILE_CREATED\x10\x01\x12 \n" +
+	"\x1cWATCH_EVENT_TYPE_DIR_CREATED\x10\x02\x12!\n" +
+	"\x1dWATCH_EVENT_TYPE_FILE_DELETED\x10\x03\x12 \n" +
+	"\x1cWATCH_EVENT_TYPE_DIR_DELETED\x10\x04\x12!\n" +
+	"\x1dWATCH_EVENT_TYPE_FILE_RENAMED\x10\x05\x12\x1e\n" +
+	"\x1aWATCH_EVENT_TYPE_DIR_MOVED\x10\x06\x12!\n" +
+	"\x1dWATCH_EVENT_TYPE_FILE_WRITTEN\x10\a*\x95\x01\n" +
+	"\x17WatchCursorRejectReason\x12*\n" +
+	"&WATCH_CURSOR_REJECT_REASON_UNSPECIFIED\x10\x00\x12&\n" +
+	"\"WATCH_CURSOR_REJECT_REASON_EXPIRED\x10\x01\x12&\n" +
+	"\"WATCH_CURSOR_REJECT_REASON_INVALID\x10\x022\xbd'\n" +
 	"\vMetaService\x12)\n" +
 	"\x04Init\x12\x0f.pb.InitRequest\x1a\x10.pb.InitResponse\x12)\n" +
 	"\x04Load\x12\x0f.pb.LoadRequest\x1a\x10.pb.LoadResponse\x12;\n" +
@@ -4163,7 +4829,8 @@ const file_meta_proto_rawDesc = "" +
 	"\x12CleanupTrashBefore\x12\x1d.pb.CleanupTrashBeforeRequest\x1a\x1e.pb.CleanupTrashBeforeResponse\x12k\n" +
 	"\x1aCleanupDetachedNodesBefore\x12%.pb.CleanupDetachedNodesBeforeRequest\x1a&.pb.CleanupDetachedNodesBeforeResponse\x12R\n" +
 	"\x11ScanDeletedObject\x12\x1c.pb.ScanDeletedObjectRequest\x1a\x1d.pb.ScanDeletedObjectResponse0\x01\x12F\n" +
-	"\rScanChangelog\x12\x18.pb.ScanChangelogRequest\x1a\x19.pb.ScanChangelogResponse0\x01\x12D\n" +
+	"\rScanChangelog\x12\x18.pb.ScanChangelogRequest\x1a\x19.pb.ScanChangelogResponse0\x01\x12@\n" +
+	"\vWatchEvents\x12\x16.pb.WatchEventsRequest\x1a\x17.pb.WatchEventsResponse0\x01\x12D\n" +
 	"\rNewDirHandler\x12\x18.pb.NewDirHandlerRequest\x1a\x19.pb.NewDirHandlerResponse\x12G\n" +
 	"\x0eDirHandlerList\x12\x19.pb.DirHandlerListRequest\x1a\x1a.pb.DirHandlerListResponse\x12M\n" +
 	"\x10DirHandlerInsert\x12\x1b.pb.DirHandlerInsertRequest\x1a\x1c.pb.DirHandlerInsertResponse\x12M\n" +
@@ -4188,400 +4855,421 @@ func file_meta_proto_rawDescGZIP() []byte {
 	return file_meta_proto_rawDescData
 }
 
-var file_meta_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
+var file_meta_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_meta_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
 var file_meta_proto_goTypes = []any{
-	(*ScanChangelogRequest)(nil),               // 0: pb.ScanChangelogRequest
-	(*ChangelogEntry)(nil),                     // 1: pb.ChangelogEntry
-	(*ScanChangelogResponse)(nil),              // 2: pb.ScanChangelogResponse
-	(*StatFSRequest)(nil),                      // 3: pb.StatFSRequest
-	(*StatFSResponse)(nil),                     // 4: pb.StatFSResponse
-	(*LookupRequest)(nil),                      // 5: pb.LookupRequest
-	(*LookupResponse)(nil),                     // 6: pb.LookupResponse
-	(*ResolveRequest)(nil),                     // 7: pb.ResolveRequest
-	(*ResolveResponse)(nil),                    // 8: pb.ResolveResponse
-	(*AccessRequest)(nil),                      // 9: pb.AccessRequest
-	(*AccessResponse)(nil),                     // 10: pb.AccessResponse
-	(*GetAttrRequest)(nil),                     // 11: pb.GetAttrRequest
-	(*GetAttrResponse)(nil),                    // 12: pb.GetAttrResponse
-	(*SetAttrRequest)(nil),                     // 13: pb.SetAttrRequest
-	(*SetAttrResponse)(nil),                    // 14: pb.SetAttrResponse
-	(*CheckSetAttrRequest)(nil),                // 15: pb.CheckSetAttrRequest
-	(*CheckSetAttrResponse)(nil),               // 16: pb.CheckSetAttrResponse
-	(*MknodRequest)(nil),                       // 17: pb.MknodRequest
-	(*MknodResponse)(nil),                      // 18: pb.MknodResponse
-	(*MkdirRequest)(nil),                       // 19: pb.MkdirRequest
-	(*MkdirResponse)(nil),                      // 20: pb.MkdirResponse
-	(*CreateRequest)(nil),                      // 21: pb.CreateRequest
-	(*CreateResponse)(nil),                     // 22: pb.CreateResponse
-	(*OpenRequest)(nil),                        // 23: pb.OpenRequest
-	(*OpenResponse)(nil),                       // 24: pb.OpenResponse
-	(*CloseRequest)(nil),                       // 25: pb.CloseRequest
-	(*CloseResponse)(nil),                      // 26: pb.CloseResponse
-	(*UnlinkRequest)(nil),                      // 27: pb.UnlinkRequest
-	(*UnlinkResponse)(nil),                     // 28: pb.UnlinkResponse
-	(*RmdirRequest)(nil),                       // 29: pb.RmdirRequest
-	(*RmdirResponse)(nil),                      // 30: pb.RmdirResponse
-	(*RenameRequest)(nil),                      // 31: pb.RenameRequest
-	(*RenameResponse)(nil),                     // 32: pb.RenameResponse
-	(*LinkRequest)(nil),                        // 33: pb.LinkRequest
-	(*LinkResponse)(nil),                       // 34: pb.LinkResponse
-	(*SymlinkRequest)(nil),                     // 35: pb.SymlinkRequest
-	(*SymlinkResponse)(nil),                    // 36: pb.SymlinkResponse
-	(*ReadLinkRequest)(nil),                    // 37: pb.ReadLinkRequest
-	(*ReadLinkResponse)(nil),                   // 38: pb.ReadLinkResponse
-	(*TruncateRequest)(nil),                    // 39: pb.TruncateRequest
-	(*TruncateResponse)(nil),                   // 40: pb.TruncateResponse
-	(*FallocateRequest)(nil),                   // 41: pb.FallocateRequest
-	(*FallocateResponse)(nil),                  // 42: pb.FallocateResponse
-	(*ReaddirRequest)(nil),                     // 43: pb.ReaddirRequest
-	(*ReaddirResponse)(nil),                    // 44: pb.ReaddirResponse
-	(*ReadRequest)(nil),                        // 45: pb.ReadRequest
-	(*ReadResponse)(nil),                       // 46: pb.ReadResponse
-	(*WriteRequest)(nil),                       // 47: pb.WriteRequest
-	(*WriteResponse)(nil),                      // 48: pb.WriteResponse
-	(*NewSliceRequest)(nil),                    // 49: pb.NewSliceRequest
-	(*NewSliceResponse)(nil),                   // 50: pb.NewSliceResponse
-	(*InvalidateChunkCacheRequest)(nil),        // 51: pb.InvalidateChunkCacheRequest
-	(*InvalidateChunkCacheResponse)(nil),       // 52: pb.InvalidateChunkCacheResponse
-	(*CopyFileRangeRequest)(nil),               // 53: pb.CopyFileRangeRequest
-	(*CopyFileRangeResponse)(nil),              // 54: pb.CopyFileRangeResponse
-	(*ResolveFileKeyRequest)(nil),              // 55: pb.ResolveFileKeyRequest
-	(*ResolveFileKeyResponse)(nil),             // 56: pb.ResolveFileKeyResponse
-	(*RotateFileKeyRequest)(nil),               // 57: pb.RotateFileKeyRequest
-	(*RotateFileKeyResponse)(nil),              // 58: pb.RotateFileKeyResponse
-	(*RotateFileKeysByPathsRequest)(nil),       // 59: pb.RotateFileKeysByPathsRequest
-	(*RotateFileKeysByPathsResponse)(nil),      // 60: pb.RotateFileKeysByPathsResponse
-	(*MetaContext)(nil),                        // 61: pb.MetaContext
-	(*ProtoAttr)(nil),                          // 62: pb.ProtoAttr
-	(*ProtoEntry)(nil),                         // 63: pb.ProtoEntry
-	(*ProtoSlice)(nil),                         // 64: pb.ProtoSlice
-	(*InitRequest)(nil),                        // 65: pb.InitRequest
-	(*LoadRequest)(nil),                        // 66: pb.LoadRequest
-	(*NewSessionRequest)(nil),                  // 67: pb.NewSessionRequest
-	(*CloseSessionRequest)(nil),                // 68: pb.CloseSessionRequest
-	(*FlushSessionRequest)(nil),                // 69: pb.FlushSessionRequest
-	(*GetSessionRequest)(nil),                  // 70: pb.GetSessionRequest
-	(*ListSessionsRequest)(nil),                // 71: pb.ListSessionsRequest
-	(*CleanStaleSessionsRequest)(nil),          // 72: pb.CleanStaleSessionsRequest
-	(*FlockRequest)(nil),                       // 73: pb.FlockRequest
-	(*GetlkRequest)(nil),                       // 74: pb.GetlkRequest
-	(*SetlkRequest)(nil),                       // 75: pb.SetlkRequest
-	(*ListLocksRequest)(nil),                   // 76: pb.ListLocksRequest
-	(*GetXattrRequest)(nil),                    // 77: pb.GetXattrRequest
-	(*SetXattrRequest)(nil),                    // 78: pb.SetXattrRequest
-	(*RemoveXattrRequest)(nil),                 // 79: pb.RemoveXattrRequest
-	(*ListXattrRequest)(nil),                   // 80: pb.ListXattrRequest
-	(*GetParentsRequest)(nil),                  // 81: pb.GetParentsRequest
-	(*GetDirStatRequest)(nil),                  // 82: pb.GetDirStatRequest
-	(*SetFaclRequest)(nil),                     // 83: pb.SetFaclRequest
-	(*GetFaclRequest)(nil),                     // 84: pb.GetFaclRequest
-	(*StoreTokenRequest)(nil),                  // 85: pb.StoreTokenRequest
-	(*UpdateTokenRequest)(nil),                 // 86: pb.UpdateTokenRequest
-	(*LoadTokenRequest)(nil),                   // 87: pb.LoadTokenRequest
-	(*DeleteTokensRequest)(nil),                // 88: pb.DeleteTokensRequest
-	(*ListTokensRequest)(nil),                  // 89: pb.ListTokensRequest
-	(*GetFormatRequest)(nil),                   // 90: pb.GetFormatRequest
-	(*RemoveRequest)(nil),                      // 91: pb.RemoveRequest
-	(*BatchUnlinkRequest)(nil),                 // 92: pb.BatchUnlinkRequest
-	(*GetSummaryRequest)(nil),                  // 93: pb.GetSummaryRequest
-	(*GetTreeSummaryRequest)(nil),              // 94: pb.GetTreeSummaryRequest
-	(*CloneRequest)(nil),                       // 95: pb.CloneRequest
-	(*GetPathsRequest)(nil),                    // 96: pb.GetPathsRequest
-	(*CheckRequest)(nil),                       // 97: pb.CheckRequest
-	(*CompactAllRequest)(nil),                  // 98: pb.CompactAllRequest
-	(*CompactRequest)(nil),                     // 99: pb.CompactRequest
-	(*ListSlicesRequest)(nil),                  // 100: pb.ListSlicesRequest
-	(*CleanupSlicesRequest)(nil),               // 101: pb.CleanupSlicesRequest
-	(*ScanSlicesRequest)(nil),                  // 102: pb.ScanSlicesRequest
-	(*HandleQuotaRequest)(nil),                 // 103: pb.HandleQuotaRequest
-	(*ScanUserGroupUsageRequest)(nil),          // 104: pb.ScanUserGroupUsageRequest
-	(*ChrootRequest)(nil),                      // 105: pb.ChrootRequest
-	(*CleanupTrashBeforeRequest)(nil),          // 106: pb.CleanupTrashBeforeRequest
-	(*CleanupDetachedNodesBeforeRequest)(nil),  // 107: pb.CleanupDetachedNodesBeforeRequest
-	(*ScanDeletedObjectRequest)(nil),           // 108: pb.ScanDeletedObjectRequest
-	(*NewDirHandlerRequest)(nil),               // 109: pb.NewDirHandlerRequest
-	(*DirHandlerListRequest)(nil),              // 110: pb.DirHandlerListRequest
-	(*DirHandlerInsertRequest)(nil),            // 111: pb.DirHandlerInsertRequest
-	(*DirHandlerDeleteRequest)(nil),            // 112: pb.DirHandlerDeleteRequest
-	(*DirHandlerCloseRequest)(nil),             // 113: pb.DirHandlerCloseRequest
-	(*DumpMetaRequest)(nil),                    // 114: pb.DumpMetaRequest
-	(*LoadMetaChunk)(nil),                      // 115: pb.LoadMetaChunk
-	(*DumpMetaV2Request)(nil),                  // 116: pb.DumpMetaV2Request
-	(*LoadMetaV2Chunk)(nil),                    // 117: pb.LoadMetaV2Chunk
-	(*InitResponse)(nil),                       // 118: pb.InitResponse
-	(*LoadResponse)(nil),                       // 119: pb.LoadResponse
-	(*NewSessionResponse)(nil),                 // 120: pb.NewSessionResponse
-	(*CloseSessionResponse)(nil),               // 121: pb.CloseSessionResponse
-	(*FlushSessionResponse)(nil),               // 122: pb.FlushSessionResponse
-	(*GetSessionResponse)(nil),                 // 123: pb.GetSessionResponse
-	(*ListSessionsResponse)(nil),               // 124: pb.ListSessionsResponse
-	(*CleanStaleSessionsResponse)(nil),         // 125: pb.CleanStaleSessionsResponse
-	(*FlockResponse)(nil),                      // 126: pb.FlockResponse
-	(*GetlkResponse)(nil),                      // 127: pb.GetlkResponse
-	(*SetlkResponse)(nil),                      // 128: pb.SetlkResponse
-	(*ListLocksResponse)(nil),                  // 129: pb.ListLocksResponse
-	(*GetXattrResponse)(nil),                   // 130: pb.GetXattrResponse
-	(*SetXattrResponse)(nil),                   // 131: pb.SetXattrResponse
-	(*RemoveXattrResponse)(nil),                // 132: pb.RemoveXattrResponse
-	(*ListXattrResponse)(nil),                  // 133: pb.ListXattrResponse
-	(*GetParentsResponse)(nil),                 // 134: pb.GetParentsResponse
-	(*GetDirStatResponse)(nil),                 // 135: pb.GetDirStatResponse
-	(*SetFaclResponse)(nil),                    // 136: pb.SetFaclResponse
-	(*GetFaclResponse)(nil),                    // 137: pb.GetFaclResponse
-	(*StoreTokenResponse)(nil),                 // 138: pb.StoreTokenResponse
-	(*UpdateTokenResponse)(nil),                // 139: pb.UpdateTokenResponse
-	(*LoadTokenResponse)(nil),                  // 140: pb.LoadTokenResponse
-	(*DeleteTokensResponse)(nil),               // 141: pb.DeleteTokensResponse
-	(*ListTokensResponse)(nil),                 // 142: pb.ListTokensResponse
-	(*GetFormatResponse)(nil),                  // 143: pb.GetFormatResponse
-	(*RemoveResponse)(nil),                     // 144: pb.RemoveResponse
-	(*BatchUnlinkResponse)(nil),                // 145: pb.BatchUnlinkResponse
-	(*GetSummaryResponse)(nil),                 // 146: pb.GetSummaryResponse
-	(*GetTreeSummaryResponse)(nil),             // 147: pb.GetTreeSummaryResponse
-	(*CloneResponse)(nil),                      // 148: pb.CloneResponse
-	(*GetPathsResponse)(nil),                   // 149: pb.GetPathsResponse
-	(*CheckResponse)(nil),                      // 150: pb.CheckResponse
-	(*CompactAllResponse)(nil),                 // 151: pb.CompactAllResponse
-	(*CompactResponse)(nil),                    // 152: pb.CompactResponse
-	(*ListSlicesResponse)(nil),                 // 153: pb.ListSlicesResponse
-	(*CleanupSlicesResponse)(nil),              // 154: pb.CleanupSlicesResponse
-	(*ScanSlicesResponse)(nil),                 // 155: pb.ScanSlicesResponse
-	(*HandleQuotaResponse)(nil),                // 156: pb.HandleQuotaResponse
-	(*ScanUserGroupUsageResponse)(nil),         // 157: pb.ScanUserGroupUsageResponse
-	(*ChrootResponse)(nil),                     // 158: pb.ChrootResponse
-	(*CleanupTrashBeforeResponse)(nil),         // 159: pb.CleanupTrashBeforeResponse
-	(*CleanupDetachedNodesBeforeResponse)(nil), // 160: pb.CleanupDetachedNodesBeforeResponse
-	(*ScanDeletedObjectResponse)(nil),          // 161: pb.ScanDeletedObjectResponse
-	(*NewDirHandlerResponse)(nil),              // 162: pb.NewDirHandlerResponse
-	(*DirHandlerListResponse)(nil),             // 163: pb.DirHandlerListResponse
-	(*DirHandlerInsertResponse)(nil),           // 164: pb.DirHandlerInsertResponse
-	(*DirHandlerDeleteResponse)(nil),           // 165: pb.DirHandlerDeleteResponse
-	(*DirHandlerCloseResponse)(nil),            // 166: pb.DirHandlerCloseResponse
-	(*DumpMetaChunk)(nil),                      // 167: pb.DumpMetaChunk
-	(*LoadMetaResponse)(nil),                   // 168: pb.LoadMetaResponse
-	(*DumpMetaV2Chunk)(nil),                    // 169: pb.DumpMetaV2Chunk
-	(*LoadMetaV2Response)(nil),                 // 170: pb.LoadMetaV2Response
+	(WatchEventType)(0),                        // 0: pb.WatchEventType
+	(WatchCursorRejectReason)(0),               // 1: pb.WatchCursorRejectReason
+	(*ScanChangelogRequest)(nil),               // 2: pb.ScanChangelogRequest
+	(*ChangelogEntry)(nil),                     // 3: pb.ChangelogEntry
+	(*ScanChangelogResponse)(nil),              // 4: pb.ScanChangelogResponse
+	(*StatFSRequest)(nil),                      // 5: pb.StatFSRequest
+	(*StatFSResponse)(nil),                     // 6: pb.StatFSResponse
+	(*LookupRequest)(nil),                      // 7: pb.LookupRequest
+	(*LookupResponse)(nil),                     // 8: pb.LookupResponse
+	(*ResolveRequest)(nil),                     // 9: pb.ResolveRequest
+	(*ResolveResponse)(nil),                    // 10: pb.ResolveResponse
+	(*AccessRequest)(nil),                      // 11: pb.AccessRequest
+	(*AccessResponse)(nil),                     // 12: pb.AccessResponse
+	(*GetAttrRequest)(nil),                     // 13: pb.GetAttrRequest
+	(*GetAttrResponse)(nil),                    // 14: pb.GetAttrResponse
+	(*SetAttrRequest)(nil),                     // 15: pb.SetAttrRequest
+	(*SetAttrResponse)(nil),                    // 16: pb.SetAttrResponse
+	(*CheckSetAttrRequest)(nil),                // 17: pb.CheckSetAttrRequest
+	(*CheckSetAttrResponse)(nil),               // 18: pb.CheckSetAttrResponse
+	(*MknodRequest)(nil),                       // 19: pb.MknodRequest
+	(*MknodResponse)(nil),                      // 20: pb.MknodResponse
+	(*MkdirRequest)(nil),                       // 21: pb.MkdirRequest
+	(*MkdirResponse)(nil),                      // 22: pb.MkdirResponse
+	(*CreateRequest)(nil),                      // 23: pb.CreateRequest
+	(*CreateResponse)(nil),                     // 24: pb.CreateResponse
+	(*OpenRequest)(nil),                        // 25: pb.OpenRequest
+	(*OpenResponse)(nil),                       // 26: pb.OpenResponse
+	(*CloseRequest)(nil),                       // 27: pb.CloseRequest
+	(*CloseResponse)(nil),                      // 28: pb.CloseResponse
+	(*UnlinkRequest)(nil),                      // 29: pb.UnlinkRequest
+	(*UnlinkResponse)(nil),                     // 30: pb.UnlinkResponse
+	(*RmdirRequest)(nil),                       // 31: pb.RmdirRequest
+	(*RmdirResponse)(nil),                      // 32: pb.RmdirResponse
+	(*RenameRequest)(nil),                      // 33: pb.RenameRequest
+	(*RenameResponse)(nil),                     // 34: pb.RenameResponse
+	(*LinkRequest)(nil),                        // 35: pb.LinkRequest
+	(*LinkResponse)(nil),                       // 36: pb.LinkResponse
+	(*SymlinkRequest)(nil),                     // 37: pb.SymlinkRequest
+	(*SymlinkResponse)(nil),                    // 38: pb.SymlinkResponse
+	(*ReadLinkRequest)(nil),                    // 39: pb.ReadLinkRequest
+	(*ReadLinkResponse)(nil),                   // 40: pb.ReadLinkResponse
+	(*TruncateRequest)(nil),                    // 41: pb.TruncateRequest
+	(*TruncateResponse)(nil),                   // 42: pb.TruncateResponse
+	(*FallocateRequest)(nil),                   // 43: pb.FallocateRequest
+	(*FallocateResponse)(nil),                  // 44: pb.FallocateResponse
+	(*ReaddirRequest)(nil),                     // 45: pb.ReaddirRequest
+	(*ReaddirResponse)(nil),                    // 46: pb.ReaddirResponse
+	(*ReadRequest)(nil),                        // 47: pb.ReadRequest
+	(*ReadResponse)(nil),                       // 48: pb.ReadResponse
+	(*WriteRequest)(nil),                       // 49: pb.WriteRequest
+	(*WriteResponse)(nil),                      // 50: pb.WriteResponse
+	(*NewSliceRequest)(nil),                    // 51: pb.NewSliceRequest
+	(*NewSliceResponse)(nil),                   // 52: pb.NewSliceResponse
+	(*InvalidateChunkCacheRequest)(nil),        // 53: pb.InvalidateChunkCacheRequest
+	(*InvalidateChunkCacheResponse)(nil),       // 54: pb.InvalidateChunkCacheResponse
+	(*CopyFileRangeRequest)(nil),               // 55: pb.CopyFileRangeRequest
+	(*CopyFileRangeResponse)(nil),              // 56: pb.CopyFileRangeResponse
+	(*ResolveFileKeyRequest)(nil),              // 57: pb.ResolveFileKeyRequest
+	(*ResolveFileKeyResponse)(nil),             // 58: pb.ResolveFileKeyResponse
+	(*RotateFileKeyRequest)(nil),               // 59: pb.RotateFileKeyRequest
+	(*RotateFileKeyResponse)(nil),              // 60: pb.RotateFileKeyResponse
+	(*RotateFileKeysByPathsRequest)(nil),       // 61: pb.RotateFileKeysByPathsRequest
+	(*RotateFileKeysByPathsResponse)(nil),      // 62: pb.RotateFileKeysByPathsResponse
+	(*WatchEvent)(nil),                         // 63: pb.WatchEvent
+	(*WatchEventsRequest)(nil),                 // 64: pb.WatchEventsRequest
+	(*WatchStarted)(nil),                       // 65: pb.WatchStarted
+	(*WatchEventBatch)(nil),                    // 66: pb.WatchEventBatch
+	(*WatchCursorRejected)(nil),                // 67: pb.WatchCursorRejected
+	(*WatchHeartbeat)(nil),                     // 68: pb.WatchHeartbeat
+	(*WatchEventsResponse)(nil),                // 69: pb.WatchEventsResponse
+	nil,                                        // 70: pb.WatchEvent.XattrsEntry
+	(*MetaContext)(nil),                        // 71: pb.MetaContext
+	(*ProtoAttr)(nil),                          // 72: pb.ProtoAttr
+	(*ProtoEntry)(nil),                         // 73: pb.ProtoEntry
+	(*ProtoSlice)(nil),                         // 74: pb.ProtoSlice
+	(*InitRequest)(nil),                        // 75: pb.InitRequest
+	(*LoadRequest)(nil),                        // 76: pb.LoadRequest
+	(*NewSessionRequest)(nil),                  // 77: pb.NewSessionRequest
+	(*CloseSessionRequest)(nil),                // 78: pb.CloseSessionRequest
+	(*FlushSessionRequest)(nil),                // 79: pb.FlushSessionRequest
+	(*GetSessionRequest)(nil),                  // 80: pb.GetSessionRequest
+	(*ListSessionsRequest)(nil),                // 81: pb.ListSessionsRequest
+	(*CleanStaleSessionsRequest)(nil),          // 82: pb.CleanStaleSessionsRequest
+	(*FlockRequest)(nil),                       // 83: pb.FlockRequest
+	(*GetlkRequest)(nil),                       // 84: pb.GetlkRequest
+	(*SetlkRequest)(nil),                       // 85: pb.SetlkRequest
+	(*ListLocksRequest)(nil),                   // 86: pb.ListLocksRequest
+	(*GetXattrRequest)(nil),                    // 87: pb.GetXattrRequest
+	(*SetXattrRequest)(nil),                    // 88: pb.SetXattrRequest
+	(*RemoveXattrRequest)(nil),                 // 89: pb.RemoveXattrRequest
+	(*ListXattrRequest)(nil),                   // 90: pb.ListXattrRequest
+	(*GetParentsRequest)(nil),                  // 91: pb.GetParentsRequest
+	(*GetDirStatRequest)(nil),                  // 92: pb.GetDirStatRequest
+	(*SetFaclRequest)(nil),                     // 93: pb.SetFaclRequest
+	(*GetFaclRequest)(nil),                     // 94: pb.GetFaclRequest
+	(*StoreTokenRequest)(nil),                  // 95: pb.StoreTokenRequest
+	(*UpdateTokenRequest)(nil),                 // 96: pb.UpdateTokenRequest
+	(*LoadTokenRequest)(nil),                   // 97: pb.LoadTokenRequest
+	(*DeleteTokensRequest)(nil),                // 98: pb.DeleteTokensRequest
+	(*ListTokensRequest)(nil),                  // 99: pb.ListTokensRequest
+	(*GetFormatRequest)(nil),                   // 100: pb.GetFormatRequest
+	(*RemoveRequest)(nil),                      // 101: pb.RemoveRequest
+	(*BatchUnlinkRequest)(nil),                 // 102: pb.BatchUnlinkRequest
+	(*GetSummaryRequest)(nil),                  // 103: pb.GetSummaryRequest
+	(*GetTreeSummaryRequest)(nil),              // 104: pb.GetTreeSummaryRequest
+	(*CloneRequest)(nil),                       // 105: pb.CloneRequest
+	(*GetPathsRequest)(nil),                    // 106: pb.GetPathsRequest
+	(*CheckRequest)(nil),                       // 107: pb.CheckRequest
+	(*CompactAllRequest)(nil),                  // 108: pb.CompactAllRequest
+	(*CompactRequest)(nil),                     // 109: pb.CompactRequest
+	(*ListSlicesRequest)(nil),                  // 110: pb.ListSlicesRequest
+	(*CleanupSlicesRequest)(nil),               // 111: pb.CleanupSlicesRequest
+	(*ScanSlicesRequest)(nil),                  // 112: pb.ScanSlicesRequest
+	(*HandleQuotaRequest)(nil),                 // 113: pb.HandleQuotaRequest
+	(*ScanUserGroupUsageRequest)(nil),          // 114: pb.ScanUserGroupUsageRequest
+	(*ChrootRequest)(nil),                      // 115: pb.ChrootRequest
+	(*CleanupTrashBeforeRequest)(nil),          // 116: pb.CleanupTrashBeforeRequest
+	(*CleanupDetachedNodesBeforeRequest)(nil),  // 117: pb.CleanupDetachedNodesBeforeRequest
+	(*ScanDeletedObjectRequest)(nil),           // 118: pb.ScanDeletedObjectRequest
+	(*NewDirHandlerRequest)(nil),               // 119: pb.NewDirHandlerRequest
+	(*DirHandlerListRequest)(nil),              // 120: pb.DirHandlerListRequest
+	(*DirHandlerInsertRequest)(nil),            // 121: pb.DirHandlerInsertRequest
+	(*DirHandlerDeleteRequest)(nil),            // 122: pb.DirHandlerDeleteRequest
+	(*DirHandlerCloseRequest)(nil),             // 123: pb.DirHandlerCloseRequest
+	(*DumpMetaRequest)(nil),                    // 124: pb.DumpMetaRequest
+	(*LoadMetaChunk)(nil),                      // 125: pb.LoadMetaChunk
+	(*DumpMetaV2Request)(nil),                  // 126: pb.DumpMetaV2Request
+	(*LoadMetaV2Chunk)(nil),                    // 127: pb.LoadMetaV2Chunk
+	(*InitResponse)(nil),                       // 128: pb.InitResponse
+	(*LoadResponse)(nil),                       // 129: pb.LoadResponse
+	(*NewSessionResponse)(nil),                 // 130: pb.NewSessionResponse
+	(*CloseSessionResponse)(nil),               // 131: pb.CloseSessionResponse
+	(*FlushSessionResponse)(nil),               // 132: pb.FlushSessionResponse
+	(*GetSessionResponse)(nil),                 // 133: pb.GetSessionResponse
+	(*ListSessionsResponse)(nil),               // 134: pb.ListSessionsResponse
+	(*CleanStaleSessionsResponse)(nil),         // 135: pb.CleanStaleSessionsResponse
+	(*FlockResponse)(nil),                      // 136: pb.FlockResponse
+	(*GetlkResponse)(nil),                      // 137: pb.GetlkResponse
+	(*SetlkResponse)(nil),                      // 138: pb.SetlkResponse
+	(*ListLocksResponse)(nil),                  // 139: pb.ListLocksResponse
+	(*GetXattrResponse)(nil),                   // 140: pb.GetXattrResponse
+	(*SetXattrResponse)(nil),                   // 141: pb.SetXattrResponse
+	(*RemoveXattrResponse)(nil),                // 142: pb.RemoveXattrResponse
+	(*ListXattrResponse)(nil),                  // 143: pb.ListXattrResponse
+	(*GetParentsResponse)(nil),                 // 144: pb.GetParentsResponse
+	(*GetDirStatResponse)(nil),                 // 145: pb.GetDirStatResponse
+	(*SetFaclResponse)(nil),                    // 146: pb.SetFaclResponse
+	(*GetFaclResponse)(nil),                    // 147: pb.GetFaclResponse
+	(*StoreTokenResponse)(nil),                 // 148: pb.StoreTokenResponse
+	(*UpdateTokenResponse)(nil),                // 149: pb.UpdateTokenResponse
+	(*LoadTokenResponse)(nil),                  // 150: pb.LoadTokenResponse
+	(*DeleteTokensResponse)(nil),               // 151: pb.DeleteTokensResponse
+	(*ListTokensResponse)(nil),                 // 152: pb.ListTokensResponse
+	(*GetFormatResponse)(nil),                  // 153: pb.GetFormatResponse
+	(*RemoveResponse)(nil),                     // 154: pb.RemoveResponse
+	(*BatchUnlinkResponse)(nil),                // 155: pb.BatchUnlinkResponse
+	(*GetSummaryResponse)(nil),                 // 156: pb.GetSummaryResponse
+	(*GetTreeSummaryResponse)(nil),             // 157: pb.GetTreeSummaryResponse
+	(*CloneResponse)(nil),                      // 158: pb.CloneResponse
+	(*GetPathsResponse)(nil),                   // 159: pb.GetPathsResponse
+	(*CheckResponse)(nil),                      // 160: pb.CheckResponse
+	(*CompactAllResponse)(nil),                 // 161: pb.CompactAllResponse
+	(*CompactResponse)(nil),                    // 162: pb.CompactResponse
+	(*ListSlicesResponse)(nil),                 // 163: pb.ListSlicesResponse
+	(*CleanupSlicesResponse)(nil),              // 164: pb.CleanupSlicesResponse
+	(*ScanSlicesResponse)(nil),                 // 165: pb.ScanSlicesResponse
+	(*HandleQuotaResponse)(nil),                // 166: pb.HandleQuotaResponse
+	(*ScanUserGroupUsageResponse)(nil),         // 167: pb.ScanUserGroupUsageResponse
+	(*ChrootResponse)(nil),                     // 168: pb.ChrootResponse
+	(*CleanupTrashBeforeResponse)(nil),         // 169: pb.CleanupTrashBeforeResponse
+	(*CleanupDetachedNodesBeforeResponse)(nil), // 170: pb.CleanupDetachedNodesBeforeResponse
+	(*ScanDeletedObjectResponse)(nil),          // 171: pb.ScanDeletedObjectResponse
+	(*NewDirHandlerResponse)(nil),              // 172: pb.NewDirHandlerResponse
+	(*DirHandlerListResponse)(nil),             // 173: pb.DirHandlerListResponse
+	(*DirHandlerInsertResponse)(nil),           // 174: pb.DirHandlerInsertResponse
+	(*DirHandlerDeleteResponse)(nil),           // 175: pb.DirHandlerDeleteResponse
+	(*DirHandlerCloseResponse)(nil),            // 176: pb.DirHandlerCloseResponse
+	(*DumpMetaChunk)(nil),                      // 177: pb.DumpMetaChunk
+	(*LoadMetaResponse)(nil),                   // 178: pb.LoadMetaResponse
+	(*DumpMetaV2Chunk)(nil),                    // 179: pb.DumpMetaV2Chunk
+	(*LoadMetaV2Response)(nil),                 // 180: pb.LoadMetaV2Response
 }
 var file_meta_proto_depIdxs = []int32{
-	61,  // 0: pb.ScanChangelogRequest.ctx:type_name -> pb.MetaContext
-	1,   // 1: pb.ScanChangelogResponse.entries:type_name -> pb.ChangelogEntry
-	61,  // 2: pb.StatFSRequest.ctx:type_name -> pb.MetaContext
-	61,  // 3: pb.LookupRequest.ctx:type_name -> pb.MetaContext
-	62,  // 4: pb.LookupResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 5: pb.ResolveRequest.ctx:type_name -> pb.MetaContext
-	62,  // 6: pb.ResolveResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 7: pb.AccessRequest.ctx:type_name -> pb.MetaContext
-	62,  // 8: pb.AccessResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 9: pb.GetAttrRequest.ctx:type_name -> pb.MetaContext
-	62,  // 10: pb.GetAttrResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 11: pb.SetAttrRequest.ctx:type_name -> pb.MetaContext
-	62,  // 12: pb.SetAttrRequest.attr:type_name -> pb.ProtoAttr
-	62,  // 13: pb.SetAttrResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 14: pb.CheckSetAttrRequest.ctx:type_name -> pb.MetaContext
-	62,  // 15: pb.CheckSetAttrRequest.attr:type_name -> pb.ProtoAttr
-	61,  // 16: pb.MknodRequest.ctx:type_name -> pb.MetaContext
-	62,  // 17: pb.MknodResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 18: pb.MkdirRequest.ctx:type_name -> pb.MetaContext
-	62,  // 19: pb.MkdirResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 20: pb.CreateRequest.ctx:type_name -> pb.MetaContext
-	62,  // 21: pb.CreateResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 22: pb.OpenRequest.ctx:type_name -> pb.MetaContext
-	62,  // 23: pb.OpenResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 24: pb.CloseRequest.ctx:type_name -> pb.MetaContext
-	61,  // 25: pb.UnlinkRequest.ctx:type_name -> pb.MetaContext
-	61,  // 26: pb.RmdirRequest.ctx:type_name -> pb.MetaContext
-	61,  // 27: pb.RenameRequest.ctx:type_name -> pb.MetaContext
-	62,  // 28: pb.RenameResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 29: pb.LinkRequest.ctx:type_name -> pb.MetaContext
-	62,  // 30: pb.LinkResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 31: pb.SymlinkRequest.ctx:type_name -> pb.MetaContext
-	62,  // 32: pb.SymlinkResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 33: pb.ReadLinkRequest.ctx:type_name -> pb.MetaContext
-	61,  // 34: pb.TruncateRequest.ctx:type_name -> pb.MetaContext
-	62,  // 35: pb.TruncateResponse.attr:type_name -> pb.ProtoAttr
-	61,  // 36: pb.FallocateRequest.ctx:type_name -> pb.MetaContext
-	61,  // 37: pb.ReaddirRequest.ctx:type_name -> pb.MetaContext
-	63,  // 38: pb.ReaddirResponse.entries:type_name -> pb.ProtoEntry
-	61,  // 39: pb.ReadRequest.ctx:type_name -> pb.MetaContext
-	64,  // 40: pb.ReadResponse.slices:type_name -> pb.ProtoSlice
-	61,  // 41: pb.WriteRequest.ctx:type_name -> pb.MetaContext
-	64,  // 42: pb.WriteRequest.slice:type_name -> pb.ProtoSlice
-	61,  // 43: pb.NewSliceRequest.ctx:type_name -> pb.MetaContext
-	61,  // 44: pb.InvalidateChunkCacheRequest.ctx:type_name -> pb.MetaContext
-	61,  // 45: pb.CopyFileRangeRequest.ctx:type_name -> pb.MetaContext
-	61,  // 46: pb.ResolveFileKeyRequest.ctx:type_name -> pb.MetaContext
-	61,  // 47: pb.RotateFileKeyRequest.ctx:type_name -> pb.MetaContext
-	65,  // 48: pb.MetaService.Init:input_type -> pb.InitRequest
-	66,  // 49: pb.MetaService.Load:input_type -> pb.LoadRequest
-	67,  // 50: pb.MetaService.NewSession:input_type -> pb.NewSessionRequest
-	68,  // 51: pb.MetaService.CloseSession:input_type -> pb.CloseSessionRequest
-	69,  // 52: pb.MetaService.FlushSession:input_type -> pb.FlushSessionRequest
-	70,  // 53: pb.MetaService.GetSession:input_type -> pb.GetSessionRequest
-	71,  // 54: pb.MetaService.ListSessions:input_type -> pb.ListSessionsRequest
-	72,  // 55: pb.MetaService.CleanStaleSessions:input_type -> pb.CleanStaleSessionsRequest
-	3,   // 56: pb.MetaService.StatFS:input_type -> pb.StatFSRequest
-	5,   // 57: pb.MetaService.Lookup:input_type -> pb.LookupRequest
-	7,   // 58: pb.MetaService.Resolve:input_type -> pb.ResolveRequest
-	9,   // 59: pb.MetaService.Access:input_type -> pb.AccessRequest
-	11,  // 60: pb.MetaService.GetAttr:input_type -> pb.GetAttrRequest
-	13,  // 61: pb.MetaService.SetAttr:input_type -> pb.SetAttrRequest
-	15,  // 62: pb.MetaService.CheckSetAttr:input_type -> pb.CheckSetAttrRequest
-	17,  // 63: pb.MetaService.Mknod:input_type -> pb.MknodRequest
-	19,  // 64: pb.MetaService.Mkdir:input_type -> pb.MkdirRequest
-	21,  // 65: pb.MetaService.Create:input_type -> pb.CreateRequest
-	23,  // 66: pb.MetaService.Open:input_type -> pb.OpenRequest
-	25,  // 67: pb.MetaService.Close:input_type -> pb.CloseRequest
-	27,  // 68: pb.MetaService.Unlink:input_type -> pb.UnlinkRequest
-	29,  // 69: pb.MetaService.Rmdir:input_type -> pb.RmdirRequest
-	31,  // 70: pb.MetaService.Rename:input_type -> pb.RenameRequest
-	33,  // 71: pb.MetaService.Link:input_type -> pb.LinkRequest
-	35,  // 72: pb.MetaService.Symlink:input_type -> pb.SymlinkRequest
-	37,  // 73: pb.MetaService.ReadLink:input_type -> pb.ReadLinkRequest
-	39,  // 74: pb.MetaService.Truncate:input_type -> pb.TruncateRequest
-	41,  // 75: pb.MetaService.Fallocate:input_type -> pb.FallocateRequest
-	43,  // 76: pb.MetaService.Readdir:input_type -> pb.ReaddirRequest
-	45,  // 77: pb.MetaService.Read:input_type -> pb.ReadRequest
-	47,  // 78: pb.MetaService.Write:input_type -> pb.WriteRequest
-	49,  // 79: pb.MetaService.NewSlice:input_type -> pb.NewSliceRequest
-	51,  // 80: pb.MetaService.InvalidateChunkCache:input_type -> pb.InvalidateChunkCacheRequest
-	53,  // 81: pb.MetaService.CopyFileRange:input_type -> pb.CopyFileRangeRequest
-	55,  // 82: pb.MetaService.ResolveFileKey:input_type -> pb.ResolveFileKeyRequest
-	57,  // 83: pb.MetaService.RotateFileKey:input_type -> pb.RotateFileKeyRequest
-	59,  // 84: pb.MetaService.RotateFileKeysByPaths:input_type -> pb.RotateFileKeysByPathsRequest
-	73,  // 85: pb.MetaService.Flock:input_type -> pb.FlockRequest
-	74,  // 86: pb.MetaService.Getlk:input_type -> pb.GetlkRequest
-	75,  // 87: pb.MetaService.Setlk:input_type -> pb.SetlkRequest
-	76,  // 88: pb.MetaService.ListLocks:input_type -> pb.ListLocksRequest
-	77,  // 89: pb.MetaService.GetXattr:input_type -> pb.GetXattrRequest
-	78,  // 90: pb.MetaService.SetXattr:input_type -> pb.SetXattrRequest
-	79,  // 91: pb.MetaService.RemoveXattr:input_type -> pb.RemoveXattrRequest
-	80,  // 92: pb.MetaService.ListXattr:input_type -> pb.ListXattrRequest
-	81,  // 93: pb.MetaService.GetParents:input_type -> pb.GetParentsRequest
-	82,  // 94: pb.MetaService.GetDirStat:input_type -> pb.GetDirStatRequest
-	83,  // 95: pb.MetaService.SetFacl:input_type -> pb.SetFaclRequest
-	84,  // 96: pb.MetaService.GetFacl:input_type -> pb.GetFaclRequest
-	85,  // 97: pb.MetaService.StoreToken:input_type -> pb.StoreTokenRequest
-	86,  // 98: pb.MetaService.UpdateToken:input_type -> pb.UpdateTokenRequest
-	87,  // 99: pb.MetaService.LoadToken:input_type -> pb.LoadTokenRequest
-	88,  // 100: pb.MetaService.DeleteTokens:input_type -> pb.DeleteTokensRequest
-	89,  // 101: pb.MetaService.ListTokens:input_type -> pb.ListTokensRequest
-	90,  // 102: pb.MetaService.GetFormat:input_type -> pb.GetFormatRequest
-	91,  // 103: pb.MetaService.Remove:input_type -> pb.RemoveRequest
-	92,  // 104: pb.MetaService.BatchUnlink:input_type -> pb.BatchUnlinkRequest
-	93,  // 105: pb.MetaService.GetSummary:input_type -> pb.GetSummaryRequest
-	94,  // 106: pb.MetaService.GetTreeSummary:input_type -> pb.GetTreeSummaryRequest
-	95,  // 107: pb.MetaService.Clone:input_type -> pb.CloneRequest
-	96,  // 108: pb.MetaService.GetPaths:input_type -> pb.GetPathsRequest
-	97,  // 109: pb.MetaService.Check:input_type -> pb.CheckRequest
-	98,  // 110: pb.MetaService.CompactAll:input_type -> pb.CompactAllRequest
-	99,  // 111: pb.MetaService.Compact:input_type -> pb.CompactRequest
-	100, // 112: pb.MetaService.ListSlices:input_type -> pb.ListSlicesRequest
-	101, // 113: pb.MetaService.CleanupSlices:input_type -> pb.CleanupSlicesRequest
-	102, // 114: pb.MetaService.ScanSlices:input_type -> pb.ScanSlicesRequest
-	103, // 115: pb.MetaService.HandleQuota:input_type -> pb.HandleQuotaRequest
-	104, // 116: pb.MetaService.ScanUserGroupUsage:input_type -> pb.ScanUserGroupUsageRequest
-	105, // 117: pb.MetaService.Chroot:input_type -> pb.ChrootRequest
-	106, // 118: pb.MetaService.CleanupTrashBefore:input_type -> pb.CleanupTrashBeforeRequest
-	107, // 119: pb.MetaService.CleanupDetachedNodesBefore:input_type -> pb.CleanupDetachedNodesBeforeRequest
-	108, // 120: pb.MetaService.ScanDeletedObject:input_type -> pb.ScanDeletedObjectRequest
-	0,   // 121: pb.MetaService.ScanChangelog:input_type -> pb.ScanChangelogRequest
-	109, // 122: pb.MetaService.NewDirHandler:input_type -> pb.NewDirHandlerRequest
-	110, // 123: pb.MetaService.DirHandlerList:input_type -> pb.DirHandlerListRequest
-	111, // 124: pb.MetaService.DirHandlerInsert:input_type -> pb.DirHandlerInsertRequest
-	112, // 125: pb.MetaService.DirHandlerDelete:input_type -> pb.DirHandlerDeleteRequest
-	113, // 126: pb.MetaService.DirHandlerClose:input_type -> pb.DirHandlerCloseRequest
-	114, // 127: pb.MetaService.DumpMeta:input_type -> pb.DumpMetaRequest
-	115, // 128: pb.MetaService.LoadMeta:input_type -> pb.LoadMetaChunk
-	116, // 129: pb.MetaService.DumpMetaV2:input_type -> pb.DumpMetaV2Request
-	117, // 130: pb.MetaService.LoadMetaV2:input_type -> pb.LoadMetaV2Chunk
-	118, // 131: pb.MetaService.Init:output_type -> pb.InitResponse
-	119, // 132: pb.MetaService.Load:output_type -> pb.LoadResponse
-	120, // 133: pb.MetaService.NewSession:output_type -> pb.NewSessionResponse
-	121, // 134: pb.MetaService.CloseSession:output_type -> pb.CloseSessionResponse
-	122, // 135: pb.MetaService.FlushSession:output_type -> pb.FlushSessionResponse
-	123, // 136: pb.MetaService.GetSession:output_type -> pb.GetSessionResponse
-	124, // 137: pb.MetaService.ListSessions:output_type -> pb.ListSessionsResponse
-	125, // 138: pb.MetaService.CleanStaleSessions:output_type -> pb.CleanStaleSessionsResponse
-	4,   // 139: pb.MetaService.StatFS:output_type -> pb.StatFSResponse
-	6,   // 140: pb.MetaService.Lookup:output_type -> pb.LookupResponse
-	8,   // 141: pb.MetaService.Resolve:output_type -> pb.ResolveResponse
-	10,  // 142: pb.MetaService.Access:output_type -> pb.AccessResponse
-	12,  // 143: pb.MetaService.GetAttr:output_type -> pb.GetAttrResponse
-	14,  // 144: pb.MetaService.SetAttr:output_type -> pb.SetAttrResponse
-	16,  // 145: pb.MetaService.CheckSetAttr:output_type -> pb.CheckSetAttrResponse
-	18,  // 146: pb.MetaService.Mknod:output_type -> pb.MknodResponse
-	20,  // 147: pb.MetaService.Mkdir:output_type -> pb.MkdirResponse
-	22,  // 148: pb.MetaService.Create:output_type -> pb.CreateResponse
-	24,  // 149: pb.MetaService.Open:output_type -> pb.OpenResponse
-	26,  // 150: pb.MetaService.Close:output_type -> pb.CloseResponse
-	28,  // 151: pb.MetaService.Unlink:output_type -> pb.UnlinkResponse
-	30,  // 152: pb.MetaService.Rmdir:output_type -> pb.RmdirResponse
-	32,  // 153: pb.MetaService.Rename:output_type -> pb.RenameResponse
-	34,  // 154: pb.MetaService.Link:output_type -> pb.LinkResponse
-	36,  // 155: pb.MetaService.Symlink:output_type -> pb.SymlinkResponse
-	38,  // 156: pb.MetaService.ReadLink:output_type -> pb.ReadLinkResponse
-	40,  // 157: pb.MetaService.Truncate:output_type -> pb.TruncateResponse
-	42,  // 158: pb.MetaService.Fallocate:output_type -> pb.FallocateResponse
-	44,  // 159: pb.MetaService.Readdir:output_type -> pb.ReaddirResponse
-	46,  // 160: pb.MetaService.Read:output_type -> pb.ReadResponse
-	48,  // 161: pb.MetaService.Write:output_type -> pb.WriteResponse
-	50,  // 162: pb.MetaService.NewSlice:output_type -> pb.NewSliceResponse
-	52,  // 163: pb.MetaService.InvalidateChunkCache:output_type -> pb.InvalidateChunkCacheResponse
-	54,  // 164: pb.MetaService.CopyFileRange:output_type -> pb.CopyFileRangeResponse
-	56,  // 165: pb.MetaService.ResolveFileKey:output_type -> pb.ResolveFileKeyResponse
-	58,  // 166: pb.MetaService.RotateFileKey:output_type -> pb.RotateFileKeyResponse
-	60,  // 167: pb.MetaService.RotateFileKeysByPaths:output_type -> pb.RotateFileKeysByPathsResponse
-	126, // 168: pb.MetaService.Flock:output_type -> pb.FlockResponse
-	127, // 169: pb.MetaService.Getlk:output_type -> pb.GetlkResponse
-	128, // 170: pb.MetaService.Setlk:output_type -> pb.SetlkResponse
-	129, // 171: pb.MetaService.ListLocks:output_type -> pb.ListLocksResponse
-	130, // 172: pb.MetaService.GetXattr:output_type -> pb.GetXattrResponse
-	131, // 173: pb.MetaService.SetXattr:output_type -> pb.SetXattrResponse
-	132, // 174: pb.MetaService.RemoveXattr:output_type -> pb.RemoveXattrResponse
-	133, // 175: pb.MetaService.ListXattr:output_type -> pb.ListXattrResponse
-	134, // 176: pb.MetaService.GetParents:output_type -> pb.GetParentsResponse
-	135, // 177: pb.MetaService.GetDirStat:output_type -> pb.GetDirStatResponse
-	136, // 178: pb.MetaService.SetFacl:output_type -> pb.SetFaclResponse
-	137, // 179: pb.MetaService.GetFacl:output_type -> pb.GetFaclResponse
-	138, // 180: pb.MetaService.StoreToken:output_type -> pb.StoreTokenResponse
-	139, // 181: pb.MetaService.UpdateToken:output_type -> pb.UpdateTokenResponse
-	140, // 182: pb.MetaService.LoadToken:output_type -> pb.LoadTokenResponse
-	141, // 183: pb.MetaService.DeleteTokens:output_type -> pb.DeleteTokensResponse
-	142, // 184: pb.MetaService.ListTokens:output_type -> pb.ListTokensResponse
-	143, // 185: pb.MetaService.GetFormat:output_type -> pb.GetFormatResponse
-	144, // 186: pb.MetaService.Remove:output_type -> pb.RemoveResponse
-	145, // 187: pb.MetaService.BatchUnlink:output_type -> pb.BatchUnlinkResponse
-	146, // 188: pb.MetaService.GetSummary:output_type -> pb.GetSummaryResponse
-	147, // 189: pb.MetaService.GetTreeSummary:output_type -> pb.GetTreeSummaryResponse
-	148, // 190: pb.MetaService.Clone:output_type -> pb.CloneResponse
-	149, // 191: pb.MetaService.GetPaths:output_type -> pb.GetPathsResponse
-	150, // 192: pb.MetaService.Check:output_type -> pb.CheckResponse
-	151, // 193: pb.MetaService.CompactAll:output_type -> pb.CompactAllResponse
-	152, // 194: pb.MetaService.Compact:output_type -> pb.CompactResponse
-	153, // 195: pb.MetaService.ListSlices:output_type -> pb.ListSlicesResponse
-	154, // 196: pb.MetaService.CleanupSlices:output_type -> pb.CleanupSlicesResponse
-	155, // 197: pb.MetaService.ScanSlices:output_type -> pb.ScanSlicesResponse
-	156, // 198: pb.MetaService.HandleQuota:output_type -> pb.HandleQuotaResponse
-	157, // 199: pb.MetaService.ScanUserGroupUsage:output_type -> pb.ScanUserGroupUsageResponse
-	158, // 200: pb.MetaService.Chroot:output_type -> pb.ChrootResponse
-	159, // 201: pb.MetaService.CleanupTrashBefore:output_type -> pb.CleanupTrashBeforeResponse
-	160, // 202: pb.MetaService.CleanupDetachedNodesBefore:output_type -> pb.CleanupDetachedNodesBeforeResponse
-	161, // 203: pb.MetaService.ScanDeletedObject:output_type -> pb.ScanDeletedObjectResponse
-	2,   // 204: pb.MetaService.ScanChangelog:output_type -> pb.ScanChangelogResponse
-	162, // 205: pb.MetaService.NewDirHandler:output_type -> pb.NewDirHandlerResponse
-	163, // 206: pb.MetaService.DirHandlerList:output_type -> pb.DirHandlerListResponse
-	164, // 207: pb.MetaService.DirHandlerInsert:output_type -> pb.DirHandlerInsertResponse
-	165, // 208: pb.MetaService.DirHandlerDelete:output_type -> pb.DirHandlerDeleteResponse
-	166, // 209: pb.MetaService.DirHandlerClose:output_type -> pb.DirHandlerCloseResponse
-	167, // 210: pb.MetaService.DumpMeta:output_type -> pb.DumpMetaChunk
-	168, // 211: pb.MetaService.LoadMeta:output_type -> pb.LoadMetaResponse
-	169, // 212: pb.MetaService.DumpMetaV2:output_type -> pb.DumpMetaV2Chunk
-	170, // 213: pb.MetaService.LoadMetaV2:output_type -> pb.LoadMetaV2Response
-	131, // [131:214] is the sub-list for method output_type
-	48,  // [48:131] is the sub-list for method input_type
-	48,  // [48:48] is the sub-list for extension type_name
-	48,  // [48:48] is the sub-list for extension extendee
-	0,   // [0:48] is the sub-list for field type_name
+	71,  // 0: pb.ScanChangelogRequest.ctx:type_name -> pb.MetaContext
+	3,   // 1: pb.ScanChangelogResponse.entries:type_name -> pb.ChangelogEntry
+	71,  // 2: pb.StatFSRequest.ctx:type_name -> pb.MetaContext
+	71,  // 3: pb.LookupRequest.ctx:type_name -> pb.MetaContext
+	72,  // 4: pb.LookupResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 5: pb.ResolveRequest.ctx:type_name -> pb.MetaContext
+	72,  // 6: pb.ResolveResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 7: pb.AccessRequest.ctx:type_name -> pb.MetaContext
+	72,  // 8: pb.AccessResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 9: pb.GetAttrRequest.ctx:type_name -> pb.MetaContext
+	72,  // 10: pb.GetAttrResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 11: pb.SetAttrRequest.ctx:type_name -> pb.MetaContext
+	72,  // 12: pb.SetAttrRequest.attr:type_name -> pb.ProtoAttr
+	72,  // 13: pb.SetAttrResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 14: pb.CheckSetAttrRequest.ctx:type_name -> pb.MetaContext
+	72,  // 15: pb.CheckSetAttrRequest.attr:type_name -> pb.ProtoAttr
+	71,  // 16: pb.MknodRequest.ctx:type_name -> pb.MetaContext
+	72,  // 17: pb.MknodResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 18: pb.MkdirRequest.ctx:type_name -> pb.MetaContext
+	72,  // 19: pb.MkdirResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 20: pb.CreateRequest.ctx:type_name -> pb.MetaContext
+	72,  // 21: pb.CreateResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 22: pb.OpenRequest.ctx:type_name -> pb.MetaContext
+	72,  // 23: pb.OpenResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 24: pb.CloseRequest.ctx:type_name -> pb.MetaContext
+	71,  // 25: pb.UnlinkRequest.ctx:type_name -> pb.MetaContext
+	71,  // 26: pb.RmdirRequest.ctx:type_name -> pb.MetaContext
+	71,  // 27: pb.RenameRequest.ctx:type_name -> pb.MetaContext
+	72,  // 28: pb.RenameResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 29: pb.LinkRequest.ctx:type_name -> pb.MetaContext
+	72,  // 30: pb.LinkResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 31: pb.SymlinkRequest.ctx:type_name -> pb.MetaContext
+	72,  // 32: pb.SymlinkResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 33: pb.ReadLinkRequest.ctx:type_name -> pb.MetaContext
+	71,  // 34: pb.TruncateRequest.ctx:type_name -> pb.MetaContext
+	72,  // 35: pb.TruncateResponse.attr:type_name -> pb.ProtoAttr
+	71,  // 36: pb.FallocateRequest.ctx:type_name -> pb.MetaContext
+	71,  // 37: pb.ReaddirRequest.ctx:type_name -> pb.MetaContext
+	73,  // 38: pb.ReaddirResponse.entries:type_name -> pb.ProtoEntry
+	71,  // 39: pb.ReadRequest.ctx:type_name -> pb.MetaContext
+	74,  // 40: pb.ReadResponse.slices:type_name -> pb.ProtoSlice
+	71,  // 41: pb.WriteRequest.ctx:type_name -> pb.MetaContext
+	74,  // 42: pb.WriteRequest.slice:type_name -> pb.ProtoSlice
+	71,  // 43: pb.NewSliceRequest.ctx:type_name -> pb.MetaContext
+	71,  // 44: pb.InvalidateChunkCacheRequest.ctx:type_name -> pb.MetaContext
+	71,  // 45: pb.CopyFileRangeRequest.ctx:type_name -> pb.MetaContext
+	71,  // 46: pb.ResolveFileKeyRequest.ctx:type_name -> pb.MetaContext
+	71,  // 47: pb.RotateFileKeyRequest.ctx:type_name -> pb.MetaContext
+	0,   // 48: pb.WatchEvent.type:type_name -> pb.WatchEventType
+	70,  // 49: pb.WatchEvent.xattrs:type_name -> pb.WatchEvent.XattrsEntry
+	63,  // 50: pb.WatchEventBatch.events:type_name -> pb.WatchEvent
+	1,   // 51: pb.WatchCursorRejected.reason:type_name -> pb.WatchCursorRejectReason
+	65,  // 52: pb.WatchEventsResponse.started:type_name -> pb.WatchStarted
+	66,  // 53: pb.WatchEventsResponse.events:type_name -> pb.WatchEventBatch
+	67,  // 54: pb.WatchEventsResponse.cursor_rejected:type_name -> pb.WatchCursorRejected
+	68,  // 55: pb.WatchEventsResponse.heartbeat:type_name -> pb.WatchHeartbeat
+	75,  // 56: pb.MetaService.Init:input_type -> pb.InitRequest
+	76,  // 57: pb.MetaService.Load:input_type -> pb.LoadRequest
+	77,  // 58: pb.MetaService.NewSession:input_type -> pb.NewSessionRequest
+	78,  // 59: pb.MetaService.CloseSession:input_type -> pb.CloseSessionRequest
+	79,  // 60: pb.MetaService.FlushSession:input_type -> pb.FlushSessionRequest
+	80,  // 61: pb.MetaService.GetSession:input_type -> pb.GetSessionRequest
+	81,  // 62: pb.MetaService.ListSessions:input_type -> pb.ListSessionsRequest
+	82,  // 63: pb.MetaService.CleanStaleSessions:input_type -> pb.CleanStaleSessionsRequest
+	5,   // 64: pb.MetaService.StatFS:input_type -> pb.StatFSRequest
+	7,   // 65: pb.MetaService.Lookup:input_type -> pb.LookupRequest
+	9,   // 66: pb.MetaService.Resolve:input_type -> pb.ResolveRequest
+	11,  // 67: pb.MetaService.Access:input_type -> pb.AccessRequest
+	13,  // 68: pb.MetaService.GetAttr:input_type -> pb.GetAttrRequest
+	15,  // 69: pb.MetaService.SetAttr:input_type -> pb.SetAttrRequest
+	17,  // 70: pb.MetaService.CheckSetAttr:input_type -> pb.CheckSetAttrRequest
+	19,  // 71: pb.MetaService.Mknod:input_type -> pb.MknodRequest
+	21,  // 72: pb.MetaService.Mkdir:input_type -> pb.MkdirRequest
+	23,  // 73: pb.MetaService.Create:input_type -> pb.CreateRequest
+	25,  // 74: pb.MetaService.Open:input_type -> pb.OpenRequest
+	27,  // 75: pb.MetaService.Close:input_type -> pb.CloseRequest
+	29,  // 76: pb.MetaService.Unlink:input_type -> pb.UnlinkRequest
+	31,  // 77: pb.MetaService.Rmdir:input_type -> pb.RmdirRequest
+	33,  // 78: pb.MetaService.Rename:input_type -> pb.RenameRequest
+	35,  // 79: pb.MetaService.Link:input_type -> pb.LinkRequest
+	37,  // 80: pb.MetaService.Symlink:input_type -> pb.SymlinkRequest
+	39,  // 81: pb.MetaService.ReadLink:input_type -> pb.ReadLinkRequest
+	41,  // 82: pb.MetaService.Truncate:input_type -> pb.TruncateRequest
+	43,  // 83: pb.MetaService.Fallocate:input_type -> pb.FallocateRequest
+	45,  // 84: pb.MetaService.Readdir:input_type -> pb.ReaddirRequest
+	47,  // 85: pb.MetaService.Read:input_type -> pb.ReadRequest
+	49,  // 86: pb.MetaService.Write:input_type -> pb.WriteRequest
+	51,  // 87: pb.MetaService.NewSlice:input_type -> pb.NewSliceRequest
+	53,  // 88: pb.MetaService.InvalidateChunkCache:input_type -> pb.InvalidateChunkCacheRequest
+	55,  // 89: pb.MetaService.CopyFileRange:input_type -> pb.CopyFileRangeRequest
+	57,  // 90: pb.MetaService.ResolveFileKey:input_type -> pb.ResolveFileKeyRequest
+	59,  // 91: pb.MetaService.RotateFileKey:input_type -> pb.RotateFileKeyRequest
+	61,  // 92: pb.MetaService.RotateFileKeysByPaths:input_type -> pb.RotateFileKeysByPathsRequest
+	83,  // 93: pb.MetaService.Flock:input_type -> pb.FlockRequest
+	84,  // 94: pb.MetaService.Getlk:input_type -> pb.GetlkRequest
+	85,  // 95: pb.MetaService.Setlk:input_type -> pb.SetlkRequest
+	86,  // 96: pb.MetaService.ListLocks:input_type -> pb.ListLocksRequest
+	87,  // 97: pb.MetaService.GetXattr:input_type -> pb.GetXattrRequest
+	88,  // 98: pb.MetaService.SetXattr:input_type -> pb.SetXattrRequest
+	89,  // 99: pb.MetaService.RemoveXattr:input_type -> pb.RemoveXattrRequest
+	90,  // 100: pb.MetaService.ListXattr:input_type -> pb.ListXattrRequest
+	91,  // 101: pb.MetaService.GetParents:input_type -> pb.GetParentsRequest
+	92,  // 102: pb.MetaService.GetDirStat:input_type -> pb.GetDirStatRequest
+	93,  // 103: pb.MetaService.SetFacl:input_type -> pb.SetFaclRequest
+	94,  // 104: pb.MetaService.GetFacl:input_type -> pb.GetFaclRequest
+	95,  // 105: pb.MetaService.StoreToken:input_type -> pb.StoreTokenRequest
+	96,  // 106: pb.MetaService.UpdateToken:input_type -> pb.UpdateTokenRequest
+	97,  // 107: pb.MetaService.LoadToken:input_type -> pb.LoadTokenRequest
+	98,  // 108: pb.MetaService.DeleteTokens:input_type -> pb.DeleteTokensRequest
+	99,  // 109: pb.MetaService.ListTokens:input_type -> pb.ListTokensRequest
+	100, // 110: pb.MetaService.GetFormat:input_type -> pb.GetFormatRequest
+	101, // 111: pb.MetaService.Remove:input_type -> pb.RemoveRequest
+	102, // 112: pb.MetaService.BatchUnlink:input_type -> pb.BatchUnlinkRequest
+	103, // 113: pb.MetaService.GetSummary:input_type -> pb.GetSummaryRequest
+	104, // 114: pb.MetaService.GetTreeSummary:input_type -> pb.GetTreeSummaryRequest
+	105, // 115: pb.MetaService.Clone:input_type -> pb.CloneRequest
+	106, // 116: pb.MetaService.GetPaths:input_type -> pb.GetPathsRequest
+	107, // 117: pb.MetaService.Check:input_type -> pb.CheckRequest
+	108, // 118: pb.MetaService.CompactAll:input_type -> pb.CompactAllRequest
+	109, // 119: pb.MetaService.Compact:input_type -> pb.CompactRequest
+	110, // 120: pb.MetaService.ListSlices:input_type -> pb.ListSlicesRequest
+	111, // 121: pb.MetaService.CleanupSlices:input_type -> pb.CleanupSlicesRequest
+	112, // 122: pb.MetaService.ScanSlices:input_type -> pb.ScanSlicesRequest
+	113, // 123: pb.MetaService.HandleQuota:input_type -> pb.HandleQuotaRequest
+	114, // 124: pb.MetaService.ScanUserGroupUsage:input_type -> pb.ScanUserGroupUsageRequest
+	115, // 125: pb.MetaService.Chroot:input_type -> pb.ChrootRequest
+	116, // 126: pb.MetaService.CleanupTrashBefore:input_type -> pb.CleanupTrashBeforeRequest
+	117, // 127: pb.MetaService.CleanupDetachedNodesBefore:input_type -> pb.CleanupDetachedNodesBeforeRequest
+	118, // 128: pb.MetaService.ScanDeletedObject:input_type -> pb.ScanDeletedObjectRequest
+	2,   // 129: pb.MetaService.ScanChangelog:input_type -> pb.ScanChangelogRequest
+	64,  // 130: pb.MetaService.WatchEvents:input_type -> pb.WatchEventsRequest
+	119, // 131: pb.MetaService.NewDirHandler:input_type -> pb.NewDirHandlerRequest
+	120, // 132: pb.MetaService.DirHandlerList:input_type -> pb.DirHandlerListRequest
+	121, // 133: pb.MetaService.DirHandlerInsert:input_type -> pb.DirHandlerInsertRequest
+	122, // 134: pb.MetaService.DirHandlerDelete:input_type -> pb.DirHandlerDeleteRequest
+	123, // 135: pb.MetaService.DirHandlerClose:input_type -> pb.DirHandlerCloseRequest
+	124, // 136: pb.MetaService.DumpMeta:input_type -> pb.DumpMetaRequest
+	125, // 137: pb.MetaService.LoadMeta:input_type -> pb.LoadMetaChunk
+	126, // 138: pb.MetaService.DumpMetaV2:input_type -> pb.DumpMetaV2Request
+	127, // 139: pb.MetaService.LoadMetaV2:input_type -> pb.LoadMetaV2Chunk
+	128, // 140: pb.MetaService.Init:output_type -> pb.InitResponse
+	129, // 141: pb.MetaService.Load:output_type -> pb.LoadResponse
+	130, // 142: pb.MetaService.NewSession:output_type -> pb.NewSessionResponse
+	131, // 143: pb.MetaService.CloseSession:output_type -> pb.CloseSessionResponse
+	132, // 144: pb.MetaService.FlushSession:output_type -> pb.FlushSessionResponse
+	133, // 145: pb.MetaService.GetSession:output_type -> pb.GetSessionResponse
+	134, // 146: pb.MetaService.ListSessions:output_type -> pb.ListSessionsResponse
+	135, // 147: pb.MetaService.CleanStaleSessions:output_type -> pb.CleanStaleSessionsResponse
+	6,   // 148: pb.MetaService.StatFS:output_type -> pb.StatFSResponse
+	8,   // 149: pb.MetaService.Lookup:output_type -> pb.LookupResponse
+	10,  // 150: pb.MetaService.Resolve:output_type -> pb.ResolveResponse
+	12,  // 151: pb.MetaService.Access:output_type -> pb.AccessResponse
+	14,  // 152: pb.MetaService.GetAttr:output_type -> pb.GetAttrResponse
+	16,  // 153: pb.MetaService.SetAttr:output_type -> pb.SetAttrResponse
+	18,  // 154: pb.MetaService.CheckSetAttr:output_type -> pb.CheckSetAttrResponse
+	20,  // 155: pb.MetaService.Mknod:output_type -> pb.MknodResponse
+	22,  // 156: pb.MetaService.Mkdir:output_type -> pb.MkdirResponse
+	24,  // 157: pb.MetaService.Create:output_type -> pb.CreateResponse
+	26,  // 158: pb.MetaService.Open:output_type -> pb.OpenResponse
+	28,  // 159: pb.MetaService.Close:output_type -> pb.CloseResponse
+	30,  // 160: pb.MetaService.Unlink:output_type -> pb.UnlinkResponse
+	32,  // 161: pb.MetaService.Rmdir:output_type -> pb.RmdirResponse
+	34,  // 162: pb.MetaService.Rename:output_type -> pb.RenameResponse
+	36,  // 163: pb.MetaService.Link:output_type -> pb.LinkResponse
+	38,  // 164: pb.MetaService.Symlink:output_type -> pb.SymlinkResponse
+	40,  // 165: pb.MetaService.ReadLink:output_type -> pb.ReadLinkResponse
+	42,  // 166: pb.MetaService.Truncate:output_type -> pb.TruncateResponse
+	44,  // 167: pb.MetaService.Fallocate:output_type -> pb.FallocateResponse
+	46,  // 168: pb.MetaService.Readdir:output_type -> pb.ReaddirResponse
+	48,  // 169: pb.MetaService.Read:output_type -> pb.ReadResponse
+	50,  // 170: pb.MetaService.Write:output_type -> pb.WriteResponse
+	52,  // 171: pb.MetaService.NewSlice:output_type -> pb.NewSliceResponse
+	54,  // 172: pb.MetaService.InvalidateChunkCache:output_type -> pb.InvalidateChunkCacheResponse
+	56,  // 173: pb.MetaService.CopyFileRange:output_type -> pb.CopyFileRangeResponse
+	58,  // 174: pb.MetaService.ResolveFileKey:output_type -> pb.ResolveFileKeyResponse
+	60,  // 175: pb.MetaService.RotateFileKey:output_type -> pb.RotateFileKeyResponse
+	62,  // 176: pb.MetaService.RotateFileKeysByPaths:output_type -> pb.RotateFileKeysByPathsResponse
+	136, // 177: pb.MetaService.Flock:output_type -> pb.FlockResponse
+	137, // 178: pb.MetaService.Getlk:output_type -> pb.GetlkResponse
+	138, // 179: pb.MetaService.Setlk:output_type -> pb.SetlkResponse
+	139, // 180: pb.MetaService.ListLocks:output_type -> pb.ListLocksResponse
+	140, // 181: pb.MetaService.GetXattr:output_type -> pb.GetXattrResponse
+	141, // 182: pb.MetaService.SetXattr:output_type -> pb.SetXattrResponse
+	142, // 183: pb.MetaService.RemoveXattr:output_type -> pb.RemoveXattrResponse
+	143, // 184: pb.MetaService.ListXattr:output_type -> pb.ListXattrResponse
+	144, // 185: pb.MetaService.GetParents:output_type -> pb.GetParentsResponse
+	145, // 186: pb.MetaService.GetDirStat:output_type -> pb.GetDirStatResponse
+	146, // 187: pb.MetaService.SetFacl:output_type -> pb.SetFaclResponse
+	147, // 188: pb.MetaService.GetFacl:output_type -> pb.GetFaclResponse
+	148, // 189: pb.MetaService.StoreToken:output_type -> pb.StoreTokenResponse
+	149, // 190: pb.MetaService.UpdateToken:output_type -> pb.UpdateTokenResponse
+	150, // 191: pb.MetaService.LoadToken:output_type -> pb.LoadTokenResponse
+	151, // 192: pb.MetaService.DeleteTokens:output_type -> pb.DeleteTokensResponse
+	152, // 193: pb.MetaService.ListTokens:output_type -> pb.ListTokensResponse
+	153, // 194: pb.MetaService.GetFormat:output_type -> pb.GetFormatResponse
+	154, // 195: pb.MetaService.Remove:output_type -> pb.RemoveResponse
+	155, // 196: pb.MetaService.BatchUnlink:output_type -> pb.BatchUnlinkResponse
+	156, // 197: pb.MetaService.GetSummary:output_type -> pb.GetSummaryResponse
+	157, // 198: pb.MetaService.GetTreeSummary:output_type -> pb.GetTreeSummaryResponse
+	158, // 199: pb.MetaService.Clone:output_type -> pb.CloneResponse
+	159, // 200: pb.MetaService.GetPaths:output_type -> pb.GetPathsResponse
+	160, // 201: pb.MetaService.Check:output_type -> pb.CheckResponse
+	161, // 202: pb.MetaService.CompactAll:output_type -> pb.CompactAllResponse
+	162, // 203: pb.MetaService.Compact:output_type -> pb.CompactResponse
+	163, // 204: pb.MetaService.ListSlices:output_type -> pb.ListSlicesResponse
+	164, // 205: pb.MetaService.CleanupSlices:output_type -> pb.CleanupSlicesResponse
+	165, // 206: pb.MetaService.ScanSlices:output_type -> pb.ScanSlicesResponse
+	166, // 207: pb.MetaService.HandleQuota:output_type -> pb.HandleQuotaResponse
+	167, // 208: pb.MetaService.ScanUserGroupUsage:output_type -> pb.ScanUserGroupUsageResponse
+	168, // 209: pb.MetaService.Chroot:output_type -> pb.ChrootResponse
+	169, // 210: pb.MetaService.CleanupTrashBefore:output_type -> pb.CleanupTrashBeforeResponse
+	170, // 211: pb.MetaService.CleanupDetachedNodesBefore:output_type -> pb.CleanupDetachedNodesBeforeResponse
+	171, // 212: pb.MetaService.ScanDeletedObject:output_type -> pb.ScanDeletedObjectResponse
+	4,   // 213: pb.MetaService.ScanChangelog:output_type -> pb.ScanChangelogResponse
+	69,  // 214: pb.MetaService.WatchEvents:output_type -> pb.WatchEventsResponse
+	172, // 215: pb.MetaService.NewDirHandler:output_type -> pb.NewDirHandlerResponse
+	173, // 216: pb.MetaService.DirHandlerList:output_type -> pb.DirHandlerListResponse
+	174, // 217: pb.MetaService.DirHandlerInsert:output_type -> pb.DirHandlerInsertResponse
+	175, // 218: pb.MetaService.DirHandlerDelete:output_type -> pb.DirHandlerDeleteResponse
+	176, // 219: pb.MetaService.DirHandlerClose:output_type -> pb.DirHandlerCloseResponse
+	177, // 220: pb.MetaService.DumpMeta:output_type -> pb.DumpMetaChunk
+	178, // 221: pb.MetaService.LoadMeta:output_type -> pb.LoadMetaResponse
+	179, // 222: pb.MetaService.DumpMetaV2:output_type -> pb.DumpMetaV2Chunk
+	180, // 223: pb.MetaService.LoadMetaV2:output_type -> pb.LoadMetaV2Response
+	140, // [140:224] is the sub-list for method output_type
+	56,  // [56:140] is the sub-list for method input_type
+	56,  // [56:56] is the sub-list for extension type_name
+	56,  // [56:56] is the sub-list for extension extendee
+	0,   // [0:56] is the sub-list for field type_name
 }
 
 func init() { file_meta_proto_init() }
@@ -4599,18 +5287,25 @@ func file_meta_proto_init() {
 	file_meta_admin_proto_init()
 	file_meta_streaming_proto_init()
 	file_meta_dir_handler_proto_init()
+	file_meta_proto_msgTypes[67].OneofWrappers = []any{
+		(*WatchEventsResponse_Started)(nil),
+		(*WatchEventsResponse_Events)(nil),
+		(*WatchEventsResponse_CursorRejected)(nil),
+		(*WatchEventsResponse_Heartbeat)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_meta_proto_rawDesc), len(file_meta_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   61,
+			NumEnums:      2,
+			NumMessages:   69,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_meta_proto_goTypes,
 		DependencyIndexes: file_meta_proto_depIdxs,
+		EnumInfos:         file_meta_proto_enumTypes,
 		MessageInfos:      file_meta_proto_msgTypes,
 	}.Build()
 	File_meta_proto = out.File

@@ -142,7 +142,12 @@ func exposeMetrics(c *cli.Context, registerer prometheus.Registerer, registry *p
 	return metricsAddr
 }
 
-func wrapRegister(c *cli.Context, mp, name string) (prometheus.Registerer, *prometheus.Registry) {
+// metricsCommonLabels builds the common label set every command metric
+// carries (mp, vol_name, juicefs_version, instance, plus --custom-labels):
+// extracted from wrapRegister (fix-events-bridge-reader-live-tail, task 1.2)
+// so the events bridge registerer in cmd/meta_proxy.go wraps the same labels
+// and its families carry exactly the label set of go_redis_pool_* (D1).
+func metricsCommonLabels(c *cli.Context, mp, name string) prometheus.Labels {
 	commonLabels := prometheus.Labels{"mp": mp, "vol_name": name, "juicefs_version": version.Version()}
 	if h, err := os.Hostname(); err == nil {
 		commonLabels["instance"] = h
@@ -161,6 +166,11 @@ func wrapRegister(c *cli.Context, mp, name string) (prometheus.Registerer, *prom
 			commonLabels[splited[0]] = splited[1]
 		}
 	}
+	return commonLabels
+}
+
+func wrapRegister(c *cli.Context, mp, name string) (prometheus.Registerer, *prometheus.Registry) {
+	commonLabels := metricsCommonLabels(c, mp, name)
 	registry := prometheus.NewRegistry() // replace default so only JuiceFS metrics are exposed
 	registerer := prometheus.WrapRegistererWithPrefix("juicefs_",
 		prometheus.WrapRegistererWith(commonLabels, registry))

@@ -1,0 +1,733 @@
+//go:build windows
+// +build windows
+
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Package cfprovider — движок провайдера Windows Cloud Files API
+// (design.md): жизненный цикл соединения с sync root, индекс,
+// плейсхолдеры, пулы гидратации и выгрузки (этапы 2+ лестницы MVP).
+//
+// Обращения к cldapi.dll — только через интерфейс cfapi.SyncRootAPI:
+// движок проверяется на подменной реализации без зарегистрированного
+// sync root (design.md, инвариант «Движок проверяется без CfAPI»).
+package cfprovider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/juicedata/juicefs/pkg/cfapi"
+	"github.com/juicedata/juicefs/pkg/fs"
+	"github.com/juicedata/juicefs/pkg/utils"
+)
+
+var logger = utils.GetLogger("cfprovider")
+
+// DefaultFetchWorkers — размер пула гидратации по умолчанию (design.md
+// D3/D7); единая точка правды для флага --hydration-workers serve (значение
+// флага по умолчанию) и New. Переопределяется WithFetchWorkers (замер M2
+// при N=1/8/64 параллельных FETCH_DATA).
+const DefaultFetchWorkers = 4
+
+// Provider — провайдер Cloud Files API (design.md): проверка регистрации,
+// единственный экземпляр (именованный mutex), подключение
+// CfConnectSyncRoot с таблицей callback'ов; с подключённым data path
+// (WithData) — наполнение плейсхолдерами, маркер готовности, воркер
+// наполнения детей каталогов (этап 2) и пул гидратации FETCH_DATA
+// (этап 3 лестницы MVP).
+type Provider struct {
+	root     string // путь sync root, например %USERPROFILE%\AgioDrive
+	volume   string // имя тома для логов (маркер готовности)
+	api      cfapi.SyncRootAPI
+	dispatch cfapi.CallbackDispatcher // nil никогда: New ставит заглушку-логгер
+
+	// Data path этапа 2 (WithData; nil — режим этапа 1 без наполнения):
+	fsys     *fs.FileSystem   // pkg/fs поверх meta+chunk (design.md Integration Points)
+	idx      *Index           // inode → путь, журнал в каталоге состояния
+	backend  backendLister    // записи backend (реально — BackendFS)
+	fbackend fetchBackend     // данные backend для гидрации (реально — fsFetchBackend)
+	store    placeholderStore // локальный диск + CfAPI (реально — osStore)
+	local    localLister      // локальное перечисление каталогов (реально — osLocalLister)
+
+	// Пул гидратации (этап 3, design.md D7): fetchWorkers — число воркеров
+	// (конфиг — WithFetchWorkers/флаг --hydration-workers; дефолт 4),
+	// bufs — страница-выровненные буферы TRANSFER_DATA (VirtualAlloc,
+	// вне Go-кучи — M3).
+	fetchWorkers int
+	bufs         *cfapi.BufferPool
+
+	// Пул выгрузки (этап 5, design.md D8/D9): istore — CfAPI-операции
+	// плейсхолдеров write-пути (PlaceholderState/SetInSync), ibackend —
+	// write-API pkg/fs (ставится WithData); ingestWorkers воркеров
+	// разбирают очередь коалисера (объединение уведомлений по пути с
+	// задержкой ingestDelay; часы clock — injectable для тестов).
+	// Повтор открытия занятого локального файла — ingestRetryDelay →
+	// ingestMaxRetryDelay (design.md D8 шаг 3); та же база — повторы
+	// удаления занятого файла на финализации (U18-α replace-after-upload,
+	// до ingestRemoveAttempts попыток; remover — точка подмены в тестах).
+	// ingestFailed — задания, снятые после отказа пересоздания
+	// плейсхолдера (диагностика, аналог walk failed; контент выгружен —
+	// повторит следующий close/рестарт). readOnly (--read-only serve)
+	// отключает выгрузку: классификация close-уведомлений и notify-операций
+	// игнорирует всё с однократным логом (спека «Режим без записи»).
+	istore              ingestStore
+	ibackend            ingestBackend
+	remover             localRemover
+	ingestWorkers       int
+	ingestDelay         time.Duration
+	ingestRetryDelay    time.Duration
+	ingestMaxRetryDelay time.Duration
+	stateQueryTimeout   time.Duration // потолок STANDARD-запроса (U19; injectable — тесты)
+	ingestFailed        atomic.Int64
+	clock               ingestClock
+	readOnly            bool
+	readOnlyOnce        sync.Once
+
+	// Журнал невыполненных операций backend (этап 6, design.md D9, задачи
+	// 6.3/6.5; ставится WithJournal из serve): неуспешные выгрузка/удаление/
+	// переименование/mkdir повторяются replayer'ом с нарастающей паузой
+	// journalRetryBase → journalRetryMax, в том числе после перезапуска.
+	// ingestDb — коалисер пула выгрузки (для reconcile/queueUpload);
+	// activeUploads — активные выгрузки для отмены при REMOVED (задача 6.5);
+	// syncRootWarnOnce — однократный Warn удаления sync root (задача 6.2);
+	// dirRenameOld — сопоставление OLD/NEW_NAME dir-событий watcher'а.
+	journal           *Journal
+	journalRetryBase  time.Duration
+	journalRetryMax   time.Duration
+	ingestDbMu        sync.Mutex
+	ingestDb          *ingestDebouncer
+	uploadLocks       sync.Map // lower(fsPath) → *sync.Mutex (сериализация выгрузок пути)
+	activeMu          sync.Mutex
+	activeUploads     map[string]*uploadHandle
+	syncRootWarnOnce  sync.Once
+	dirRenameMu       sync.Mutex
+	dirRenamePending  []string // FIFO OLD_NAME-событий (пары по смежности с NEW)
+	dirRenameOldLimit int
+
+	// Супрессия собственных событий watcher'а (U18-α replace-after-upload):
+	// финализация удаляет и пересоздаёт локальную запись — remove/create
+	// события watcher'а на САМОГО себя классифицировались как «plain →
+	// upload» (в окне отсутствия/пересоздания записи) и создавали
+	// самоподдерживающуюся петлю повторных выгрузок (живой ретест 27.11).
+	// Перед remove финализация ставит дедлайн на ключ (lower fsPath);
+	// classify до истечения дедлайна событие игнорирует. Записи истекают
+	// естественно и вручную не удаляются (рост ограничен числом выгрузок).
+	selfEventMu    sync.Mutex
+	selfEventUntil map[string]time.Time
+
+	// Подписчик на серверные события hub (add-cfapi-events-consumer,
+	// design.md D2/D13; ставится WithEvents из serve после WithJournal):
+	// конфиг P1–P14, клиент меты (EventsMeta), курсор events.cursor, кольцо
+	// дедупликации, буфер событий. nil — подписка выключена (флаг
+	// --events-subscription не задан): поведение без изменений (design.md D13).
+	events *Events
+
+	// Старт пула выгрузки (StartIngest из serve после маркера готовности;
+	// guard — как у walk): ingestMu/ingestStarted.
+	ingestMu      sync.Mutex
+	ingestStarted bool
+
+	// Воркеры этапа 2: жизненный цикл внутренних горутин (наполнение,
+	// готовность, walk) — канал stop, закрывается в Stop; wg ждёт их
+	// завершения. Отдельный mutex: Stop держит p.mu во время wg.Wait —
+	// воркеры читают stop без p.mu, иначе взаимная блокировка.
+	stopMu sync.RWMutex
+	stop   chan struct{}
+	wg     sync.WaitGroup
+
+	// Маркер готовности (спека «Готовность», «Hub недоступен»): выводится
+	// ровно один раз за запуск — после соединения и наполнения верхнего
+	// уровня; readyLoop повторяет попытки с нарастающей паузой. readyCh —
+	// для WaitReady: старт фонового walk после маркера (design.md D6, такт 2).
+	readyOnce  sync.Once
+	ready      atomic.Bool
+	readyCh    chan struct{}
+	retryDelay time.Duration // база нарастающей паузы; тесты сокращают
+
+	// Фоновый walk hub (design.md D6, такт 2; walk.go): параметры retry
+	// листинга (транзиентные ошибки — backoff) и интервала прогресса;
+	// тесты сокращают. rootSubdirs — стартовая очередь из populateTopLevel;
+	// walkStarted исключает второй walk на запуск провайдера.
+	// Точки входа обхода (design.md D14, задача 6.1): walkRunning —
+	// эксклюзивность BFS (RunWalk возвращает ErrWalkRunning вторым
+	// параллельным вызовом; ставится и StartWalk). walkTouchSince — снимок
+	// seq журнала касаний на время BFS (design.md D15, задача 7.1;
+	// walkTouchDisabled — вне обхода): обходы эксклюзивны (walkRunning) и
+	// populateTopLevel завершается до старта walk (design.md D13), поле
+	// читается/пишется под walkMu. Тесты зовут runWalk/populateDirectory
+	// напрямую — снимок передаётся полем, а не параметром.
+	walkRetryDelay       time.Duration
+	walkRetryMax         time.Duration
+	walkProgressInterval time.Duration
+	walkMu               sync.Mutex
+	rootSubdirs          []string
+	walkStarted          bool
+	walkRunning          bool
+	walkTouchSince       uint64
+
+	mu      sync.Mutex
+	running bool
+	conn    *cfapi.Connection // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
+	mutex   windows.Handle    // именованный mutex единственного экземпляра
+}
+
+// New создаёт провайдера для sync root root. api == nil — реальный
+// cldapi.dll (cfapi.OS); dispatch == nil — заглушка-логгер: задания
+// callback'ов только логируются и не блокируют фильтр (пулы воркеров —
+// этапы 2+; в тестах передаётся *cfapi.Dispatcher).
+func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDispatcher) *Provider {
+	if api == nil {
+		api = cfapi.OS
+	}
+	if dispatch == nil {
+		dispatch = &loggingDispatcher{}
+	}
+	return &Provider{
+		root:                 root,
+		volume:               volume,
+		api:                  api,
+		dispatch:             dispatch,
+		backend:              nil,
+		store:                osStore{},
+		local:                osLocalLister{},
+		fetchWorkers:         DefaultFetchWorkers,
+		bufs:                 cfapi.NewBufferPool(DefaultFetchWorkers),
+		istore:               osStore{},
+		remover:              osRemover{},
+		ingestWorkers:        DefaultIngestWorkers,
+		ingestDelay:          ingestDebounceDelay,
+		ingestRetryDelay:     500 * time.Millisecond,
+		ingestMaxRetryDelay:  30 * time.Second,
+		stateQueryTimeout:    stateQueryTimeout,
+		selfEventUntil:       make(map[string]time.Time),
+		clock:                wallClock{},
+		journalRetryBase:     journalRetryBase,
+		journalRetryMax:      journalRetryMax,
+		activeUploads:        make(map[string]*uploadHandle),
+		dirRenameOldLimit:    256,
+		retryDelay:           2 * time.Second,
+		readyCh:              make(chan struct{}),
+		walkRetryDelay:       time.Second,
+		walkRetryMax:         30 * time.Second,
+		walkProgressInterval: 5 * time.Second,
+		walkTouchSince:       walkTouchDisabled,
+	}
+}
+
+// WithJournal подключает журнал невыполненных операций backend (этап 6,
+// design.md D9; serve создаёт его в каталоге состояния рядом с индексом).
+// Без журнала невыполненные операции не повторяются после перезапуска
+// (режим диагностики/тестов этапа 5).
+func (p *Provider) WithJournal(j *Journal) *Provider {
+	p.journal = j
+	return p
+}
+
+// WithData подключает data path (design.md Integration Points): fs.FileSystem
+// поверх meta+chunk и индекс плейсхолдеров. Только после этого Start
+// запускает наполнение и маркер готовности; без data path провайдер работает
+// в режиме этапа 1 (соединение без наполнения — тесты).
+func (p *Provider) WithData(fsys *fs.FileSystem, idx *Index) *Provider {
+	p.fsys = fsys
+	p.idx = idx
+	if fsys != nil {
+		p.backend = NewBackendFS(fsys)
+		p.fbackend = fsFetchBackend{fsys: fsys}
+		p.ibackend = fsIngestBackend{fsys: fsys}
+		idx.SetResolver(func(ctx context.Context, ino uint64) (string, bool) {
+			return resolveInoMeta(ctx, p, ino)
+		})
+	}
+	return p
+}
+
+// WithFetchWorkers задаёт размер пула гидратации (design.md D7; флаг
+// --hydration-workers serve, замер M2 при N=1/8/64). Значения < 1
+// приводятся к 1. Буферный пул пересоздаётся под новый размер, пока в нём
+// нет ни занятых, ни свободных буферов (конфигурация до Start; при живых
+// буферах пул сохраняется прежний).
+func (p *Provider) WithFetchWorkers(n int) *Provider {
+	if n < 1 {
+		n = 1
+	}
+	p.fetchWorkers = n
+	if p.bufs == nil || poolUnused(p.bufs) {
+		if p.bufs != nil {
+			p.bufs.Close()
+		}
+		p.bufs = cfapi.NewBufferPool(n)
+	}
+	return p
+}
+
+// WithIngestWorkers задаёт размер пула выгрузки (design.md D8; дефолт
+// DefaultIngestWorkers; тесты сокращают до 1). Значения < 1 приводятся к 1.
+func (p *Provider) WithIngestWorkers(n int) *Provider {
+	if n < 1 {
+		n = 1
+	}
+	p.ingestWorkers = n
+	return p
+}
+
+// WithReadOnly включает режим без записи (флаг --read-only serve, спека
+// «Режим без записи», задача 5.6): классификация close-уведомлений
+// игнорирует всё — локальные изменения не передаются в backend; гидрация,
+// walk и pin не меняются. Локальные файлы остаются на диске без изменений.
+func (p *Provider) WithReadOnly(on bool) *Provider {
+	p.readOnly = on
+	return p
+}
+
+// hasDataPath — подключены ли backend и индекс (тесты ставят fake-backend
+// напрямую, не через WithData).
+func (p *Provider) hasDataPath() bool {
+	return p.backend != nil && p.idx != nil
+}
+
+// poolUnused — в пуле нет ни занятых, ни свободных буферов (никогда не
+// использовался либо закрыт с возвратом всех буферов): его можно закрыть и
+// заменить.
+func poolUnused(pool *cfapi.BufferPool) bool {
+	allocs, frees := pool.Stats()
+	return allocs == frees && pool.Busy() == 0 && pool.Idle() == 0
+}
+
+// Start запускает провайдера: проверка регистрации sync root, захват
+// именованного mutex (второй экземпляр получает ошибку ДО подключения —
+// спека «Второй экземпляр»), подключение к sync root. С подключённым data
+// path дополнительно запускаются воркер наполнения детей каталогов и цикл
+// готовности (наполнение верхнего уровня с повторами и маркер). Фоновый
+// walk hub (design.md D6, такт 2) стартует отдельно — StartWalk из serve
+// после маркера готовности. ctx — жизненный цикл движка; внутренние
+// горутины останавливаются также Stop.
+func (p *Provider) Start(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running {
+		return errors.New("cfprovider: provider is already running")
+	}
+	if err := p.api.Available(); err != nil {
+		return fmt.Errorf("cfprovider: cldapi.dll is not available (Windows 10 1709+ required): %w", err)
+	}
+	if !isSyncRootRegistered(p.api, p.root) {
+		return fmt.Errorf("cfprovider: sync root %s is not registered; run 'juicefs clouddrive register --root %s' first", p.root, p.root)
+	}
+
+	// Единственный экземпляр: mutex до CfConnectSyncRoot (design.md D4).
+	h, err := acquireInstanceMutex(p.root)
+	if err != nil {
+		return err
+	}
+
+	// Приёмник заданий устанавливается до подключения: callback'и могут
+	// прийти сразу после CfConnectSyncRoot.
+	cfapi.SetDispatcher(p.dispatch)
+	conn, err := p.api.Connect(p.root, cfapi.CallbackTable(), 0, cfapi.ConnectFlagRequireFullFilePath)
+	if err != nil {
+		cfapi.SetDispatcher(nil)
+		_ = windows.CloseHandle(h)
+		return fmt.Errorf("cfprovider: CfConnectSyncRoot(%s): %w", p.root, err)
+	}
+	p.conn = conn
+	p.mutex = h
+	p.stopMu.Lock()
+	p.stop = make(chan struct{})
+	p.stopMu.Unlock()
+	p.running = true
+	// Пул буферов закрывается в Stop (задача 3.3: гарантированный возврат);
+	// на повторный Start он создаётся заново под текущий размер пула
+	// гидратации — замена безопасна, пока нет ни занятых, ни свободных
+	// буферов (воркеры на этот момент не запущены).
+	if p.bufs == nil || poolUnused(p.bufs) {
+		if p.bufs != nil {
+			p.bufs.Close()
+		}
+		p.bufs = cfapi.NewBufferPool(p.fetchWorkers)
+	}
+	if p.hasDataPath() {
+		p.wg.Add(2)
+		go func() {
+			defer p.wg.Done()
+			runPopulation(ctx, p)
+		}()
+		go func() {
+			defer p.wg.Done()
+			p.readyLoop(ctx)
+		}()
+	}
+	if p.fbackend != nil && p.idx != nil {
+		// Пул гидратации (design.md D7, этап 3): воркеры обслуживают
+		// очередь FETCH_DATA диспетчера и переполнения (U13).
+		p.startFetchPool(ctx)
+	}
+	logger.Infof("provider connected to sync root %s (volume %s)", p.root, p.volume)
+	return nil
+}
+
+// Stop останавливает провайдера: отключение CfDisconnectSyncRoot,
+// остановка внутренних горутин и освобождение именованного mutex.
+// Идемпотентен: на не запущенном провайдере ничего не делает.
+func (p *Provider) Stop() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.running {
+		return nil
+	}
+	var firstErr error
+	cfapi.SetDispatcher(nil)
+	if err := p.api.DisconnectSyncRoot(p.conn.Key); err != nil {
+		firstErr = fmt.Errorf("cfprovider: CfDisconnectSyncRoot(%s): %w", p.root, err)
+		logger.Error(firstErr)
+	}
+	p.conn = nil
+	// Остановка воркеров этапа 2 до закрытия mutex: горутины завершаются
+	// по закрытию stop, Stop ждёт их завершения.
+	p.stopMu.Lock()
+	if p.stop != nil {
+		close(p.stop)
+		p.stop = nil
+	}
+	p.stopMu.Unlock()
+	p.wg.Wait()
+	// Воркеры завершены (буферы возвращены defer'ами) — пул можно закрыть.
+	if p.bufs != nil {
+		p.bufs.Close()
+	}
+	// Walk завершён (goroutine'ы в wg) — разрешён на следующем запуске.
+	p.walkMu.Lock()
+	p.walkStarted = false
+	p.walkMu.Unlock()
+	// Пул выгрузки завершён — разрешён на следующем запуске; коалисер
+	// снимается (queueUpload после остановки уходит в журнал).
+	p.ingestMu.Lock()
+	p.ingestStarted = false
+	p.ingestDbMu.Lock()
+	p.ingestDb = nil
+	p.ingestDbMu.Unlock()
+	p.ingestMu.Unlock()
+	if p.mutex != 0 {
+		// «Освобождение» mutex — закрытие единственного хендла: объект
+		// уничтожается, следующий экземпляр сможет его создать. ReleaseMutex
+		// не используется: владение mutex привязано к OS-потоку и ненадёжно
+		// для горутин; mutex здесь — маркер существования, а не блокировка.
+		if err := windows.CloseHandle(p.mutex); err != nil {
+			logger.Warnf("CloseHandle(mutex): %v", err)
+		}
+		p.mutex = 0
+	}
+	p.running = false
+	logger.Infof("provider stopped for sync root %s", p.root)
+	return firstErr
+}
+
+// readyLoop добивается наполнения верхнего уровня и после успеха выводит
+// маркер готовности ровно один раз (спеки «Готовность», «Hub недоступен»):
+// недоступный hub (ошибки чтения backend) не завершает процесс — попытки
+// продолжаются с нарастающей паузой до успеха, отмены ctx или Stop.
+func (p *Provider) readyLoop(ctx context.Context) {
+	const maxDelay = 30 * time.Second
+	delay := p.retryDelay
+	for attempt := 1; ; attempt++ {
+		err := populateTopLevel(ctx, p)
+		if err == nil {
+			p.markReady()
+			return
+		}
+		stop := p.stopChan()
+		if ctx.Err() != nil || stop == nil {
+			return
+		}
+		logger.Warnf("top-level population attempt %d failed: %v; retrying in %s", attempt, err, delay)
+		if !sleepCtx(ctx, stop, delay) {
+			return
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+}
+
+// stopChan — снимок канала остановки (nil после Stop).
+func (p *Provider) stopChan() chan struct{} {
+	p.stopMu.RLock()
+	defer p.stopMu.RUnlock()
+	return p.stop
+}
+
+// markReady выводит маркер готовности `OK, <имя тома> is ready` ровно один
+// раз за запуск (design.md D4, контракт для supervisor'а agio-drive) и
+// закрывает readyCh — сигнал старта фонового walk (design.md D6, такт 2).
+func (p *Provider) markReady() {
+	p.readyOnce.Do(func() {
+		p.ready.Store(true)
+		close(p.readyCh)
+		logger.Infof("OK, %s is ready", p.volume)
+	})
+}
+
+// Ready — выведен ли уже маркер готовности.
+func (p *Provider) Ready() bool {
+	return p.ready.Load()
+}
+
+// WaitReady ждёт маркер готовности, отмену ctx или остановку провайдера:
+// true — маркер выведен (верхний уровень заселён, можно стартовать walk —
+// design.md D6, такт 2). false — остановка без маркера.
+func (p *Provider) WaitReady(ctx context.Context) bool {
+	stop := p.stopChan()
+	select {
+	case <-p.readyCh:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-stop:
+		return false
+	}
+}
+
+// setRootSubdirs сохраняет подкаталоги верхнего уровня — стартовую очередь
+// фонового walk (design.md D6, шаг 5 Execution Flow: «очередь = каталоги
+// верхнего уровня»).
+func (p *Provider) setRootSubdirs(dirs []string) {
+	p.walkMu.Lock()
+	p.rootSubdirs = dirs
+	p.walkMu.Unlock()
+}
+
+// takeRootSubdirs забирает стартовую очередь walk (повторный вызов — nil).
+func (p *Provider) takeRootSubdirs() []string {
+	p.walkMu.Lock()
+	defer p.walkMu.Unlock()
+	dirs := p.rootSubdirs
+	p.rootSubdirs = nil
+	return dirs
+}
+
+// sleepCtx ждёт d либо первой из отмен: ctx или закрытия stop.
+func sleepCtx(ctx context.Context, stop chan struct{}, d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-stop:
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-stop:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// fsPathOf переводит локальный путь в путь в стиле fs (разделитель "/", от
+// корня): путь корня → "/", ребёнок → "/sub", относительный вход ("sub")
+// трактуется как путь относительно корня → "/sub". Пустой ввод и путь вне
+// sync root по обоим вариантам префикса (другой том, ".."-побег, чужой
+// префикс-каталог) → "" — не парсится: вызывающий код решает, что делать
+// (handleFetchPlaceholders падает в резолв через FileIdentity).
+//
+// Префикс корня распознаётся в ДВУХ вариантах (живая проба U2, 2026-11-27:
+// фильтр с RequireFullFilePath шлёт NormalizedPath БЕЗ буквы диска —
+// относительный имени тома DOS: `\Users\<user>\AgioDrive\companies`):
+// с томом (`C:\Users\<user>\AgioDrive`) и без (`\Users\<user>\AgioDrive`).
+// Вариант без тома сравнивается по «хвосту» — ведущие разделители (в т.ч.
+// удвоенные после Clean) отрезаются. Сравнение без учёта регистра:
+// файловая система Windows регистронезависима, регистр NormalizedPath
+// фильтр не гарантирует.
+func (p *Provider) fsPathOf(localPath string) string {
+	if localPath == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(localPath) // "/" и "\\" → "\", ".." схлопываются
+	low := strings.ToLower(cleaned)
+
+	// Относительный вход (без тома и без ведущего разделителя) — уже
+	// относительно sync root.
+	if !strings.HasPrefix(low, `\`) && filepath.VolumeName(cleaned) == "" {
+		rel := filepath.ToSlash(cleaned)
+		if rel == ".." || strings.HasPrefix(rel, "../") {
+			return "" // побег за пределы корня
+		}
+		if rel == "." {
+			return "/"
+		}
+		return "/" + rel
+	}
+
+	rootFull := strings.ToLower(filepath.Clean(p.root))
+	rootNoVol := strings.TrimPrefix(rootFull, strings.ToLower(filepath.VolumeName(p.root)))
+	var rel string
+	matched := false
+	switch {
+	case low == rootFull || low == rootNoVol:
+		matched = true // корень
+	case strings.HasPrefix(low, rootFull+`\`):
+		matched = true
+		rel = filepath.ToSlash(strings.TrimPrefix(low, rootFull+`\`))
+	default:
+		// Вариант без тома: сравнение по «хвосту» — ведущие разделители
+		// отрезаются с обеих сторон ( `\Users\...`, `\\Users\...`).
+		rootTail := strings.TrimPrefix(rootNoVol, `\`)
+		tail := strings.TrimLeft(low, `\`)
+		if rootTail != "" && tail != "" {
+			switch {
+			case tail == rootTail:
+				matched = true // корень
+			case strings.HasPrefix(tail, rootTail+`\`):
+				matched = true
+				rel = filepath.ToSlash(strings.TrimPrefix(tail, rootTail+`\`))
+			}
+		}
+	}
+	if !matched {
+		return "" // вне sync root по обоим вариантам префикса — FileID-ветка
+	}
+	if rel == "" {
+		return "/"
+	}
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "" // ".."-побег за пределы корня
+	}
+	return "/" + rel
+}
+
+// acquireInstanceMutex захватывает именованный mutex единственного экземпляра
+// провайдера для корня root. Имя производное от пути sync root (санитизирован:
+// запрещённые в имени mutex символы заменяются), пространство имён Local —
+// контроль в рамках сессии пользователя (сервисов у прототипа нет; поведение
+// второго CfConnectSyncRoot на тот же корень — проба U10). Хендл закрывается
+// в Stop — «освобождение» единственного экземпляра.
+func acquireInstanceMutex(root string) (windows.Handle, error) {
+	name := mutexName(root)
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, fmt.Errorf("cfprovider: mutex name %q: %w", name, err)
+	}
+	h, err := windows.CreateMutex(nil, false, namePtr)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			// Хендл валиден даже при ERROR_ALREADY_EXISTS — закрываем его.
+			_ = windows.CloseHandle(h)
+			return 0, fmt.Errorf("cfprovider: another provider instance for %s is already running (mutex %s)", root, name)
+		}
+		return 0, fmt.Errorf("cfprovider: CreateMutex(%s): %w", name, err)
+	}
+	return h, nil
+}
+
+// mutexName — имя mutex для sync root root.
+func mutexName(root string) string {
+	safe := strings.Map(func(r rune) rune {
+		switch r {
+		case '\\', '/', ':', '"', '<', '>', '|', '?', '*':
+			return '_'
+		}
+		return r
+	}, root)
+	return `Local\juicefs-clouddrive-` + safe
+}
+
+// isSyncRootRegistered проверяет регистрацию sync root: успешный запрос
+// CF_SYNC_ROOT_BASIC_INFO по пути означает, что путь под зарегистрированным
+// sync root (ошибка — не зарегистрирован или cldflt не видит корень;
+// живое поведение — проба U1, в тестах — подменный api).
+func isSyncRootRegistered(api cfapi.SyncRootAPI, root string) bool {
+	var info cfapi.CFSyncRootBasicInfo
+	buf := (*[unsafe.Sizeof(info)]byte)(unsafe.Pointer(&info))[:]
+	var returned uint32
+	return api.GetSyncRootInfoByPath(root, cfapi.SyncRootInfoBasic, buf, &returned) == nil
+}
+
+// loggingDispatcher — заглушка приёмника заданий этапа 1: каждое задание
+// callback'а логируется и отбрасывается без ввода-вывода и без блокировки —
+// фильтр не ломается (thunk возвращается сразу). Пулы воркеров движка,
+// разбирающие очереди, — задачи этапов 2+.
+type loggingDispatcher struct{}
+
+func (loggingDispatcher) OnFetchData(job *cfapi.FetchDataJob) error {
+	logger.Debugf("drop FETCH_DATA: transferKey=%d file=%d off=%d len=%d", job.TransferKey, job.FileID, job.RequiredOffset, job.RequiredLength)
+	return nil
+}
+
+func (loggingDispatcher) OnCancelFetchData(job *cfapi.CancelFetchDataJob) error {
+	logger.Debugf("drop CANCEL_FETCH_DATA: transferKey=%d", job.TransferKey)
+	return nil
+}
+
+func (loggingDispatcher) OnFetchPlaceholders(job *cfapi.FetchPlaceholdersJob) error {
+	logger.Debugf("drop FETCH_PLACEHOLDERS: transferKey=%d pattern=%q", job.TransferKey, job.Pattern)
+	return nil
+}
+
+func (loggingDispatcher) OnCancelFetchPlaceholders(job *cfapi.CancelFetchPlaceholdersJob) error {
+	logger.Debugf("drop CANCEL_FETCH_PLACEHOLDERS: transferKey=%d", job.TransferKey)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyFileCloseCompletion(job *cfapi.NotifyFileCloseCompletionJob) error {
+	logger.Debugf("drop NOTIFY_FILE_CLOSE_COMPLETION: path=%q size=%d", job.Path, job.FileSize)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyFileRenamed(job *cfapi.NotifyFileRenamedJob) error {
+	logger.Debugf("drop NOTIFY_FILE_RENAMED: %q -> %q", job.SourcePath, job.TargetPath)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyFileDeleted(job *cfapi.NotifyFileDeletedJob) error {
+	logger.Debugf("drop NOTIFY_FILE_DELETED: path=%q", job.Path)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyDehydrate(job *cfapi.NotifyDehydrateJob) error {
+	logger.Debugf("drop NOTIFY_DEHYDRATE: path=%q", job.Path)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyDirectoryCreated(job *cfapi.NotifyDirectoryCreatedJob) error {
+	logger.Debugf("drop NOTIFY_DIRECTORY_CREATED: path=%q", job.Path)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyDirectoryRenamed(job *cfapi.NotifyDirectoryRenamedJob) error {
+	logger.Debugf("drop NOTIFY_DIRECTORY_RENAMED: %q -> %q", job.SourcePath, job.TargetPath)
+	return nil
+}
+
+func (loggingDispatcher) OnNotifyDirectoryDeleted(job *cfapi.NotifyDirectoryDeletedJob) error {
+	logger.Debugf("drop NOTIFY_DIRECTORY_DELETED: path=%q", job.Path)
+	return nil
+}

@@ -1,3 +1,6 @@
+//go:build windows && !cfapionly
+// +build windows,!cfapionly
+
 /*
  * JuiceFS, Copyright 2020 Juicedata, Inc.
  *
