@@ -98,9 +98,34 @@ type sliceWriter struct {
 	dep       *sliceWriter
 }
 
+const (
+	// sliceRetryBaseDelay is the initial sleep between NewSlice retries in
+	// prepareID; it doubles after every failed attempt.
+	sliceRetryBaseDelay = 100 * time.Millisecond
+	// sliceRetryMaxDelay caps the exponential backoff of NewSlice retries.
+	sliceRetryMaxDelay = 2 * time.Second
+	// sliceRetryJitter is the ±fraction of randomness applied to each retry
+	// delay so concurrent writers do not retry in lockstep.
+	sliceRetryJitter = 0.2
+)
+
+// slicePrepareIDBudget bounds how long prepareID keeps retrying NewSlice after
+// EIO (design fix-redis-pool-clinch D2): a meta unavailable for longer than
+// this must surface EIO to flush instead of pinning the goroutine forever.
+// A package var so tests can shrink it; not part of the public API.
+var slicePrepareIDBudget = 120 * time.Second
+
+// retryDelay returns d with ±sliceRetryJitter of jitter.
+func retryDelay(d time.Duration) time.Duration {
+	factor := 1 - sliceRetryJitter + 2*sliceRetryJitter*rand.Float64() // [1-j, 1+j)
+	return time.Duration(float64(d) * factor)
+}
+
 func (s *sliceWriter) prepareID(ctx meta.Context, retry bool) {
 	f := s.chunk.file
 	f.Lock()
+	deadline := time.Now().Add(slicePrepareIDBudget)
+	delay := sliceRetryBaseDelay
 	for s.id == 0 {
 		var id uint64
 		f.Unlock()
@@ -116,9 +141,20 @@ func (s *sliceWriter) prepareID(ctx meta.Context, retry bool) {
 			}
 			break
 		}
+		if time.Now().After(deadline) {
+			// Budget exhausted (design fix-redis-pool-clinch D2): a meta
+			// unavailable this long must fail the flush with EIO instead of
+			// spinning this goroutine forever.
+			s.err = syscall.EIO
+			break
+		}
 		f.Unlock()
 		logger.Debugf("meta is not available: %s", st)
-		time.Sleep(time.Millisecond * 100)
+		time.Sleep(retryDelay(delay))
+		delay *= 2
+		if delay > sliceRetryMaxDelay {
+			delay = sliceRetryMaxDelay
+		}
 		f.Lock()
 	}
 	if s.writer != nil && s.writer.ID() == 0 {

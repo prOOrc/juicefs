@@ -128,10 +128,21 @@ func newRedisMeta(driver, addr string, conf *Config) (Meta, error) {
 	}
 	values := u.Query()
 	query := queryMap{&values}
+	// Detect an explicit read-timeout before query.duration consumes (deletes)
+	// the key: when it is set but pool-timeout is not, opt.PoolTimeout stays
+	// zero so go-redis keeps its relative default (ReadTimeout + 1s), exactly
+	// as before.
+	_, readTimeoutSet := values["read-timeout"]
+	if !readTimeoutSet {
+		_, readTimeoutSet = values["read_timeout"]
+	}
 	minRetryBackoff := query.duration("min-retry-backoff", "min_retry_backoff", time.Millisecond*20)
 	maxRetryBackoff := query.duration("max-retry-backoff", "max_retry_backoff", time.Second*10)
-	readTimeout := query.duration("read-timeout", "read_timeout", time.Second*30)
+	readTimeout := query.duration("read-timeout", "read_timeout", time.Second*10)
 	writeTimeout := query.duration("write-timeout", "write_timeout", time.Second*5)
+	// pool-timeout/pool-size: 0 means "not set in the URL" (design D4).
+	poolTimeout := query.duration("pool-timeout", "pool_timeout", 0)
+	poolSize := query.getInt("pool-size", "pool_size", 0)
 	routeRead := query.pop("route-read")
 	skipVerify := query.pop("insecure-skip-verify")
 	certFile := query.pop("tls-cert-file")
@@ -197,6 +208,23 @@ func newRedisMeta(driver, addr string, conf *Config) (Meta, error) {
 	opt.MaxRetryBackoff = maxRetryBackoff
 	opt.ReadTimeout = readTimeout
 	opt.WriteTimeout = writeTimeout
+	// Explicit pool defaults (design D4, fix-redis-pool-clinch): the meta layer
+	// is I/O-bound and secondary borrows happen beside watch transactions, so a
+	// narrow pool with a long borrow timeout clinches under load. Values set in
+	// the URL take priority; otherwise use a wide pool and fail fast. When only
+	// read-timeout is given, PoolTimeout is left zero so go-redis applies its
+	// relative default (ReadTimeout + 1s), preserving the old relative behavior
+	// for explicit URLs.
+	if poolSize > 0 {
+		opt.PoolSize = poolSize
+	} else {
+		opt.PoolSize = max(10*runtime.GOMAXPROCS(0), 64)
+	}
+	if poolTimeout > 0 {
+		opt.PoolTimeout = poolTimeout
+	} else if !readTimeoutSet {
+		opt.PoolTimeout = 5 * time.Second
+	}
 	opt.MaintNotificationsConfig = &maintnotifications.Config{Mode: maintnotifications.ModeDisabled}
 	var prefix string
 	var rdb redis.UniversalClient
@@ -927,6 +955,14 @@ func (m *redisMeta) doFlushStats() {}
 func (m *redisMeta) handleLuaResult(op string, res interface{}, err error, returnedIno *int64, returnedAttr *string) syscall.Errno {
 	if err != nil {
 		msg := err.Error()
+		// Pool timeouts and context errors are infrastructure failures, not
+		// script failures: return them directly without clearing the sha cache
+		// and without the HGet/Get fallback — falling back would double the
+		// queue on an already exhausted pool (design D3).
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			strings.Contains(msg, "connection pool timeout") {
+			return errno(err)
+		}
 		if strings.Contains(msg, "NOSCRIPT") {
 			var err2 error
 			switch op {
@@ -1310,6 +1346,13 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 }
 
 func (m *redisMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, size uint64, delta *dirStat, attr *Attr) syscall.Errno {
+	// Precompute the event path before the watch transaction: reconstructPath
+	// reads via the shared client and must never run inside the txn closure
+	// while the watch connection is borrowed from the pool (design D1).
+	var evPath string
+	if m.eventEmissionEnabled() {
+		evPath = m.reconstructPath(ctx, inode, 0, "")
+	}
 	return errno(m.txn(ctx, func(tx *redis.Tx) error {
 		*delta = dirStat{}
 		t := Attr{}
@@ -1369,7 +1412,7 @@ func (m *redisMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, 
 				}
 			}
 			pipe.IncrBy(ctx, m.usedSpaceKey(), align4K(length)-align4K(old))
-			m.publishFileWrittenToPipe(ctx, pipe, inode, length, &t)
+			m.publishFileWrittenToPipe(ctx, pipe, evPath, inode, length, &t)
 			m.genLog(ctx, pipe, now, "FALLOCATE(%d,%d,%d,%d)", inode, off, size, mode)
 			return nil
 		})
@@ -1474,6 +1517,17 @@ func (m *redisMeta) doReadlink(ctx Context, inode Ino, noatime bool) (atime int6
 }
 
 func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr) syscall.Errno {
+	// Precompute the event path before the watch transaction: reconstructPath
+	// reads via the shared client and must never run inside the txn closure
+	// while the watch connection is borrowed from the pool (design D1). The
+	// new inode does not exist yet (it is allocated inside the closure), but
+	// the hint-based reconstructPath does not use it (only the
+	// RootInode/TrashInode checks, impossible for a freshly allocated inode),
+	// so 0 is passed as a stub. File and dir events share the same path.
+	var evPath string
+	if m.eventEmissionEnabled() {
+		evPath = m.reconstructPath(ctx, 0, parent, name)
+	}
 	return errno(m.txn(ctx, func(tx *redis.Tx) error {
 		var pattr Attr
 		a, err := tx.Get(ctx, m.inodeKey(parent)).Bytes()
@@ -1609,9 +1663,9 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 			pipe.IncrBy(ctx, m.usedSpaceKey(), align4K(0))
 			pipe.Incr(ctx, m.totalInodesKey())
 			if _type == TypeDirectory {
-				m.publishDirCreatedToPipe(ctx, pipe, *inode, parent, name, mode&0777, attr)
+				m.publishDirCreatedToPipe(ctx, pipe, evPath, *inode, parent, name, mode&0777, attr)
 			} else {
-				m.publishFileCreatedToPipe(ctx, pipe, *inode, parent, name, mode&0777, attr)
+				m.publishFileCreatedToPipe(ctx, pipe, evPath, *inode, parent, name, mode&0777, attr)
 			}
 			behavior := ctx.Value(CtxKey("behavior"))
 			if behavior == nil {
@@ -1796,6 +1850,15 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 	var opened bool
 	var newSpace, newInode int64
 	requestedTrash := trash
+	// Precompute the event path before the watch transaction: reconstructPath
+	// reads via the shared client and must never run inside the txn closure
+	// while the watch connection is borrowed from the pool (design D1). The
+	// entry's inode is parsed inside the closure; the hint-based
+	// reconstructPath does not use it, so 0 is passed as a stub.
+	var evPath string
+	if m.eventEmissionEnabled() {
+		evPath = m.reconstructPath(ctx, 0, parent, name)
+	}
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		trash = requestedTrash
 		opened = false
@@ -1924,7 +1987,7 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 					pipe.Del(ctx, m.parentKey(inode))
 				}
 			}
-			m.publishFileDeletedToPipe(ctx, pipe, inode, parent, name, attr)
+			m.publishFileDeletedToPipe(ctx, pipe, evPath, inode, parent, name, attr)
 			m.genLog(ctx, pipe, now, "UNLINK(%d,%s,%d,%t,%t):%d", parent, logEncode2(name), trash, opened, updateParent, inode)
 			return nil
 		})
@@ -1955,6 +2018,7 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 	}
 
 	type entryInfo struct {
+		idx       int // position in the batch slice, indexes the precomputed event paths
 		name      string
 		inode     Ino
 		typ       uint8
@@ -1991,6 +2055,18 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 		var deltas ugQuotaDeltas
 		var delNodes map[Ino]*dNode
 		watchKeys := []string{m.inodeKey(parent), m.entryKey(parent)}
+
+		// Precompute event paths for the whole batch before the watch
+		// transaction: reconstructPath reads via the shared client and must
+		// never run inside the txn closure while the watch connection is
+		// borrowed from the pool (design D1). Index-aligned with batch.
+		var evPaths []string
+		if m.eventEmissionEnabled() {
+			evPaths = make([]string, len(batch))
+			for i, entry := range batch {
+				evPaths[i] = m.reconstructPath(ctx, entry.Inode, parent, string(entry.Name))
+			}
+		}
 
 		err := m.txn(ctx, func(tx *redis.Tx) error {
 			batchDirLength, batchDirSpace, batchDirInodes = 0, 0, 0
@@ -2043,6 +2119,7 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 				}
 				seenNames[name] = struct{}{}
 				entryInfos = append(entryInfos, &entryInfo{
+					idx:   idx,
 					name:  name,
 					inode: ino,
 					typ:   typ,
@@ -2313,7 +2390,11 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 				// so every deleted entry is a file/symlink; emit regardless of the
 				// trash branch, like doUnlink
 				for _, info := range entryInfos {
-					m.publishFileDeletedToPipe(ctx, pipe, info.inode, parent, info.name, info.attr)
+					var evPath string
+					if evPaths != nil {
+						evPath = evPaths[info.idx]
+					}
+					m.publishFileDeletedToPipe(ctx, pipe, evPath, info.inode, parent, info.name, info.attr)
 				}
 				m.genLog(ctx, pipe, now, "UNLINKBATCH(%d,%s,%d,%t):%s", parent, strings.Join(encodedNames, ","), trash, updateParent, strings.Join(results, ","))
 				return nil
@@ -2353,6 +2434,15 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, o
 	}
 	var attr Attr
 	requestedTrash := trash
+	// Precompute the event path before the watch transaction: reconstructPath
+	// reads via the shared client and must never run inside the txn closure
+	// while the watch connection is borrowed from the pool (design D1). The
+	// entry's inode is parsed inside the closure; the hint-based
+	// reconstructPath does not use it, so 0 is passed as a stub.
+	var evPath string
+	if m.eventEmissionEnabled() {
+		evPath = m.reconstructPath(ctx, 0, parent, name)
+	}
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		trash = requestedTrash
 		buf, err := tx.HGet(ctx, m.entryKey(parent), name).Bytes()
@@ -2452,7 +2542,7 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, o
 			pipe.HDel(ctx, m.dirQuotaKey(), field)
 			pipe.HDel(ctx, m.dirQuotaUsedSpaceKey(), field)
 			pipe.HDel(ctx, m.dirQuotaUsedInodesKey(), field)
-			m.publishDirDeletedToPipe(ctx, pipe, inode, parent, name, &attr)
+			m.publishDirDeletedToPipe(ctx, pipe, evPath, inode, parent, name, &attr)
 			m.genLog(ctx, pipe, now, "RMDIR(%d,%s,%d):%d", parent, logEncode2(name), trash, inode)
 			return nil
 		})
@@ -2487,6 +2577,33 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		}
 	}
 	requestedTrash := trash
+	// Precompute the Moved-event context before the watch transaction:
+	// reconstructPath and the xattrs snapshot read via the shared client and
+	// must never run inside the txn closure while the watch connection is
+	// borrowed from the pool (design D1). The entry's inode is parsed inside
+	// the closure; the hint-based reconstructPath does not use it, so 0 is
+	// passed as a stub.
+	var evPath, evOldPath string
+	var evXattrs map[string]string
+	if m.eventEmissionEnabled() {
+		evPath = m.reconstructPath(ctx, 0, parentDst, nameDst)
+		evOldPath = m.reconstructPath(ctx, 0, parentSrc, nameSrc)
+		// snapshotWhitelistedXattrs needs the source inode; resolve it with
+		// the same lookup the closure does (exact match, then the
+		// case-insensitive fallback). A missing entry leaves srcIno at 0 so
+		// the snapshot stays nil and Xattrs is omitted.
+		var srcIno Ino
+		if buf, e := m.rdb.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes(); e == nil {
+			_, srcIno = m.parseEntry(buf)
+		} else if m.conf.CaseInsensi {
+			if entry := m.resolveCase(ctx, parentSrc, nameSrc); entry != nil {
+				srcIno = entry.Inode
+			}
+		}
+		if srcIno > 0 {
+			evXattrs = m.snapshotWhitelistedXattrs(ctx, srcIno)
+		}
+	}
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		trash = requestedTrash
 		opened = false
@@ -2790,9 +2907,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				pipe.Set(ctx, m.inodeKey(parentDst), m.marshal(&dattr), 0)
 			}
 			if typ == TypeDirectory {
-				m.publishDirMovedToPipe(ctx, pipe, *inode, parentDst, nameDst, parentSrc, nameSrc, &iattr)
+				m.publishDirMovedToPipe(ctx, pipe, evPath, evOldPath, evXattrs, *inode, parentDst, nameDst, parentSrc, nameSrc, &iattr)
 			} else {
-				m.publishFileMovedToPipe(ctx, pipe, *inode, parentDst, nameDst, parentSrc, nameSrc, &iattr)
+				m.publishFileMovedToPipe(ctx, pipe, evPath, evOldPath, evXattrs, *inode, parentDst, nameDst, parentSrc, nameSrc, &iattr)
 			}
 			m.genLog(ctx, pipe, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, supdate, dupdate, ino)
 			return nil
@@ -3186,6 +3303,13 @@ func (m *redisMeta) doList(ctx Context, inode Ino) ([]*slice, syscall.Errno) {
 }
 
 func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+	// Precompute the event path before the watch transaction: reconstructPath
+	// reads via the shared client and must never run inside the txn closure
+	// while the watch connection is borrowed from the pool (design D1).
+	var evPath string
+	if m.eventEmissionEnabled() {
+		evPath = m.reconstructPath(ctx, inode, 0, "")
+	}
 	return errno(m.txn(ctx, func(tx *redis.Tx) error {
 		*delta = dirStat{}
 		*attr = Attr{}
@@ -3229,7 +3353,7 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 			if delta.space > 0 {
 				pipe.IncrBy(ctx, m.usedSpaceKey(), delta.space)
 			}
-			m.publishFileWrittenToPipe(ctx, pipe, inode, attr.Length, attr)
+			m.publishFileWrittenToPipe(ctx, pipe, evPath, inode, attr.Length, attr)
 			m.genLog(ctx, pipe, now, "WRITE(%d,%d,%d,%d,%d,%d,%d):%d", inode, indx, off, slice.Id, slice.Len, attr.Mtime, attr.Mtimensec, *numSlices)
 			return nil
 		})

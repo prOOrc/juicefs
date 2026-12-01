@@ -32,6 +32,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
@@ -153,6 +155,42 @@ func (qm *queryMap) get(key, originalKey string) string {
 	return val
 }
 
+const (
+	// errnoLogWindow is the minimal interval between two log lines for the
+	// same unexpected error text.
+	errnoLogWindow = 10 * time.Second
+	// errnoLogMaxEntries caps the size of the throttle map; when exceeded,
+	// entries older than the window are evicted on insert.
+	errnoLogMaxEntries = 1024
+)
+
+var (
+	errnoLogMu   sync.Mutex
+	errnoLogLast = make(map[string]time.Time)
+)
+
+// shouldLogUnexpectedErr reports whether an unexpected error with the given
+// text should be logged now: at most one line per text per errnoLogWindow.
+// When the map grows beyond errnoLogMaxEntries, stale entries are evicted in
+// place to keep the map bounded.
+func shouldLogUnexpectedErr(text string) bool {
+	now := time.Now()
+	errnoLogMu.Lock()
+	defer errnoLogMu.Unlock()
+	if last, ok := errnoLogLast[text]; ok && now.Sub(last) < errnoLogWindow {
+		return false
+	}
+	if len(errnoLogLast) > errnoLogMaxEntries {
+		for k, last := range errnoLogLast {
+			if now.Sub(last) >= errnoLogWindow {
+				delete(errnoLogLast, k)
+			}
+		}
+	}
+	errnoLogLast[text] = now
+	return true
+}
+
 func errno(err error) syscall.Errno {
 	if err == nil {
 		return 0
@@ -171,7 +209,16 @@ func errno(err error) syscall.Errno {
 			return eno
 		}
 	}
-	logger.Errorf("error: %s\n%s", err, debug.Stack())
+	// Unexpected error: log at most one line per text per window to keep the
+	// hot path cheap under load; the full stack is attached only when debug
+	// logging is explicitly enabled.
+	if shouldLogUnexpectedErr(err.Error()) {
+		if logger.IsLevelEnabled(logrus.DebugLevel) {
+			logger.Errorf("error: %s\n%s", err, debug.Stack())
+		} else {
+			logger.Errorf("error: %s", err)
+		}
+	}
 	return syscall.EIO
 }
 
