@@ -92,6 +92,19 @@ func newEnginePool(factory EngineFactory) *enginePool {
 	}
 }
 
+// forEachEngine calls fn for every pooled engine under the pool mutex: release
+// removes entries under the same lock, so the snapshot cannot race with the
+// teardown of a departing engine (design D5). fn must be cheap, must not block,
+// and must not re-enter the pool. Entries whose creation is still in flight
+// carry a nil engine.
+func (p *enginePool) forEachEngine(fn func(key string, e Engine)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key, e := range p.entries {
+		fn(key, e.engine)
+	}
+}
+
 // acquire binds the engine of key to the caller (refs++). The first acquirer
 // creates the engine; the rest wait on the same creation.
 func (p *enginePool) acquire(ctx context.Context, key string, noCreate bool) (*poolEntry, uint32, error) {

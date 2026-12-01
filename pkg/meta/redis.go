@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/prometheus/client_golang/prometheus"
 
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -344,6 +345,35 @@ func (m *redisMeta) Shutdown() error {
 		m.cache = nil
 	}
 	return m.rdb.Close()
+}
+
+// RedisPoolStats returns the client-side connection pool statistics of the
+// go-redis client, or nil when the engine has no client. Implementing
+// redisPoolStatsProvider lets the pool collector snapshot this engine through
+// a type assertion, without extending the Meta interface.
+func (m *redisMeta) RedisPoolStats() *redis.PoolStats {
+	if m.rdb == nil {
+		return nil
+	}
+	return m.rdb.PoolStats()
+}
+
+// InitMetrics registers the base meta metrics plus the go-redis connection
+// pool collector (template: dbMeta.InitMetrics). The base registration runs
+// first so the override does not shadow the inherited metrics (txDist, opCount,
+// mlock, crypto); a failed pool registration logs a warning instead of
+// panicking (a duplicate registration included).
+func (m *redisMeta) InitMetrics(reg prometheus.Registerer) {
+	m.baseMeta.InitMetrics(reg)
+	if reg == nil || m.rdb == nil {
+		return
+	}
+	err := reg.Register(NewRedisPoolCollector(func(_ context.Context) []RedisPoolSample {
+		return []RedisPoolSample{{Engine: EngineBase, Stats: m.RedisPoolStats()}}
+	}))
+	if err != nil {
+		logger.Warnf("Register Redis connection pool metrics: %s", err)
+	}
 }
 
 // Override NewSession to initialize client-side cache after session is created
