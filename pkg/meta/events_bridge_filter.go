@@ -30,7 +30,9 @@ import (
 // inside the subtree rooted at root and the path relative to that root ("/"
 // for the subtree root itself). root is the proxy session root in the
 // volume-absolute form: "" is the volume root, otherwise "/a/b" — NOT the
-// chroot pool key, which carries no leading slash.
+// chroot pool key, which carries no leading slash. The record's input paths
+// are already volume coordinates: the subdir→volume rebase of writer-relative
+// outbox paths is done in the bridge decode (fix-events-volume-coordinates).
 func subtreeRel(root, p string) (bool, string) {
 	if p == "" {
 		return false, ""

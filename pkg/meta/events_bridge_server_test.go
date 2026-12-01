@@ -41,6 +41,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"github.com/juicedata/juicefs/pkg/oidc"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -765,4 +766,129 @@ func TestWatchEventsLogsContainNoPathsOrSecrets(t *testing.T) {
 				"bridge log %q must not carry %q", entry.Message, f)
 		}
 	}
+}
+
+// TestWatchEventsChrootedWriterCoordinates (fix-events-volume-coordinates,
+// task 2.3): a chrooted pool engine publishes outbox paths in its own
+// coordinates with the engine root in Subdir; the bridge's decode rebases them
+// onto the volume coordinates, so a session rooted at the same subtree receives
+// the record at a relative path, a sibling writer's record stays outside the
+// subtree, a volume-root writer (subdir omitted) keeps working, and a chrooted
+// move classifies exactly like the equivalent volume-absolute move — no frame
+// carries a raw writer path as a leaked volume coordinate. The disabled
+// authz interceptor (no SetAuthzInterceptor — the service-identity path of
+// flow A.4, as in TestWatchEventsSupersedesOldStream) keeps the test on the
+// coordinates, not permissions.
+func TestWatchEventsChrootedWriterCoordinates(t *testing.T) {
+	rdb := evbsRedis(t)
+	evbsClearStream(t, rdb)
+	m := evbsFakeMeta()
+	srv := NewMetaProxyServer(m, 100, passThroughFactory(m))
+	bridge := evbsNewBridge(t, rdb, nil)
+	srv.SetEventsBridge(bridge)
+	ts := evbsServe(t, srv)
+
+	// Establish the connection so the session exists, then chroot it the way a
+	// pool Chroot records it: the pool key "u/1" (normalizeSubdir form, no
+	// leading slash).
+	resp, err := ts.GetAttr(context.Background(), &pb.GetAttrRequest{
+		Inode: uint64(RootInode),
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 0, resp.Errno)
+	evbsSetSessionRoot(t, srv, "/u/1")
+
+	stream, err := ts.WatchEvents(context.Background(), &pb.WatchEventsRequest{
+		ProtocolVersion: WatchEventsProtocolVersion,
+	})
+	require.NoError(t, err)
+	evbsRecvStarted(t, stream)
+
+	// Records published after the subscription are delivered live. In stream
+	// order: (a) deliverable, (б) filtered outside_subtree, (в) deliverable,
+	// (г) the chrooted move and its equivalent volume-absolute twin — both
+	// with identical identity fields so the produced frames must be identical.
+	outbox := evbsStreamName(t)
+	// (a) writer chrooted at /u/1: writer-relative path.
+	evbsAddRecord(t, rdb, outbox, JuiceFsEvent{
+		Type: FileCreated, Volume: "evbs-test-vol", Inode: 11, Parent: 4,
+		Name: "coord-in.txt", Path: "/docs/a.txt", Subdir: "/u/1",
+	})
+	// (б) sibling writer chrooted at /u/2: outside the session subtree.
+	evbsAddRecord(t, rdb, outbox, JuiceFsEvent{
+		Type: FileCreated, Volume: "evbs-test-vol", Inode: 12, Parent: 7,
+		Name: "coord-out.txt", Path: "/docs/a.txt", Subdir: "/u/2",
+	})
+	// (в) volume-root writer (subdir omitted): already volume-absolute.
+	evbsAddRecord(t, rdb, outbox, JuiceFsEvent{
+		Type: FileCreated, Volume: "evbs-test-vol", Inode: 13, Parent: 4,
+		Name: "coord-root.txt", Path: "/u/1/docs/c.txt",
+	})
+	// (г) chrooted move, writer-relative on both sides...
+	evbsAddRecord(t, rdb, outbox, JuiceFsEvent{
+		Type: FileMoved, Volume: "evbs-test-vol", Inode: 14, Parent: 4,
+		Name: "coord-moved.txt", Path: "/docs/a.txt", OldPath: "/a.txt", Subdir: "/u/1",
+	})
+	// ...and the equivalent volume-absolute move (subdir omitted).
+	evbsAddRecord(t, rdb, outbox, JuiceFsEvent{
+		Type: FileMoved, Volume: "evbs-test-vol", Inode: 14, Parent: 4,
+		Name: "coord-moved.txt", Path: "/u/1/docs/a.txt", OldPath: "/u/1/a.txt",
+	})
+
+	// Exactly the four deliverable records reach the subscriber; heartbeats
+	// carry no events and are skipped by the GetEvents() nil.
+	var events []*pb.WatchEvent
+	deadline := time.Now().Add(5 * time.Second)
+	for len(events) < 4 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of the 4 expected events arrived within 5s", len(events))
+		}
+		frame, rerr := stream.Recv()
+		if rerr != nil {
+			t.Fatalf("the subscription failed before delivering: %v", rerr)
+		}
+		events = append(events, frame.GetEvents().GetEvents()...)
+	}
+	require.Len(t, events, 4, "exactly the four deliverable records may reach the subscriber")
+
+	// No frame may carry a leaked volume-absolute coordinate: every delivered
+	// path is relative to the "u/1" subtree and this test's subtree has no
+	// "u" component — a leaked volume path would start with "/u/".
+	for i, ev := range events {
+		require.NotContains(t, ev.Path, "/u/",
+			"frame %d leaks a volume-absolute path: %q", i, ev.Path)
+		require.NotContains(t, ev.OldPath, "/u/",
+			"frame %d leaks a volume-absolute old path: %q", i, ev.OldPath)
+	}
+
+	// (a) The chrooted writer's record arrives at the path relative to the
+	// session subtree — the rebase happened in decode.
+	require.Equal(t, pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED, events[0].Type)
+	require.Equal(t, "coord-in.txt", events[0].Name)
+	require.Equal(t, "/docs/a.txt", events[0].Path,
+		"(a) the chrooted writer's path must reach the frame relative to the subtree")
+
+	// (в) Regression: a volume-root writer (empty subdir, omitted in JSON)
+	// keeps being delivered — the rebase must not touch its records.
+	require.Equal(t, pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED, events[1].Type)
+	require.Equal(t, "coord-root.txt", events[1].Name)
+	require.Equal(t, "/docs/c.txt", events[1].Path,
+		"(в) the volume-root writer's record must stay deliverable")
+
+	// (г) The chrooted move classifies identically to the equivalent
+	// volume-absolute move: both sides visible — the rename with relative
+	// paths, no synthesized half, no leaked volume path "/a.txt".
+	require.Equal(t, pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, events[2].Type)
+	require.Equal(t, events[2], events[3],
+		"(г) the chrooted move must produce the exact frame of the equivalent volume-absolute move")
+	require.Equal(t, "/docs/a.txt", events[2].Path)
+	require.Equal(t, "/a.txt", events[2].OldPath,
+		"(г) both sides moved within the subtree — both relative paths in the frame")
+
+	// (б) The sibling writer's record was dropped as outside the subtree:
+	// no frame, the reason counter advanced by exactly one.
+	require.EqualValues(t, 1, testutil.ToFloat64(bridge.metrics.filtered.WithLabelValues(filterReasonOutsideSubtree)),
+		"(б) the sibling writer's record must be counted as outside_subtree")
+	require.EqualValues(t, 4, testutil.ToFloat64(bridge.metrics.delivered),
+		"the four deliverable records must be counted as delivered")
 }

@@ -34,8 +34,8 @@ type eventsRecord struct {
 	ms, sid uint64            // parsed stream id
 	volume  string            // source volume; the bridge filters by it (D-23)
 	typ     pb.WatchEventType // WATCH_EVENT_TYPE_UNKNOWN — type not recognized
-	path    string            // volume-absolute path, may be empty
-	oldPath string            // volume-absolute previous path (moves)
+	path    string            // volume-absolute path, may be empty; decode guarantees the coordinates (writer-relative paths are rebased by the record's subdir)
+	oldPath string            // volume-absolute previous path (moves); same decode guarantee as path
 	ev      *pb.WatchEvent    // template of the remaining fields; nil — malformed
 }
 
