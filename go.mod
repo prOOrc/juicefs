@@ -369,7 +369,7 @@ require (
 	xorm.io/builder v0.3.13 // indirect
 )
 
-replace github.com/minio/minio => github.com/prOOrc/minio v0.0.0-20261128124329-c39f77433f69
+replace github.com/minio/minio => github.com/prOOrc/minio v0.0.0-20261128223346-688cf73cc9f0
 
 replace github.com/redis/go-redis/v9 v9.18.0 => github.com/prOOrc/go-redis/v9 v9.18.1
 
