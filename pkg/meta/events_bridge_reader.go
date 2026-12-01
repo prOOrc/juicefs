@@ -37,11 +37,12 @@ import (
 // XREAD BLOCK, appending every entry to the ring and waking the subscribers.
 // It never blocks on a subscriber (I1) and survives Redis errors (D-20): it
 // retries with a 1s→30s backoff, resuming from the last id of the ring
-// without a new preload. An idle window (isQuietXRead) is not an error: it
-// only resets the backoff before the next poll. The preload outcome is
-// recorded on the run before started closes; on failure the goroutine exits
-// (the registering subscriber reports it). Only the reader appends to the
-// ring.
+// without a new preload. An idle window (isQuietXRead) is not an error: it is
+// counted as a liveness tick (D3) and resets the backoff before the next
+// poll. A cancelled context (unsubscribe of the last subscription or Close)
+// ends the loop quietly (D2). The preload outcome is recorded on the run
+// before started closes; on failure the goroutine exits (the registering
+// subscriber reports it). Only the reader appends to the ring.
 func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 	defer close(run.done)
 
@@ -67,6 +68,15 @@ func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 			Block:   b.xReadBlock,
 		}).Result()
 		if err != nil && !isQuietXRead(err) {
+			// A graceful cancellation of the blocking XREAD is not a failure
+			// (fix-events-bridge-reader-live-tail, D2): it is what closing the
+			// last subscription or Close does to a blocked read — the stage
+			// diagnostics of 01.12 found every normal bridge shutdown logging
+			// this cancel artifact as a "reader error". Exit quietly instead.
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				loggerEvents.Debug("events bridge: reader stopped")
+				return
+			}
 			b.metrics.readerErrors.Inc()
 			// No URL, no stream name, no error detail (I8): the address of a
 			// dial failure or a stream name must not reach the log.
@@ -79,8 +89,10 @@ func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 		}
 		if err != nil {
 			// Quiet cycle (isQuietXRead): no data within the block window. Not
-			// a failure — no counter, no warning; the backoff resets below and
-			// the loop re-polls from the same id.
+			// a failure — no warning; the backoff resets below and the loop
+			// re-polls from the same id. The window is counted (D3): the
+			// counter is the liveness signal of the reader loop.
+			b.metrics.readerIdleWindows.Inc()
 			loggerEvents.Debug("events bridge: reader idle window")
 		}
 		backoff = eventsReaderMinBackoff

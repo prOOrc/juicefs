@@ -64,10 +64,11 @@ type eventsMetrics struct {
 	delivered           prometheus.Counter
 	filtered            *prometheus.CounterVec
 	readerErrors        prometheus.Counter
+	readerIdleWindows   prometheus.Counter
 	permRecheckErrors   prometheus.Counter
 }
 
-func newEventsMetrics() *eventsMetrics {
+func newEventsMetrics(reg prometheus.Registerer) *eventsMetrics {
 	m := &eventsMetrics{
 		subscriptions: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "juicefs_events_subscriptions",
@@ -97,6 +98,15 @@ func newEventsMetrics() *eventsMetrics {
 			Name: "juicefs_events_reader_errors_total",
 			Help: "Redis errors of the events bridge reader loop.",
 		}),
+		// Liveness signal (fix-events-bridge-reader-live-tail, D3): a quiet
+		// block window of XREAD is not logged (I8) but counted, so a healthy
+		// reader ticks the counter at least once per block window (≤5s with
+		// the default block) on an idle stream while a stalled reader shows
+		// up as a frozen counter.
+		readerIdleWindows: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "juicefs_events_reader_idle_windows_total",
+			Help: "Quiet block windows of the events bridge reader loop (liveness: a healthy reader ticks at least once per block window on an idle stream, a stalled one shows as a frozen counter).",
+		}),
 		// Design B: a failed permission-generation recheck keeps the stream
 		// alive and repeats on the next tick — the failure is counted here.
 		permRecheckErrors: prometheus.NewCounter(prometheus.CounterOpts{
@@ -104,7 +114,10 @@ func newEventsMetrics() *eventsMetrics {
 			Help: "KeyManager errors while re-checking a subscription's permission generation.",
 		}),
 	}
-	m.register(prometheus.DefaultRegisterer)
+	if reg == nil {
+		reg = prometheus.DefaultRegisterer
+	}
+	m.register(reg)
 	return m
 }
 
@@ -124,6 +137,7 @@ func (m *eventsMetrics) register(reg prometheus.Registerer) {
 		m.delivered,
 		m.filtered,
 		m.readerErrors,
+		m.readerIdleWindows,
 		m.permRecheckErrors,
 	} {
 		if err := reg.Register(c); err != nil {

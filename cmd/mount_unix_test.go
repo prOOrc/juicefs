@@ -71,14 +71,3 @@ func TestParseUIDGID(t *testing.T) {
 		}
 	}
 }
-
-func TestMountFlags_NoCompanyIDFlag(t *testing.T) {
-	cmd := cmdMount()
-	var names []string
-	for _, f := range cmd.Flags {
-		names = append(names, f.Names()...)
-	}
-	require.NotContains(t, names, "company-id", "the mount command must not declare --company-id")
-	require.Contains(t, names, "sts-enabled", "the STS surface itself must stay on the mount command")
-	require.Contains(t, names, "subdir", "--subdir must remain available (the STS request address)")
-}

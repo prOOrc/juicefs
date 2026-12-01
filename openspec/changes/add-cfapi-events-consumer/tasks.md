@@ -378,3 +378,27 @@
 - [x] 12.5 grep строк канала: нет `(?i)\bfatal\b`, нет путей, нет токенов.
 
 Примечание к гейтам 12.1–12.3 (финальный прогон 01.12 вечер, Windows-машина владельца): 12.1 — сборка выпускным рецептом CGO_ENABLED=0 -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./cmd → exit 0; vet (те же теги) ./pkg/cfprovider/... ./pkg/meta/... ./cmd/ — чисто (полный ./... не запускался: пре-существенный Windows-фейл cgofuse/go-fuse, см. верификацию 01.12 утро). 12.2 — полный сьют pkg/cfprovider ok (254 PASS); scoped pkg/meta «TestOpenWatchEvents|TestAuthzGeneration|TestWatchEvents|TestOutbox|TestMetaService» ok (181с); семья TestEventsBridge* (900s -timeout): 25 PASS / 5 FAIL — пятёрка = документированный средовой класс Windows+Docker-NAT (в Blocks: XREAD не просыпается на in-block добавление; состав пятёрки плавает в пределах класса: ReaderNotBlockedBySlowSubscriber на этот раз прошёл, MalformedEntryIgnored упал; прецедент — верификация 01.12 утро и примечание к гейтам архива моста). НОВОЕ НАБЛЮДЕНИЕ среды: на машине владельца после часовой живой пробы redis-тесты идут в 5–20 раз медленнее обычного (тест с 700мс-сна — 38с; доставка ждёт по полному block-кадру), из-за чего ПОЛНАЯ семья моста превышает даже 900с — полные прогоны семьи локально непрактичны, гейт закрывается поимёнными наборами и семьёй с большим таймаутом; на linux-CI класс не воспроизводится. 12.3 — все существующие тесты walk/freshness/ingest/identity зелёные БЕЗ правок ожиданий (полный cfprovider-сьют ok); cmd: TestEventsLive SKIP без AGIO_DRIVE_LIVE=1, TestCloudDrive ok.
+
+**ДОПОЛНЕНИЕ 01.12 вечер ~21:15 МСК (серверная сессия agio-drive, change
+`fix-events-bridge-reader-live-tail` — propose+apply в том же форке):** server-преграда этого
+11.1 снята фактами. Живой хвост reader'а моста ЗДОРОВ на текущем stage-образе
+agio-v1.4.4_20261201b_8195aab0; код моста байт-в-байт совпадает с образом пробы
+(`git diff 9cecb7557..a854276b6 -- pkg/meta/events_bridge*.go pkg/meta/redis_outbox.go
+pkg/meta/redis_event.go` пуст). Живо (events-probe против
+vector-stage.meta.drive.agio.services:443, chroot companies/home-john-doe, consoleAdmin):
+4/4 одиночные записи; burst 200 файлов = 817/817 событий без потерь; 7/7 типов круга
+(DIR_CREATED/FILE_CREATED/FILE_WRITTEN/FILE_DELETED/FILE_RENAMED/DIR_MOVED/DIR_DELETED);
+латентность write→кадр p50=0.70с/max=0.85с (гейт p50≤2с/p95≤5с — серверный сегмент); цикл
+EOF-рестартов 6×(100с+resume) — все файлы, записанные при живой подписке, доставлены (15/18;
+c1/* написаны до первой подписки — tail-семантика, не потеря); стримы 15+ минут без одного
+EOF. Reader непрерывно в `XREAD` (CLIENT LIST db3: ровно 1 `cmd=xread` посекундно; relay
+XREADGROUP не тронут, lag=0). Разбор строк лога: «reader error» 15:48:42Z = cancel-артефакт
+истёкшего `-timeout 600s` пробы (reader start 15:38:44Z + 600с; `context.Canceled`
+классифицировался ошибкой reader'а) — не отказ; классификация чинится в
+fix-events-bridge-reader-live-tail. Метрики `juicefs_events_*` на stage невидимы (мост
+регистрируется в `prometheus.DefaultRegisterer`, а `/metrics` прокси обслуживает отдельный
+registry из `wrapRegister` — вся наблюдаемость D-21 не доезжала до эксплуатации; фикс там же).
+EOF 2–4 мин из этой сети не воспроизведён ни разу — оценка: среда клиента (Windows-NAT-класс,
+прецеденты в архиве моста). Клиентский полный круг (два `clouddrive serve`) требует Windows —
+команда регистрируется только при `runtime.GOOS=="windows"` (cmd/main.go:99) — остаётся за
+машиной владельца. Server-стена, блокировавшая этот чекбокс, не подтверждена.

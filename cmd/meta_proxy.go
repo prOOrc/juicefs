@@ -31,6 +31,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"github.com/juicedata/juicefs/pkg/oidc"
@@ -309,11 +311,20 @@ func cmdMetaProxy() *cli.Command {
 			// the engines stay out (non-goal), and the engines are NOT
 			// registered via InitMetrics here: their descriptors would collide
 			// with the multi-collector's.
+			var eventsRegisterer prometheus.Registerer
 			if metricsAddr := c.String("metrics"); metricsAddr != "" {
 				registerer, registry := wrapRegister(c, "meta-proxy", c.String("authz-volume-name"))
 				if err := registerer.Register(meta.NewRedisPoolCollector(server.RedisPoolSamples)); err != nil {
 					loggerProxy.Warnf("Register Redis connection pool metrics: %s", err)
 				}
+				// Events bridge metrics (fix-events-bridge-reader-live-tail,
+				// D1): the bridge families keep their juicefs_events_ prefix
+				// (D-21), so they go through a labels-only wrapper over the
+				// same registry as the pool collector (add-redis-pool-metrics)
+				// — a prefixed wrapper would double the prefix
+				// (juicefs_juicefs_events_*), and the default registry would
+				// keep the families invisible to this endpoint.
+				eventsRegisterer = prometheus.WrapRegistererWith(metricsCommonLabels(c, "meta-proxy", c.String("authz-volume-name")), registry)
 				exposeMetrics(c, registerer, registry)
 				loggerProxy.Infof("Metrics endpoint: %s", metricsAddr)
 			}
@@ -345,6 +356,7 @@ func cmdMetaProxy() *cli.Command {
 					TrimMaxLen:       outboxConf.Outbox.TrimMaxLen,
 					Volume:           volume,
 					MaxSubscriptions: c.Int("events-max-subscriptions"),
+					Registerer:       eventsRegisterer,
 				})
 				if err != nil {
 					loggerProxy.Fatalf("Failed to create the events bridge: %v", err)

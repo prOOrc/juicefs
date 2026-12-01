@@ -32,6 +32,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 )
@@ -90,6 +91,14 @@ type EventsBridgeOptions struct {
 	Heartbeat        time.Duration // 0 → 30s
 	PermRecheck      time.Duration // 0 → 60s
 	XReadBlock       time.Duration // 0 → 5s
+	// Registerer is where the juicefs_events_* families are registered
+	// (fix-events-bridge-reader-live-tail, D1): nil means
+	// prometheus.DefaultRegisterer, so existing tests keep their behavior;
+	// the production path passes the command's registry-wrapped registerer
+	// (cmd/meta_proxy.go) so the families show up in the served /metrics
+	// endpoint next to go_redis_pool_* instead of staying invisible in the
+	// default registry.
+	Registerer prometheus.Registerer
 }
 
 // eventsSubscriber is one WatchEvents stream served from the ring. The reader
@@ -204,7 +213,7 @@ func NewEventsBridge(rdb redis.UniversalClient, opts EventsBridgeOptions) (*Even
 		xReadBlock:       xReadBlock,
 		ringSize:         ringSize,
 		rdb:              rdb,
-		metrics:          newEventsMetrics(),
+		metrics:          newEventsMetrics(opts.Registerer),
 	}
 	empty := make([]*eventsSubscriber, 0)
 	b.subs.Store(&empty)

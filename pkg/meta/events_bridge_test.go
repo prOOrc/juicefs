@@ -45,8 +45,10 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -1187,6 +1189,56 @@ func TestEventsBridgeReaderQuietStreamNoErrors(t *testing.T) {
 		"an injected read timeout must not log reader errors")
 }
 
+// TestEventsBridgeReaderCancelSilent (fix-events-bridge-reader-live-tail,
+// D2/D4): cancelling the blocking XREAD by unsubscribing the last subscriber
+// is the normal bridge shutdown, not a reader failure — the stage diagnostics
+// of 01.12 found every teardown logging the cancel artifact as a "reader
+// error" with an incremented reader_errors_total. The reader must instead exit
+// with the Debug "reader stopped" line: no warning, no error counter, while
+// the quiet windows before the cancellation ticked the idle-window counter.
+func TestEventsBridgeReaderCancelSilent(t *testing.T) {
+	rdb := newEventsTestRedis(t)
+	stream := newEventsTestStream(t, rdb)
+
+	logs := captureLogger(t, loggerEvents)
+	loggerEvents.SetLevel(logrus.DebugLevel) // the clean exit is logged at Debug
+	b := newEventsTestBridge(t, rdb, stream, EventsBridgeOptions{})
+
+	sub := newEventsSubscriber()
+	sub.filter = func(rec *eventsRecord) *pb.WatchEvent {
+		if rec.ev == nil {
+			return nil
+		}
+		return cloneWatchEvent(rec.ev)
+	}
+	require.NoError(t, b.registerSubscription(sub), "register subscription")
+
+	// The stream stays silent, so the reader answers its blocking reads with
+	// quiet windows — the same state the expired probe timeout of the 01.12
+	// stage diagnostics was in when its cancellation surfaced as a "reader
+	// error". At least one counted window proves the loop was live and
+	// blocked in XREAD before the cancellation.
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(b.metrics.readerIdleWindows) > 0
+	}, 15*time.Second, 20*time.Millisecond,
+		"quiet block windows must tick the idle-window counter while the reader is live")
+
+	b.unsubscribe(sub) // cancels the reader: the blocked XREAD returns the context error
+
+	// unsubscribe waits for the goroutine, so its log lines and counters are
+	// final here: the shutdown must stay silent — no reader error, no counter.
+	require.Equal(t, 0, b.subscriptionCount(), "the subscriber must be gone")
+	b.mu.Lock()
+	require.Nil(t, b.run, "the reader run must not survive the last unsubscribe")
+	b.mu.Unlock()
+	require.EqualValues(t, 0, testutil.ToFloat64(b.metrics.readerErrors),
+		"a graceful cancellation must not count reader errors")
+	require.NotEmpty(t, logs.messages("events bridge: reader stopped"),
+		"the cancellation must exit through the quiet Debug path")
+	require.Empty(t, logs.messages("events bridge: reader error"),
+		"a graceful cancellation must not log reader errors")
+}
+
 // TestEventsBridgeMetrics: the bridge counters track a subscription cycle —
 // the gauge, the started result, the stream entries, delivery, the volume
 // filter reason and the client-closed reason (D-21).
@@ -1206,6 +1258,14 @@ func TestEventsBridgeMetrics(t *testing.T) {
 	require.EqualValues(t, 1, testutil.ToFloat64(b.metrics.streamEntries), "the preload counts its entries")
 	require.Zero(t, testutil.ToFloat64(b.metrics.readerErrors))
 
+	// The idle-window counter (fix-events-bridge-reader-live-tail, D3): the
+	// stream is quiet between the seeded records, so the reader's blocking
+	// reads answer with quiet windows and the liveness counter ticks.
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(b.metrics.readerIdleWindows) > 0
+	}, 15*time.Second, 20*time.Millisecond,
+		"quiet block windows must tick the idle-window counter")
+
 	eventsSeed(t, rdb, stream, eventsTestEvent(testEventsVolume, "met-02"))
 	eventsSeed(t, rdb, stream, eventsTestEvent("another-volume", "met-hidden"))
 	require.Eventually(t, func() bool {
@@ -1222,6 +1282,70 @@ func TestEventsBridgeMetrics(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(b.metrics.subscriptions) == 0
 	}, 10*time.Second, 20*time.Millisecond, "the gauge must drop back to zero")
+}
+
+// TestEventsBridgeMetricsExposeThroughRegisterer (fix-events-bridge-reader-
+// live-tail, D1/D4): the bridge registers its families into the injected
+// Registerer — the production path wraps the command's registry with the
+// common labels (cmd/meta_proxy.go), so every family shows up in Gather with
+// those labels instead of hiding in the default registry (the stage /metrics
+// of 01.12 had no juicefs_events_* at all).
+func TestEventsBridgeMetricsExposeThroughRegisterer(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	registerer := prometheus.WrapRegistererWith(prometheus.Labels{"mp": "meta-proxy", "vol_name": "v"}, reg)
+
+	// The bridge opens no connections at construction: a client pointed at a
+	// dead port satisfies the non-nil requirement and no live Redis is
+	// needed — the plain Gauge/Counter families export zero-value samples
+	// right after registration, before any subscription exists.
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DB: testEventsRedisDB})
+	t.Cleanup(func() {
+		_ = rdb.Close()
+	})
+	b, err := NewEventsBridge(rdb, EventsBridgeOptions{
+		Stream:     "test:events:metrics-expose",
+		Registerer: registerer,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = b.Close()
+	})
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	got := make(map[string]prometheus.Labels)
+	for _, mf := range families {
+		for _, m := range mf.GetMetric() {
+			labels := make(prometheus.Labels)
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			got[mf.GetName()] = labels
+		}
+	}
+	for _, name := range []string{"juicefs_events_subscriptions", "juicefs_events_reader_idle_windows_total"} {
+		labels, ok := got[name]
+		require.True(t, ok, "%s must be exposed through the injected registerer", name)
+		require.Equal(t, prometheus.Labels{"mp": "meta-proxy", "vol_name": "v"}, labels,
+			"%s must carry the common labels of the endpoint", name)
+	}
+
+	// The nil option keeps the historical default-registry behavior (D1:
+	// existing tests and any embedder without an explicit registerer keep
+	// seeing the families).
+	b2, err := NewEventsBridge(rdb, EventsBridgeOptions{Stream: "test:events:metrics-expose-nil"})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = b2.Close()
+	})
+	defFamilies, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	defNames := make(map[string]bool)
+	for _, mf := range defFamilies {
+		defNames[mf.GetName()] = true
+	}
+	require.True(t, defNames["juicefs_events_subscriptions"],
+		"the nil option must keep registering into the default registry")
 }
 
 // TestEventsBridgeLoad600Subscribers: the default subscription limit of 600
