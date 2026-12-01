@@ -503,14 +503,11 @@ func mountFlags() []cli.Flag {
 	// STS credentials (tasks 7.4/7.12, ADR-003): short-lived storage credentials
 	// through the meta proxy's StsProxyService instead of static keys in the
 	// volume format; requires a grpc:// meta endpoint (the KeyManager itself
-	// stays internal to the proxy).
+	// stays internal to the proxy). The request is addressed by the mount root
+	// (--subdir); there is no --company-id flag (update-sts-proxy-path-request).
 	selfFlags = append(selfFlags, &cli.BoolFlag{
 		Name:  "sts-enabled",
 		Usage: "use short-lived STS storage credentials via the meta proxy (encrypted volumes only, requires a grpc:// meta endpoint)",
-	})
-	selfFlags = append(selfFlags, &cli.StringFlag{
-		Name:  "company-id",
-		Usage: "company ID for STS credential requests (required with --sts-enabled)",
 	})
 	return append(selfFlags, fuseFlags()...)
 }

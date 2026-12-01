@@ -30,8 +30,10 @@ import (
 // taken exclusively from the authenticated OIDC session — the same
 // extractUserIDFromOIDC the authz interceptor relies on — so a caller can never
 // obtain another user's credentials (the request message carries no identity).
-// Authorization (Read on the company) is enforced by the platform; the proxy
-// only authenticates.
+// The mount-root path is forwarded unchanged and volume_name comes from the
+// server's configured volume name; the platform derives the company from the
+// path. Authorization (Read on the company) is enforced by the platform; the
+// proxy only authenticates and never resolves companies itself.
 func (s *MetaProxyServer) GetSTSCredentials(ctx context.Context, req *pb.StsCredentialsRequest) (*pb.StsCredentialsResponse, error) {
 	subject, err := extractUserIDFromOIDC(ctx)
 	if err != nil || subject == "" {
@@ -41,8 +43,9 @@ func (s *MetaProxyServer) GetSTSCredentials(ctx context.Context, req *pb.StsCred
 		return nil, status.Error(codes.FailedPrecondition, "sts: keymanager is not configured on the proxy")
 	}
 	resp, err := s.keyManager.GetSTSCredentials(ctx, &kmpb.GetSTSCredentialsRequest{
-		UserId:    subject,
-		CompanyId: req.GetCompanyId(),
+		UserId:     subject,
+		VolumeName: s.volumeName,
+		Path:       req.GetPath(),
 	})
 	if err != nil {
 		return nil, err

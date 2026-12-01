@@ -20,8 +20,9 @@ option go_package = "github.com/juicedata/juicefs/pkg/meta/keymanager_pb";
 
 // DriveKeyManagerService manages the agio Drive encryption key hierarchy
 // (Per-File FEK + Company KEK). It is served on the same gRPC server as
-// AuthzService. Consumers: the JuiceFS Meta Proxy (user clients) and render nodes
-// (FetchCompanyKEK only).
+// AuthzService. Consumers: the JuiceFS Meta Proxy (user clients), render nodes
+// (FetchCompanyKEK, GetNodeSTSCredentials and GetNodeStorageCredentials) and
+// the S3 gateway (ResolveS3GatewayCredentials, ADR-005).
 //
 // Path contract: file-scoped RPCs (CreateFileKey, GetFileFEK, GetBulkFileFEK,
 // RotateFileFEK) receive the FULL client path (e.g. "/company-abc/projects/file.exr")
@@ -45,7 +46,9 @@ service DriveKeyManagerService {
   rpc GetBulkFileFEK(GetBulkFileFEKRequest) returns (GetBulkFileFEKResponse);
 
   // FetchCompanyKEK returns the company KEK (wrapped under the KMS master key) for
-  // a render node. Requires a valid Yandex Cloud IAM token (dedicated interceptor).
+  // a render node. Requires node authentication — a valid YC IAM token in the
+  // default yc-iam mode, a platform-issued node credential in the node-token
+  // mode (dedicated interceptor, mode selected by keymanager_node_auth).
   rpc FetchCompanyKEK(FetchCompanyKEKRequest) returns (FetchCompanyKEKResponse);
 
   // ProvisionCompanyKEK provisions the company KEK if not already present. Idempotent.
@@ -60,9 +63,21 @@ service DriveKeyManagerService {
   rpc GetSTSCredentials(GetSTSCredentialsRequest) returns (GetSTSCredentialsResponse);
 
   // GetNodeSTSCredentials issues short-lived S3 credentials for a render node,
-  // authenticated by the node's YC IAM token (ADR-003). node_id is an audit
-  // fallback only (mirrors FetchCompanyKEKRequest.node_id).
+  // authenticated per the configured keymanager_node_auth mode (yc-iam or
+  // node-token). node_id is an audit fallback only (mirrors
+  // FetchCompanyKEKRequest.node_id).
   rpc GetNodeSTSCredentials(GetNodeSTSCredentialsRequest) returns (GetSTSCredentialsResponse);
+
+  // GetNodeStorageCredentials returns the company's active static S3 key pair
+  // (ADR-004) to a render node — the render-node delivery channel of the
+  // user-path credentials. It hands out key
+  // material, so it is guarded in EVERY mode: the YC IAM token in the default
+  // yc-iam mode, the platform-issued node credential in the node-token mode
+  // (the same guard set as FetchCompanyKEK, mode selected by
+  // keymanager_node_auth). volume/bucket/endpoint are resolved from the
+  // facility storage config (the endpoint falls back to the platform-wide
+  // facility_s3_endpoint setting), never taken from the request.
+  rpc GetNodeStorageCredentials(GetNodeStorageCredentialsRequest) returns (GetNodeStorageCredentialsResponse);
 
   // RotateFileFEK generates a new FEK version for an existing file. Requires an
   // organization admin (SpiceDB manage permission on the organization).
@@ -71,6 +86,16 @@ service DriveKeyManagerService {
   // RotateCompanyKEK creates a new KEK version and retires the previous one.
   // Requires an organization admin.
   rpc RotateCompanyKEK(RotateCompanyKEKRequest) returns (RotateCompanyKEKResponse);
+
+  // ResolveS3GatewayCredentials returns the OPEN plaintext secret paired with a
+  // per-user S3 gateway access key (ADR-005) to the S3 gateway (minio fork),
+  // which verifies SigV4 locally against it. The caller is the gateway itself —
+  // a trusted node: a valid x-node-credential is required in EVERY
+  // keymanager_node_auth mode (dedicated node credential guard), and there is
+  // no per-user path. Only an active key resolves; an unknown access key
+  // answers NotFound and a revoked one PermissionDenied, both without key
+  // material. The platform never caches the plaintext secret between calls.
+  rpc ResolveS3GatewayCredentials(ResolveS3GatewayCredentialsRequest) returns (ResolveS3GatewayCredentialsResponse);
 }
 
 // CreateFileKeyRequest carries the file identity and the AAD components needed to
@@ -159,11 +184,13 @@ message GetBulkFileFEKResponse {
   repeated FileFEKResult results = 1; // same order as request entries
 }
 
-// FetchCompanyKEKRequest identifies the calling render node. The YC IAM token is
-// carried in the gRPC metadata and verified by the interceptor, not here.
+// FetchCompanyKEKRequest identifies the calling render node. The authentication
+// credential (YC IAM token or, in the node-token mode, the platform node
+// credential) is carried in the gRPC metadata and verified by the interceptor,
+// not here.
 message FetchCompanyKEKRequest {
   string company_id = 1;
-  string node_id = 2; // render node identity (from the verified IAM token)
+  string node_id = 2; // render node identity (from the verified credential)
 }
 
 // FetchCompanyKEKResponse carries the plaintext Company KEK (over TLS) so the render
@@ -190,9 +217,46 @@ message GetPermissionGenerationResponse {
   uint64 generation = 1; // 0 when the counter is absent
 }
 
+// GetSTSCredentialsRequest: the company is derived server-side from the
+// mount-root path (see CreateFileKeyRequest), not carried by the caller.
 message GetSTSCredentialsRequest {
-  string user_id = 1;
-  string company_id = 2;
+  string user_id = 1;       // from OIDC token 'sub' claim (UUID)
+  reserved 2;               // company_id — removed: company is derived server-side from the path
+  string path = 3;          // absolute client mount-root path, e.g. /companies/company-abc
+  string volume_name = 4;   // JuiceFS volume name — resolves the companies prefix
+}
+
+// GetNodeSTSCredentialsRequest identifies the calling render node. The YC IAM token
+// is carried in the gRPC metadata and verified by the interceptor, not here.
+message GetNodeSTSCredentialsRequest {
+  string company_id = 1;
+  string node_id = 2; // render node identity (audit fallback from the verified IAM token)
+}
+
+// GetNodeStorageCredentialsRequest identifies the calling render node and the
+// company whose static pair it mounts. The caller is authenticated by the
+// mode-dependent interceptor guard (YC IAM token or platform node credential,
+// carried in the gRPC metadata), not here.
+message GetNodeStorageCredentialsRequest {
+  string company_id = 1;
+  string node_id = 2; // render node identity (audit fallback from the verified credential)
+}
+
+// GetNodeStorageCredentialsResponse carries the company's active static S3 key
+// pair (over TLS) plus the volume/bucket/endpoint scope resolved from the
+// facility storage config. The pair lives until rotated or revoked; the node
+// re-fetches it at every bootstrap and must not persist it beyond the mount
+// session. It is never logged by the platform.
+message GetNodeStorageCredentialsResponse {
+  string access_key_id = 1;
+  string secret_access_key = 2;
+  string volume_name = 3;
+  string bucket = 4;
+  // S3 endpoint of the company's storage (e.g. "https://s3.ru-7.storage.selcloud.ru"):
+  // canonical form without a trailing slash and without the bucket name — the
+  // client joins the bucket onto it ("https://endpoint/bucket", the form the
+  // JuiceFS volume format carries). The server never delivers an empty endpoint.
+  string endpoint = 5;
 }
 
 // GetSTSCredentialsResponse carries short-lived S3 credentials (TTL <= 60 min). They
@@ -206,14 +270,6 @@ message GetSTSCredentialsResponse {
   // companies prefix plus the company code, e.g. "companies/<companyCode>").
   // Optional on the wire: absence keeps current client behavior.
   string working_dir = 5;
-}
-
-// GetNodeSTSCredentialsRequest identifies the calling render node; the YC IAM
-// token travels in the gRPC metadata and is verified by the interceptor
-// (FetchCompanyKEK trust model), not here.
-message GetNodeSTSCredentialsRequest {
-  string company_id = 1;
-  string node_id = 2; // render node identity (audit fallback from the verified IAM token)
 }
 
 // RotateFileFEKRequest: the company is derived server-side from the path (the caller
@@ -245,4 +301,37 @@ message RotateCompanyKEKRequest {
 message RotateCompanyKEKResponse {
   uint32 new_kek_version = 1;
   uint32 retiring_kek_version = 2;
+}
+
+// ResolveS3GatewayCredentialsRequest names the access key half of a per-user
+// S3 gateway key pair. The caller is authenticated by the node credential
+// guard (x-node-credential metadata, verified before this method runs), not
+// here.
+message ResolveS3GatewayCredentialsRequest {
+  string access_key = 1;
+}
+
+// S3GatewayKeyOwnerType discriminates the owner recorded on the gateway key
+// row (openspec change add-facility-owned-gateway-keys, design D3). USER is
+// the zero value on purpose: a response without the field (an older platform,
+// the wire default) reads as a user-owned key, exactly what every row before
+// the owner_type column was — the gateway must reject any value beyond the
+// two enum members instead of defaulting to USER.
+enum S3GatewayKeyOwnerType {
+  S3_GATEWAY_KEY_OWNER_USER = 0;     // per-user key (user_id set, the pre-existing shape)
+  S3_GATEWAY_KEY_OWNER_FACILITY = 1; // facility service key (user_id empty)
+}
+
+// ResolveS3GatewayCredentialsResponse carries the plaintext secret paired with
+// the access key (over TLS only), the owner the key pair belongs to and the
+// facility it is issued for, plus the key status. Only an active key resolves:
+// an unknown access key answers NotFound and a revoked one PermissionDenied,
+// both without any key material. The gateway holds the secret in RAM for its
+// SigV4 verification cache only; the platform does not cache it between calls.
+message ResolveS3GatewayCredentialsResponse {
+  string secret = 1;      // plaintext secret paired with the access key
+  string user_id = 2;     // the user the key pair belongs to (empty for a facility key)
+  string facility_id = 3; // the facility the key is issued for
+  string status = 4;      // key status, "active" (only active keys resolve)
+  S3GatewayKeyOwnerType owner_type = 5; // key owner; USER is the zero value, so an absent field reads as a user key
 }

@@ -49,7 +49,8 @@ const (
 type StsProxyServiceClient interface {
 	// GetSTSCredentials returns volume-scoped short-lived S3 credentials for the
 	// authenticated session (FR-REV-3, ADR-003). The proxy fills user_id from the
-	// authenticated OIDC session; any client-supplied identity is ignored.
+	// authenticated OIDC session and forwards the mount-root path unchanged; any
+	// client-supplied identity is ignored.
 	GetSTSCredentials(ctx context.Context, in *StsCredentialsRequest, opts ...grpc.CallOption) (*StsCredentialsResponse, error)
 }
 
@@ -83,7 +84,8 @@ func (c *stsProxyServiceClient) GetSTSCredentials(ctx context.Context, in *StsCr
 type StsProxyServiceServer interface {
 	// GetSTSCredentials returns volume-scoped short-lived S3 credentials for the
 	// authenticated session (FR-REV-3, ADR-003). The proxy fills user_id from the
-	// authenticated OIDC session; any client-supplied identity is ignored.
+	// authenticated OIDC session and forwards the mount-root path unchanged; any
+	// client-supplied identity is ignored.
 	GetSTSCredentials(context.Context, *StsCredentialsRequest) (*StsCredentialsResponse, error)
 	mustEmbedUnimplementedStsProxyServiceServer()
 }

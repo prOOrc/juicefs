@@ -749,9 +749,9 @@ func mount(c *cli.Context) error {
 		if !format.EncryptionEnabled {
 			return fmt.Errorf("--sts-enabled requires an encrypted volume")
 		}
-		companyID := c.String("company-id")
-		if companyID == "" {
-			return fmt.Errorf("--company-id is required with --sts-enabled")
+		mountRoot, err := stsMountRoot(metaConf.Subdir)
+		if err != nil {
+			return err
 		}
 		if !strings.HasPrefix(addr, "grpc://") {
 			return fmt.Errorf("--sts-enabled requires a meta proxy (grpc) endpoint")
@@ -768,7 +768,7 @@ func mount(c *cli.Context) error {
 		}
 		provider := &platformSTSProvider{
 			stsProxy:  stsProxy.StsProxyClient(),
-			companyID: companyID,
+			mountRoot: mountRoot,
 		}
 		// The poll margin is bound to the meta connection (design
 		// configure-sts-refresh-ttl D4); non-gRPC meta clients keep the default.
@@ -786,8 +786,8 @@ func mount(c *cli.Context) error {
 		// Self-provision (implement-company-dir-self-provision): the initial
 		// credentials fetched above may carry the platform-delivered working
 		// directory. Ensure it exists before serving — a one-time, best-effort
-		// operation that never aborts the mount; without --company-id or an
-		// empty working_dir this is a no-op (previous behavior).
+		// operation that never aborts the mount; an empty working_dir is a
+		// no-op (previous behavior).
 		// Must run before Chroot below: working_dir is volume-root-relative,
 		// after Chroot the root inode maps onto the --subdir instead.
 		ensureCompanyWorkingDir(metaCli, provider.WorkingDir())
@@ -840,6 +840,18 @@ func mount(c *cli.Context) error {
 	object.Shutdown(blob)
 	logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
 	return err
+}
+
+// stsMountRoot resolves the STS request path from --subdir
+// (update-sts-proxy-path-request): the platform derives the company from the
+// absolute mount-root path, so an empty --subdir is a fail-fast mount error
+// (surfaced before the session starts) and otherwise the cleaned absolute path
+// is the only address the request carries.
+func stsMountRoot(subdir string) (string, error) {
+	if subdir == "" {
+		return "", fmt.Errorf("--subdir is required with --sts-enabled: the company is derived from the mount path")
+	}
+	return path.Clean("/" + subdir), nil
 }
 
 // workingDirEnsurer is the minimal meta surface ensureWorkingDir needs (any

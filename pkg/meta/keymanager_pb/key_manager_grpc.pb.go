@@ -32,16 +32,18 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	DriveKeyManagerService_CreateFileKey_FullMethodName           = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/CreateFileKey"
-	DriveKeyManagerService_GetFileFEK_FullMethodName              = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetFileFEK"
-	DriveKeyManagerService_GetBulkFileFEK_FullMethodName          = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetBulkFileFEK"
-	DriveKeyManagerService_FetchCompanyKEK_FullMethodName         = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/FetchCompanyKEK"
-	DriveKeyManagerService_ProvisionCompanyKEK_FullMethodName     = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/ProvisionCompanyKEK"
-	DriveKeyManagerService_GetPermissionGeneration_FullMethodName = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetPermissionGeneration"
-	DriveKeyManagerService_GetSTSCredentials_FullMethodName       = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetSTSCredentials"
-	DriveKeyManagerService_GetNodeSTSCredentials_FullMethodName   = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetNodeSTSCredentials"
-	DriveKeyManagerService_RotateFileFEK_FullMethodName           = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/RotateFileFEK"
-	DriveKeyManagerService_RotateCompanyKEK_FullMethodName        = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/RotateCompanyKEK"
+	DriveKeyManagerService_CreateFileKey_FullMethodName               = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/CreateFileKey"
+	DriveKeyManagerService_GetFileFEK_FullMethodName                  = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetFileFEK"
+	DriveKeyManagerService_GetBulkFileFEK_FullMethodName              = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetBulkFileFEK"
+	DriveKeyManagerService_FetchCompanyKEK_FullMethodName             = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/FetchCompanyKEK"
+	DriveKeyManagerService_ProvisionCompanyKEK_FullMethodName         = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/ProvisionCompanyKEK"
+	DriveKeyManagerService_GetPermissionGeneration_FullMethodName     = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetPermissionGeneration"
+	DriveKeyManagerService_GetSTSCredentials_FullMethodName           = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetSTSCredentials"
+	DriveKeyManagerService_GetNodeSTSCredentials_FullMethodName       = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetNodeSTSCredentials"
+	DriveKeyManagerService_GetNodeStorageCredentials_FullMethodName   = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/GetNodeStorageCredentials"
+	DriveKeyManagerService_RotateFileFEK_FullMethodName               = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/RotateFileFEK"
+	DriveKeyManagerService_RotateCompanyKEK_FullMethodName            = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/RotateCompanyKEK"
+	DriveKeyManagerService_ResolveS3GatewayCredentials_FullMethodName = "/agio.platform.drive.crypto.v1.DriveKeyManagerService/ResolveS3GatewayCredentials"
 )
 
 // DriveKeyManagerServiceClient is the client API for DriveKeyManagerService service.
@@ -50,8 +52,9 @@ const (
 //
 // DriveKeyManagerService manages the agio Drive encryption key hierarchy
 // (Per-File FEK + Company KEK). It is served on the same gRPC server as
-// AuthzService. Consumers: the JuiceFS Meta Proxy (user clients) and render nodes
-// (FetchCompanyKEK only).
+// AuthzService. Consumers: the JuiceFS Meta Proxy (user clients), render nodes
+// (FetchCompanyKEK, GetNodeSTSCredentials and GetNodeStorageCredentials) and
+// the S3 gateway (ResolveS3GatewayCredentials, ADR-005).
 //
 // Path contract: file-scoped RPCs (CreateFileKey, GetFileFEK, GetBulkFileFEK,
 // RotateFileFEK) receive the FULL client path (e.g. "/company-abc/projects/file.exr")
@@ -72,7 +75,9 @@ type DriveKeyManagerServiceClient interface {
 	// denied entries are reported individually, not as a whole-call failure.
 	GetBulkFileFEK(ctx context.Context, in *GetBulkFileFEKRequest, opts ...grpc.CallOption) (*GetBulkFileFEKResponse, error)
 	// FetchCompanyKEK returns the company KEK (wrapped under the KMS master key) for
-	// a render node. Requires a valid Yandex Cloud IAM token (dedicated interceptor).
+	// a render node. Requires node authentication — a valid YC IAM token in the
+	// default yc-iam mode, a platform-issued node credential in the node-token
+	// mode (dedicated interceptor, mode selected by keymanager_node_auth).
 	FetchCompanyKEK(ctx context.Context, in *FetchCompanyKEKRequest, opts ...grpc.CallOption) (*FetchCompanyKEKResponse, error)
 	// ProvisionCompanyKEK provisions the company KEK if not already present. Idempotent.
 	ProvisionCompanyKEK(ctx context.Context, in *ProvisionCompanyKEKRequest, opts ...grpc.CallOption) (*ProvisionCompanyKEKResponse, error)
@@ -83,15 +88,35 @@ type DriveKeyManagerServiceClient interface {
 	// volume. Called by the Meta Proxy on behalf of an authenticated user session.
 	GetSTSCredentials(ctx context.Context, in *GetSTSCredentialsRequest, opts ...grpc.CallOption) (*GetSTSCredentialsResponse, error)
 	// GetNodeSTSCredentials issues short-lived S3 credentials for a render node,
-	// authenticated by the node's YC IAM token (ADR-003). node_id is an audit
-	// fallback only (mirrors FetchCompanyKEKRequest.node_id).
+	// authenticated per the configured keymanager_node_auth mode (yc-iam or
+	// node-token). node_id is an audit fallback only (mirrors
+	// FetchCompanyKEKRequest.node_id).
 	GetNodeSTSCredentials(ctx context.Context, in *GetNodeSTSCredentialsRequest, opts ...grpc.CallOption) (*GetSTSCredentialsResponse, error)
+	// GetNodeStorageCredentials returns the company's active static S3 key pair
+	// (ADR-004) to a render node — the render-node delivery channel of the
+	// user-path credentials. It hands out key
+	// material, so it is guarded in EVERY mode: the YC IAM token in the default
+	// yc-iam mode, the platform-issued node credential in the node-token mode
+	// (the same guard set as FetchCompanyKEK, mode selected by
+	// keymanager_node_auth). volume/bucket/endpoint are resolved from the
+	// facility storage config (the endpoint falls back to the platform-wide
+	// facility_s3_endpoint setting), never taken from the request.
+	GetNodeStorageCredentials(ctx context.Context, in *GetNodeStorageCredentialsRequest, opts ...grpc.CallOption) (*GetNodeStorageCredentialsResponse, error)
 	// RotateFileFEK generates a new FEK version for an existing file. Requires an
 	// organization admin (SpiceDB manage permission on the organization).
 	RotateFileFEK(ctx context.Context, in *RotateFileFEKRequest, opts ...grpc.CallOption) (*RotateFileFEKResponse, error)
 	// RotateCompanyKEK creates a new KEK version and retires the previous one.
 	// Requires an organization admin.
 	RotateCompanyKEK(ctx context.Context, in *RotateCompanyKEKRequest, opts ...grpc.CallOption) (*RotateCompanyKEKResponse, error)
+	// ResolveS3GatewayCredentials returns the OPEN plaintext secret paired with a
+	// per-user S3 gateway access key (ADR-005) to the S3 gateway (minio fork),
+	// which verifies SigV4 locally against it. The caller is the gateway itself —
+	// a trusted node: a valid x-node-credential is required in EVERY
+	// keymanager_node_auth mode (dedicated node credential guard), and there is
+	// no per-user path. Only an active key resolves; an unknown access key
+	// answers NotFound and a revoked one PermissionDenied, both without key
+	// material. The platform never caches the plaintext secret between calls.
+	ResolveS3GatewayCredentials(ctx context.Context, in *ResolveS3GatewayCredentialsRequest, opts ...grpc.CallOption) (*ResolveS3GatewayCredentialsResponse, error)
 }
 
 type driveKeyManagerServiceClient struct {
@@ -182,6 +207,16 @@ func (c *driveKeyManagerServiceClient) GetNodeSTSCredentials(ctx context.Context
 	return out, nil
 }
 
+func (c *driveKeyManagerServiceClient) GetNodeStorageCredentials(ctx context.Context, in *GetNodeStorageCredentialsRequest, opts ...grpc.CallOption) (*GetNodeStorageCredentialsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetNodeStorageCredentialsResponse)
+	err := c.cc.Invoke(ctx, DriveKeyManagerService_GetNodeStorageCredentials_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *driveKeyManagerServiceClient) RotateFileFEK(ctx context.Context, in *RotateFileFEKRequest, opts ...grpc.CallOption) (*RotateFileFEKResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RotateFileFEKResponse)
@@ -202,14 +237,25 @@ func (c *driveKeyManagerServiceClient) RotateCompanyKEK(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *driveKeyManagerServiceClient) ResolveS3GatewayCredentials(ctx context.Context, in *ResolveS3GatewayCredentialsRequest, opts ...grpc.CallOption) (*ResolveS3GatewayCredentialsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveS3GatewayCredentialsResponse)
+	err := c.cc.Invoke(ctx, DriveKeyManagerService_ResolveS3GatewayCredentials_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DriveKeyManagerServiceServer is the server API for DriveKeyManagerService service.
 // All implementations must embed UnimplementedDriveKeyManagerServiceServer
 // for forward compatibility.
 //
 // DriveKeyManagerService manages the agio Drive encryption key hierarchy
 // (Per-File FEK + Company KEK). It is served on the same gRPC server as
-// AuthzService. Consumers: the JuiceFS Meta Proxy (user clients) and render nodes
-// (FetchCompanyKEK only).
+// AuthzService. Consumers: the JuiceFS Meta Proxy (user clients), render nodes
+// (FetchCompanyKEK, GetNodeSTSCredentials and GetNodeStorageCredentials) and
+// the S3 gateway (ResolveS3GatewayCredentials, ADR-005).
 //
 // Path contract: file-scoped RPCs (CreateFileKey, GetFileFEK, GetBulkFileFEK,
 // RotateFileFEK) receive the FULL client path (e.g. "/company-abc/projects/file.exr")
@@ -230,7 +276,9 @@ type DriveKeyManagerServiceServer interface {
 	// denied entries are reported individually, not as a whole-call failure.
 	GetBulkFileFEK(context.Context, *GetBulkFileFEKRequest) (*GetBulkFileFEKResponse, error)
 	// FetchCompanyKEK returns the company KEK (wrapped under the KMS master key) for
-	// a render node. Requires a valid Yandex Cloud IAM token (dedicated interceptor).
+	// a render node. Requires node authentication — a valid YC IAM token in the
+	// default yc-iam mode, a platform-issued node credential in the node-token
+	// mode (dedicated interceptor, mode selected by keymanager_node_auth).
 	FetchCompanyKEK(context.Context, *FetchCompanyKEKRequest) (*FetchCompanyKEKResponse, error)
 	// ProvisionCompanyKEK provisions the company KEK if not already present. Idempotent.
 	ProvisionCompanyKEK(context.Context, *ProvisionCompanyKEKRequest) (*ProvisionCompanyKEKResponse, error)
@@ -241,15 +289,35 @@ type DriveKeyManagerServiceServer interface {
 	// volume. Called by the Meta Proxy on behalf of an authenticated user session.
 	GetSTSCredentials(context.Context, *GetSTSCredentialsRequest) (*GetSTSCredentialsResponse, error)
 	// GetNodeSTSCredentials issues short-lived S3 credentials for a render node,
-	// authenticated by the node's YC IAM token (ADR-003). node_id is an audit
-	// fallback only (mirrors FetchCompanyKEKRequest.node_id).
+	// authenticated per the configured keymanager_node_auth mode (yc-iam or
+	// node-token). node_id is an audit fallback only (mirrors
+	// FetchCompanyKEKRequest.node_id).
 	GetNodeSTSCredentials(context.Context, *GetNodeSTSCredentialsRequest) (*GetSTSCredentialsResponse, error)
+	// GetNodeStorageCredentials returns the company's active static S3 key pair
+	// (ADR-004) to a render node — the render-node delivery channel of the
+	// user-path credentials. It hands out key
+	// material, so it is guarded in EVERY mode: the YC IAM token in the default
+	// yc-iam mode, the platform-issued node credential in the node-token mode
+	// (the same guard set as FetchCompanyKEK, mode selected by
+	// keymanager_node_auth). volume/bucket/endpoint are resolved from the
+	// facility storage config (the endpoint falls back to the platform-wide
+	// facility_s3_endpoint setting), never taken from the request.
+	GetNodeStorageCredentials(context.Context, *GetNodeStorageCredentialsRequest) (*GetNodeStorageCredentialsResponse, error)
 	// RotateFileFEK generates a new FEK version for an existing file. Requires an
 	// organization admin (SpiceDB manage permission on the organization).
 	RotateFileFEK(context.Context, *RotateFileFEKRequest) (*RotateFileFEKResponse, error)
 	// RotateCompanyKEK creates a new KEK version and retires the previous one.
 	// Requires an organization admin.
 	RotateCompanyKEK(context.Context, *RotateCompanyKEKRequest) (*RotateCompanyKEKResponse, error)
+	// ResolveS3GatewayCredentials returns the OPEN plaintext secret paired with a
+	// per-user S3 gateway access key (ADR-005) to the S3 gateway (minio fork),
+	// which verifies SigV4 locally against it. The caller is the gateway itself —
+	// a trusted node: a valid x-node-credential is required in EVERY
+	// keymanager_node_auth mode (dedicated node credential guard), and there is
+	// no per-user path. Only an active key resolves; an unknown access key
+	// answers NotFound and a revoked one PermissionDenied, both without key
+	// material. The platform never caches the plaintext secret between calls.
+	ResolveS3GatewayCredentials(context.Context, *ResolveS3GatewayCredentialsRequest) (*ResolveS3GatewayCredentialsResponse, error)
 	mustEmbedUnimplementedDriveKeyManagerServiceServer()
 }
 
@@ -284,11 +352,17 @@ func (UnimplementedDriveKeyManagerServiceServer) GetSTSCredentials(context.Conte
 func (UnimplementedDriveKeyManagerServiceServer) GetNodeSTSCredentials(context.Context, *GetNodeSTSCredentialsRequest) (*GetSTSCredentialsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetNodeSTSCredentials not implemented")
 }
+func (UnimplementedDriveKeyManagerServiceServer) GetNodeStorageCredentials(context.Context, *GetNodeStorageCredentialsRequest) (*GetNodeStorageCredentialsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNodeStorageCredentials not implemented")
+}
 func (UnimplementedDriveKeyManagerServiceServer) RotateFileFEK(context.Context, *RotateFileFEKRequest) (*RotateFileFEKResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RotateFileFEK not implemented")
 }
 func (UnimplementedDriveKeyManagerServiceServer) RotateCompanyKEK(context.Context, *RotateCompanyKEKRequest) (*RotateCompanyKEKResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RotateCompanyKEK not implemented")
+}
+func (UnimplementedDriveKeyManagerServiceServer) ResolveS3GatewayCredentials(context.Context, *ResolveS3GatewayCredentialsRequest) (*ResolveS3GatewayCredentialsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResolveS3GatewayCredentials not implemented")
 }
 func (UnimplementedDriveKeyManagerServiceServer) mustEmbedUnimplementedDriveKeyManagerServiceServer() {
 }
@@ -456,6 +530,24 @@ func _DriveKeyManagerService_GetNodeSTSCredentials_Handler(srv interface{}, ctx 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DriveKeyManagerService_GetNodeStorageCredentials_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNodeStorageCredentialsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DriveKeyManagerServiceServer).GetNodeStorageCredentials(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DriveKeyManagerService_GetNodeStorageCredentials_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DriveKeyManagerServiceServer).GetNodeStorageCredentials(ctx, req.(*GetNodeStorageCredentialsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _DriveKeyManagerService_RotateFileFEK_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RotateFileFEKRequest)
 	if err := dec(in); err != nil {
@@ -488,6 +580,24 @@ func _DriveKeyManagerService_RotateCompanyKEK_Handler(srv interface{}, ctx conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(DriveKeyManagerServiceServer).RotateCompanyKEK(ctx, req.(*RotateCompanyKEKRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DriveKeyManagerService_ResolveS3GatewayCredentials_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveS3GatewayCredentialsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DriveKeyManagerServiceServer).ResolveS3GatewayCredentials(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DriveKeyManagerService_ResolveS3GatewayCredentials_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DriveKeyManagerServiceServer).ResolveS3GatewayCredentials(ctx, req.(*ResolveS3GatewayCredentialsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -532,12 +642,20 @@ var DriveKeyManagerService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _DriveKeyManagerService_GetNodeSTSCredentials_Handler,
 		},
 		{
+			MethodName: "GetNodeStorageCredentials",
+			Handler:    _DriveKeyManagerService_GetNodeStorageCredentials_Handler,
+		},
+		{
 			MethodName: "RotateFileFEK",
 			Handler:    _DriveKeyManagerService_RotateFileFEK_Handler,
 		},
 		{
 			MethodName: "RotateCompanyKEK",
 			Handler:    _DriveKeyManagerService_RotateCompanyKEK_Handler,
+		},
+		{
+			MethodName: "ResolveS3GatewayCredentials",
+			Handler:    _DriveKeyManagerService_ResolveS3GatewayCredentials_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

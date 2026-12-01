@@ -502,3 +502,23 @@ func TestEnsureWorkingDir_NoFieldNoBehavior(t *testing.T) {
 	require.Equal(t, 0, f.lookupCalls, "empty/root-only paths must issue no calls")
 	require.Equal(t, 0, f.mkdirCalls)
 }
+
+// TestMount_STSEnabledRequiresSubdir (drive-sts-client, "STS request is
+// addressed by the mount path"): --sts-enabled without --subdir fails fast —
+// the mount errors before the session starts, because without a path the
+// platform cannot resolve the company; with --subdir the request address is
+// the cleaned absolute mount root.
+func TestMount_STSEnabledRequiresSubdir(t *testing.T) {
+	root, err := stsMountRoot("")
+	require.Error(t, err, "an empty --subdir must fail fast before the session starts")
+	require.Empty(t, root)
+	require.EqualError(t, err, "--subdir is required with --sts-enabled: the company is derived from the mount path")
+
+	root, err = stsMountRoot("companies/acme")
+	require.NoError(t, err)
+	require.Equal(t, "/companies/acme", root, "the request address must be the cleaned absolute mount root")
+
+	root, err = stsMountRoot("/companies/acme/")
+	require.NoError(t, err)
+	require.Equal(t, "/companies/acme", root, "cleaning tolerates a leading slash and a trailing slash")
+}

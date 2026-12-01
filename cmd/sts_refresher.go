@@ -59,10 +59,11 @@ type stsProxyClient interface {
 // platformSTSProvider obtains user-scoped STS credentials through the meta
 // proxy's StsProxyService pass-through (task 7.12, ADR-003). The proxy fills
 // user_id from the authenticated OIDC session — the client never names the
-// identity; the company ID comes from --company-id.
+// identity; the request is addressed by the mount root path only (the platform
+// derives the company from the path, update-sts-proxy-path-request).
 type platformSTSProvider struct {
 	stsProxy  stsProxyClient
-	companyID string
+	mountRoot string // the cleaned absolute mount-root path (path.Clean("/"+--subdir))
 
 	mu         sync.Mutex
 	workingDir string // the platform-delivered working_dir from the last successful response
@@ -70,7 +71,7 @@ type platformSTSProvider struct {
 
 func (p *platformSTSProvider) Credentials(ctx context.Context) (stsCredentials, error) {
 	resp, err := p.stsProxy.GetSTSCredentials(ctx, &pb.StsCredentialsRequest{
-		CompanyId: p.companyID,
+		Path: p.mountRoot,
 	})
 	if err != nil {
 		return stsCredentials{}, fmt.Errorf("sts: GetSTSCredentials: %w", err)

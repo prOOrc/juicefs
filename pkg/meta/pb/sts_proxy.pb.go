@@ -38,7 +38,7 @@ const (
 
 type StsCredentialsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	CompanyId     string                 `protobuf:"bytes,1,opt,name=company_id,json=companyId,proto3" json:"company_id,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"` // absolute mount-root path in the volume, e.g. /companies/<code>
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -73,9 +73,9 @@ func (*StsCredentialsRequest) Descriptor() ([]byte, []int) {
 	return file_sts_proxy_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *StsCredentialsRequest) GetCompanyId() string {
+func (x *StsCredentialsRequest) GetPath() string {
 	if x != nil {
-		return x.CompanyId
+		return x.Path
 	}
 	return ""
 }
@@ -163,10 +163,9 @@ var File_sts_proxy_proto protoreflect.FileDescriptor
 
 const file_sts_proxy_proto_rawDesc = "" +
 	"\n" +
-	"\x0fsts_proxy.proto\x12\x02pb\"6\n" +
-	"\x15StsCredentialsRequest\x12\x1d\n" +
-	"\n" +
-	"company_id\x18\x01 \x01(\tR\tcompanyId\"\xd7\x01\n" +
+	"\x0fsts_proxy.proto\x12\x02pb\"1\n" +
+	"\x15StsCredentialsRequest\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04pathJ\x04\b\x01\x10\x02\"\xd7\x01\n" +
 	"\x16StsCredentialsResponse\x12\"\n" +
 	"\raccess_key_id\x18\x01 \x01(\tR\vaccessKeyId\x12*\n" +
 	"\x11secret_access_key\x18\x02 \x01(\tR\x0fsecretAccessKey\x12#\n" +
