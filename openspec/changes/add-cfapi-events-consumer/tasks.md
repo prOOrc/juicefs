@@ -431,3 +431,41 @@ oidc-login sdk (идентичный CacheKey по построению), Redire
 GetCachedToken (браузер невозможен). Побочное наблюдение среды: cold-start discovery из Go
 дважды упирался в context deadline при живом эндпоинте (curl 44мс, повторный Go GET 67мс) —
 не диагностировано, к мёртвому refresh-пути не относится.
+
+**ДОПОЛНЕНИЕ 02.12 ~00:10 МСК (stage-круг 11.1: вся цепочка КРОМЕ доставки доказана
+живьём; найден КООРДИНАТНЫЙ ДЕФЕКТ моста):** токен восстановлен CLI-логином владельца
+(oidc-login get-token, redirect `http://127.0.0.1:18080/callback` — зарегистрированный,
+silent через живую Hydra-сессию). При этом redirect ПРИЛОЖЕНИЯ `http://localhost:9084/`
+Hydra ОТВЕРГАЕТ («redirect_uri does not match»; 30.11 работал) — регистрация клиента
+juicefs-drive-stage изменилась с 30.11 (подозрение владельца: ayon-правки claims); этим же
+объясняется «Вход не выполнен» в дев-app (app-логин ходит через localhost:9084, 180s
+таймаут). Движковый кеш `v3\oidc` не персистится (движок логинится silent-табом при каждом
+старте, токен в памяти) — для serve'ов кеш-копия собрана CLI + seed'ом через sdk.
+**CacheKey CLI ≠ CacheKey движка** (TLS-конфиг входит в gob-ключ) — seed движковой стороной
+обязателен. СТЕНД: два `clouddrive serve` форка 9b75cb3e против vector-stage (tls=1, oidc
+из кеша-копии, `--sts-enabled`; продюсер `--subdir companies/home-john-doe`, консумер +
+`--events-subscription`): NewSession, STS +60мин, консумер `state=live reason=walk-done` —
+без единого браузера. КРУГ 7 ТИПОВ: продюсерская сторона прошла целиком (mkdir/create/
+write/rename/move/deletes → ingest → STS-выгрузка → backend). ПЛАТФОРМЕННЫЙ DRAINER
+обработал выгрузки и создал серверные записи — **в стриме juicefs:outbox есть ВСЕ 7 ТИПОВ
+с нашими путями** (XREVRANGE db3 через port-forward; латентность write→outbox ~3с: rm
+00:00:25 МСК → DirDeleted 21:00:28Z). МОСТ ЗДОРОВ: subscriptions=1, reader_idle_windows
+тикает (114), reader_errors=0, stream_entries=10015 — НО **delivered=0,
+filtered{outside_subtree}=15** — все события чирooted-подписчика отброшены.
+**КОРНЕВОЙ ДЕФЕКТ — координаты путей**: записи outbox несут пути В КООРДИНАТАХ CHROOT
+ПИСАТЕЛЯ («/probe-stage/mv» — продюсер chroot'нут в companies/home-john-doe), а предикаты
+моста работают в ОБЪЁМНЫХ координатах (subtree подписчика = companies/home-john-doe →
+subtreeRel не совпадает → outside_subtree). КОНТРОЛЬ: подписчик БЕЗ --subdir (root пуст)
+— те же события отфильтрованы с reason=authz (=2, ровно create+write ctl-файла): authz
+тоже объёмный, fail-closed. ИТОГ: на chrooted-мультитенантных томах доставка не работает
+при ЛЮБОЙ форме подписчика; локальный стенд это не ловил (без --subdir root пуст —
+subtreeRel пропускает всё). FIX-НАПРАВЛЕНИЕ (архитектору): нормализовать пути к объёмным
+координатам при постановке в outbox (redis.go:298 — path = session.root + path при
+непустом root); доставку переводить в координаты подписчика (subtreeRel уже считает
+rel-часть). Дельты: domain-outbox (координатный контракт) + domain-events-delivery.
+Том оставлен чистым (probe-stage удалён через продюсера, drainer донёс удаления — ls
+тома: 0 probe-записей; пре-существующие файлы home не тронуты). Стенд разобран: корни
+разрегистрированы, процессы убиты, temp-каталоги и кеш токенов удалены, port-forward
+закрыт. p50/p95 НЕ сняты — доставки заблокированы дефектом; чекбокс 11.1 остаётся
+открытым честно. Инструменты пробы (untracked, удалить после закрытия 11.1):
+tools/oidc-seed, tools/outbox-peek.
