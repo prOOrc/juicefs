@@ -82,6 +82,16 @@ SHALL включать снимок xattr `s3-meta` (whitelist), вычисле�
 - **THEN** ни одна мутация не завершается ошибкой «connection pool timeout», вызванной
   эмиссией событий, и все события добавлены в pipeline своих транзакций
 
+Verified-by: pkg/meta/redis_event_test.go::TestRedisRenamePublishesDirMoved
+Verified-by: pkg/meta/redis_event_test.go::TestRedisRenamePublishesFileMoved
+Verified-by: pkg/meta/redis_event_test.go::TestRedisRenameTopLevelDirExactPaths
+Verified-by: pkg/meta/redis_event_test.go::TestEventUUIDGenerated
+Verified-by: pkg/meta/redis_event_test.go::TestWritePublishesMtime
+Verified-by: pkg/meta/redis_event_test.go::TestRenamePublishesS3MetaSnapshot
+Verified-by: pkg/meta/redis_event_test.go::TestSetXattrEmitsNoEvent
+Verified-by: pkg/meta/pool_defaults_test.go::TestOutboxDisabledZeroCost
+Verified-by: pkg/meta/pool_clinch_test.go::TestRedisPoolClinch
+
 ## ADDED Requirements
 
 ### Requirement: No shared-client reads inside watch transaction callbacks
@@ -112,3 +122,5 @@ AST-гвард их сознательно не запрещает.
 
 - **WHEN** в txf-замыкание `doWrite` добавлен вызов `m.rdb.Get` (или `reconstructPath`)
 - **THEN** AST-гвард тест падает с указанием файла и строки нарушения
+
+Verified-by: pkg/meta/redis_watch_guard_test.go::TestWatchGuardAST
