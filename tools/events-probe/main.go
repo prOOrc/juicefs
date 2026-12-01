@@ -130,11 +130,26 @@ func run(opts *options) error {
 		defer cancel()
 	}
 
-	sid, err := maybeNewSession(baseCtx, client, opts)
+	// Outgoing metadata mirrors grpcMeta.withAuth (grpc_client.go:525-570):
+	// authorization as a bearer token on EVERY RPC (NewSession and Chroot
+	// included — a proxy behind OIDC rejects an unauthenticated handshake;
+	// caught live against the stage proxy 01.12), x-session-id once a session
+	// is known. The header is omitted entirely when no token is given, so a
+	// local proxy without authz works out of the box.
+	md := make(metadata.MD, 2)
+	if opts.token != "" {
+		md["authorization"] = []string{bearerToken(opts.token)}
+	}
+	authCtx := baseCtx
+	if len(md) > 0 {
+		authCtx = metadata.NewOutgoingContext(authCtx, md)
+	}
+
+	sid, err := maybeNewSession(authCtx, client, opts)
 	if err != nil {
 		return err
 	}
-	if err := maybeChroot(baseCtx, client, opts, sid); err != nil {
+	if err := maybeChroot(authCtx, client, opts, sid); err != nil {
 		return err
 	}
 
@@ -146,20 +161,17 @@ func run(opts *options) error {
 		logf("resuming with cursor from %s", opts.cursorFile)
 	}
 
-	// Outgoing metadata mirrors grpcMeta.withAuth (grpc_client.go:523-545):
-	// x-session-id once a session is known, authorization as a bearer token —
-	// the header is omitted entirely when no token is given, so a local proxy
-	// without authz works out of the box.
-	md := make(metadata.MD, 2)
+	// The WatchEvents layer gets a copy: md is already attached to authCtx and
+	// metadata.MD must not be mutated after NewOutgoingContext (grpc-go
+	// contract); mutating the copy keeps future RPCs on authCtx safe.
+	watchMd := md
 	if sid != 0 {
-		md["x-session-id"] = []string{fmt.Sprintf("%d", sid)}
+		watchMd = md.Copy()
+		watchMd["x-session-id"] = []string{fmt.Sprintf("%d", sid)}
 	}
-	if opts.token != "" {
-		md["authorization"] = []string{bearerToken(opts.token)}
-	}
-	ctx := baseCtx
-	if len(md) > 0 {
-		ctx = metadata.NewOutgoingContext(ctx, md)
+	ctx := authCtx
+	if len(watchMd) > 0 {
+		ctx = metadata.NewOutgoingContext(ctx, watchMd)
 	}
 
 	stream, err := client.WatchEvents(ctx, &pb.WatchEventsRequest{

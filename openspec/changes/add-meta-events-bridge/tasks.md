@@ -162,3 +162,27 @@ reader'а при 0 подписок — hook-тест IdleNoRedisCommands + от
 unit/gRPC-тестами (TestEventsBridgeFilterAuthz*, TestWatchEventsNoSessionFailsClosed).
 Найдено живой верификацией: гонка read-timeout prOOrc go-redis на тихом стриме — фикс
 (отклонение 11 в design) + TestEventsBridgeReaderQuietStreamNoErrors.
+
+Примечание к §6 (стейдж-сеанс 01.12 [GO владельца] — полный events-probe со stage-OIDC
+токеном против vector-stage.meta.drive.agio.services:443): полный сеанс PASS —
+NewSession sid=49, Chroot companies/home-john-doe, WatchStarted{cursor, heartbeat
+30000ms}, heartbeat ~30с живьём; окно «0-0» принято (WatchStarted отразил "0-0",
+дальнейшие кадры — heartbeat с хвостом) и НИ ОДНОГО чужого кадра в поддерево не утекло
+(стрим непуст — голова окна давно за 1-1: живая демонстрация поддеревного фильтра
+6.1/3.1 на реальном мульти-абонентском стриме); rejects живьём: `abc` и курсор из
+будущего → InvalidArgument, `1-1` → OutOfRange (словарь D-18 на stage); resume по
+cursor-file без повторов (heartbeat-курсоры пишутся в файл, WatchStarted на resume
+вернул сохранённый курсор). 6.2/6.7 живьём на stage тоже невоспроизводимы: 6.2 —
+консольный админ видит своё поддерево целиком (нужен ограниченный юзер), 6.7 — TagConn
+кладёт сеанс на каждое соединение; юнит-покрытие прежнее. Побочно доказана полная
+STS-цепочка живьём через path-based прокси: маунт vector-stage форк-движком
+(grpc://...?tls=1&oidc-*; oidc-cache-dir seed свежим silent-токеном) — «STS credentials
+refreshed (expiry +60мин)», NewSession sid=55, чтение/запись/удаление файла в подкаталоге
+чрута. FINDING (граница скоупа B, принятый D8-зазор): записи клиент-стороны через
+прокси НЕ создают outbox-событий — RedisOutbox строится только в серверной мете
+(redis.go:298), клиентская ветка прокси (redis_client.go) продюсера не имеет; до
+platform-Outbox change живой кадр от собственного маунта на stage невозможен (продюсеры
+сейчас — платформенные ops). Фикс инструмента по находке сеанса: events-probe шлёт
+authorization на NewSession/Chroot тоже (stage-прокси за OIDC отвечал Unauthenticated
+на голый handshake; локальный стенд без OIDC этого не проявлял) — коммит следом за этим
+файлом.
