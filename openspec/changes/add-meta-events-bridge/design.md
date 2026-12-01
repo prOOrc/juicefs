@@ -66,7 +66,7 @@
 | `pkg/meta/grpc_server_fuse.go` | выделение из `filterEntriesByAuthz` общего предиката `pathsVisibleByAuthz`; поведение `Readdir` не меняется |
 | `cmd/flags.go` | `eventsFlags()` после `outboxFlags()` |
 | `cmd/meta_proxy.go` | `eventsFlags()` рядом с `:228`; создание моста после `:273`; `Close` при завершении |
-| тесты | `events_bridge_test.go`, `events_bridge_filter_test.go`, `events_bridge_server_test.go`, `cmd/flags_events_test.go`, `cmd/meta_proxy_events_test.go` |
+| тесты | `events_bridge_test.go`, `events_bridge_filter_test.go`, `events_bridge_server_test.go`, `cmd/flags_events_test.go` |
 
 ## Ключевые блоки кода
 
@@ -620,3 +620,31 @@ G. Медленный подписчик: `checkLag` в начале `pump` → 
    «засоряем клиент»).
 5. Порядок архива → **F4 → F0 → F1** (F4 и F0 независимы, F1 зависит от F0).
 6. Имя capability → **`domain-events-delivery` подтверждено** (отклонение от B0 §7.3 принято).
+
+## Отклонения apply (30.11–01.12, зафиксированы при реализации F1a/F1b)
+
+1. Метрика `juicefs_events_perm_recheck_errors_total` добавлена — Invariant B требует «лог и
+   счётчик» при ошибке перепроверки поколений, а список Integration Points такого имени не
+   содержал.
+2. Сигнатура `pump` — `(int, bool, error)`: флаг `sent` нужен инварианту B «любой отправленный
+   кадр сбрасывает таймер heartbeat» (иначе пустые батчи подавляли бы heartbeat).
+3. Цикл подписки — метод `MetaProxyServer` (`serveEventsStream` в `events_bridge_server.go`),
+   а не `EventsBridge`: перепроверка поколений требует `s.keyManager`; `classifyCursor`/`pump`/
+   `checkLag` остались на мосте.
+4. Замещение стрима — регистрация нового, затем swap в реестре сеанса и `close(prev.superseded)`:
+   атомарная версия A.7 потребовала бы правки `registerSubscription` F1a; наблюдаемые
+   инварианты I10/D-16 сохранены, окно двойной регистрации чуть шире.
+5. Root-проверка сеанса на корне тома пропускается (конвенция `isAlwaysAllowed`, как в
+   перехватчике и parent-check `Readdir`) — иначе сеанс без chroot зависел бы от наличия
+   правила на "/" в authz-сервисе.
+6. `old_path` синтетических событий принудительно очищается — enforce контракта proto и D-10
+   (чужой путь не отправляется) при кривизне продюсера.
+7. Путь Unavailable (preload упал) — без инкрементов счётчиков (значения нет ни в `result`,
+   ни в причинах закрытия).
+8. Ошибка извлечения userID при подписке → PermissionDenied `events: mount root not permitted`
+   (fail-closed, зеркалит deny `Readdir`).
+9. Реестр текущего стрима сеанса — `eventsStreamRegistry` (поле `eventStreams`): нужен для
+   лимита «не считая стрим этого же сеанса» и замещения (I10/D-16); design хранилище не называл.
+10. Регистрация подписок F1a — per-start объект `eventsReaderRun` (wait-канал + resolved/err
+    под mu): закрыта гонка «второй подписчик успевал добавиться до конца preload с target=0»
+    (получал весь backlog вместо хвоста) + зависший wait на 1-слотовом канале.

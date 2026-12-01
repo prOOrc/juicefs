@@ -299,6 +299,25 @@ func outboxFlags() []cli.Flag {
 	}
 }
 
+// eventsFlags is the registrar of the WatchEvents bridge flags (meta-proxy —
+// add-meta-events-bridge): a single source for the names and defaults, the
+// same pattern as outboxFlags. There is deliberately no stream flag here: the
+// bridge reads the outbox stream configured for the producer
+// (--outbox-stream / OutboxConfig).
+func eventsFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.BoolFlag{
+			Name:  "events-enabled",
+			Usage: "enable the WatchEvents bridge: serve gRPC WatchEvents streams over the outbox stream (meta-proxy only)",
+		},
+		&cli.IntFlag{
+			Name:  "events-max-subscriptions",
+			Value: 600,
+			Usage: "maximum number of concurrent WatchEvents subscriptions (requires --events-enabled)",
+		},
+	}
+}
+
 func metaFlags() []cli.Flag {
 	flags := addCategories("META", []cli.Flag{
 		&cli.StringFlag{

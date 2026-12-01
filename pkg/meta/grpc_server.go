@@ -89,6 +89,15 @@ type MetaProxyServer struct {
 	// rotateRate is the per-call rate limit (files/second) of the batch FEK
 	// rotation RPC (offboarding, task 7.6).
 	rotateRate int
+
+	// WatchEvents bridge (add-meta-events-bridge). nil — the flag is off: the
+	// RPC answers through the embedded UnimplementedMetaServiceServer and the
+	// bridge owns no goroutines or connections (execution flow E/I5/I6).
+	events *EventsBridge
+	// eventStreams tracks the live WatchEvents subscription of every proxy
+	// session: a newer stream of the same session supersedes the older one
+	// (I10, D-16). Owned by events_bridge_server.go.
+	eventStreams *eventsStreamRegistry
 }
 
 // fileCryptoSetter is implemented by metadata engines that can persist per-file
@@ -111,6 +120,7 @@ func NewMetaProxyServer(m Meta, cacheMaxSize int, newEngine EngineFactory) *Meta
 		sessions:       newSessionRegistry(),
 		inodePathCache: NewInodePathCache(cacheMaxSize),
 		rotateRate:     defaultRotateRate,
+		eventStreams:   newEventsStreamRegistry(),
 	}
 	s.pathResolver = newPathResolver(m, s.inodePathCache)
 	return s
@@ -200,6 +210,14 @@ func (s *MetaProxyServer) SetRotateRate(rate int) {
 	if rate > 0 {
 		s.rotateRate = rate
 	}
+}
+
+// SetEventsBridge wires the WatchEvents bridge (add-meta-events-bridge) into
+// the server. Called during server setup in cmd/meta_proxy.go before gRPC
+// Serve, only with --events-enabled. A nil bridge (the default) keeps
+// WatchEvents on the embedded stub: no goroutines, no connections.
+func (s *MetaProxyServer) SetEventsBridge(b *EventsBridge) {
+	s.events = b
 }
 
 // encryptionEnabled reports whether per-file FEK encryption is on for the

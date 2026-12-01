@@ -20,7 +20,7 @@
 - **THEN** команда завершается с ошибкой до начала обслуживания соединений
 
 Verified-by: cmd/flags_events_test.go::TestEventsFlagsDefaultsAndScope
-Verified-by: cmd/meta_proxy_events_test.go::TestMetaProxyEventsRejectsNonPositiveMaxSubscriptions
+Verified-by: cmd/flags_events_test.go::TestMetaProxyEventsMaxSubscriptionsValidation
 
 ### Requirement: Events channel failure does not affect other proxy RPCs
 

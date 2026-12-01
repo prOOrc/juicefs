@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -76,13 +77,26 @@ func outboxConfFromContext(c *cli.Context) *meta.Config {
 	return conf
 }
 
+// validateEventsMaxSubscriptions is the pure check behind the meta-proxy
+// --events-max-subscriptions guard (add-meta-events-bridge, task 1.2): the
+// limit counts concurrent WatchEvents subscriptions, so values below 1 make
+// the bridge unusable and are rejected before any connection is served.
+func validateEventsMaxSubscriptions(maxSubscriptions int) error {
+	if maxSubscriptions < 1 {
+		return fmt.Errorf("Invalid --events-max-subscriptions %d: must be >= 1", maxSubscriptions)
+	}
+	return nil
+}
+
 func cmdMetaProxy() *cli.Command {
 	return &cli.Command{
 		Name:  "meta-proxy",
 		Usage: "Start a gRPC proxy for JuiceFS metadata backend",
 		// Outbox flags come from the shared mount/gateway registrar
 		// (outboxFlags, add-meta-proxy-outbox) — a single source for the
-		// names/defaults so the operator surface cannot drift apart.
+		// names/defaults so the operator surface cannot drift apart. The
+		// WatchEvents bridge flags (eventsFlags, add-meta-events-bridge) are
+		// registered only on this command: the bridge is meta-proxy-only.
 		Flags: append([]cli.Flag{
 			&cli.StringFlag{
 				Name:  "meta-backend",
@@ -234,7 +248,7 @@ func cmdMetaProxy() *cli.Command {
 				Value:    "127.0.0.1:9567",
 				Category: "METRICS",
 			},
-		}, outboxFlags()...),
+		}, append(outboxFlags(), eventsFlags()...)...),
 		Action: func(c *cli.Context) error {
 			setup(c, 0)
 
@@ -244,6 +258,13 @@ func cmdMetaProxy() *cli.Command {
 			maxRecvMsgSize := c.Int("grpc-max-recv-msg-size") * 1024 * 1024
 			keepaliveTime := c.Duration("grpc-keepalive-time")
 			keepaliveTimeout := c.Duration("grpc-keepalive-timeout")
+
+			// Events bridge configuration check (add-meta-events-bridge,
+			// task 1.2): reject a nonsensical subscription limit before any
+			// connection is served.
+			if err := validateEventsMaxSubscriptions(c.Int("events-max-subscriptions")); err != nil {
+				loggerProxy.Fatalf("%v", err)
+			}
 
 			loggerProxy.Info("Starting JuiceFS metadata proxy server")
 			loggerProxy.Infof("Metadata backend URL: %s", utils.RemovePassword(metaBackendUrl))
@@ -295,6 +316,41 @@ func cmdMetaProxy() *cli.Command {
 				}
 				exposeMetrics(c, registerer, registry)
 				loggerProxy.Infof("Metrics endpoint: %s", metricsAddr)
+			}
+
+			// WatchEvents bridge (add-meta-events-bridge, task 4.3). Off by
+			// default: without --events-enabled the server keeps WatchEvents on
+			// the embedded stub and the bridge owns no goroutines or
+			// connections (execution flow E). The stream and its retention come
+			// from the producer's outbox configuration — one source for the
+			// producer and the consumer; the volume name filters the shared
+			// stream to this proxy's volume (D-23, empty when the format is not
+			// loaded yet). The Redis pool is dedicated to the bridge (D-02): a
+			// blocked XREAD must not share connections with TxPipelined.
+			var eventsBridge *meta.EventsBridge
+			var eventsRdb io.Closer // redis.UniversalClient; closed after the bridge stops
+			if c.Bool("events-enabled") {
+				outboxConf := outboxConfFromContext(c)
+				bridgeRdb, err := meta.NewEventsRedisClient(metaBackendUrl)
+				if err != nil {
+					loggerProxy.Fatalf("Failed to create the events bridge Redis client: %v", err)
+				}
+				eventsRdb = bridgeRdb
+				var volume string
+				if volFormat != nil {
+					volume = volFormat.Name
+				}
+				eventsBridge, err = meta.NewEventsBridge(bridgeRdb, meta.EventsBridgeOptions{
+					Stream:           outboxConf.Outbox.StreamName,
+					TrimMaxLen:       outboxConf.Outbox.TrimMaxLen,
+					Volume:           volume,
+					MaxSubscriptions: c.Int("events-max-subscriptions"),
+				})
+				if err != nil {
+					loggerProxy.Fatalf("Failed to create the events bridge: %v", err)
+				}
+				server.SetEventsBridge(eventsBridge)
+				loggerProxy.Info("Events bridge enabled (WatchEvents served from the outbox stream)")
 			}
 
 			opts := []gRPC.ServerOption{
@@ -482,6 +538,20 @@ func cmdMetaProxy() *cli.Command {
 				closeCtx, closeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				server.CloseSessions(closeCtx)
 				closeCancel()
+				if eventsBridge != nil {
+					// GracefulStop already closed the streams (each handler
+					// unsubscribed); Close stops a reader that may still be
+					// draining, before the pool under it goes away.
+					loggerProxy.Info("Stopping events bridge...")
+					if err := eventsBridge.Close(); err != nil {
+						loggerProxy.Errorf("Error stopping the events bridge: %v", err)
+					}
+				}
+				if eventsRdb != nil {
+					if err := eventsRdb.Close(); err != nil {
+						loggerProxy.Errorf("Error closing the events bridge Redis client: %v", err)
+					}
+				}
 				loggerProxy.Info("Shutting down metadata client...")
 				if err := m.Shutdown(); err != nil {
 					loggerProxy.Errorf("Error shutting down metadata client: %v", err)

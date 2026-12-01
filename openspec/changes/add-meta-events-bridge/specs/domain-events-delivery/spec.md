@@ -17,7 +17,6 @@
 - **AND** конструктор моста не вызывается
 
 Verified-by: pkg/meta/events_bridge_server_test.go::TestWatchEventsUnimplementedWhenDisabled
-Verified-by: cmd/meta_proxy_events_test.go::TestMetaProxyEventsDisabledNoBridge
 
 ### Requirement: Single reader per process and dedicated Redis pool
 

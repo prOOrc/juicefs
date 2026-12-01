@@ -1015,23 +1015,19 @@ func (s *MetaProxyServer) filterEntriesByAuthz(ctx context.Context, parentInode 
 		return nil, 0
 	}
 
-	// Batch check permissions (View — can see the entry in directory listing)
-	allowed, err := s.authzInterceptor.client.CheckBulkPermissions(ctx, userID, paths, AuthzPermissionView)
+	// Batch check permissions (View — can see the entry in directory listing).
+	// The shared bulk predicate below also serves the WatchEvents bridge
+	// (add-meta-events-bridge); an error fails the listing closed, as before.
+	visible, err := s.pathsVisibleByAuthz(ctx, userID, paths)
 	if err != nil {
 		authzLogger.Warnf("Readdir batch authz error: %v — returning empty list (fail-closed)", err)
 		return nil, 0 // fail-closed on authz error
 	}
 
-	if len(allowed) != len(paths) {
-		authzLogger.Warnf("Readdir authz bulk result length mismatch: %d != %d — returning empty list",
-			len(allowed), len(paths))
-		return nil, 0
-	}
-
 	// Filter: keep only allowed entries
 	filtered := make([]*Entry, 0, len(entries))
 	for i, idx := range validIndices {
-		if allowed[i] {
+		if visible[paths[i]] {
 			filtered = append(filtered, entries[idx])
 		}
 	}
@@ -1041,6 +1037,39 @@ func (s *MetaProxyServer) filterEntriesByAuthz(ctx context.Context, parentInode 
 	}
 
 	return filtered, 0
+}
+
+// pathsVisibleByAuthz returns the set of the given paths the user may see
+// (add-meta-events-bridge): the shared bulk predicate of the Readdir
+// post-filter and the WatchEvents bridge. Service identity and a disabled
+// authz interceptor make every path visible without contacting the authz
+// client. userID is extracted by the caller (extractUserID); an empty user
+// and any authz client error (including a result that does not cover every
+// path) return an error — the caller acts fail-closed, like Readdir.
+func (s *MetaProxyServer) pathsVisibleByAuthz(ctx context.Context, userID string, paths []string) (map[string]bool, error) {
+	if oidc.IsServiceIdentity(ctx) || s.authzInterceptor == nil || !s.authzInterceptor.enabled {
+		visible := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			visible[p] = true
+		}
+		return visible, nil
+	}
+	if userID == "" {
+		return nil, fmt.Errorf("authz: empty user id")
+	}
+	// Batch check permissions (View — can see the entry in a directory listing)
+	allowed, err := s.authzInterceptor.client.CheckBulkPermissions(ctx, userID, paths, AuthzPermissionView)
+	if err != nil {
+		return nil, err
+	}
+	if len(allowed) != len(paths) {
+		return nil, fmt.Errorf("authz: bulk result length mismatch %d != %d", len(allowed), len(paths))
+	}
+	visible := make(map[string]bool, len(paths))
+	for i, p := range paths {
+		visible[p] = allowed[i]
+	}
+	return visible, nil
 }
 
 func (s *MetaProxyServer) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
