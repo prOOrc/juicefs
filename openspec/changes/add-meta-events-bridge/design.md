@@ -648,3 +648,15 @@ G. Медленный подписчик: `checkLag` в начале `pump` → 
 10. Регистрация подписок F1a — per-start объект `eventsReaderRun` (wait-канал + resolved/err
     под mu): закрыта гонка «второй подписчик успевал добавиться до конца preload с target=0»
     (получал весь backlog вместо хвоста) + зависший wait на 1-слотовом канале.
+
+11. Живая верификация §6 (events-probe против реального прокси) показала цикл «reader error»
+    ~каждые 5с при активной подписке на тихом стриме. Reader моста теперь классифицирует
+    «тихое окно» blocking XREAD: `redis.Nil` ИЛИ net.Error с Timeout()==true — без
+    reader_errors/WARNING (Debug), backoff сбрасывается; реальные ошибки (dial refused,
+    reset) считаются как раньше. Обоснование: prOOrc-форк go-redis v9.18.1 семантически
+    идентичен upstream v9.18.0 в read-timeout blocking-команд (cmdTimeout = Block+10s);
+    точный механизм live-цикла на стенде не изолирован, поэтому классификация сделана
+    защитной (таймаут-форма на blocking XREAD ≡ «нет данных в окне»), прецедент — релей
+    outbox (redis_outbox.go:275-295, тикер-ретраи). Регрессия —
+    TestEventsBridgeReaderQuietStreamNoErrors (фаза B инжектирует именно таймаут-форму —
+    падает без фикса на любой машине).

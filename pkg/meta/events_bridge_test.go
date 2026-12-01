@@ -1092,6 +1092,101 @@ func TestEventsBridgeReaderErrorRetried(t *testing.T) {
 	require.Equal(t, 1, b.subscriptionCount(), "the subscription must survive reader errors")
 }
 
+// timeoutReaderClient injects a fixed number of read timeouts into the
+// reader's blocking reads; everything else is delegated to the real pool. The
+// injected error is the quiet-window shape of the go-redis fork's blocking
+// XRead: a net.Error with Timeout() == true instead of redis.Nil.
+type timeoutReaderClient struct {
+	redis.UniversalClient
+	timeouts atomic.Int32
+}
+
+// readerTimeoutError mimics the i/o timeout of the tcp read behind a blocking
+// XREAD (net.Error with Timeout() and Temporary() true).
+type readerTimeoutError struct{}
+
+func (e *readerTimeoutError) Error() string   { return "injected xread read timeout" }
+func (e *readerTimeoutError) Timeout() bool   { return true }
+func (e *readerTimeoutError) Temporary() bool { return true }
+
+func (c *timeoutReaderClient) XRead(ctx context.Context, a *redis.XReadArgs) *redis.XStreamSliceCmd {
+	if c.timeouts.Add(-1) >= 0 {
+		return redis.NewXStreamSliceCmdResult(nil, &readerTimeoutError{})
+	}
+	return c.UniversalClient.XRead(ctx, a)
+}
+
+// TestEventsBridgeReaderQuietStreamNoErrors: an idle stream must not surface
+// as reader errors. The blocking XREAD of the go-redis fork pins its
+// per-command read timeout to the block window (prOOrc/go-redis
+// stream_commands.go, cmd.setReadTimeout(a.Block)), and the live verification
+// of add-meta-events-bridge §6 showed an idle stream answering with that
+// read's i/o timeout instead of redis.Nil — every quiet cycle used to be
+// counted in juicefs_events_reader_errors_total, logged as a warning and
+// pushed the retry backoff up (~12/min with the default 5s block). A quiet
+// window of a full block plus margin must keep the counter at zero, log no
+// reader-error warnings, and leave the reader run (no restart) and the
+// subscription alive; a read timeout of the blocking read (the same
+// quiet-window shape) must be classified the same way (follow-up fix of
+// add-meta-events-bridge).
+func TestEventsBridgeReaderQuietStreamNoErrors(t *testing.T) {
+	rdb := newEventsTestRedis(t)
+	stream := newEventsTestStream(t, rdb)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rec := &redisCmdRecorder{}
+	rdb.AddHook(rec)
+	client := &timeoutReaderClient{UniversalClient: rdb}
+	b := newEventsTestBridge(t, client, stream, EventsBridgeOptions{XReadBlock: eventsXReadBlock})
+	logs := captureLogger(t, loggerEvents)
+	c := startEventsBridgeCollector(ctx, t, b)
+	b.mu.Lock()
+	run := b.run
+	b.mu.Unlock()
+	require.NotNil(t, run, "the subscription must have started the reader")
+
+	// One full block window and beyond on a stream without events: the
+	// producer is silent, so the blocking read comes back "no data".
+	require.Never(t, func() bool {
+		return testutil.ToFloat64(b.metrics.readerErrors) > 0
+	}, eventsXReadBlock+1500*time.Millisecond, 250*time.Millisecond,
+		"the quiet block window must not be counted as a reader error")
+
+	// The reader neither restarted nor dropped the subscription, and the
+	// quiet cycles stayed silent in the log.
+	b.mu.Lock()
+	require.Same(t, run, b.run, "the reader run must survive the quiet window")
+	b.mu.Unlock()
+	require.Equal(t, 1, b.subscriptionCount())
+	require.Empty(t, logs.messages("events bridge: reader error"),
+		"a quiet window must not log reader errors")
+
+	// The same classification holds for the timeout shape of a quiet window:
+	// the fork answers an idle stream with a read i/o timeout. The injected
+	// timeout is consumed by the blocking read that starts after this point;
+	// waiting for the following real read keeps the seeded event out of the
+	// pre-injection read.
+	mark := rec.count("xread")
+	client.timeouts.Store(1)
+	require.Eventually(t, func() bool {
+		return rec.count("xread") >= mark+1
+	}, 15*time.Second, 20*time.Millisecond,
+		"the reader must go on polling after the injected read timeout")
+	eventsSeed(t, rdb, stream, eventsTestEvent(testEventsVolume, "quiet-after-timeout"))
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(b.metrics.readerErrors) == 0 && c.len() == 1
+	}, 20*time.Second, 50*time.Millisecond,
+		"an injected read timeout must not be counted and the loop must keep delivering")
+
+	b.mu.Lock()
+	require.Same(t, run, b.run, "the reader run must survive the injected timeout")
+	b.mu.Unlock()
+	require.Equal(t, 1, b.subscriptionCount(), "the subscription must survive the quiet window")
+	require.Empty(t, logs.messages("events bridge: reader error"),
+		"an injected read timeout must not log reader errors")
+}
+
 // TestEventsBridgeMetrics: the bridge counters track a subscription cycle —
 // the gauge, the started result, the stream entries, delivery, the volume
 // filter reason and the client-closed reason (D-21).

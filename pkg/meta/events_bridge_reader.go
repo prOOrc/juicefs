@@ -22,6 +22,7 @@ package meta
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -36,9 +37,11 @@ import (
 // XREAD BLOCK, appending every entry to the ring and waking the subscribers.
 // It never blocks on a subscriber (I1) and survives Redis errors (D-20): it
 // retries with a 1s→30s backoff, resuming from the last id of the ring
-// without a new preload. The preload outcome is recorded on the run before
-// started closes; on failure the goroutine exits (the registering subscriber
-// reports it). Only the reader appends to the ring.
+// without a new preload. An idle window (isQuietXRead) is not an error: it
+// only resets the backoff before the next poll. The preload outcome is
+// recorded on the run before started closes; on failure the goroutine exits
+// (the registering subscriber reports it). Only the reader appends to the
+// ring.
 func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 	defer close(run.done)
 
@@ -63,7 +66,7 @@ func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 			Count:   int64(b.ringCap()),
 			Block:   b.xReadBlock,
 		}).Result()
-		if err != nil && !errors.Is(err, redis.Nil) {
+		if err != nil && !isQuietXRead(err) {
 			b.metrics.readerErrors.Inc()
 			// No URL, no stream name, no error detail (I8): the address of a
 			// dial failure or a stream name must not reach the log.
@@ -73,6 +76,12 @@ func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 			}
 			backoff = min(backoff*2, eventsReaderMaxBackoff)
 			continue
+		}
+		if err != nil {
+			// Quiet cycle (isQuietXRead): no data within the block window. Not
+			// a failure — no counter, no warning; the backoff resets below and
+			// the loop re-polls from the same id.
+			loggerEvents.Debug("events bridge: reader idle window")
 		}
 		backoff = eventsReaderMinBackoff
 		if len(res) > 0 {
@@ -89,6 +98,25 @@ func (b *EventsBridge) runReader(ctx context.Context, run *eventsReaderRun) {
 			b.fanout()
 		}
 	}
+}
+
+// isQuietXRead reports whether the error of the reader's blocking XREAD means
+// "no data within the block window" rather than a Redis failure (a dial
+// refusal, a connection reset and the like stay reader errors). redis.Nil is
+// the regular empty answer. A read timeout of this one command is the same
+// benign outcome: the go-redis fork of this build pins the command's read
+// timeout to the block window (prOOrc/go-redis stream_commands.go,
+// cmd.setReadTimeout(a.Block)), and the live verification of
+// add-meta-events-bridge §6 showed an idle stream answering with that read's
+// i/o timeout instead of redis.Nil — the same benign error class the outbox
+// relay already lives with across its ticker retries (redis_outbox.go
+// pollAndPublish).
+func isQuietXRead(err error) bool {
+	if errors.Is(err, redis.Nil) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // preload fills a fresh ring with the newest retained entries of the stream
