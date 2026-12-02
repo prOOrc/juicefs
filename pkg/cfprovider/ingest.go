@@ -432,6 +432,12 @@ type ingestDebouncer struct {
 	mu       sync.Mutex
 	received int64
 	fired    int64
+
+	// pendingGauge — задания внутри коалисера (принято, ещё не выпущено в
+	// out): окно очереди выгрузки для маркеров [progress] (change
+	// add-progress-markers, ingestSnapshot). Мутируется только циклом run
+	// (единственный владелец карт pending/tasks), читается атомарно.
+	pendingGauge atomic.Int64
 }
 
 func newIngestDebouncer(delay time.Duration, clock ingestClock) *ingestDebouncer {
@@ -462,6 +468,15 @@ func (db *ingestDebouncer) FiredConsumed() int64 {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	return db.fired
+}
+
+// Pending — задания внутри коалисера: принятые (включая backlog канала reqs),
+// ещё не выпущенные в out (change add-progress-markers: окно очереди
+// выгрузки для снапшота ingestSnapshot). Повторные уведомления того же пути
+// сливаются в одно задание — датчик считает РАЗЛИЧНЫЕ пути, как и карты
+// pending/tasks цикла run.
+func (db *ingestDebouncer) Pending() int64 {
+	return db.pendingGauge.Load()
 }
 
 // run — цикл коалисера. Выход — отмена ctx или закрытие stop: отложенные
@@ -512,6 +527,12 @@ func (db *ingestDebouncer) run(ctx context.Context, stop chan struct{}) {
 		case task := <-db.reqs:
 			// Повторное уведомление по тому же пути отодвигает дедлайн —
 			// серия закрытий выгружается один раз, последней версией.
+			// Датчик [progress]: инкремент только для НОВОГО ключа (повторные
+			// уведомления знакомого пути перезаписывают tasks[key] без
+			// инкремента — иначе гейдж утекал бы: +N на серию, −1 на выпуск).
+			if _, known := pending[task.key]; !known {
+				db.pendingGauge.Add(1)
+			}
 			pending[task.key] = db.clock.Now().Add(db.delay)
 			tasks[task.key] = task
 			db.mu.Lock()
@@ -531,6 +552,8 @@ func (db *ingestDebouncer) run(ctx context.Context, stop chan struct{}) {
 				case db.out <- tasks[key]:
 					delete(pending, key)
 					delete(tasks, key)
+					// Задание покинуло окно коалисера (датчик [progress]).
+					db.pendingGauge.Add(-1)
 				case <-ctx.Done():
 					return
 				case <-stop:
@@ -1214,6 +1237,11 @@ func (p *Provider) ingestWorker(ctx context.Context, in <-chan ingestTask, stop 
 // задание просто снимается) и сразу после Flush (версия подтверждена,
 // локальная запись удалена пользователем — журнал: удаление по inode).
 func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
+	// Датчик активной выгрузки (change add-progress-markers): инкремент/
+	// декремент вокруг задания — единая точка для воркеров пула и replayer'а
+	// журнала (оба источника сходятся здесь).
+	p.progress.ingestActive.Add(1)
+	defer p.progress.ingestActive.Add(-1)
 	started := time.Now()
 	unlock := p.uploadPathLock(task.key)
 	defer unlock()
@@ -1436,6 +1464,11 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			logger.Warnf("ingest %s: index: %v", task.fsPath, err)
 		}
 	}
+	// Финализация доведена до in-sync (change add-progress-markers): done и
+	// выгруженные байты — контент подтверждён Flush выше; все отказные ветки
+	// выше вернулись, не доходя сюда. failed — существующий p.ingestFailed.
+	p.progress.ingestDone.Add(1)
+	p.progress.ingestBytes.Add(size)
 	logger.Infof("ingest %s: uploaded %d bytes, in sync", task.fsPath, size)
 }
 

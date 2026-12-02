@@ -106,6 +106,13 @@ type Provider struct {
 	readOnly            bool
 	readOnlyOnce        sync.Once
 
+	// Счётчики прогресса (change add-progress-markers, design.md D3;
+	// progress.go): гидрация — задания FETCH_DATA, выгрузка — runIngest.
+	// active — датчики в работе, done/bytes — накопительные; failed выгрузки
+	// — существующий ingestFailed выше; queued — снапшоты очередей (не
+	// хранится). Читаются репортером маркеров [progress].
+	progress progressCounters
+
 	// Журнал невыполненных операций backend (этап 6, design.md D9, задачи
 	// 6.3/6.5; ставится WithJournal из serve): неуспешные выгрузка/удаление/
 	// переименование/mkdir повторяются replayer'ом с нарастающей паузой
@@ -378,6 +385,9 @@ func (p *Provider) Start(ctx context.Context) error {
 			defer p.wg.Done()
 			p.readyLoop(ctx)
 		}()
+		// Маркеры прогресса [progress] (change add-progress-markers):
+		// периодические строки гидрации/выгрузки с каденсом 2 с.
+		p.startProgressReporter(ctx)
 	}
 	if p.fbackend != nil && p.idx != nil {
 		// Пул гидратации (design.md D7, этап 3): воркеры обслуживают
