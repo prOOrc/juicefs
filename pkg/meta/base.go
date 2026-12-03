@@ -2876,7 +2876,21 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	return nil
 }
 
+// canonicalSubdir normalizes the engine root string into the canonical form
+// published as JuiceFsEvent.Subdir (fix-events-volume-coordinates): leading
+// slash, no trailing slash; "" (volume root) and "/" both normalize to "".
+func canonicalSubdir(subdir string) string {
+	if subdir == "" {
+		return ""
+	}
+	if p := path.Clean("/" + subdir); p != "/" {
+		return p
+	}
+	return ""
+}
+
 func (m *baseMeta) Chroot(ctx Context, subdir string) syscall.Errno {
+	orig := subdir
 	for subdir != "" {
 		ps := strings.SplitN(subdir, "/", 2)
 		if ps[0] != "" {
@@ -2899,6 +2913,9 @@ func (m *baseMeta) Chroot(ctx Context, subdir string) syscall.Errno {
 		}
 		subdir = ps[1]
 	}
+	// conf.Subdir is the canonical string form of m.root: both fields are
+	// written by this single successful Chroot (fix-events-volume-coordinates).
+	m.conf.Subdir = canonicalSubdir(orig)
 	return 0
 }
 

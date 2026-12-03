@@ -161,6 +161,10 @@ func (p *Provider) fetchOverflowDrain(ctx context.Context, d *cfapi.Dispatcher, 
 			if err := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, cfapi.StatusCloudFileRequestCanceled, job.RequiredOffset, job.RequiredLength, nil); err != nil {
 				logger.Warnf("FETCH_DATA overflow answer: %v", err)
 			}
+			// Отброшенное задание — неудачная гидрация (change
+			// add-progress-markers): чтение не состоялось, фильтр получил
+			// отказ; до ответа задание видно в queued (канал переполнения).
+			p.progress.hydrateFailed.Add(1)
 			d.Complete(job)
 		}
 	}
@@ -170,6 +174,10 @@ func (p *Provider) fetchOverflowDrain(ctx context.Context, d *cfapi.Dispatcher, 
 // путь, чтение backend порциями, ровно один CfExecute(TRANSFER_DATA) —
 // с данными или с кодом отказа (инвариант design.md).
 func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) {
+	// Датчик активной гидрации (change add-progress-markers): инкремент/
+	// декремент вокруг задания — активен весь срок, включая ответ фильтру.
+	p.progress.hydrateActive.Add(1)
+	defer p.progress.hydrateActive.Add(-1)
 	defer func() {
 		if d, ok := p.dispatch.(*cfapi.Dispatcher); ok {
 			d.Complete(job)
@@ -202,6 +210,16 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	}
 	if err := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf); err != nil {
 		logger.Warnf("FETCH_DATA fileID=%d: transfer status=%#x: %v", job.FileID, uint32(status), err)
+	}
+	// Счётчики прогресса (change add-progress-markers): успешное задание —
+	// done и прочитанные байты (сумма порций из readFetch); любой неуспешный
+	// статус (отказ backend, отмена, EOF) — одно неудачное задание: каждое
+	// завершение учитывается ровно один раз.
+	if status == cfapi.StatusSuccess {
+		p.progress.hydrateDone.Add(1)
+		p.progress.hydrateBytes.Add(length)
+	} else {
+		p.progress.hydrateFailed.Add(1)
 	}
 	// Замер M2 (design.md D11, задача 3.5): длительность и байты задания.
 	logger.Debugf("FETCH_DATA done: fileID=%d status=%#x bytes=%d dur=%s",

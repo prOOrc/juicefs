@@ -346,6 +346,15 @@ func TestWalkCancel(t *testing.T) {
 	if n := hook.count("walk complete:"); n != 0 {
 		t.Errorf("строк `walk complete:` %d, ожидается 0", n)
 	}
+	// Change add-progress-markers (задача 4.1): финальная строка несёт тот же
+	// набор ключей в том же порядке, что периодическая `walk:`.
+	var cancelled string
+	for _, m := range hook.messages {
+		if strings.HasPrefix(m, "walk cancelled:") {
+			cancelled = m
+		}
+	}
+	assertWalkKeys(t, cancelled, "walk cancelled:")
 }
 
 // TestWalkIdempotentSecondRun — задача 2.9: повторный walk на неизменном

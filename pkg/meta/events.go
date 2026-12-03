@@ -42,8 +42,11 @@ type JuiceFsEvent struct {
 	Timestamp time.Time `json:"timestamp"`
 	Volume    string    `json:"volume"`
 	// Filesystem context
-	Uid    uint32 `json:"uid"`
-	Gid    uint32 `json:"gid"`
+	Uid uint32 `json:"uid"`
+	Gid uint32 `json:"gid"`
+	// Subdir is the writer's engine root in canonical volume-absolute form
+	// (leading slash, no trailing slash); path/old_path are relative to it.
+	// Omitted for a writer rooted at the volume root (fix-events-volume-coordinates).
 	Subdir string `json:"subdir,omitempty"`
 	// Inode information
 	Inode  Ino    `json:"inode"`
