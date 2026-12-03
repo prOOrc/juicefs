@@ -6,7 +6,7 @@
 
 ## 1. Proto-зеркало
 
-- [ ] 1.1 `pkg/meta/snapshot_pb/snapshot.proto` — копия
+- [x] 1.1 `pkg/meta/snapshot_pb/snapshot.proto` — копия
   agio-platform `metasnapshot/v1/snapshot.proto` (ревизия 2): `WalkRequest{repeated string
   roots = 1; string facility_id = 2;}`, service/message 1:1; `go_package "./pb"`, шапка «copy of
   agio-platform's … (sync with agio-platform)»; уникальные имена файла и message
@@ -16,7 +16,7 @@
 
 ## 2. Команда и каркас
 
-- [ ] 2.1 `cmd/snapshot.go`: команда `snapshot serve META-URL ADDRESS` (Category SERVICE,
+- [x] 2.1 `cmd/snapshot.go`: команда `snapshot serve META-URL ADDRESS` (Category SERVICE,
   регистрация в cmd/main.go по образцу meta-proxy); meta.NewClient → Load(true) БЕЗ маунта;
   `--tls-cert`/`--tls-key` обязательны (fail-fast), `--metrics`, `--walk-concurrency` (16,
   clamp ≤ 64), `--max-walks` (8), `--shutdown-timeout` (15s); gRPC-сервер (serverTLSConfig,
@@ -26,20 +26,20 @@
 
 ## 3. Обход и стрим
 
-- [ ] 3.1 Walker: Lookup корня каждого root (сегментами от RootInode) → конкурентный
+- [x] 3.1 Walker: Lookup корня каждого root (сегментами от RootInode) → конкурентный
   Readdir-спуск (wantattr=1, воркеры `--walk-concurrency`, схема dumpDir: батчи + опережающая
   выборка); entries facility-level путь без хвостового `/`, is_dir, size, mtime µs floor
   (Mtime*1e6 + Mtimensec/1000); пустые каталоги — entries; skip "."/".."; буфер 4096 → один
   sender → батчи ≤ 1024 → `WalkSummary` по фактическим счётчикам; ctx стрима гасит обход;
   ошибки обхода после старта → Internal.
-- [ ] 3.2 Слоты и shutdown: try-acquire `--max-walks` (ResourceExhausted); in-flight
+- [x] 3.2 Слоты и shutdown: try-acquire `--max-walks` (ResourceExhausted); in-flight
   регистрируются до первого батча (гонка с shutdown исключена — критическая секция слот+регистр);
   shutdown → in-flight Unavailable (drained).
   - **Verify**: `go test` затронутых пакетов; `go vet ./cmd/... ./pkg/meta/...`.
 
 ## 4. Auth
 
-- [ ] 4.1 Интерсептор/преамбула Walk: `x-access-key`/`x-access-secret` → резолв через keymanager
+- [x] 4.1 Интерсептор/преамбула Walk: `x-access-key`/`x-access-secret` → резолв через keymanager
   (`ResolveS3GatewayCredentials`, pkg/meta/keymanager_client.go): LRU-кэш 4096 (positive 60s /
   negative 10s), RPC timeout 10s, fail-closed; статус active, facility binding
   (`AGIO_FACILITY_ID`), constant-time сверка секрета; Unauthenticated ДО любых действий;
@@ -49,7 +49,7 @@
 
 ## 5. Наблюдаемость
 
-- [ ] 5.1 `--metrics` (wrapRegister+exposeMetrics): snapshot_walks_active,
+- [x] 5.1 `--metrics` (wrapRegister+exposeMetrics): snapshot_walks_active,
   snapshot_walk_total{outcome: ok|cancelled|failed|drained}, snapshot_walk_duration_seconds,
   snapshot_entries_sent_total{kind: file|dir}, snapshot_walk_rejected_total{reason:
   auth|busy|invalid|meta}; лог walk: walk-id, facility_id, число roots — БЕЗ кредов.
@@ -57,9 +57,9 @@
 
 ## 6. Тесты и финал
 
-- [ ] 6.1 Тесты команды/сервера (паттерн cmd/meta_proxy_service_test.go; fake meta где
+- [x] 6.1 Тесты команды/сервера (паттерн cmd/meta_proxy_service_test.go; fake meta где
   возможно): полный стрим+summary; Unauthenticated (fail-closed keymanager); ResourceExhausted;
   отмена клиента гасит обход; slow consumer ограничен буфером; EOF без summary (fake-стрим);
   shutdown (in-flight Unavailable); TLS fail-fast без пары флагов.
-- [ ] 6.2 Финал: `go build ./...`, `go vet` затронутых пакетов, тесты зелёные;
+- [x] 6.2 Финал: `go build ./...`, `go vet` затронутых пакетов, тесты зелёные;
   интеграционная проверка с реальным meta — stage-фаза платформенного change (6.8).
