@@ -89,6 +89,7 @@ func Main(args []string) error {
 			cmdCompact(),
 			cmdTier(),
 			cmdMetaProxy(),
+			cmdSnapshot(),
 			cmdReencrypt(),
 			cmdEnableEncryption(),
 			cmdOutbox(),
