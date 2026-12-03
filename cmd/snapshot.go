@@ -274,6 +274,7 @@ func cmdSnapshot() *cli.Command {
 				cancel()
 			}()
 
+			shutdownDone := make(chan struct{})
 			go func() {
 				<-ctx.Done()
 				// Stop accepting new walks and cancel the in-flight ones
@@ -304,11 +305,16 @@ func cmdSnapshot() *cli.Command {
 					loggerSnapshot.Errorf("Error closing keymanager client: %v", err)
 				}
 				loggerSnapshot.Info("Snapshot server shutdown complete")
+				close(shutdownDone)
 			}()
 
 			if err := grpcServer.Serve(lis); err != nil {
 				loggerSnapshot.Fatalf("Failed to serve: %v", err)
 			}
+			// Serve returns once the graceful stop finishes; wait for the
+			// shutdown goroutine so the metadata sessions and the keymanager
+			// connection are closed before the process exits.
+			<-shutdownDone
 			return nil
 		},
 	}

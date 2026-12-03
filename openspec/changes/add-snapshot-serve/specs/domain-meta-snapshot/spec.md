@@ -2,9 +2,9 @@
 
 ## ADDED Requirements
 
-### Requirement: Snapshot serve command and CLI
+### Requirement: Snapshot command and CLI
 
-The system SHALL provide a `juicefs snapshot serve` command taking `META-URL ADDRESS` as
+The system SHALL provide a `juicefs snapshot` command taking `META-URL ADDRESS` as
 positional arguments (the metadata URL from the deployment secret, the gRPC listen address) and
 serving one gRPC service `TreeSnapshot` without mounting the filesystem: the command SHALL
 initialize the metadata client (`meta.NewClient` → `Load(true)`) and read the tree through it
@@ -16,10 +16,11 @@ keepalive enforcement MinTime 10s and the standard health service. On SIGINT/SIG
 SHALL stop accepting new walks, end in-flight walks with Unavailable (drain-by-cancel), perform
 a graceful stop bounded by `--shutdown-timeout` and close metadata sessions.
 
-Verified-by: cmd/snapshot_test.go::TestSnapshotServeCommand
+Verified-by: cmd/snapshot_test.go::TestSnapshotCommand
+Verified-by: cmd/snapshot_test.go::TestSnapshotTLSConfig
 
 #### Scenario: TLS listener starts with certificate pair
-- **WHEN** `snapshot serve` запущен с валидной парой `--tls-cert`/`--tls-key`
+- **WHEN** `snapshot` запущен с валидной парой `--tls-cert`/`--tls-key`
 - **THEN** gRPC-листенер принимает TLS-handshake с минимальной версией 1.2
 
 #### Scenario: Missing TLS flag refuses to start
@@ -51,7 +52,8 @@ summary). The client's stream context SHALL cancel the traversal promptly. Statu
 (active walks at `--max-walks`), `Unavailable` (metadata store unreachable), `Internal` (traversal
 error after the stream started).
 
-Verified-by: cmd/snapshot_test.go::TestSnapshotServeWalkStream
+Verified-by: pkg/meta/snapshot_server_test.go::TestSnapshotWalkFullStream
+Verified-by: pkg/meta/snapshot_server_test.go::TestSnapshotWalkClientCancel
 
 #### Scenario: Streams a complete walk
 - **WHEN** авторизованный клиент запрашивает обход корней
@@ -87,7 +89,8 @@ binding facility (`AGIO_FACILITY_ID`) и сверять секрет constant-ti
 `Unauthenticated` ДО любых действий (никакого обхода, никакого обращения к meta). Ключи, секреты
 и пароль meta SHALL NOT попадать в логи, метрики, трейсы или ошибки ни на одном уровне.
 
-Verified-by: cmd/snapshot_test.go::TestSnapshotServeAuth
+Verified-by: pkg/meta/snapshot_auth_test.go::TestGatewayCredentialResolverFailClosed
+Verified-by: pkg/meta/snapshot_auth_test.go::TestGatewayCredentialResolverAcceptsActiveFacilityKey
 
 #### Scenario: Invalid key is rejected fail-closed
 - **WHEN** access key не резолвится (ревок/неизвестный) или keymanager недоступен
@@ -116,7 +119,8 @@ file|dir}` (counter), `snapshot_walk_rejected_total{reason: auth|busy|invalid|me
 Каждый walk SHALL сопровождаться структурной лог-строкой с walk-id (UUID), facility_id и числом
 roots.
 
-Verified-by: cmd/snapshot_test.go::TestSnapshotServeMetrics
+Verified-by: pkg/meta/snapshot_server_test.go::TestSnapshotWalkRejected
+Verified-by: pkg/meta/snapshot_server_test.go::TestSnapshotServerShutdownDrains
 
 #### Scenario: Walk outcomes are counted
 - **WHEN** walk завершился (успех, отмена клиента, ошибка обхода, drain при shutdown)

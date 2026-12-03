@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -178,6 +179,14 @@ func TestSnapshotWalkFullStream(t *testing.T) {
 
 	assert.EqualValues(t, 1, testutil.ToFloat64(h.srv.metrics.walkTotal.WithLabelValues("ok")))
 	assert.EqualValues(t, 0, testutil.ToFloat64(h.srv.metrics.walksActive))
+	// The per-kind entry counters mirror the fixture (2 dirs, 1 file) and
+	// endWalk — which observes the duration histogram — runs before the
+	// final EOF, so both are stable here.
+	assert.EqualValues(t, 2, testutil.ToFloat64(h.srv.metrics.entriesSent.WithLabelValues("dir")))
+	assert.EqualValues(t, 1, testutil.ToFloat64(h.srv.metrics.entriesSent.WithLabelValues("file")))
+	var m dto.Metric
+	require.NoError(t, h.srv.metrics.walkDuration.Write(&m))
+	assert.Positive(t, m.GetHistogram().GetSampleCount(), "the duration histogram observed the walk")
 }
 
 // TestSnapshotWalkEntryShape checks the wire shape of one entry: mtime in

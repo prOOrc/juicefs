@@ -5,7 +5,7 @@
 Консолидация drive-реестра платформы (agio-platform change `add-consolidation-scan-sources`,
 design D8 ревизия 2) упирается в WAN: полный обход дерева meta facility из центрального региона
 (vk → HK, RTT 170–220 мс) занимает 10–50 минут. Решение владельца — сервер снимка дерева живёт
-в ФОРКЕ: команда `juicefs snapshot serve` рядом с meta Redis facility локально обходит дерево
+в ФОРКЕ: команда `juicefs snapshot` рядом с meta Redis facility локально обходит дерево
 (Lookup/Readdir) и gRPC-стримом отдаёт entries удалённому worker'у платформы, где исполняется
 весь скан-конвейер. Без этого change'а снапшот-источник платформы не имеет сервера; meta-proxy
 для этой роли отклонён (mount critical path, платформо-связанный — каждый снапшот-эксперимент
@@ -19,7 +19,7 @@ meta-proxy chart), пароль meta вообще не покидает реги
 
 ## What Changes
 
-- **Команда `snapshot serve META-URL ADDRESS`** (cmd/, по образцу `meta-proxy`): urfave/cli v2,
+- **Команда `snapshot META-URL ADDRESS`** (cmd/, по образцу `meta-proxy`): urfave/cli v2,
   meta.NewClient → Load(true) БЕЗ маунта; gRPC-сервер grpc-go с **обязательным TLS**
   (`--tls-cert`/`--tls-key`, plaintext не предусмотрен), keepalive enforcement MinTime 10s,
   health, graceful stop (SIGTERM → перестать принимать → отменить in-flight → GracefulStop →
@@ -59,5 +59,5 @@ meta-proxy chart), пароль meta вообще не покидает реги
 ## Capabilities
 
 ### New Capabilities
-- `domain-meta-snapshot`: команда `snapshot serve`, gRPC-сервис TreeSnapshot.Walk, обход без
+- `domain-meta-snapshot`: команда `snapshot`, gRPC-сервис TreeSnapshot.Walk, обход без
   маунта, auth gateway-ключами, наблюдаемость.

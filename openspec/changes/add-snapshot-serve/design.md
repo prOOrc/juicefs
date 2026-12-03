@@ -5,7 +5,7 @@
 Платформа agio (change `add-consolidation-scan-sources`, design D8 **ревизия 2 от 04.12**) консолидирует
 drive-реестр из центрального региона; полный обход meta facility через WAN (vk → HK, RTT
 170–220 мс) стоит 10–50 минут. Решение владельца: сервер снимка дерева — команда ЭТОГО форка
-`juicefs snapshot serve` рядом с meta Redis facility. meta-proxy отклонён (mount critical path,
+`juicefs snapshot` рядом с meta Redis facility. meta-proxy отклонён (mount critical path,
 платформо-связанный), отдельный платформенный сервис отклонён (лишний образ/деплой в HK;
 meta-креды в транзите). Auth — статические gateway-ключи (тот же credential-механизм, что у
 S3-gateway; worker платформы уже держит ключи facility). Это изменение — change-of-record
@@ -34,13 +34,14 @@ gRPC-сервер → `TreeSnapshotServer` (обход + стрим, pkg/meta) +
 
 ### D1. Команда и каркас — по образцу meta-proxy
 
-`snapshot serve META-URL ADDRESS`, Category SERVICE; meta.NewClient → Load(true) БЕЗ fs/маунта;
+`snapshot META-URL ADDRESS`, Category SERVICE; meta.NewClient → Load(true) БЕЗ fs/маунта;
 TLS обязателен (`serverTLSConfig`, plaintext не предусмотрен — в отличие от meta-proxy, где TLS
 опционален: снапшот торчит наружу региона и переносит креды gateway-ключей); keepalive
 enforcement MinTime 10s (клиент платформы пингует 30s/10s — иначе GOAWAY too_many_pings);
 health; graceful stop: перестать принимать → отменить in-flight (walk 1–4 мин не тянуть в grace
 period) → GracefulStop → CloseSessions. Отклонено: reuse MetaProxyServer-движков (chroot-сессии
-не нужны, ходим напрямую в meta).
+не нужны, ходим напрямую в meta). Форма команды — плоская (прецедент gateway/webdav/meta-proxy);
+вариант с подкомандой `serve` отклонён при ревью ревизии 04.12.
 
 ### D2. Протокол и обход — self-validating стрим
 

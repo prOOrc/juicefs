@@ -16,7 +16,7 @@
 
 ## 2. Команда и каркас
 
-- [x] 2.1 `cmd/snapshot.go`: команда `snapshot serve META-URL ADDRESS` (Category SERVICE,
+- [x] 2.1 `cmd/snapshot.go`: команда `snapshot META-URL ADDRESS` (Category SERVICE,
   регистрация в cmd/main.go по образцу meta-proxy); meta.NewClient → Load(true) БЕЗ маунта;
   `--tls-cert`/`--tls-key` обязательны (fail-fast), `--metrics`, `--walk-concurrency` (16,
   clamp ≤ 64), `--max-walks` (8), `--shutdown-timeout` (15s); gRPC-сервер (serverTLSConfig,
@@ -59,7 +59,8 @@
 
 - [x] 6.1 Тесты команды/сервера (паттерн cmd/meta_proxy_service_test.go; fake meta где
   возможно): полный стрим+summary; Unauthenticated (fail-closed keymanager); ResourceExhausted;
-  отмена клиента гасит обход; slow consumer ограничен буфером; EOF без summary (fake-стрим);
-  shutdown (in-flight Unavailable); TLS fail-fast без пары флагов.
+  отмена клиента гасит обход; slow consumer ограничен буфером; EOF без summary (fake-стрим;
+  серверно структурно невозможен — единственный sender; кейс клиентский, покрыт платформой
+  4.14/4.16); shutdown (in-flight Unavailable); TLS fail-fast без пары флагов.
 - [x] 6.2 Финал: `go build ./...`, `go vet` затронутых пакетов, тесты зелёные;
   интеграционная проверка с реальным meta — stage-фаза платформенного change (6.8).
