@@ -62,19 +62,45 @@ const (
 	snapshotKeepaliveMinTime = 10 * time.Second
 )
 
-// Environment contract of the snapshot service (task 4F.4) — the same
-// AGIO_* keys the gateway platform mode consumes
-// (cmd/gateway_platform.go); the deployment provides them, values are never
-// logged. The AGIO_KEYMANAGER_TLS_* set is optional (consumed by
-// newKeyManagerClient the same way the gateway's minio fork consumes it).
+// Environment contract of the snapshot service (task 4F.4) — the gateway
+// credentials come from either the static deploy pair (change
+// add-snapshot-static-auth) or the keymanager trio, the same AGIO_* keys the
+// gateway platform mode consumes (cmd/gateway_platform.go); the deployment
+// provides them, values are never logged. The AGIO_KEYMANAGER_TLS_* set is
+// optional (consumed by newKeyManagerClient the same way the gateway's minio
+// fork consumes it).
 const (
+	// Static mode: the single provisioned key pair (deploy secret); rotation
+	// is a manual redeploy with a new pair + restart. Secret.
+	snapshotEnvAccessKey    = "AGIO_SNAPSHOT_ACCESS_KEY"
+	snapshotEnvAccessSecret = "AGIO_SNAPSHOT_ACCESS_SECRET"
+
+	// Keymanager mode: the trio resolving access keys through the platform
+	// keymanager. The node credential is Secret.
 	snapshotEnvKeymanagerAddr           = "AGIO_KEYMANAGER_ADDR"
 	snapshotEnvKeymanagerNodeCredential = "AGIO_KEYMANAGER_NODE_CREDENTIAL"
 	snapshotEnvFacilityID               = "AGIO_FACILITY_ID"
-	snapshotEnvKeymanagerTLSCA          = "AGIO_KEYMANAGER_TLS_CA"
-	snapshotEnvKeymanagerTLSCert        = "AGIO_KEYMANAGER_TLS_CERT"
-	snapshotEnvKeymanagerTLSKey         = "AGIO_KEYMANAGER_TLS_KEY"
-	snapshotEnvKeymanagerTLSServerName  = "AGIO_KEYMANAGER_TLS_SERVER_NAME"
+
+	snapshotEnvKeymanagerTLSCA         = "AGIO_KEYMANAGER_TLS_CA"
+	snapshotEnvKeymanagerTLSCert       = "AGIO_KEYMANAGER_TLS_CERT"
+	snapshotEnvKeymanagerTLSKey        = "AGIO_KEYMANAGER_TLS_KEY"
+	snapshotEnvKeymanagerTLSServerName = "AGIO_KEYMANAGER_TLS_SERVER_NAME"
+)
+
+// snapshotAuthMode is the gateway credential source selected by
+// validateSnapshotEnv from the deployment environment.
+type snapshotAuthMode int
+
+const (
+	// snapshotAuthModeUnset is the zero value: validateSnapshotEnv failed,
+	// the mode is undefined.
+	snapshotAuthModeUnset snapshotAuthMode = iota
+	// snapshotAuthModeStatic validates the presented pair against the
+	// provisioned AGIO_SNAPSHOT_ACCESS_KEY/SECRET pair (deploy secret).
+	snapshotAuthModeStatic
+	// snapshotAuthModeKeymanager resolves access keys through the platform
+	// keymanager (revocation propagates within the resolver cache TTL).
+	snapshotAuthModeKeymanager
 )
 
 // snapshotTLSConfig builds the listener TLS config; TLS is mandatory for the
@@ -107,20 +133,47 @@ func clampWalkConcurrency(v int) int {
 	return v
 }
 
-// validateSnapshotEnv enforces the mandatory environment contract, reporting
-// the offending key name only (values are secrets). getenv is injected so
-// tests can run without touching the process environment.
-func validateSnapshotEnv(getenv func(string) string) error {
-	for _, key := range []string{
-		snapshotEnvKeymanagerAddr,
-		snapshotEnvKeymanagerNodeCredential,
-		snapshotEnvFacilityID,
-	} {
-		if getenv(key) == "" {
-			return fmt.Errorf("mandatory environment variable %s is empty or unset", key)
+// validateSnapshotEnv enforces the environment contract of the selected auth
+// mode and returns the resolved mode, reporting the offending key names only
+// (values are secrets). getenv is injected so tests can run without touching
+// the process environment.
+//
+// Mode selection (change add-snapshot-static-auth): a fully configured static
+// pair selects the static mode — the keymanager env is then ignored, except
+// AGIO_KEYMANAGER_NODE_CREDENTIAL, whose presence marks the keymanager intent
+// and is reported as a configuration conflict (deploy templates always carry
+// AGIO_KEYMANAGER_ADDR, so it alone cannot be the conflict signal). A partial
+// static pair is an error naming the missing key. Without a static pair the
+// keymanager trio is mandatory, as before.
+func validateSnapshotEnv(getenv func(string) string) (snapshotAuthMode, error) {
+	accessKey := getenv(snapshotEnvAccessKey)
+	accessSecret := getenv(snapshotEnvAccessSecret)
+	switch {
+	case accessKey != "" && accessSecret != "":
+		if getenv(snapshotEnvKeymanagerNodeCredential) != "" {
+			return snapshotAuthModeUnset, fmt.Errorf("both static and keymanager credentials are configured (%s/%s and %s); unset one of them",
+				snapshotEnvAccessKey, snapshotEnvAccessSecret, snapshotEnvKeymanagerNodeCredential)
 		}
+		return snapshotAuthModeStatic, nil
+	case accessKey != "" || accessSecret != "":
+		// A half-provisioned pair is a deployment error: name the missing
+		// key, never the values.
+		if accessKey == "" {
+			return snapshotAuthModeUnset, fmt.Errorf("mandatory environment variable %s is empty or unset: the static pair is partial", snapshotEnvAccessKey)
+		}
+		return snapshotAuthModeUnset, fmt.Errorf("mandatory environment variable %s is empty or unset: the static pair is partial", snapshotEnvAccessSecret)
+	default:
+		for _, key := range []string{
+			snapshotEnvKeymanagerAddr,
+			snapshotEnvKeymanagerNodeCredential,
+			snapshotEnvFacilityID,
+		} {
+			if getenv(key) == "" {
+				return snapshotAuthModeUnset, fmt.Errorf("mandatory environment variable %s is empty or unset", key)
+			}
+		}
+		return snapshotAuthModeKeymanager, nil
 	}
-	return nil
 }
 
 func cmdSnapshot() *cli.Command {
@@ -169,11 +222,11 @@ func cmdSnapshot() *cli.Command {
 			metaUrl := c.Args().Get(0)
 			addr := c.Args().Get(1)
 
-			if err := validateSnapshotEnv(os.Getenv); err != nil {
+			mode, err := validateSnapshotEnv(os.Getenv)
+			if err != nil {
 				loggerSnapshot.Fatalf("%v", err)
 			}
-			keymanagerAddr := os.Getenv(snapshotEnvKeymanagerAddr)
-			nodeCredential := os.Getenv(snapshotEnvKeymanagerNodeCredential)
+			// In the static mode the facility id is optional (logs only).
 			facilityID := os.Getenv(snapshotEnvFacilityID)
 
 			tlsCfg, err := snapshotTLSConfig(c.String("tls-cert"), c.String("tls-key"))
@@ -200,20 +253,35 @@ func cmdSnapshot() *cli.Command {
 				loggerSnapshot.Infof("Metadata engine ready (volume %q, facility %s)", format.Name, facilityID)
 			}
 
-			// The resolver speaks for this deployment: it resolves gateway
-			// keys against the platform keymanager with the node credential
-			// and pins them to this facility.
-			km, err := meta.NewKeyManagerClient(keymanagerAddr,
-				os.Getenv(snapshotEnvKeymanagerTLSCert),
-				os.Getenv(snapshotEnvKeymanagerTLSKey),
-				os.Getenv(snapshotEnvKeymanagerTLSCA),
-				os.Getenv(snapshotEnvKeymanagerTLSServerName))
-			if err != nil {
-				loggerSnapshot.Fatalf("Failed to create the keymanager client: %v", err)
-			}
-			resolver, err := meta.NewGatewayCredentialResolver(km, nodeCredential, facilityID)
-			if err != nil {
-				loggerSnapshot.Fatalf("%v", err)
+			// The resolver speaks for this deployment: the static mode
+			// validates the provisioned deploy pair (no keymanager client is
+			// built at all), the keymanager mode resolves gateway keys
+			// against the platform keymanager with the node credential and
+			// pins them to this facility.
+			var km meta.KeyManagerClient
+			var resolver meta.GatewayCredentialResolver
+			switch mode {
+			case snapshotAuthModeStatic:
+				resolver, err = meta.NewStaticGatewayResolver(os.Getenv(snapshotEnvAccessKey), os.Getenv(snapshotEnvAccessSecret))
+				if err != nil {
+					loggerSnapshot.Fatalf("%v", err)
+				}
+			case snapshotAuthModeKeymanager:
+				km, err = meta.NewKeyManagerClient(os.Getenv(snapshotEnvKeymanagerAddr),
+					os.Getenv(snapshotEnvKeymanagerTLSCert),
+					os.Getenv(snapshotEnvKeymanagerTLSKey),
+					os.Getenv(snapshotEnvKeymanagerTLSCA),
+					os.Getenv(snapshotEnvKeymanagerTLSServerName))
+				if err != nil {
+					loggerSnapshot.Fatalf("Failed to create the keymanager client: %v", err)
+				}
+				resolver, err = meta.NewGatewayCredentialResolver(km, os.Getenv(snapshotEnvKeymanagerNodeCredential), facilityID)
+				if err != nil {
+					loggerSnapshot.Fatalf("%v", err)
+				}
+			case snapshotAuthModeUnset:
+				// Unreachable: validateSnapshotEnv already failed above.
+				loggerSnapshot.Fatalf("No gateway credential mode is configured")
 			}
 
 			opts := meta.SnapshotServerOptions{
@@ -300,9 +368,11 @@ func cmdSnapshot() *cli.Command {
 				if err := m.Shutdown(); err != nil {
 					loggerSnapshot.Errorf("Error shutting down metadata client: %v", err)
 				}
-				loggerSnapshot.Info("Closing keymanager client...")
-				if err := km.Close(); err != nil {
-					loggerSnapshot.Errorf("Error closing keymanager client: %v", err)
+				if km != nil {
+					loggerSnapshot.Info("Closing keymanager client...")
+					if err := km.Close(); err != nil {
+						loggerSnapshot.Errorf("Error closing keymanager client: %v", err)
+					}
 				}
 				loggerSnapshot.Info("Snapshot server shutdown complete")
 				close(shutdownDone)
