@@ -99,9 +99,11 @@ func (c *platformKeyManager) Close() error {
 // the snapshot service auth. The method sits on the concrete type on
 // purpose — it is NOT part of the KeyManagerClient interface, so the
 // interface's existing implementations keep compiling; the snapshot resolver
-// picks it up through a narrow interface assertion.
-func (c *platformKeyManager) ResolveS3GatewayCredentials(ctx context.Context, req *kmpb.ResolveS3GatewayCredentialsRequest) (*kmpb.ResolveS3GatewayCredentialsResponse, error) {
-	return c.client.ResolveS3GatewayCredentials(ctx, req)
+// picks it up through a narrow interface assertion. The variadic call options
+// match the generated client's signature — the assertion
+// (meta.gatewayCredentialRPC) fails without them.
+func (c *platformKeyManager) ResolveS3GatewayCredentials(ctx context.Context, req *kmpb.ResolveS3GatewayCredentialsRequest, opts ...grpc.CallOption) (*kmpb.ResolveS3GatewayCredentialsResponse, error) {
+	return c.client.ResolveS3GatewayCredentials(ctx, req, opts...)
 }
 
 // NewKeyManagerClient creates a gRPC client for the KeyManager service.

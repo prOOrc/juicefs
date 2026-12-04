@@ -74,6 +74,12 @@ type gatewayCredentialRPC interface {
 	ResolveS3GatewayCredentials(ctx context.Context, in *kmpb.ResolveS3GatewayCredentialsRequest, opts ...grpc.CallOption) (*kmpb.ResolveS3GatewayCredentialsResponse, error)
 }
 
+// Compile-time guard: the concrete platform client must satisfy the RPC
+// surface the resolver asserts at runtime. The method set match is exact —
+// missing variadic call options make NewGatewayCredentialResolver fail at
+// startup (regression from 2026-12-04 stage rollout).
+var _ gatewayCredentialRPC = (*platformKeyManager)(nil)
+
 // keymanagerGatewayResolver resolves gateway keys against the platform
 // keymanager. Every RPC carries the node credential in x-node-credential:
 // ResolveS3GatewayCredentials is guarded for trusted nodes only (ADR-005).
