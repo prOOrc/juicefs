@@ -30,10 +30,11 @@ keymanager» заменяется на **ручную ротацию** (дост
   трио (как сейчас). Заданы оба одновременно → отказ старта (ошибка конфигурации).
   `keymanager.Close()` в shutdown — только в keymanager-режиме.
 - **Спека domain-meta-snapshot**: Requirement «Gateway-key authentication»
-  переписывается под два режима; сценарий «Revocation propagates within the cache
-  window» (≤ 60s) УДАЛЯЕТСЯ — ревок = ручная ротация секрета деплоя + рестарт.
-  Комментарии-контракты в коде (TTL «accepted revocation lag», fail-closed док-блок)
-  синхронизируются (относятся только к keymanager-режиму).
+  переписывается под два режима; сценарий «Revocation propagates within the
+  cache window» (≤ 60s) ПЕРЕПИСЫВАЕТСЯ под keymanager-режим (≤ 60s остаётся
+  фактом только там), добавляется сценарий ручной ротации static-режима.
+  Комментарии-контракты в коде (TTL «accepted revocation lag», fail-closed
+  док-блок) синхронизируются (относятся только к keymanager-режиму).
 - Платформенный клиент (agio-platform worker) НЕ меняется: он продолжает присылать
   `x-access-key`/`x-access-secret` per-request; серверный режим для него прозрачен.
 
