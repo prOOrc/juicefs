@@ -199,3 +199,52 @@ func TestConstantTimeDigestEqual(t *testing.T) {
 	assert.False(t, constantTimeDigestEqual(sha256.Sum256([]byte("same")), sha256.Sum256([]byte("other"))))
 	assert.False(t, constantTimeDigestEqual([32]byte{}, sha256.Sum256([]byte("other"))))
 }
+
+// TestStaticGatewayResolverAcceptsProvisionedPair (change
+// add-snapshot-static-auth): the provisioned pair authenticates, the secret
+// stays digest-only and the facility/owner fields stay zero (the snapshot
+// server does not consume them in the static mode).
+func TestStaticGatewayResolverAcceptsProvisionedPair(t *testing.T) {
+	_, err := NewStaticGatewayResolver("", "static-secret")
+	require.Error(t, err, "an empty access key is refused at construction")
+	_, err = NewStaticGatewayResolver("AKIA-static", "")
+	require.Error(t, err, "an empty secret is refused at construction")
+
+	resolver, err := NewStaticGatewayResolver("AKIA-static", "static-secret")
+	require.NoError(t, err)
+
+	creds, err := resolver.ResolveGatewayCredentials(context.Background(), "AKIA-static")
+	require.NoError(t, err)
+	assert.Equal(t, sha256.Sum256([]byte("static-secret")), creds.SecretDigest)
+	assert.Empty(t, creds.FacilityID)
+	assert.Equal(t, kmpb.S3GatewayKeyOwnerType(0), creds.OwnerType)
+}
+
+// TestStaticGatewayResolverRejectsForeignAccessKey: any other access key —
+// including the empty one — is rejected with the generic rejection error, the
+// comparison itself constant-time.
+func TestStaticGatewayResolverRejectsForeignAccessKey(t *testing.T) {
+	resolver, err := NewStaticGatewayResolver("AKIA-static", "static-secret")
+	require.NoError(t, err)
+
+	_, err = resolver.ResolveGatewayCredentials(context.Background(), "AKIA-other")
+	require.ErrorIs(t, err, errGatewayCredentialsRejected)
+
+	_, err = resolver.ResolveGatewayCredentials(context.Background(), "")
+	require.ErrorIs(t, err, errGatewayCredentialsRejected)
+}
+
+// TestStaticGatewayResolverRejectsWrongSecret: the resolver answers for the
+// provisioned access key only; the presented secret is checked against the
+// provisioned digest in constant time by the server — the digest path is
+// exercised here (constant-time smoke).
+func TestStaticGatewayResolverRejectsWrongSecret(t *testing.T) {
+	resolver, err := NewStaticGatewayResolver("AKIA-static", "static-secret")
+	require.NoError(t, err)
+
+	creds, err := resolver.ResolveGatewayCredentials(context.Background(), "AKIA-static")
+	require.NoError(t, err)
+	assert.True(t, constantTimeDigestEqual(sha256.Sum256([]byte("static-secret")), creds.SecretDigest))
+	assert.False(t, constantTimeDigestEqual(sha256.Sum256([]byte("wrong-secret")), creds.SecretDigest),
+		"a wrong secret never matches the provisioned digest")
+}

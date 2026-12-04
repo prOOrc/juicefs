@@ -40,8 +40,9 @@ const (
 )
 
 // Tunables of the gateway credential resolver — the minio gateway resolver
-// pattern (D8 v2): LRU 4096, positive TTL 60s (the accepted revocation lag),
-// negative TTL 10s, RPC timeout 10s, fail-closed.
+// pattern (D8 v2): LRU 4096, positive TTL 60s (the accepted revocation lag of
+// the keymanager mode; the static mode rotates manually by redeploying the
+// secret), negative TTL 10s, RPC timeout 10s, fail-closed.
 const (
 	gatewayCredentialCacheSize   = 4096
 	gatewayCredentialPositiveTTL = 60 * time.Second
@@ -60,10 +61,12 @@ type GatewayCredentials struct {
 	OwnerType    kmpb.S3GatewayKeyOwnerType
 }
 
-// GatewayCredentialResolver resolves an S3 gateway access key through the
-// platform keymanager — the same mechanism the S3 gateway uses (the minio
-// fork's platform identity resolution): LRU cache, fail-closed on every
-// error.
+// GatewayCredentialResolver resolves an S3 gateway access key for the
+// snapshot service. Two implementations back the same contract (change
+// add-snapshot-static-auth): the keymanager resolver — the same mechanism the
+// S3 gateway uses (the minio fork's platform identity resolution: LRU cache,
+// fail-closed on every error) — and the static resolver over a single
+// provisioned deploy-secret pair.
 type GatewayCredentialResolver interface {
 	ResolveGatewayCredentials(ctx context.Context, accessKey string) (*GatewayCredentials, error)
 }
@@ -85,7 +88,9 @@ var _ gatewayCredentialRPC = (*platformKeyManager)(nil)
 // ResolveS3GatewayCredentials is guarded for trusted nodes only (ADR-005).
 // Fail-closed: any resolution failure (revocation, foreign facility, keymanager
 // outage) rejects the request and is cached negatively for
-// gatewayCredentialNegativeTTL, exactly like a revocation.
+// gatewayCredentialNegativeTTL, exactly like a revocation. This cache-window
+// revocation lag is a keymanager-mode property only — the static resolver
+// (StaticGatewayResolver) rotates manually by redeploying the secret.
 type keymanagerGatewayResolver struct {
 	rpc            gatewayCredentialRPC
 	nodeCredential string
@@ -161,6 +166,32 @@ func (r *keymanagerGatewayResolver) ResolveGatewayCredentials(ctx context.Contex
 	}
 	r.cache.putPositive(accessKey, creds)
 	return creds, nil
+}
+
+// StaticGatewayResolver validates incoming gateway credentials against a
+// single provisioned pair (deploy secret). Digest-only in memory after
+// construction: rotation is a manual redeploy with a new secret (no
+// keymanager round-trip).
+type StaticGatewayResolver struct {
+	accessKey    string
+	secretDigest [32]byte
+}
+
+// NewStaticGatewayResolver builds the static-mode resolver on the provisioned
+// key pair: the secret is digested at construction and never stored in
+// plaintext.
+func NewStaticGatewayResolver(accessKey, secret string) (*StaticGatewayResolver, error) {
+	if accessKey == "" || secret == "" {
+		return nil, errors.New("static gateway credentials require both access key and secret")
+	}
+	return &StaticGatewayResolver{accessKey: accessKey, secretDigest: sha256.Sum256([]byte(secret))}, nil
+}
+
+func (r *StaticGatewayResolver) ResolveGatewayCredentials(ctx context.Context, accessKey string) (*GatewayCredentials, error) {
+	if subtle.ConstantTimeCompare([]byte(accessKey), []byte(r.accessKey)) != 1 {
+		return nil, errGatewayCredentialsRejected
+	}
+	return &GatewayCredentials{SecretDigest: r.secretDigest}, nil
 }
 
 // errGatewayCredentialsRejected is the one error every rejection maps to:
