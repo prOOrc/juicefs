@@ -65,17 +65,21 @@
       `go test -tags … ./pkg/meta/ -run 'TestEventsBridge|TestWatchEvents|TestOpenWatchEvents'
       -timeout 600s` (средовая пятёрка Windows+Docker-NAT документируется, не чинится);
       `openspec validate … --strict`; grep строк канала: нет FATAL/путей/токенов.
-- [ ] 5.2 events-probe контроль: скрейп `/metrics` прокси содержит `juicefs_events_*` (после
-      деплоя образа с фикс-ом; до деплоя — на локальном стенде по 1.3).
+- [x] 5.2 events-probe контроль: скрейп `/metrics` прокси содержит `juicefs_events_*` (после
+      деплоя образа с фикс-ом; до деплоя — на локальном стенде по 1.3). ✅ 22:09 МСК — stage
+      (см. «Пост-деплой» ниже) + локальный смоук.
 - [ ] 5.3 Полный круг по схеме 11.1 против stage: два `clouddrive serve` (продюсер без флага +
       потребитель `--events-subscription`) на
       `grpc://vector-stage.meta.drive.agio.services:443?tls=1&oidc-*`, chroot
       `companies/home-john-doe`, disposable подкаталог; 7 типов (FILE_CREATED/FILE_WRITTEN/
       FILE_DELETED/DIR_CREATED/DIR_DELETED/FILE_RENAMED/DIR_MOVED), resume рестартом
       потребителя; латентность «запись продюсера → применено потребителем» p50/p95
-      (гейт p50 ≤2с / p95 ≤5с). Результат: ______
-- [ ] 5.4 Диагностическая фактура сеанса 01.12 вечер (F1–F9 design.md) подтверждена в этом
+      (гейт p50 ≤2с / p95 ≤5с). Результат: ______ (серверная половина круга исполнена и
+      записана в «Результаты 5.3»; клиентский двух-serve круг — Windows-хост владельца, 11.1).
+- [x] 5.4 Диагностическая фактура сеанса 01.12 вечер (F1–F9 design.md) подтверждена в этом
       tasks.md; stage-подкаталог убран, токены не залогированы, port-forward'ы остановлены.
+      (Дополнено 01.12 ночь: пост-деплой факты + локальная живая регрессия + stage-OIDC
+      блокер — см. ниже.)
 
 ## Definition of Done
 
@@ -137,3 +141,44 @@ perm_recheck_errors_total) с метками `mp="meta-proxy"`, `vol_name`, `ins
 **5.4 Уборка:** stage-подкаталоги проб удалены через маунт (burst/cyc/diag-live*/circle2*/
 probe-*.bin); диаг-под diag-xread удалён; port-forward'ы (redis, metrics) остановлены;
 токены нигде не залогированы (файл /tmp/oidc-fresh2.json 0600, удалён при финальной уборке).
+
+**Пост-деплой + локальная живая регрессия (01.12 ночь; 22:09 / 22:50–22:55 МСК, вне peak hours):**
+
+- **Stage-деплой (5.2, stage-половина):** образ **agio-v1.4.4_20261201c_9b75cb3e** собран
+  конвейером agio-cloud (173с, после Harbor-зеркал базовых образов e177ee7f) и задеплоен на
+  vector-stage + hector-stage (роллауты complete, «Events bridge enabled» в логах обоих).
+  Живой скрейп `/metrics` vector-stage (pf :9567): ВСЕ семейства `juicefs_events_*` впервые
+  видны с метками `mp="meta-proxy"`, `vol_name`, `instance`, `juicefs_version=
+  "1.5.0+2026-12-01.9b75cb3"` — наблюдаемость D-21 работает на stage (фикс 1.x).
+- **Локальная живая регрессия (та же голова 9b75cb3e9, бинарь vcs.revision=9b75cb3e95…
+  vcs.modified=false — код идентичен stage-образу):** локальный `meta-proxy
+  --events-enabled --metrics 127.0.0.1:19567` (redis db12, пустой стрим):
+  1) при старте в `/metrics` присутствуют все `juicefs_events_*` с метками
+     mp/vol_name/instance/juicefs_version — ДО первой подписки (фикс 1.x живьём);
+  2) probe-подписка 45с на тихий стрим: `subscriptions=1`,
+     `subscriptions_total{result="started"}=1`; `reader_idle_windows_total`
+     0 → **6 к t+26с** → **9 после disconnect** — тик ≥1/5с, liveness-сигнал живой
+     (фикс 3.x);
+  3) cancel пробы по таймауту (клиент: «stream closed: DeadlineExceeded … RST CANCEL»):
+     `reader_errors_total == 0` (НЕ вырос — фикс 2.x), 
+     `subscriptions_closed_total{reason="client_closed"} = 1`, `subscriptions → 0`;
+     в логе прокси НЕТ «reader error» (единственные WARNING — AOF-ремарка redis и ожидаемый
+     отказ первой попытки с `-new-session` на неотформатированной db12).
+- **Stage-остаток сегмента «disconnect в логах stage»:** заблокирован регрессией stage-OIDC
+  вечера 01.12 (инфра-изменение платформенной стороны, НЕ мост и НЕ этот change):
+  1) хост **farm-stage.agio.services** целиком 404 (включая `/graphql`) — маршрут ingress
+     снят/переименован; канонический issuer stage-hydra = `platform-stage.agio.services/
+     .ory/hydra/public` (values stage + args обоих прокси), discovery 200;
+  2) hydra-клиент `31e6138b-…` на platform-stage отвергает ВСЕ redirect-варианты
+     `http://localhost:9084/*` (и `127.0.0.1:9777/callback`) — «redirect_uri does not match
+     any of the Client's pre-registered redirect urls»; утром 01.12 тот же клиент+redirect
+     через farm-хост работал (silent-flow 13:05) — регистрация клиента изменена вечером;
+  3) клиентский config.toml.stage (issuer farm-stage) устарел — stage-логин установленного
+     клиента с redirect localhost:9084 сейчас, вероятно, сломан тоже (platform-side);
+  4) источник свежего токена для stage-probe недоступен → поведение, которое нужно было
+     показать на stage, доказано на локальном стенде на байте-идентичном коде + юнит-тесты
+     (TestEventsBridgeReaderCancelSilent, TestEventsBridgeMetricsExposeThroughRegisterer).
+- **Грабля сессии (для памяти):** лежавший в /tmp бинарь `juicefs-full` оказался сборкой
+  a854276b6+dirty (ДО коммита фикса) — `juicefs_events_*` в его /metrics отсутствовали;
+  проверять сборку через `go version -m | grep vcs.revision`, пересборка с ldflags
+  `-X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore` (Makefile:41).
