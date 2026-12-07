@@ -29,6 +29,7 @@ package cfprovider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -907,6 +908,85 @@ func TestEventsReconcileDeferredByPeakHours(t *testing.T) {
 	}
 }
 
+// TestEventsFullWalkMarksPendingAndDone — признак и отметка полного обхода
+// (fix-cfapi-events-reconcile-schedule, задачи 3.1/3.2; спека «Незавершённый
+// обход»): начало обхода ставит walk_pending принудительно, отказ хука и
+// отмена ctx признак не снимают (обход, не завершённый до остановки
+// процесса, повторяется на старте); успешное завершение снимает признак и
+// пишет last_full_walk_at по часам подписчика.
+func TestEventsFullWalkMarksPendingAndDone(t *testing.T) {
+	now := schedWeek(7, 20, 0, 0) // понедельник 20:00 UTC
+	calls := 0
+	hook := func(_ context.Context, _ WalkNeed, _ WalkReason) error {
+		calls++
+		switch calls {
+		case 1:
+			return fmt.Errorf("walk hook failure") // отказ хука
+		case 2:
+			return context.Canceled // отмена serve
+		default:
+			return nil
+		}
+	}
+	e := newStreamEvents(t, &fakeStreamMeta{}, EventsHooks{Walk: hook}, shortStreamCfg())
+	t.Cleanup(e.wsStop)
+	e.now = func() time.Time { return now }
+	if err := e.cursor.Reset([]byte("cur-1")); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	readRecord := func() eventsCursorRecord {
+		t.Helper()
+		b, err := os.ReadFile(e.cursor.path)
+		if err != nil {
+			t.Fatalf("read events.cursor: %v", err)
+		}
+		var rec eventsCursorRecord
+		if err := json.Unmarshal(b, &rec); err != nil {
+			t.Fatalf("events.cursor не разбирается: %v (%s)", err, b)
+		}
+		return rec
+	}
+
+	// Отказ хука: признак установлен и на диске.
+	if err := e.executeWalk(context.Background(), NeedFullWalk, WalkReasonReconcileStale); err == nil {
+		t.Fatal("executeWalk с отказавшим хуком = nil, ожидается ошибка")
+	}
+	if !e.cursor.WalkPending() {
+		t.Fatal("отказ хука снял признак walk_pending")
+	}
+	if rec := readRecord(); !rec.WalkPending {
+		t.Fatalf("на диске walk_pending не установлен после отказа хука: %+v", rec)
+	}
+
+	// Отмена ctx: признак не снимается.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.executeWalk(cancelled, NeedFullWalk, WalkReasonReconcileStale); err == nil {
+		t.Fatal("executeWalk с отменённым ctx = nil, ожидается ошибка отмены")
+	}
+	if !e.cursor.WalkPending() {
+		t.Fatal("отмена обхода сняла признак walk_pending")
+	}
+
+	// Успешное завершение: признак снят, отметка — момент часов подписчика.
+	if err := e.executeWalk(context.Background(), NeedFullWalk, WalkReasonReconcileStale); err != nil {
+		t.Fatalf("executeWalk: %v", err)
+	}
+	if e.cursor.WalkPending() {
+		t.Fatal("успешный обход не снял признак walk_pending")
+	}
+	if got := e.cursor.FullWalkAt(); !got.Equal(now) {
+		t.Fatalf("FullWalkAt() = %v, ожидается момент часов подписчика %v", got, now)
+	}
+	rec := readRecord()
+	if rec.WalkPending {
+		t.Fatalf("на диске walk_pending не снят после успешного обхода: %+v", rec)
+	}
+	if at, err := time.Parse(time.RFC3339, rec.LastFullWalkAt); err != nil || !at.Equal(now) {
+		t.Fatalf("last_full_walk_at на диске = %q, ожидается %s", rec.LastFullWalkAt, now.Format(time.RFC3339))
+	}
+}
+
 // TestEventsResyncDeferredByPeakHours — спека «Внутри окна»: вторник
 // 08:30:00 UTC, курсор отклонён → обход запланирован на 10:00:00–10:30:00
 // UTC того же дня, состояние syncing, события применяются, полного обхода
@@ -932,6 +1012,14 @@ func TestEventsResyncDeferredByPeakHours(t *testing.T) {
 	seedPlaceholder(t, p, store, "/doc.txt", 700, 5, baseTime(), true, false)
 	if err := e.cursor.Reset([]byte("cur-1")); err != nil {
 		t.Fatalf("Reset: %v", err)
+	}
+	// Свежая отметка полного обхода (fix-cfapi-events-reconcile-schedule,
+	// изменение ожидания — фиксация в tasks.md 5.6-бис): без неё старт с
+	// принятым курсором проходит полный обход долга reconcile-stale — и сам
+	// появляется лишний NeedFullWalk, и лимит 10 минут откладывает хвостовой
+	// resync. Смысл теста (reject → resync, отложенный окном) сохраняется.
+	if err := e.cursor.MarkFullWalkDone(now.Add(-time.Hour)); err != nil {
+		t.Fatalf("MarkFullWalkDone: %v", err)
 	}
 	e.now = func() time.Time { return now }
 
@@ -996,6 +1084,14 @@ func TestEventsSyncingAppliesWhileWalkPending(t *testing.T) {
 	seedPlaceholder(t, p, store, "/doc.txt", 701, 5, baseTime(), true, false)
 	if err := e.cursor.Reset([]byte("cur-1")); err != nil {
 		t.Fatalf("Reset: %v", err)
+	}
+	// Свежая отметка полного обхода (fix-cfapi-events-reconcile-schedule,
+	// изменение ожидания — фиксация в tasks.md 5.6-бис): без неё старт
+	// проходит полный обход долга и обновляет lastFullWalkEnd — ручной
+	// «9 минут назад» лимит теряется и откладывает resync на 10 минут.
+	// Смысл теста (resync отложен лимитом от предыдущего обхода) сохраняется.
+	if err := e.cursor.MarkFullWalkDone(now.Add(-time.Hour)); err != nil {
+		t.Fatalf("MarkFullWalkDone: %v", err)
 	}
 	e.now = func() time.Time { return now }
 	// Полный обход предыдущего запуска завершился 9 минут назад (лимит).

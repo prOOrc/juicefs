@@ -64,6 +64,11 @@ const (
 	WalkReasonDegradedRecovery WalkReason = "degraded-recovery" // восстановление после degraded
 	WalkReasonScheduled24h     WalkReason = "scheduled-24h"     // периодический reconciliation-walk
 	WalkReasonAuthz            WalkReason = "authz"             // смена поколения полномочий
+	// Долг полного обхода на старте с подтверждённым курсором
+	// (fix-cfapi-events-reconcile-schedule D5): те же строки — причины
+	// состояния syncing в журнале канала.
+	WalkReasonReconcileStale WalkReason = "reconcile-stale" // отметка полного обхода отсутствует или устарела
+	WalkReasonWalkPending    WalkReason = "walk-pending"    // прошлый полный обход не завершён
 )
 
 // EventsHooks — колбэки провайдера, вызываемые подписчиком (design.md D2).
@@ -332,7 +337,12 @@ func (e *Events) State() EventsState {
 // setState — смена состояния канала со строкой журнала
 // `[events] state=<state> reason=<reason>` (design.md D7: без путей и без
 // байтов курсора; повтор той же пары state+reason не логируется — смена
-// причины при том же состоянии пишется как переход).
+// причины при том же состоянии пишется как переход). Причины syncing:
+// no-cursor, cursor-expired, cursor-invalid, recovered, reconcile-stale,
+// walk-pending (два последних — долг полного обхода на старте,
+// fix-cfapi-events-reconcile-schedule D5/D7); live: cursor-accepted,
+// walk-done; degraded: unimplemented, protocol, permission, stream-timeout;
+// stopped: shutdown.
 func (e *Events) setState(st EventsState, reason string) {
 	e.mu.Lock()
 	changed := e.state != st || e.stateReason != reason

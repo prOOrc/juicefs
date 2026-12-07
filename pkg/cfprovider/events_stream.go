@@ -409,13 +409,37 @@ func (e *Events) Run(ctx context.Context) error {
 
 // handleStarted — WatchStarted: вердикт старта и восстановление состояний
 // (design.md D7/D13). Стрим с подтверждённым курсором — live без hub-
-// обхода (локальная часть сверки — единственный вызов хука с NeedLocalScan,
-// на старте); хвостовой стрим — resync: полный обход после сохранения его
-// стартовой позиции, затем live (walk-done). Реконнекты с применённым
-// курсором никакого нового обхода не порождают (строка live dedup'ится
-// setState — повтор той же пары).
+// обхода, КРОМЕ долга полного обхода (fix-cfapi-events-reconcile-schedule
+// D3: признак незавершённого обхода или устаревшая/отсутствующая отметка —
+// полный обход до live с причиной долга); локальная часть сверки —
+// единственный вызов хука с NeedLocalScan, на старте без долга. Хвостовой
+// стрим — resync: полный обход после сохранения его стартовой позиции, затем
+// live (walk-done). Реконнекты с применённым курсором без долга никакого
+// нового обхода не порождают (строка live dedup'ится setState — повтор той
+// же пары).
 func (e *Events) handleStarted(ctx context.Context, firstVerdict, genTail, genHadCursor bool, openedTail, tailWalkPending *bool, tailReason WalkReason) {
 	if genHadCursor && !genTail {
+		// Долг полного обхода (fix-cfapi-events-reconcile-schedule D3):
+		// позиция принята, но полнота пространства имён не доказана — полный
+		// обход до live. Проверяется на каждом WatchStarted с принятым
+		// курсором: неудачный обход (включая ErrWalkRunning) оставляет долг,
+		// каждый следующий WatchStarted повторяет попытку. Без хука обходов
+		// долг не проверяется: repay его нечем, канал не запирать.
+		if e.hooks.Walk != nil {
+			if reason, owed := e.startupWalkOwed(); owed {
+				// Причина первого вердикта фиксируется до успешного
+				// завершения обхода (setState дедуплицирует повторы пары).
+				reason = e.wsFixStartupReason(reason)
+				e.setState(EventsSyncing, string(reason))
+				e.startupWalk(ctx, reason)
+				return
+			}
+		}
+		if firstVerdict && e.hooks.Walk != nil {
+			// Свежая отметка: периодический обход планируется от неё
+			// (fix-cfapi-events-reconcile-schedule D4), а не от «сейчас».
+			e.armReconcileFromMark(ctx)
+		}
 		// сохранённый/применённый курсор принят — hub-обход не нужен
 		e.setState(EventsLive, reasonCursorAccepted)
 		if firstVerdict {
@@ -455,6 +479,33 @@ func (e *Events) handleStarted(ctx context.Context, firstVerdict, genTail, genHa
 		// (спека «Отложенный обход не останавливает доставку»); ошибка хука —
 		// повтор на следующем WatchStarted (как прежде).
 	}
+}
+
+// startupWalkOwed — нужен ли полный обход до live при принятом курсоре, и
+// причина долга (fix-cfapi-events-reconcile-schedule D3). Признак
+// walk_pending проверяется первым: он точнее описывает состояние файла
+// (прошлый обход начат и не завершён). Иначе — отметка отсутствует, не
+// разобралась или с неё прошло больше ReconcileInterval (период
+// периодического обхода — тот же предохранитель).
+func (e *Events) startupWalkOwed() (WalkReason, bool) {
+	if e.cursor.WalkPending() {
+		return WalkReasonWalkPending, true
+	}
+	if at := e.cursor.FullWalkAt(); at.IsZero() || e.nowFn().Sub(at) > e.reconcileInterval() {
+		return WalkReasonReconcileStale, true
+	}
+	return "", false
+}
+
+// startupWalk — полный обход по долгу старта (fix-cfapi-events-reconcile-
+// schedule D3): идёт до первого live, поэтому попадает под существующее
+// исключение стартового обхода (walkStartupExempt — без лимита 10 минут и
+// без переноса по окну). Обход выполняется синхронно в цикле Run, как
+// хвостовой. Неудача хука (включая ErrWalkRunning) оставляет долг:
+// walkPending уже true (D2), каждый следующий WatchStarted повторяет
+// попытку; состояние до тех пор syncing, события применяются.
+func (e *Events) startupWalk(ctx context.Context, reason WalkReason) {
+	_ = e.requestWalk(ctx, NeedFullWalk, reason)
 }
 
 // pumpStream — читатель одного поколения стрима: Recv до ошибки, кадры —

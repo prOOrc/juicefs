@@ -330,6 +330,13 @@ type eventsWalkState struct {
 	started    int  // начатые полные обходы (исключение старта — до первого)
 	everLive   bool // канал уже был live (исключение старта истекло)
 	tailDone   bool // отложенный хвостовой обход исполнен
+	// startupReason — причина долга первого вердикта старта с принятым
+	// курсором (fix-cfapi-events-reconcile-schedule D3): фиксируется до
+	// успешного завершения обхода, чтобы повторные WatchStarted печатали ту
+	// же пару state+reason (после начатого, но не завершённого обхода
+	// walkPending уже true — свежий расчёт дал бы walk-pending вместо
+	// первоначальной причины).
+	startupReason WalkReason
 }
 
 // requestWalk — планировщик обходов (design.md D13/D16, задача 8.1). Локальная
@@ -401,6 +408,12 @@ func (e *Events) requestWalk(ctx context.Context, need WalkNeed, reason WalkReas
 // занятость обхода, а не сбой: строка failed не пишется, решение о повторе —
 // у планировщика; прочая ошибка — строка канала, решение о повторе — у
 // вызывающего (повторный WatchStarted хвоста, degraded-эпизод).
+// Полный обход (fix-cfapi-events-reconcile-schedule D2): перед хуком
+// признак walk_pending принудительно на диск (обход, не завершённый до
+// остановки процесса, повторяется на старте — правило равномерное для всех
+// причин, включая периодический и authz: закрывает заодно обрыв authz-обхода,
+// который иначе не повторился бы никогда); после успешного хука — отметка
+// last_full_walk_at и снятый признак (отказ/отмена хука признак не снимает).
 func (e *Events) executeWalk(ctx context.Context, need WalkNeed, reason WalkReason) error {
 	if e.hooks.Walk == nil {
 		return nil
@@ -408,11 +421,14 @@ func (e *Events) executeWalk(ctx context.Context, need WalkNeed, reason WalkReas
 	if need == NeedFullWalk {
 		e.wsCountStart()
 		eventsWalksTotal.WithLabelValues(string(reason)).Inc() // design.md D19
+		if err := e.cursor.MarkFullWalkStarted(); err != nil {
+			logger.Warnf("events cursor: %v", err) // отказ записи — Warn, работа продолжается
+		}
 	}
 	err := e.hooks.Walk(ctx, need, reason)
 	if err != nil {
 		if ctx.Err() != nil {
-			return err // отмена serve — не сбой обхода
+			return err // отмена serve — не сбой обхода (признак остаётся)
 		}
 		if errors.Is(err, ErrWalkRunning) {
 			return err
@@ -422,19 +438,26 @@ func (e *Events) executeWalk(ctx context.Context, need WalkNeed, reason WalkReas
 	}
 	if need == NeedFullWalk {
 		e.mu.Lock()
-		e.lastFullWalkEnd = e.nowFn()
+		end := e.nowFn()
+		e.lastFullWalkEnd = end
 		e.mu.Unlock()
+		if err := e.cursor.MarkFullWalkDone(end); err != nil {
+			logger.Warnf("events cursor: %v", err)
+		}
+		e.wsClearStartupReason() // долг закрыт успешным обходом — фиксация причины снята (D3)
 		e.wsMarkTailDone()
 		e.scheduleReconcile(ctx)
 		// Отложенный планировщиком хвостовой обход завершён — канал live
 		// (walk-done) не дожидаясь следующего WatchStarted (design.md D7:
 		// syncing→live по завершении полного обхода; исполнение происходит в
-		// горутине таймера, вне handleStarted). Причина — только хвостовой
-		// цикл resync; degraded-recovery состояние не меняет (спека
-		// «Деградация»: degraded до появления стрима). Повтор той же пары в
-		// handleStarted поглощается setState.
+		// горутине таймера, вне handleStarted). Причины — хвостовой цикл
+		// resync и долг стартового обхода (reconcile-stale/walk-pending);
+		// degraded-recovery состояние не меняет (спека «Деградация»:
+		// degraded до появления стрима). Повтор той же пары в handleStarted
+		// поглощается setState.
 		switch reason {
-		case WalkReasonNoCursor, WalkReasonCursorExpired, WalkReasonCursorInvalid:
+		case WalkReasonNoCursor, WalkReasonCursorExpired, WalkReasonCursorInvalid,
+			WalkReasonReconcileStale, WalkReasonWalkPending:
 			if e.State() == EventsSyncing {
 				e.setState(EventsLive, reasonWalkDone)
 			}
@@ -445,15 +468,34 @@ func (e *Events) executeWalk(ctx context.Context, need WalkNeed, reason WalkReas
 
 // scheduleReconcile — периодический reconciliation-обход (спека
 // «Периодический reconciliation-walk»): через ReconcileInterval после
-// окончания полного обхода + джиттер [0;30мин]; момент в окне пик-часов —
-// перенос на конец окна того же дня (+ джиттер, сценарий «Попадание в
-// окно»). Вызывается по факту завершения полного обхода; слот планировщика
-// один — wsSchedule перебивает только более ранним моментом, поэтому
-// отложенный resync/authz не теряется, а его исполнение перезаведёт reconcile
-// само.
+// окончания полного обхода + джиттер [0;30мин]. Вызывается по факту
+// завершения полного обхода; слот планировщика один — wsSchedule перебивает
+// только более ранним моментом, поэтому отложенный resync/authz не теряется,
+// а его исполнение перезаведёт reconcile само.
 func (e *Events) scheduleReconcile(ctx context.Context) {
-	at := e.nowFn().Add(e.reconcileInterval()).Add(e.walkJitter())
-	if e.inPeakWindow(at) {
+	e.scheduleReconcileAt(ctx, e.nowFn())
+}
+
+// armReconcileFromMark — планирование периодического обхода от
+// persisted-отметки (fix-cfapi-events-reconcile-schedule D4): старт со
+// свежей отметкой ставит обход на last_full_walk_at + ReconcileInterval +
+// джиттер, а не от «сейчас» — при любом старте полный обход выполняется не
+// реже раза в ReconcileInterval + джиттер, считая по отметке. Вызывается
+// только из handleStarted (ветка без долга обхода): при свежей отметке момент
+// всегда в будущем, иначе сработала бы ветка reconcile-stale.
+func (e *Events) armReconcileFromMark(ctx context.Context) {
+	e.scheduleReconcileAt(ctx, e.cursor.FullWalkAt())
+}
+
+// scheduleReconcileAt — назначить периодический обход от базового момента
+// base (сейчас — по завершении обхода, отметка — на старте со свежей
+// отметкой): base + ReconcileInterval + джиттер [0;30мин]; момент в окне
+// пик-часов — перенос на конец окна того же дня (+ джиттер, сценарий
+// «Попадание в окно»; пока действует требование «Окно пик-часов» — их судьбу
+// решает fix-cfapi-events-v02-semantics).
+func (e *Events) scheduleReconcileAt(ctx context.Context, base time.Time) {
+	at := base.Add(e.reconcileInterval()).Add(e.walkJitter())
+	if e.inPeakWindow(at) { // пока действует требование «Окно пик-часов»
 		at = e.peakEndOfDay(at).Add(e.walkJitter())
 	}
 	e.wsSchedule(walkRequest{ctx: ctx, need: NeedFullWalk, reason: WalkReasonScheduled24h, at: at},
@@ -568,6 +610,28 @@ func (e *Events) wsTailDone() bool {
 	e.ws.tailDone = false
 	e.ws.mu.Unlock()
 	return done
+}
+
+// wsFixStartupReason — причина долга стартового вердикта (fix-cfapi-events-
+// reconcile-schedule D3): первый вердикт фиксирует её в eventsWalkState
+// (startupReason) до успешного завершения обхода — повторные WatchStarted
+// печатают ту же пару state+reason, хотя walkPending после начатого обхода
+// уже true и свежий расчёт дал бы walk-pending.
+func (e *Events) wsFixStartupReason(reason WalkReason) WalkReason {
+	e.ws.mu.Lock()
+	defer e.ws.mu.Unlock()
+	if e.ws.startupReason == "" {
+		e.ws.startupReason = reason
+	}
+	return e.ws.startupReason
+}
+
+// wsClearStartupReason — успешный полный обход закрыл долг: фиксация причины
+// снята, следующий долг (если будет) фиксирует свою.
+func (e *Events) wsClearStartupReason() {
+	e.ws.mu.Lock()
+	e.ws.startupReason = ""
+	e.ws.mu.Unlock()
 }
 
 // wsMarkLive — канал был live (setState): исключение стартового обхода
