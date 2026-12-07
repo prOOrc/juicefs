@@ -22,6 +22,7 @@ package cfprovider
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +108,26 @@ type fakeStore struct {
 	// answerResults — симуляция записи фильтром per-entry Result в наш
 	// массив при обработке TRANSFER-ответа (имя записи → Result).
 	answerResults map[string]cfapi.HRESULT
+	// Cf-мутации конфликта/pinned (fix-cfapi-events-v02-semantics 1.2/2.1):
+	// pins/reverts/hydrates — факты вызовов; oplog — УПОРЯДОЧЕННЫЙ журнал
+	// мутаций («pin:<состояние>», «update», «hydrate», «revert») — тест
+	// pinned-обновления фиксирует последовательность
+	// unpin → Update → re-pin → гидрация; revertErrs/hydrateErrs — инъекция
+	// отказов (резерв copyAsPlainFile, Warn-ветки).
+	pins        []pinCall
+	reverts     []string
+	hydrates    []string
+	oplog       []string
+	revertErrs  map[string]error
+	hydrateErrs map[string]error
+}
+
+// pinCall — фиксация CfSetPinState (unpin/re-pin в цепочке резерва
+// спайка 5.2).
+type pinCall struct {
+	path  string
+	state uint32
+	flags uint32
 }
 
 // convertCall — фиксация convert-примитива (design.md D6.4): путь, тип
@@ -177,6 +198,52 @@ func (f *fakeStore) Update(path string, fsMetadata cfapi.CFFileMetadata, flags u
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, updateCall{path: path, size: fsMetadata.FileSize, flags: flags, lastWriteTime: fsMetadata.BasicInfo.LastWriteTime})
+	f.oplog = append(f.oplog, "update")
+	return nil
+}
+
+// SetPinState — фиксация pin/unpin; модель фильтра обновляет PinState
+// STANDARD-записи (после re-pin тест проверяет «pin сохранён»).
+func (f *fakeStore) SetPinState(path string, pinState, pinFlags uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pins = append(f.pins, pinCall{path: path, state: pinState, flags: pinFlags})
+	f.oplog = append(f.oplog, fmt.Sprintf("pin:%d", pinState))
+	if info, ok := f.standard[path]; ok {
+		info.PinState = pinState
+	}
+	return nil
+}
+
+// Hydrate — фиксация гидрации чтением (FETCH_DATA-триггер); отказ —
+// инъекцией hydrateErrs (Warn-ветка «обновление не отменяется»).
+func (f *fakeStore) Hydrate(path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hydrates = append(f.hydrates, path)
+	f.oplog = append(f.oplog, "hydrate")
+	return f.hydrateErrs[path]
+}
+
+// Revert — фиксация CfRevertPlaceholder (конфликтная копия); отказ —
+// инъекцией revertErrs (успех включает резерв copyAsPlainFile).
+// Модель реального поведения: содержимое остаётся, запись становится
+// ОБЫЧНЫМ файлом — плейсхолдерность/identity/STANDARD-ответ снимаются.
+func (f *fakeStore) Revert(path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reverts = append(f.reverts, path)
+	f.oplog = append(f.oplog, "revert")
+	if err, ok := f.revertErrs[path]; ok {
+		return err
+	}
+	if f.localReal == nil {
+		f.localReal = map[string]bool{}
+	}
+	delete(f.local, path)
+	delete(f.standard, path)
+	delete(f.identities, path)
+	f.localReal[path] = true
 	return nil
 }
 
@@ -338,6 +405,34 @@ func (f *fakeStore) transferCalls() []transferCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]transferCall(nil), f.transfers...)
+}
+
+// pinCalls/revertCalls/hydrateCalls/opLog — факты Cf-мутаций конфликта и
+// pinned-обновления (fix-cfapi-events-v02-semantics 1.2/2.1); opLog —
+// упорядоченный журнал (последовательность unpin → Update → re-pin →
+// гидрация).
+func (f *fakeStore) pinCalls() []pinCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]pinCall(nil), f.pins...)
+}
+
+func (f *fakeStore) revertCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.reverts...)
+}
+
+func (f *fakeStore) hydrateCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.hydrates...)
+}
+
+func (f *fakeStore) opLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.oplog...)
 }
 
 // fakeStat — запись «диска» подменного store для сверки свежести (A2):
@@ -580,6 +675,18 @@ func (s *stateAwareStore) TransferData(conn cfapi.ConnectionKey, transferKey cfa
 
 func (s *stateAwareStore) StateOf(path string) (bool, bool, error) {
 	return s.state.StateOf(path)
+}
+
+func (s *stateAwareStore) Revert(path string) error {
+	return s.store.Revert(path)
+}
+
+func (s *stateAwareStore) SetPinState(path string, pinState, pinFlags uint32) error {
+	return s.store.SetPinState(path, pinState, pinFlags)
+}
+
+func (s *stateAwareStore) Hydrate(path string) error {
+	return s.store.Hydrate(path)
 }
 
 // TestPopulateTopLevelRestartNoDuplicates — спека «Перезапуск без дублей»:

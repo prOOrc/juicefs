@@ -29,6 +29,7 @@ package cfprovider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -594,12 +595,19 @@ func (e *Events) retryDeferredItem(ctx context.Context, d deferredEvent) {
 	}
 }
 
-// applyFileWritten — FILE_WRITTEN по таблице design.md D4: записи нет или
-// inode другой → как FILE_CREATED; plain/foreign/unknown → конфликт;
-// pinned → skip; вне in-sync → skip; журнал → отложить; размер и mtime в
-// допуске → без действий; иначе markSelfEvent → Update(VerifyInSync|
-// Dehydrate) → InvalidateAttr. Расхождение размера при mtime в допуске и
-// mtime события старше локального — расхождение (применяется).
+// applyFileWritten — FILE_WRITTEN по таблице design.md D1 (v0.2): записи
+// нет или inode другой → как FILE_CREATED; plain/foreign/unknown →
+// конфликт; журнал → отложить; файл исчез → как FILE_CREATED; версии равны
+// (size совпадает, mtime в допуске) → без действий — сравнение ДО ветки
+// правок (design.md D1: иначе эхо собственной выгрузки создавало бы
+// конфликтную копию самого себя); правленная запись (вне in-sync) →
+// конфликтная копия + создание записи версии события (pinned уходит с
+// копией — решение владельца № 6); иначе — обновление: markSelfEvent →
+// Update(VerifyInSync|Dehydrate), для pinned — с сохранением pin и
+// гидрацией (резерв спайка 5.2 — revalidatePlaceholder), затем
+// InvalidateAttr. Расхождение размера при mtime в допуске и mtime события
+// старше локального — расхождение (применяется). Счётчик pinned —
+// обновлённые pinned-записи.
 func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -628,16 +636,6 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_WRITTEN: %s record; conflict, skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned {
-		e.incCounter(cntPinned)
-		logger.Warnf("events apply FILE_WRITTEN: pinned; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
-	if !st.inSync {
-		e.incCounter(cntOutOfSync)
-		logger.Warnf("events apply FILE_WRITTEN: out-of-sync; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
 	if e.journalHolds(rel) {
 		return e.deferEvent(ev, deferReasonJournal)
 	}
@@ -656,20 +654,40 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 		return verdictSkipped
 	}
 	// «не новее → нет действий» = размер и mtime совпадают в допуске
-	// (уточнение design.md D4); любое расхождение применяется.
+	// (уточнение design.md D4); любое расхождение применяется. Проверка ДО
+	// ветки правок (design.md D1): эхо собственной выгрузки — без действий.
 	evMtime := time.Unix(0, ev.GetMtimeNs())
 	slack := e.cfg.MtimeSlack
 	if size == entry.Size && !mtime.Before(evMtime.Add(-slack)) && !mtime.After(evMtime.Add(slack)) {
 		e.incCounter(cntNoop)
 		return verdictNoop
 	}
-	// Ревалидация как walk fresh: супрессия ДО Update обязательна (сбой
-	// Update или снятие in-sync фильтром иначе родили бы выгрузку
-	// устаревшего контента поверх новой версии backend).
-	e.p.markSelfEvent(strings.ToLower(rel))
-	if err := e.p.store.Update(local, makeFsMetadata(entry), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate); err != nil {
+	if !st.inSync {
+		// правленная запись: конфликтная копия (pinned уходит с ней —
+		// решение № 6), затем создание записи версии события
+		parentRel, _ := splitEventPath(rel)
+		if _, ok := e.makeConflictCopy(parentRel, rel, local, mtime); !ok {
+			e.incCounter(cntOutOfSync)
+			logger.Warnf("events apply FILE_WRITTEN: conflict copy failed; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		// имя свободно; индекс освобождается ДО создания (сбой создания не
+		// оставляет мёртвую запись — рекреация следующим событием/walk)
+		if err := e.p.idx.Delete(ev.GetInode()); err != nil {
+			logger.Warnf("events apply FILE_WRITTEN: index delete failed: %v", err)
+		}
+		return e.createRecord(ctx, parentRel, rel, local, entry)
+	}
+	// Обновление до версии события (pinned — с сохранением pin и гидрацией,
+	// резерв спайка 5.2): супрессия ДО Update обязательна (сбой Update или
+	// снятие in-sync фильтром иначе родили бы выгрузку устаревшего контента
+	// поверх новой версии backend).
+	if err := e.p.revalidatePlaceholder(entry, rel, local, st.pinned); err != nil {
 		logger.Warnf("events apply FILE_WRITTEN: update failed; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
+	}
+	if st.pinned {
+		e.incCounter(cntPinned) // обновлённые pinned-записи (решение № 2)
 	}
 	// Видимость в проводнике (design.md D22, best-effort): Update —
 	// CfUpdatePlaceholder, метаданные изменились БЕЗ файлового события —
@@ -688,14 +706,63 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 	return verdictApplied
 }
 
-// applyFileCreated — FILE_CREATED по таблице design.md D4. Операция журнала
-// на путь откладывает событие до её исполнения (спека «Операция журнала на
-// имя»: после — состояние записи из меты). Имя свободно → createEntry
-// (identity = inode, MARK_IN_SYNC|DEHYDRATE — как walk; примитив сам ставит
-// супрессию на путь); plain/foreign/unknown → конфликт; own с тем же inode
-// → без действий; own с другим inode у чистого старого → identity-first
-// замена (удалить старый файл → индекс, создать новый); в остальных
-// состояниях → конфликт.
+// revalidatePlaceholder — ревалидация плейсхолдера до версии записи hub
+// entry (общий хелпер применителя FILE_WRITTEN и сверке свежести —
+// design.md D3/D6): супрессия собственного события ДО Update (сбой на
+// середине иначе родил бы выгрузку устаревшего контента поверх новой
+// версии backend), затем Update(size/mtime, VerifyInSync|Dehydrate).
+//
+// Pinned (решение владельца № 2 — копия актуальна и доступна офлайн):
+// ОБЯЗАТЕЛЬНЫЙ резерв по спайку 5.2 (tasks.md §5) — Update с DEHYDRATE на
+// pinned платформа ОТКЛОНЯЕТ (0x80070188 «cannot be performed on pinned
+// cloud files»), поэтому: unpin → Update → re-pin → гидрация. Гидрация —
+// ЧТЕНИЕМ локального пути (os.ReadFile, данные отбрасываются — FETCH_DATA;
+// §5.2(4); CfHydratePlaceholder не заводится — сырой вызов AV, §5.2(3)).
+// Сбой unpin — отказ без мутаций (ошибка возвратом); сбой Update —
+// восстановление pin и отказ; сбои re-pin/гидрации — обновление остаётся
+// (Warn), требование сформулировано по результату (pinned + данные новой
+// версии локально).
+func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, pinned bool) error {
+	p.markSelfEvent(strings.ToLower(rel))
+	if pinned {
+		if err := p.store.SetPinState(local, cfapi.PinStateUnpinned, cfapi.SetPinFlagNone); err != nil {
+			return fmt.Errorf("unpin: %w", err)
+		}
+	}
+	uerr := p.store.Update(local, makeFsMetadata(entry), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate)
+	if uerr != nil {
+		if pinned {
+			// обновление не состоялось — вернуть запись в исходное состояние
+			if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
+				logger.Warnf("revalidate: re-pin after failed update: %v", rerr)
+			}
+		}
+		return fmt.Errorf("update: %w", uerr)
+	}
+	if pinned {
+		if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
+			logger.Warnf("revalidate: re-pin failed (update kept): %v", rerr)
+		}
+		if herr := p.store.Hydrate(local); herr != nil {
+			// обновление состоялось; офлайн-данные появятся при следующем
+			// обращении (Warn без отмены обновления)
+			logger.Warnf("revalidate: pinned re-hydration failed (update kept): %v", herr)
+		}
+	}
+	return nil
+}
+
+// applyFileCreated — FILE_CREATED по таблице design.md D1 (v0.2). Операция
+// журнала на путь откладывает событие до её исполнения (спека «Операция
+// журнала на имя»: после — состояние записи из меты). Имя свободно →
+// createEntry (identity = inode, MARK_IN_SYNC|DEHYDRATE — как walk;
+// примитив сам ставит супрессию на путь); plain/foreign/unknown → конфликт;
+// own с тем же inode → без действий; own с другим inode у чистого старого
+// (in-sync, pinned или нет — решение владельца № 1) → identity-first
+// замена (удалить старый файл → индекс, создать новый); старый с правками
+// → конфликтная копия старой записи (makeConflictCopy), затем та же
+// замена; отказ копии — конфликт без мутаций; в остальных состояниях →
+// конфликт.
 func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -732,13 +799,28 @@ func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyV
 			logger.Warnf("events apply FILE_CREATED: %s record; conflict, skipped (inode %d)", st.identity, ev.GetInode())
 			return verdictSkipped
 		}
-		if st.pinned || !st.inSync {
-			// замена допустима только у чистого старого (in-sync, не pinned)
-			e.incCounter(cntConflict)
-			logger.Warnf("events apply FILE_CREATED: old record pinned or edited; conflict, skipped (inode %d)", ev.GetInode())
-			return verdictSkipped
+		if !st.inSync {
+			// старый с правками: конфликтная копия, затем та же замена
+			// (решение владельца № 5); mtime копии — локальное время
+			// модификации правленной записи
+			_, mtime, _, serr := e.p.store.StatOf(local)
+			if serr != nil {
+				logger.Warnf("events apply FILE_CREATED: local state unavailable; conflict, skipped (inode %d)", ev.GetInode())
+				e.incCounter(cntConflict)
+				return verdictSkipped
+			}
+			if _, ok := e.makeConflictCopy(parentRel, rel, local, mtime); !ok {
+				e.incCounter(cntConflict)
+				logger.Warnf("events apply FILE_CREATED: conflict copy failed; conflict without mutations, skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			}
+			if err := e.p.idx.Delete(ino); err != nil {
+				logger.Warnf("events apply FILE_CREATED: index delete failed: %v", err)
+			}
+			return e.createRecord(ctx, parentRel, rel, local, entry)
 		}
-		// identity-first замена: удалить старый (файл → индекс), создать новый
+		// identity-first замена чистого старого (pinned не защищает —
+		// решение владельца № 1): удалить старый (файл → индекс), создать новый
 		e.p.markSelfEvent(strings.ToLower(rel))
 		if err := e.p.remover.Remove(local); err != nil && !os.IsNotExist(err) {
 			if isSharingViolation(err) {
@@ -849,16 +931,21 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 	return verdictApplied
 }
 
-// applyFileRenamed — FILE_RENAMED по таблице design.md D4 (в редакции B0
-// v0.2: чистый pinned источник переносится — решение владельца № 1; правленый
-// источник — skip, остаётся на старом пути — решение № 4) и
-// fix-cfapi-events-echo-identity D5–D7: old_path пуст, записи по old_path
-// нет или её inode отличен от ненулевого inode события → как
-// FILE_CREATED(new_path) (identity-first: по старому пути другой файл —
-// перенести нечего); журнал на старом или новом → skip + Warn; источник вне
-// in-sync → skip + Warn + счётчик (запись остаётся на старом пути); новое
-// имя занято не-чистой целью (plain, foreign, правки, pinned, журнал) →
-// skip + Warn + счётчик; занято чистым own-плейсхолдером (призрак) → цель
+// applyFileRenamed — FILE_RENAMED по таблице design.md D1 (в редакции B0
+// v0.2 — fix-cfapi-events-v02-semantics 4.1: чистый pinned источник
+// переносится — решение владельца № 1; правленый источник — skip, остаётся
+// на старом пути — решение № 4; правленая цель — конфликтная копия цели,
+// затем перенос — решение № 5, без исключения для pinned: pin уходит с
+// копией — решение № 6; pinned не препятствует чистой цели — решение № 1)
+// и fix-cfapi-events-echo-identity D5–D7: old_path пуст, записи по old_path
+// нет или её inode отличен от ненулевого inode события →
+// как FILE_CREATED(new_path) (identity-first: по старому пути другой файл —
+// перенести нечего); журнал на старом или новом → skip + Warn; источник
+// вне in-sync → skip + Warn + счётчик (запись остаётся на старом пути);
+// новое имя занято plain/foreign/журналом → skip + Warn + счётчик; занято
+// правленой own-целью (вне in-sync) → конфликтная копия цели
+// (makeConflictCopy; отказ — конфликт без мутаций) и перенос; занято
+// чистым own-плейсхолдером (in-sync, pinned или нет — призрак) → цель
 // удаляется (файл → индекс; busy — отложить) и перенос выполняется; иначе
 // markSelfEvent на оба пути, markSelfRename пары ДО os.Rename (эхо
 // опознаётся по паре), os.Rename (identity сохраняется), восстановление
@@ -910,29 +997,55 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_RENAMED: source edited; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
 	}
-	// Занятое имя (fix-cfapi-events-echo-identity D6): чистый own-плейсхолдер
-	// (in-sync, не pinned, без операций журнала) — призрак: записи с этим
-	// именем на сервере больше нет; цель удаляется (файл → индекс; busy —
-	// отложить) и перенос выполняется. Прочая занятая цель (plain, foreign,
-	// правки, pinned, журнал) — skip + Warn + счётчик (конфликтная копия —
-	// fix-cfapi-events-v02-semantics, не здесь).
+	// Занятое имя (fix-cfapi-events-echo-identity D6 в редакции B0 v0.2 —
+	// fix-cfapi-events-v02-semantics 4.1): правленая own-цель (вне in-sync;
+	// pinned или нет — pin уходит с копией, решение владельца № 6) —
+	// конфликтная копия цели (makeConflictCopy; решение № 5), затем перенос;
+	// чистая own-цель (in-sync, pinned или нет — решение владельца № 1, без
+	// операций журнала) — призрак: записи с этим именем на сервере больше
+	// нет — удаляется (файл → индекс; busy — отложить) и перенос
+	// выполняется. Прочая занятая цель (plain, foreign, журнал) — skip +
+	// Warn + счётчик конфликтов (отказ копии правленой цели — тоже конфликт
+	// без мутаций).
 	if tIno, occupied := e.p.idx.LookupPath(newRel); occupied {
 		tst := e.p.localPlaceholderState(newLocal, tIno)
-		if tst.identity != identityOwn || tst.pinned || !tst.inSync || e.journalHolds(newRel) {
+		if tst.identity != identityOwn || e.journalHolds(newRel) {
 			e.incCounter(cntConflict)
 			logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
-		e.p.markSelfEvent(strings.ToLower(newRel))
-		if err := e.p.remover.Remove(newLocal); err != nil && !os.IsNotExist(err) {
-			if isSharingViolation(err) {
-				return e.deferEvent(ev, deferReasonBusy)
+		if !tst.inSync {
+			// правленая цель: конфликтная копия цели (правки не теряются,
+			// rename переносит pin вместе с файлом; отказ Revert — резерв
+			// copyAsPlainFile), затем перенос; mtime копии — локальное
+			// время модификации цели
+			_, tMtime, _, serr := e.p.store.StatOf(newLocal)
+			if serr != nil {
+				e.incCounter(cntConflict)
+				logger.Warnf("events apply FILE_RENAMED: target state unavailable; skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
 			}
-			logger.Warnf("events apply FILE_RENAMED: target removal failed; skipped (inode %d)", ev.GetInode())
-			return verdictSkipped
-		}
-		if err := e.p.idx.Delete(tIno); err != nil {
-			logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
+			if _, ok := e.makeConflictCopy(newParentRel, newRel, newLocal, tMtime); !ok {
+				e.incCounter(cntConflict)
+				logger.Warnf("events apply FILE_RENAMED: target conflict copy failed; skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			}
+			if err := e.p.idx.Delete(tIno); err != nil {
+				logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
+			}
+		} else {
+			// чистая цель (pinned или нет): удалить (файл → индекс)
+			e.p.markSelfEvent(strings.ToLower(newRel))
+			if err := e.p.remover.Remove(newLocal); err != nil && !os.IsNotExist(err) {
+				if isSharingViolation(err) {
+					return e.deferEvent(ev, deferReasonBusy)
+				}
+				logger.Warnf("events apply FILE_RENAMED: target removal failed; skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			}
+			if err := e.p.idx.Delete(tIno); err != nil {
+				logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
+			}
 		}
 	}
 	if exists, _, err := e.p.store.StateOf(newLocal); err == nil && exists {

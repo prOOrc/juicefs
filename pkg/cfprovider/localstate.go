@@ -26,6 +26,8 @@
 package cfprovider
 
 import (
+	"time"
+
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
@@ -64,13 +66,17 @@ func (p *Provider) localPlaceholderState(localPath string, inode uint64) localPl
 
 // freshAssess — исход оценки assessFreshness: вердикт сравнения версии
 // (freshness.go compareVersion) и локальное состояние записи для выбора
-// действия — identity (own/plain/foreign/unknown), pin и in-sync. stateErr —
+// действия — identity (own/plain/foreign/unknown), pin и in-sync.
+// size/mtime — локальные StatOf-значения вердикта (mtime нужен имени
+// конфликтной копии правленной записи — design.md D2). stateErr —
 // ошибка STANDARD-запроса (identity == identityUnknown); она НЕ уходит в
 // error-возврат (тот — только ошибка StatOf, прежний fc.statErr), чтобы
 // вызывающий различал «запись не статится» и «состояние недоказано».
 type freshAssess struct {
 	verdict  freshVerdict
 	isDir    bool
+	size     int64
+	mtime    time.Time
 	identity identityKind
 	pinned   bool
 	inSync   bool
@@ -96,6 +102,8 @@ func (p *Provider) assessFreshness(e BackendEntry, rel, localPath string) (fresh
 		a.isDir = true
 		return a, nil
 	}
+	a.size = size
+	a.mtime = mtime
 	a.verdict = compareVersion(size, mtime, e)
 	if a.verdict == freshEqual {
 		return a, nil

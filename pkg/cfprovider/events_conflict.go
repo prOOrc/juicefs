@@ -19,12 +19,15 @@
 // удаляющее own-плейсхолдер с невыгруженными правками, сначала сохраняет
 // правки под именем «<имя без расширения> (conflict YYYY-MM-DD HH-MM)[
 // (N)]<расширение>» — обычным файлом того же каталога. Здесь — схема имени
-// (conflictName); собственный перенос правленной записи под конфликтное имя
-// дополняет этот файл применителем.
+// (conflictName) и перенос правленной записи под конфликтное имя
+// (makeConflictCopy): rename → Revert из процесса serve (посторонний
+// процесс фильтр отклоняет — спайк 5.1, 0x8007018B); отказ revert —
+// резерв copyAsPlainFile (содержимое читается и записывается как plain).
 package cfprovider
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -55,4 +58,90 @@ func splitNameExt(name string) (string, string) {
 		ext = ""
 	}
 	return strings.TrimSuffix(name, ext), ext
+}
+
+// conflictTaken — предикат занятости имени n в каталоге parentRel (проба
+// conflictName «первый свободный номер»): путь существует локально
+// (плейсхолдер или обычная запись). Ошибка состояния — имя считается
+// занятым (консервативно: суффикс лучше перезаписи чужой записи).
+func (e *Events) conflictTaken(parentRel, n string) bool {
+	exists, _, err := e.p.store.StateOf(localJoin(e.p.root, fsJoin(parentRel, n)))
+	return err != nil || exists
+}
+
+// makeConflictCopy — перенести правленную запись rel каталога parentRel под
+// конфликтное имя как обычный файл (design.md D2). mtime — локальное время
+// модификации правленной записи (StatOf вызывающего). Возвращает
+// относительный путь копии; ok=false — копия не создана (вызывающий делает
+// skip: правленная запись остаётся без изменений).
+//
+// Супрессия: markSelfEvent на ИСХОДНЫЙ путь (эхо удаления/замены записи) и
+// markSelfRename на пару (исходный, копия) — эхо переноса не уходит в
+// backend как Rename (по серверному пути должна остаться запись события).
+// Конфликтный путь окном супрессии НЕ закрывается: классификация закрытия
+// обязана увидеть новый обычный файл и поставить его в выгрузку.
+//
+// Основной путь: rename → store.Revert (CfRevertPlaceholder из процесса
+// serve; спайк 5.1 — из постороннего процесса фильтр отклоняет
+// 0x8007018B). Отказ revert — резерв: запись возвращается на место
+// rename'ом (эхо возврата — обратной парой), содержимое снимается обычной
+// записью файла (copyAsPlainFile); исходная запись удаляется ПОСЛЕ
+// записанной копии (правки не теряются), отказ удаления — откат копии.
+// Отказ обоих способов — ok=false.
+func (e *Events) makeConflictCopy(parentRel, rel, local string, mtime time.Time) (string, bool) {
+	_, name := splitEventPath(rel)
+	cn := conflictName(name, mtime, func(n string) bool { return e.conflictTaken(parentRel, n) })
+	conflictRel := fsJoin(parentRel, cn)
+	conflictLocal := localJoin(e.p.root, conflictRel)
+	relLow := strings.ToLower(rel)
+	conflictLow := strings.ToLower(conflictRel)
+	e.p.markSelfEvent(relLow)
+	// Пара путей записывается ДО rename (fix-cfapi-events-echo-identity
+	// D2/D3): эхо опознаётся по совпадению пары, запись закрывает гонку.
+	e.p.markSelfRename(relLow, conflictLow)
+	if err := e.renameFn(local, conflictLocal); err != nil {
+		logger.Debugf("events conflict copy: rename failed: %v", err)
+		return "", false
+	}
+	if err := e.p.store.Revert(conflictLocal); err != nil {
+		logger.Warnf("events conflict copy: revert failed: %v; falling back to plain copy", err)
+		// Резерв: вернуть запись на место (эхо возврата — обратная пара) и
+		// снять копию чтением-записью.
+		e.p.markSelfRename(conflictLow, relLow)
+		if rerr := e.renameFn(conflictLocal, local); rerr != nil {
+			logger.Warnf("events conflict copy: rename back failed: %v", rerr)
+			return "", false
+		}
+		return e.copyAsPlainFile(parentRel, rel, local, mtime)
+	}
+	return conflictRel, true
+}
+
+// copyAsPlainFile — резерв makeConflictCopy (отказ Revert): содержимое
+// правленной записи local читается и записывается обычным файлом под
+// конфликтным именем каталога parentRel (по design.md D2 — plain
+// чтение-запись). Исходная запись удаляется после записанной копии — имя
+// освобождается для замены состоянием события (за вызывающим); отказ
+// удаления — копия откатывается, ok=false (правленная запись не тронута).
+func (e *Events) copyAsPlainFile(parentRel, rel, local string, mtime time.Time) (string, bool) {
+	_, name := splitEventPath(rel)
+	cn := conflictName(name, mtime, func(n string) bool { return e.conflictTaken(parentRel, n) })
+	conflictRel := fsJoin(parentRel, cn)
+	conflictLocal := localJoin(e.p.root, conflictRel)
+	data, err := os.ReadFile(local)
+	if err != nil {
+		logger.Warnf("events conflict copy: read failed: %v", err)
+		return "", false
+	}
+	if err := os.WriteFile(conflictLocal, data, 0o666); err != nil {
+		logger.Warnf("events conflict copy: write failed: %v", err)
+		return "", false
+	}
+	if err := e.p.remover.Remove(local); err != nil {
+		// Откат: копия не создана, правленная запись остаётся на месте.
+		_ = os.Remove(conflictLocal)
+		logger.Warnf("events conflict copy: original record removal failed: %v", err)
+		return "", false
+	}
+	return conflictRel, true
 }

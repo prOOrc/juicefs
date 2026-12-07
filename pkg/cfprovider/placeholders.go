@@ -82,6 +82,23 @@ type placeholderStore interface {
 	// convert-примитива и нормализация усыновления, design.md D6.4);
 	// updateFlags — CF_UPDATE_FLAGS.
 	Update(path string, fsMetadata cfapi.CFFileMetadata, updateFlags uint32) error
+	// Revert — CfRevertPlaceholder по пути (конфликтная копия, design.md
+	// D2): содержимое плейсхолдера становится обычным файлом, связь с sync
+	// engine разрывается. Вызывается из процесса serve — посторонний
+	// процесс фильтр отклоняет (спайк 5.1, 0x8007018B).
+	Revert(path string) error
+	// SetPinState — pin/unpin по пути (CfSetPinState; резерв обновления
+	// pinned-записи, спайк 5.2: Update(VerifyInSync|Dehydrate) на pinned
+	// платформа отклоняет — 0x80070188). pinState — CF_PIN_STATE,
+	// pinFlags — CF_SET_PIN_FLAGS.
+	SetPinState(path string, pinState, pinFlags uint32) error
+	// Hydrate — сделать содержимое плейсхолдера доступным локально
+	// (гидрация обновлённой pinned-записи). Отклонение от design.md D3
+	// (спайк 5.2): CfHydratePlaceholder не заворачивается — сырой вызов
+	// падает AV внутри cldapi; гидрация выполняется ЧТЕНИЕМ локального
+	// пути — обращение к данным дегидратированного плейсхолдера заводит
+	// FETCH_DATA (подтверждено живьём), данные отбрасываются.
+	Hydrate(path string) error
 	// StandardInfo — CF_PLACEHOLDER_STANDARD_INFO плейсхолдера (файлы):
 	// OnDiskDataSize — дегидратированность; проверка при усыновлении
 	// плейсхолдера без индексной записи (краш-окно fallback-дегидратации).
@@ -414,6 +431,33 @@ func (osStore) AnswerRename(conn cfapi.ConnectionKey, transferKey cfapi.Transfer
 
 func (osStore) Update(path string, fsMetadata cfapi.CFFileMetadata, updateFlags uint32) error {
 	return cfapi.UpdatePlaceholderByPath(path, &fsMetadata, updateFlags)
+}
+
+// Revert — cfapi.RevertPlaceholderByPath с RevertFlagNone (конфликтная
+// копия, design.md D2): содержимое плейсхолдера становится обычным файлом.
+// Субъект — процесс serve: из постороннего процесса фильтр отклоняет
+// (спайк 5.1, 0x8007018B); отказ — резерв copyAsPlainFile у вызывающего.
+func (osStore) Revert(path string) error {
+	return cfapi.RevertPlaceholderByPath(path, cfapi.RevertFlagNone)
+}
+
+// SetPinState — cfapi.SetPinStateByPath (pin/unpin по пути; резерв
+// обновления pinned-записи — спайк 5.2).
+func (osStore) SetPinState(path string, pinState, pinFlags uint32) error {
+	return cfapi.SetPinStateByPath(path, pinState, pinFlags)
+}
+
+// Hydrate — гидрация ЧТЕНИЕМ (отклонение от design.md D3 по спайку 5.2:
+// CfHydratePlaceholder не заводится — сырой вызов AV в cldapi, §5.2(3);
+// обращение к данным дегидратированного плейсхолдера заводит FETCH_DATA,
+// подтверждено живьём — §5.2(4)). Данные отбрасываются: нужен сам факт
+// гидрации. Вызов из горутины применителя/обхода, не из воркера
+// гидратации — изоляция пулов (спека «Изоляция пула гидрации») не
+// затронута; неудавшееся чтение — ошибка вызывающему (обновление не
+// отменяется, Warn).
+func (osStore) Hydrate(path string) error {
+	_, err := os.ReadFile(path)
+	return err
 }
 
 func (osStore) StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, error) {

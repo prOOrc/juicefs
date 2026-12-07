@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -374,22 +375,154 @@ func TestEventsApplyFileWrittenNotChangedNoop(t *testing.T) {
 	}
 }
 
-// TestEventsApplyFileWrittenPinnedSkip — спека «Pinned»: запись pinned →
-// мутаций нет, Warn, счётчик pinned увеличен.
-func TestEventsApplyFileWrittenPinnedSkip(t *testing.T) {
+// TestEventsApplyFileWrittenPinnedUpdatesAndHydrates — спека «Pinned»
+// (fix-cfapi-events-v02-semantics 2.1, решение владельца № 2): pinned
+// in-sync обновляется до версии события и остаётся pinned. Заменяет
+// TestEventsApplyFileWrittenPinnedSkip (ожидание skip — v0.1; см. tasks.md
+// 8.1). Резерв спайка 5.2 (tasks.md §5): Update с DEHYDRATE на pinned
+// платформа отклоняет (0x80070188), поэтому последовательность —
+// unpin → Update(VerifyInSync|Dehydrate) → re-pin → гидрация чтением.
+func TestEventsApplyFileWrittenPinnedUpdatesAndHydrates(t *testing.T) {
 	p, e, _, fstore, _, _ := newApplyEvents(t, nil)
 	base := baseTime()
-	seedPlaceholder(t, p, fstore, "/pin.txt", 402, 7, base, true, true)
+	local := seedPlaceholder(t, p, fstore, "/pin.txt", 402, 7, base, true, true)
+	inv := &fakeInvalidator{}
+	e.inv = inv
 
 	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/pin.txt", 402, 99, base.Add(time.Hour).UnixNano())
-	if v := applyOne(e, ev); v != verdictSkipped {
-		t.Fatalf("verdict = %v, ожидается skipped", v)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied (pinned обновляется)", v)
 	}
-	if n := len(fstore.updateCalls()); n != 0 {
-		t.Errorf("Update вызван %d раз, ожидается 0 (pinned не мутируется)", n)
+	// Последовательность резерва спайка 5.2: unpin → Update → re-pin →
+	// гидрация (упорядоченный журнал Cf-мутаций подменного store).
+	want := []string{
+		fmt.Sprintf("pin:%d", cfapi.PinStateUnpinned),
+		"update",
+		fmt.Sprintf("pin:%d", cfapi.PinStatePinned),
+		"hydrate",
+	}
+	if got := fstore.opLog(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("последовательность мутаций = %v, ожидается %v", got, want)
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 || updates[0].path != local || updates[0].size != 99 {
+		t.Fatalf("Update = %+v, ожидается (%s, size 99)", updates, local)
+	}
+	const wantFlags = cfapi.UpdateFlagVerifyInSync | cfapi.UpdateFlagDehydrate
+	if updates[0].flags != wantFlags {
+		t.Errorf("flags = %#x, ожидается %#x (VerifyInSync|Dehydrate)", updates[0].flags, uint32(wantFlags))
+	}
+	// Pin сохранён (модель фильтра обновлена re-pin'ом).
+	fstore.mu.Lock()
+	pinState := fstore.standard[local].PinState
+	fstore.mu.Unlock()
+	if pinState != cfapi.PinStatePinned {
+		t.Errorf("PinState записи = %d, ожидается %d (pinned)", pinState, cfapi.PinStatePinned)
+	}
+	if hydrates := fstore.hydrateCalls(); len(hydrates) != 1 || hydrates[0] != local {
+		t.Errorf("Hydrate = %v, ожидается [%s]", hydrates, local)
 	}
 	if e.counter(cntPinned) != 1 {
-		t.Errorf("счётчик pinned = %d, ожидается 1", e.counter(cntPinned))
+		t.Errorf("счётчик pinned = %d, ожидается 1 (обновлённые pinned)", e.counter(cntPinned))
+	}
+	if !inv.hasAttr(402) {
+		t.Error("InvalidateAttr(inode) после Update не вызван")
+	}
+	assertSuppressed(t, p, "/pin.txt")
+}
+
+// TestEventsApplyFileWrittenDirtyConflictCopy — спека «Правки без pinned»
+// (fix-cfapi-events-v02-semantics, решение № 5): правленная запись (вне
+// in-sync) → конфликтная копия обычным файлом «… (conflict …).ext» с
+// содержимым правленной записи, на месте — плейсхолдер версии события.
+// Пара (исходный, копия) в реестре переносов; журнал выгрузки не тронут.
+func TestEventsApplyFileWrittenDirtyConflictCopy(t *testing.T) {
+	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/doc.txt", 400, 5, base, false, false)
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/doc.txt", 400, 99, base.Add(time.Hour).UnixNano())
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	// Конфликтная копия — обычный файл с содержимым правленной записи
+	// (mtime копии — локальное время модификации записи).
+	cn := conflictName("doc.txt", base, func(string) bool { return false })
+	conflictLocal := localJoin(p.root, "/"+cn)
+	b, err := os.ReadFile(conflictLocal)
+	if err != nil || string(b) != strings.Repeat("v", 5) {
+		t.Fatalf("конфликтная копия %s: %q err=%v, ожидается содержимое правленной записи", conflictLocal, b, err)
+	}
+	fstore.mu.Lock()
+	_, stillPlaceholder := fstore.local[conflictLocal]
+	_, isPlain := fstore.localReal[conflictLocal]
+	fstore.mu.Unlock()
+	if stillPlaceholder || !isPlain {
+		t.Errorf("копия в модели фильтра: placeholder=%v plain=%v, ожидается plain (Revert)", stillPlaceholder, isPlain)
+	}
+	// На исходном пути — плейсхолдер версии события (createEntry):
+	// identity inode 400, MARK_IN_SYNC|DEHYDRATE.
+	converts := fstore.convertCalls()
+	if len(converts) != 1 || converts[0].ino != 400 || converts[0].path != local {
+		t.Fatalf("конверсии = %+v, ожидается одна по исходному пути с identity 400", converts)
+	}
+	const wantFlags = cfapi.ConvertFlagMarkInSync | cfapi.ConvertFlagDehydrate
+	if converts[0].flags != uint32(wantFlags) {
+		t.Errorf("convert flags = %#x, ожидается %#x", converts[0].flags, uint32(wantFlags))
+	}
+	if fi, err := os.Stat(local); err != nil || fi.Size() != 99 {
+		t.Errorf("файл версии события: stat=%v size=%v, ожидается 99", err, fi)
+	}
+	if ino, ok := idx.LookupPath("/doc.txt"); !ok || ino != 400 {
+		t.Errorf("индекс /doc.txt = (%d, %v), ожидается (400, true)", ino, ok)
+	}
+	// Супрессии: исходный путь (эхо замены) и пара переноса.
+	assertSuppressed(t, p, "/doc.txt")
+	if !p.selfRenameSuppressed("/doc.txt", "/"+cn) {
+		t.Error("пары (исходный, копия) нет в реестре переносов (markSelfRename)")
+	}
+	// Применитель не писал операций журнала выгрузки.
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("операций журнала = %d, ожидается 0", n)
+	}
+	if e.counter(cntApplied) != 1 || e.counter(cntConflict) != 0 {
+		t.Errorf("счётчики applied=%d conflict=%d, ожидается 1 и 0", e.counter(cntApplied), e.counter(cntConflict))
+	}
+}
+
+// TestEventsApplyFileWrittenOwnUploadEchoNoConflict — спека «Своё эхо
+// выгрузки» (design.md D1: сравнение версий ДО ветки правок): правленная
+// запись, size и mtime события совпадают в пределах допуска → без действий,
+// конфликтной копии нет.
+func TestEventsApplyFileWrittenOwnUploadEchoNoConflict(t *testing.T) {
+	p, e, _, fstore, _, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/echo.txt", 407, 7, base.Add(time.Second), false, false)
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/echo.txt", 407, 7, base.Add(2*time.Second).UnixNano())
+	if v := applyOne(e, ev); v != verdictNoop {
+		t.Fatalf("verdict = %v, ожидается noop (версии равны)", v)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0", n)
+	}
+	if n := len(fstore.convertCalls()); n != 0 {
+		t.Errorf("конверсий %d, ожидается 0", n)
+	}
+	// Конфликтной копии нет: в каталоге одна запись.
+	names, err := os.ReadDir(p.root)
+	if err != nil {
+		t.Fatalf("readdir root: %v", err)
+	}
+	if len(names) != 1 || names[0].Name() != "echo.txt" {
+		t.Errorf("записи каталога = %v, ожидается только echo.txt", names)
+	}
+	// Правленная запись не тронута: содержимое на месте, verdict noop.
+	if b, err := os.ReadFile(local); err != nil || string(b) != strings.Repeat("v", 7) {
+		t.Errorf("правленная запись затронута: %q err=%v", b, err)
+	}
+	if e.counter(cntConflict) != 0 || e.counter(cntOutOfSync) != 0 {
+		t.Errorf("счётчики conflict=%d out-of-sync=%d, ожидается 0 и 0", e.counter(cntConflict), e.counter(cntOutOfSync))
 	}
 }
 
@@ -601,25 +734,107 @@ func TestEventsApplyFileCreatedIdentityFirstReplace(t *testing.T) {
 	}
 }
 
-// TestEventsApplyFileCreatedDirtyOldConflict — спека «Другой inode, старый
-// с правками»: вне in-sync → мутаций нет, Warn.
-func TestEventsApplyFileCreatedDirtyOldConflict(t *testing.T) {
-	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+// TestEventsApplyFileCreatedDirtyOldConflictCopy — спека «Другой inode,
+// старый с правками» (fix-cfapi-events-v02-semantics 3.1, решение № 5;
+// заменяет TestEventsApplyFileCreatedDirtyOldConflict с ожиданием skip):
+// конфликтная копия старой записи обычным файлом, затем identity-first
+// замена — на диске одна запись с identity inode события.
+func TestEventsApplyFileCreatedDirtyOldConflictCopy(t *testing.T) {
+	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
 	base := baseTime()
 	local := seedPlaceholder(t, p, fstore, "/dirty.txt", 416, 5, base, false, false)
 
 	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED, "/dirty.txt", 417, 8, base.UnixNano())
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	// Конфликтная копия старой записи — обычный файл с её содержимым.
+	cn := conflictName("dirty.txt", base, func(string) bool { return false })
+	conflictLocal := localJoin(p.root, "/"+cn)
+	b, err := os.ReadFile(conflictLocal)
+	if err != nil || string(b) != strings.Repeat("v", 5) {
+		t.Fatalf("конфликтная копия %s: %q err=%v, ожидается содержимое старой записи", conflictLocal, b, err)
+	}
+	fstore.mu.Lock()
+	_, copyIsPlain := fstore.localReal[conflictLocal]
+	fstore.mu.Unlock()
+	if !copyIsPlain {
+		t.Error("копия в модели фильтра не обычный файл (Revert не выполнен)")
+	}
+	// Замена: на диске одна запись с identity inode события.
+	fi, err := os.Stat(local)
+	if err != nil || fi.Size() != 8 {
+		t.Fatalf("новая запись: stat=%v err=%v, ожидается size 8", fi, err)
+	}
+	fstore.mu.Lock()
+	gotIno := fstore.identities[local]
+	fstore.mu.Unlock()
+	if gotIno != 417 {
+		t.Errorf("identity новой записи = %d, ожидается 417", gotIno)
+	}
+	if _, ok := idx.Path(416); ok {
+		t.Error("запись индекса старого inode осталась")
+	}
+	if ino, ok := idx.LookupPath("/dirty.txt"); !ok || ino != 417 {
+		t.Errorf("индекс = (%d, %v), ожидается (417, true)", ino, ok)
+	}
+	// Правленная запись не в очереди применителя: журнал пуст.
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("операций журнала = %d, ожидается 0", n)
+	}
+	if e.counter(cntApplied) != 1 {
+		t.Errorf("счётчик applied = %d, ожидается 1", e.counter(cntApplied))
+	}
+}
+
+// TestEventsApplyConflictCopyFailureKeepsLocal — спека «Не удалось создать
+// копию» / «Отказ создания копии» (fix-cfapi-events-v02-semantics 1.3):
+// ОБЕ попытки копии подменены на отказ — revert инъекцией ошибки, резерв
+// copyAsPlainFile занятостью исходной записи (remover busy); событие skip,
+// правленная запись не тронута.
+func TestEventsApplyConflictCopyFailureKeepsLocal(t *testing.T) {
+	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/keep.txt", 430, 5, base, false, false)
+	// Попытка 1 (rename → Revert): Revert копии подменён на отказ —
+	// включается резерв.
+	cn := conflictName("keep.txt", base, func(string) bool { return false })
+	conflictLocal := localJoin(p.root, "/"+cn)
+	fstore.mu.Lock()
+	fstore.revertErrs = map[string]error{conflictLocal: errFake("fake: revert rejected 0x8007018B")}
+	fstore.mu.Unlock()
+	// Попытка 2 (copyAsPlainFile): удаление исходной записи занято —
+	// резерв откатывает копию, правленная запись остаётся.
+	p.remover = &busyRemover{inner: osRemover{}, busy: map[string]bool{strings.ToLower(local): true}}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED, "/keep.txt", 431, 8, base.UnixNano())
 	if v := applyOne(e, ev); v != verdictSkipped {
 		t.Fatalf("verdict = %v, ожидается skipped", v)
 	}
-	if fi, err := os.Stat(local); err != nil || fi.Size() != 5 {
-		t.Errorf("dirty-файл затронут: stat=%v size=%v", err, fi)
+	// Правленная запись не тронута: содержимое, модель фильтра и индекс.
+	if b, err := os.ReadFile(local); err != nil || string(b) != strings.Repeat("v", 5) {
+		t.Errorf("правленная запись затронута: %q err=%v", b, err)
 	}
-	if ino, ok := idx.LookupPath("/dirty.txt"); !ok || ino != 416 {
-		t.Errorf("индекс = (%d, %v), ожидается прежний (416, true)", ino, ok)
+	if _, err := os.Stat(conflictLocal); !os.IsNotExist(err) {
+		t.Errorf("след копии остался: err=%v", err)
 	}
-	if e.counter(cntConflict) == 0 {
-		t.Error("счётчик конфликтов не увеличен")
+	fstore.mu.Lock()
+	_, stillPlaceholder := fstore.local[local]
+	fstore.mu.Unlock()
+	if !stillPlaceholder {
+		t.Error("модель фильтра потеряла правленную запись")
+	}
+	if ino, ok := idx.LookupPath("/keep.txt"); !ok || ino != 430 {
+		t.Errorf("индекс = (%d, %v), ожидается прежний (430, true)", ino, ok)
+	}
+	if n := len(fstore.convertCalls()); n != 0 {
+		t.Errorf("конверсий %d, ожидается 0 (мутаций нет)", n)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("операций журнала = %d, ожидается 0", n)
+	}
+	if e.counter(cntConflict) != 1 {
+		t.Errorf("счётчик конфликтов = %d, ожидается 1", e.counter(cntConflict))
 	}
 }
 
@@ -842,29 +1057,43 @@ func TestEventsApplyFileRenamedOldMissingCreatesNew(t *testing.T) {
 }
 
 // TestEventsApplyFileRenamedTargetBusyOrJournaledSkip — спека «Новое имя
-// занято»: мутаций нет, Warn, запись остаётся на пути O (занятая НЕ-чистая
-// цель и операция журнала на N — оба skip). Цель — правленная (вне
-// in-sync): с fix-cfapi-events-echo-identity D6 чистая own-цель (призрак)
-// удаляется и перенос выполняется — отдельный тест
-// TestEventsFileRenamedOverCleanGhost; правка 07.12 (обоснование в
-// tasks.md 5.2): прежде цель была чистой, и тест проходил через частичную
-// мутацию ветви D6 — «занятая цель → skip» здесь проверяется честно.
+// занято»: цель — foreign-запись (identity не совпадает с inode индекса) —
+// мутаций нет, Warn, запись остаётся на пути O; вариант журнала: операция
+// на N — перенос не исполняется. С fix-cfapi-events-v02-semantics 4.1
+// (решение № 5) ПРАВЛЕНАЯ own-цель больше не skip — конфликтная копия цели,
+// затем перенос (TestEventsApplyFileRenamedDirtyTargetConflictCopy);
+// сценарий «Новое имя занято» дельты (plain/foreign) проверяется
+// foreign-целью (фикстура заменена с правленой — см. tasks.md 8.1).
 func TestEventsApplyFileRenamedTargetBusyOrJournaledSkip(t *testing.T) {
 	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
 	base := baseTime()
 	seedPlaceholder(t, p, fstore, "/src.txt", 442, 6, base, true, false)
-	seedPlaceholder(t, p, fstore, "/dst.txt", 443, 2, base, false, false)
+	seedPlaceholder(t, p, fstore, "/dst.txt", 443, 2, base, true, false)
+	// STANDARD-ответ цели с ЧУЖОЙ identity (в хвосте 999 ≠ 443): класс foreign.
+	dstLocal := localJoin(p.root, "/dst.txt")
+	fstore.mu.Lock()
+	fstore.standard[dstLocal] = fakeStdInfoWithIdentity(999)
+	fstore.mu.Unlock()
 
 	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/dst.txt", 442, 6, base.UnixNano())
 	ev.OldPath = "/src.txt"
 	if v := applyOne(e, ev); v != verdictSkipped {
-		t.Fatalf("verdict = %v, ожидается skipped (цель занята)", v)
+		t.Fatalf("verdict = %v, ожидается skipped (цель foreign)", v)
 	}
 	if ino, ok := idx.LookupPath("/src.txt"); !ok || ino != 442 {
 		t.Errorf("запись сместилась с O: (%d, %v)", ino, ok)
 	}
 	if _, err := os.Stat(localJoin(p.root, "/src.txt")); err != nil {
 		t.Errorf("файл на O удалён: %v", err)
+	}
+	if b, err := os.ReadFile(dstLocal); err != nil || len(b) != 2 {
+		t.Errorf("foreign-цель затронута: %q err=%v", b, err)
+	}
+	if got, ok := idx.LookupPath("/dst.txt"); !ok || got != 443 {
+		t.Errorf("индекс N = (%d, %v), ожидается (443, true)", got, ok)
+	}
+	if e.counter(cntConflict) == 0 {
+		t.Error("счётчик конфликтов не увеличен")
 	}
 
 	// Вариант журнала: операция на N — перенос не исполняется.
@@ -962,6 +1191,226 @@ func TestEventsApplyFileRenamedDirtySourceStays(t *testing.T) {
 	}
 	if e.counter(cntOutOfSync) == 0 {
 		t.Error("счётчик out-of-sync не увеличен")
+	}
+}
+
+// TestEventsApplyFileRenamedDirtyTargetConflictCopy — дельта «Правленная
+// цель» (4.1, решение владельца № 5; design.md D7): правленая own-цель →
+// конфликтная копия цели (обычный файл с её содержимым под конфликтным
+// именем), источник перенесён на N. Отказ копии (подмена rename) — skip
+// без мутаций, счётчик конфликтов.
+func TestEventsApplyFileRenamedDirtyTargetConflictCopy(t *testing.T) {
+	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/r-src.txt", 534, 6, base, true, false)
+	seedPlaceholder(t, p, fstore, "/r-dst.txt", 535, 2, base, false, false)
+	// Модель фильтра следует за os.Rename (как в реальном фильтре:
+	// STANDARD-ответы плейсхолдера переезжают на новый путь).
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		if err := inner(o, n); err != nil {
+			return err
+		}
+		fstore.mu.Lock()
+		if v, ok := fstore.local[o]; ok {
+			delete(fstore.local, o)
+			fstore.local[n] = v
+		}
+		if info, ok := fstore.standard[o]; ok {
+			delete(fstore.standard, o)
+			fstore.standard[n] = info
+		}
+		if ino, ok := fstore.identities[o]; ok {
+			delete(fstore.identities, o)
+			fstore.identities[n] = ino
+		}
+		if st, ok := fstore.stats[o]; ok {
+			delete(fstore.stats, o)
+			fstore.stats[n] = st
+		}
+		fstore.mu.Unlock()
+		return nil
+	}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/r-dst.txt", 534, 6, base.UnixNano())
+	ev.OldPath = "/r-src.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	// Конфликтная копия цели — обычный файл с её содержимым (mtime цели —
+	// база фикстуры).
+	cn := conflictName("r-dst.txt", base, func(string) bool { return false })
+	conflictLocal := localJoin(p.root, "/"+cn)
+	b, err := os.ReadFile(conflictLocal)
+	if err != nil || string(b) != strings.Repeat("v", 2) {
+		t.Fatalf("конфликтная копия цели %s: %q err=%v, ожидается содержимое цели", conflictLocal, b, err)
+	}
+	fstore.mu.Lock()
+	_, copyIsPlain := fstore.localReal[conflictLocal]
+	fstore.mu.Unlock()
+	if !copyIsPlain {
+		t.Error("копия цели в модели фильтра не обычный файл (Revert не выполнен)")
+	}
+	// Источник перенесён на N (контент источника — 6 байт), старого пути нет.
+	if _, err := os.Stat(localJoin(p.root, "/r-src.txt")); !os.IsNotExist(err) {
+		t.Errorf("старый путь источника жив: err=%v", err)
+	}
+	if b, err := os.ReadFile(localJoin(p.root, "/r-dst.txt")); err != nil || string(b) != strings.Repeat("v", 6) {
+		t.Errorf("источник не на N: %q err=%v", b, err)
+	}
+	if _, ok := idx.Path(535); ok {
+		t.Error("запись индекса правленой цели осталась")
+	}
+	if ino, ok := idx.LookupPath("/r-dst.txt"); !ok || ino != 534 {
+		t.Errorf("индекс N = (%d, %v), ожидается (534, true)", ino, ok)
+	}
+	// Перенос — без createEntry; копия сделана Revert'ом.
+	if n := len(fstore.convertCalls()); n != 0 {
+		t.Errorf("конверсий %d, ожидается 0 (перенос сохраняет identity)", n)
+	}
+	if n := len(fstore.revertCalls()); n != 1 {
+		t.Errorf("Revert вызван %d раз, ожидается 1", n)
+	}
+	// Пары переносов: цель→копия и источник→N; журнал выгрузки не тронут.
+	if !p.selfRenameSuppressed("/r-dst.txt", "/"+cn) {
+		t.Error("пары (цель, копия) нет в реестре переносов")
+	}
+	if !p.selfRenameSuppressed("/r-src.txt", "/r-dst.txt") {
+		t.Error("пары (источник, N) нет в реестре переносов")
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("операций журнала = %d, ожидается 0", n)
+	}
+	if e.counter(cntApplied) != 1 || e.counter(cntConflict) != 0 {
+		t.Errorf("счётчики applied=%d conflict=%d, ожидается 1 и 0", e.counter(cntApplied), e.counter(cntConflict))
+	}
+}
+
+// TestEventsApplyFileRenamedDirtyPinnedTargetConflictCopy — дельта
+// «Правленная цель» без исключения для pinned (4.1; решения владельцев
+// № 5 и № 6 — «pin уходит с копией»): правленая PINNED own-цель →
+// конфликтная копия (rename переносит pin вместе с файлом, Revert делает
+// её обычным файлом — STANDARD-ответа по копии больше нет), источник
+// перенесён на N.
+func TestEventsApplyFileRenamedDirtyPinnedTargetConflictCopy(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/rp-src.txt", 538, 6, base, true, false)
+	seedPlaceholder(t, p, fstore, "/rp-dst.txt", 539, 2, base, false, true) // правлена + pinned
+	// Модель фильтра следует за os.Rename (STANDARD-ответы переезжают).
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		if err := inner(o, n); err != nil {
+			return err
+		}
+		fstore.mu.Lock()
+		if v, ok := fstore.local[o]; ok {
+			delete(fstore.local, o)
+			fstore.local[n] = v
+		}
+		if info, ok := fstore.standard[o]; ok {
+			delete(fstore.standard, o)
+			fstore.standard[n] = info
+		}
+		if ino, ok := fstore.identities[o]; ok {
+			delete(fstore.identities, o)
+			fstore.identities[n] = ino
+		}
+		if st, ok := fstore.stats[o]; ok {
+			delete(fstore.stats, o)
+			fstore.stats[n] = st
+		}
+		fstore.mu.Unlock()
+		return nil
+	}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/rp-dst.txt", 538, 6, base.UnixNano())
+	ev.OldPath = "/rp-src.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied (правленая pinned-цель ведёт в копию)", v)
+	}
+	// Конфликтная копия цели — обычный файл с её содержимым; pin ушёл вместе
+	// с записью (Revert: STANDARD-ответа по копии нет — обычный файл).
+	cn := conflictName("rp-dst.txt", base, func(string) bool { return false })
+	conflictLocal := localJoin(p.root, "/"+cn)
+	b, err := os.ReadFile(conflictLocal)
+	if err != nil || string(b) != strings.Repeat("v", 2) {
+		t.Fatalf("конфликтная копия pinned-цели %s: %q err=%v", conflictLocal, b, err)
+	}
+	fstore.mu.Lock()
+	_, copyIsPlain := fstore.localReal[conflictLocal]
+	_, copyStillPlaceholder := fstore.local[conflictLocal]
+	_, copyStandard := fstore.standard[conflictLocal]
+	fstore.mu.Unlock()
+	if !copyIsPlain || copyStillPlaceholder || copyStandard {
+		t.Errorf("копия pinned-цели: plain=%v placeholder=%v standard=%v, ожидается plain без STANDARD-ответа", copyIsPlain, copyStillPlaceholder, copyStandard)
+	}
+	// Источник перенесён на N, старого пути нет; записи правленой цели нет.
+	if _, err := os.Stat(localJoin(p.root, "/rp-src.txt")); !os.IsNotExist(err) {
+		t.Errorf("старый путь источника жив: err=%v", err)
+	}
+	if b, err := os.ReadFile(localJoin(p.root, "/rp-dst.txt")); err != nil || string(b) != strings.Repeat("v", 6) {
+		t.Errorf("источник не на N: %q err=%v", b, err)
+	}
+	if _, ok := idx.Path(539); ok {
+		t.Error("запись индекса правленой pinned-цели осталась")
+	}
+	if ino, ok := idx.LookupPath("/rp-dst.txt"); !ok || ino != 538 {
+		t.Errorf("индекс N = (%d, %v), ожидается (538, true)", ino, ok)
+	}
+	if n := len(fstore.revertCalls()); n != 1 {
+		t.Errorf("Revert вызван %d раз, ожидается 1", n)
+	}
+	if e.counter(cntApplied) != 1 || e.counter(cntConflict) != 0 {
+		t.Errorf("счётчики applied=%d conflict=%d, ожидается 1 и 0", e.counter(cntApplied), e.counter(cntConflict))
+	}
+}
+
+// TestEventsApplyFileRenamedDirtyTargetCopyFailureSkips — отказ конфликтной
+// копии правленой цели (4.1): rename цели подменён на отказ → skip + Warn +
+// счётчик конфликтов, цель и источник не тронуты.
+func TestEventsApplyFileRenamedDirtyTargetCopyFailureSkips(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/f-src.txt", 536, 6, base, true, false)
+	dstLocal := seedPlaceholder(t, p, fstore, "/f-dst.txt", 537, 2, base, false, false)
+	// rename цели подменён на отказ — обе попытки копии невозможны.
+	e.renameFn = func(o, n string) error {
+		if o == dstLocal {
+			return errFake("fake: rename target rejected")
+		}
+		return os.Rename(o, n)
+	}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/f-dst.txt", 536, 6, base.UnixNano())
+	ev.OldPath = "/f-src.txt"
+	if v := applyOne(e, ev); v != verdictSkipped {
+		t.Fatalf("verdict = %v, ожидается skipped (копия цели не создана)", v)
+	}
+	// Цель не тронута: содержимое, модель, индекс; источник на месте.
+	if b, err := os.ReadFile(dstLocal); err != nil || string(b) != strings.Repeat("v", 2) {
+		t.Errorf("правленая цель затронута: %q err=%v", b, err)
+	}
+	fstore.mu.Lock()
+	_, stillPlaceholder := fstore.local[dstLocal]
+	fstore.mu.Unlock()
+	if !stillPlaceholder {
+		t.Error("модель фильтра потеряла правленую цель")
+	}
+	if got, ok := idx.LookupPath("/f-dst.txt"); !ok || got != 537 {
+		t.Errorf("индекс N = (%d, %v), ожидается (537, true)", got, ok)
+	}
+	if _, err := os.Stat(localJoin(p.root, "/f-src.txt")); err != nil {
+		t.Errorf("файл на O удалён: %v", err)
+	}
+	if got, ok := idx.LookupPath("/f-src.txt"); !ok || got != 536 {
+		t.Errorf("индекс O = (%d, %v), ожидается (536, true)", got, ok)
+	}
+	if e.counter(cntConflict) != 1 {
+		t.Errorf("счётчик конфликтов = %d, ожидается 1", e.counter(cntConflict))
+	}
+	if n := len(fstore.revertCalls()); n != 0 {
+		t.Errorf("Revert вызван %d раз, ожидается 0", n)
 	}
 }
 
@@ -2114,9 +2563,18 @@ func TestEventsIdentityMismatchSkips(t *testing.T) {
 	fDelLocal := seedPlaceholder(t, p, fstore, "/id-f.txt", 610, 3, base, true, false)
 	fDir := seedDir(t, p, fstore, "/id-d", 612)
 	seedPlaceholder(t, p, fstore, "/id-o.txt", 614, 3, base, true, false)
-	// Цель FILE_RENAMED занята правленной записью с другим inode: ветка
-	// FILE_CREATED (mismatch по старому) завершится конфликтом без мутаций.
-	seedPlaceholder(t, p, fstore, "/id-n.txt", 615, 2, base, false, false)
+	// Цель FILE_RENAMED занята чужой записью (identity не совпадает ни с
+	// inode индекса 615, ни с inode события): ветка FILE_CREATED (mismatch
+	// по старому) завершится конфликтом без мутаций. Ранее здесь стояла
+	// правленная запись — fix-cfapi-events-v02-semantics (решение № 5)
+	// правленную цель заменил бы с конфликтной копией; сценарий «Сверка
+	// идентичности» (конфликты +4, записи не тронуты) сохраняется на
+	// foreign-цели.
+	seedPlaceholder(t, p, fstore, "/id-n.txt", 615, 2, base, true, false)
+	fstore.mu.Lock()
+	// STANDARD-ответ с ЧУЖОЙ identity (в хвосте — 999, не 615): класс foreign.
+	fstore.standard[localJoin(p.root, "/id-n.txt")] = fakeStdInfoWithIdentity(999)
+	fstore.mu.Unlock()
 	seedDir(t, p, fstore, "/id-md", 617)
 	seedPlaceholder(t, p, fstore, "/id-md/kid.txt", 619, 2, base, true, false)
 	seedDir(t, p, fstore, "/id-mn", 618)

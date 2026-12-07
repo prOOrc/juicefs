@@ -25,6 +25,9 @@
 package cfprovider
 
 import (
+	"fmt"
+	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -320,9 +323,13 @@ func TestCheckFreshnessBackendNewerRevalidates(t *testing.T) {
 	}
 }
 
-// TestCheckFreshnessBackendNewerPinnedSkips — спека «Pinned устарел»:
-// backend новее при pinned — пропуск с предупреждением, без мутаций.
-func TestCheckFreshnessBackendNewerPinnedSkips(t *testing.T) {
+// TestCheckFreshnessBackendNewerPinnedRevalidates — спека «Pinned устарел»
+// (fix-cfapi-events-v02-semantics 6.1, решение владельца № 2; заменяет
+// TestCheckFreshnessBackendNewerPinnedSkips с ожиданием skip): pinned
+// ревалидируется с сохранением pin и гидрацией — цепочка резерва спайка
+// 5.2 (tasks.md §5): unpin → Update(VerifyInSync|Dehydrate) → re-pin →
+// гидрация чтением; счётчик pinned — обновлённые pinned-записи.
+func TestCheckFreshnessBackendNewerPinnedRevalidates(t *testing.T) {
 	root := t.TempDir()
 	entry := BackendEntry{Name: "pinned.bin", Inode: 414, Size: 99, MtimeSec: 42}
 	localPath := root + "\\pinned.bin"
@@ -330,40 +337,109 @@ func TestCheckFreshnessBackendNewerPinnedSkips(t *testing.T) {
 		info.PinState = cfapi.PinStatePinned
 	})
 	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
-	hook := &logCapture{}
-	logger.AddHook(hook)
 
 	fc := p.checkFreshness(entry, "/pinned.bin", localPath)
 
 	if fc.counts.pinned != 1 || fc.counts.total() != 1 {
-		t.Errorf("счётчики: %+v, ожидается pinned=1", fc.counts)
+		t.Errorf("счётчики: %+v, ожидается pinned=1 (обновлённые)", fc.counts)
 	}
-	if n := len(store.updateCalls()); n != 0 {
-		t.Errorf("pinned отревалидирован: %d вызовов Update", n)
+	// Последовательность резерва спайка 5.2.
+	want := []string{
+		fmt.Sprintf("pin:%d", cfapi.PinStateUnpinned),
+		"update",
+		fmt.Sprintf("pin:%d", cfapi.PinStatePinned),
+		"hydrate",
 	}
-	if n := hook.count("pinned stale"); n != 1 {
-		t.Errorf("строк Warn «pinned stale»: %d, ожидается 1", n)
+	if got := store.opLog(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("последовательность мутаций = %v, ожидается %v", got, want)
+	}
+	updates := store.updateCalls()
+	if len(updates) != 1 || updates[0].path != localPath || updates[0].size != 99 {
+		t.Fatalf("Update = %+v, ожидается (%s, size 99)", updates, localPath)
+	}
+	if updates[0].flags != cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate {
+		t.Errorf("Update flags = 0x%x, ожидается VerifyInSync|Dehydrate", updates[0].flags)
+	}
+	// Pin сохранён (модель фильтра обновлена re-pin'ом).
+	store.mu.Lock()
+	pinState := store.standard[localPath].PinState
+	store.mu.Unlock()
+	if pinState != cfapi.PinStatePinned {
+		t.Errorf("PinState записи = %d, ожидается %d (pinned)", pinState, cfapi.PinStatePinned)
+	}
+	if hydrates := store.hydrateCalls(); len(hydrates) != 1 || hydrates[0] != localPath {
+		t.Errorf("Hydrate = %v, ожидается [%s]", hydrates, localPath)
+	}
+	// Супрессия собственного watcher-события до Update.
+	if suppressed, _ := p.selfEventSuppressed("/pinned.bin"); !suppressed {
+		t.Error("markSelfEvent не поставил окно супрессии на /pinned.bin")
 	}
 }
 
-// TestCheckFreshnessBackendNewerOutOfSyncSkips — backend новее при записи
-// вне in-sync — истинный конфликт обеих сторон: skip + Warn, без мутаций.
-func TestCheckFreshnessBackendNewerOutOfSyncSkips(t *testing.T) {
+// TestCheckFreshnessBackendNewerOutOfSyncConflictCopy — спека «Правленная
+// запись при более новой записи hub» (fix-cfapi-events-v02-semantics 6.1,
+// решение № 5; заменяет TestCheckFreshnessBackendNewerOutOfSyncSkips с
+// ожиданием skip): конфликтная копия правленной записи обычным файлом,
+// затем ревалидация — плейсхолдер версии hub построен заново (identity
+// inode неизменен, индекс не пишется), счётчик revalidated.
+func TestCheckFreshnessBackendNewerOutOfSyncConflictCopy(t *testing.T) {
 	root := t.TempDir()
 	entry := BackendEntry{Name: "both.bin", Inode: 415, Size: 99, MtimeSec: 42}
 	localPath := root + "\\both.bin"
 	store := divergedStore(localPath, entry.Inode, fakeStat{size: 7, mtime: time.Unix(10, 0)}, func(info *cfapi.CFPlaceholderStandardInfo) {
 		info.InSyncState = cfapi.InSyncStateNotInSync
 	})
-	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+	p, idx := newTestProvider(t, root, &fakeBackend{}, store)
+	// makeConflictCopy живёт на *Events (renameFn): конфликтная копия —
+	// применимая операция и при выключенной подписке её нет (p.events == nil
+	// — прежний skip); здесь подписка подключена.
+	p.WithEvents(&fakeEventsMeta{}, applyCfg(), EventsHooks{})
+	// Реальный диск: правленная запись с содержимым (rename уносит её под
+	// конфликтное имя, createEntry строит плейсхолдер версии hub).
+	if err := os.WriteFile(localPath, []byte("edited"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
 
 	fc := p.checkFreshness(entry, "/both.bin", localPath)
 
-	if fc.counts.outOfSync != 1 || fc.counts.total() != 1 {
-		t.Errorf("счётчики: %+v, ожидается out-of-sync=1", fc.counts)
+	if fc.counts.revalidated != 1 || fc.counts.total() != 1 {
+		t.Errorf("счётчики: %+v, ожидается revalidated=1", fc.counts)
 	}
+	// Конфликтная копия — обычный файл с содержимым правленной записи.
+	cn := conflictName("both.bin", time.Unix(10, 0), func(string) bool { return false })
+	conflictLocal := root + "\\" + cn
+	b, err := os.ReadFile(conflictLocal)
+	if err != nil || string(b) != "edited" {
+		t.Fatalf("конфликтная копия %s: %q err=%v, ожидается содержимое правленной записи", conflictLocal, b, err)
+	}
+	store.mu.Lock()
+	_, copyIsPlain := store.localReal[conflictLocal]
+	store.mu.Unlock()
+	if !copyIsPlain {
+		t.Error("копия в модели фильтра не обычный файл (Revert не выполнен)")
+	}
+	// Ревалидация — createEntry (Update не вызывается: записи на пути нет).
 	if n := len(store.updateCalls()); n != 0 {
-		t.Errorf("конфликт отревалидирован: %d вызовов Update", n)
+		t.Errorf("Update вызван %d раз, ожидается 0 (рекреация createEntry)", n)
+	}
+	converts := store.convertCalls()
+	if len(converts) != 1 || converts[0].ino != entry.Inode {
+		t.Fatalf("конверсии = %+v, ожидается одна с identity %d", converts, entry.Inode)
+	}
+	const wantFlags = cfapi.ConvertFlagMarkInSync | cfapi.ConvertFlagDehydrate
+	if converts[0].flags != uint32(wantFlags) {
+		t.Errorf("convert flags = %#x, ожидается %#x", converts[0].flags, uint32(wantFlags))
+	}
+	// Сверка в индекс не пишет.
+	if _, ok := idx.LookupPath("/both.bin"); ok {
+		t.Error("сверка написала в индекс")
+	}
+	// Супрессии: исходный путь и пара переноса.
+	if suppressed, _ := p.selfEventSuppressed("/both.bin"); !suppressed {
+		t.Error("markSelfEvent не поставил окно супрессии на /both.bin")
+	}
+	if !p.selfRenameSuppressed("/both.bin", "/"+cn) {
+		t.Error("пары (исходный, копия) нет в реестре переносов (markSelfRename)")
 	}
 }
 

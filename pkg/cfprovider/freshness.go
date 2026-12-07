@@ -25,14 +25,15 @@
 // createEntry (свалка ложных «локаль новее»). Stat-ошибка — ничего
 // (удаление обработает reconcileDir). equal — ноль мутаций, строк и
 // STANDARD-запросов (идемпотентность: рестарт без изменений выводит ноль
-// строк свежести).
+// строк свежести). Backend-новее (fix-cfapi-events-v02-semantics 6.1,
+// design.md D6): правленная запись — конфликтная копия, затем ревалидация
+// (createEntry, identity неизменен); pinned — ревалидация с сохранением
+// pin и гидрацией (revalidatePlaceholder, резерв спайка 5.2).
 package cfprovider
 
 import (
 	"strings"
 	"time"
-
-	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
 // freshMtimeSlack — допуск сравнения mtime (design.md A2: конвенция грубых
@@ -91,14 +92,16 @@ func compareVersion(size int64, mtime time.Time, e BackendEntry) freshVerdict {
 }
 
 // freshCounters — счётчики строки `walk fresh:` (design.md A2, Info при
-// ненулевой сумме). Сверка в индекс не пишет.
+// ненулевой сумме). Сверка в индекс не пишет. pinned — обновлённые
+// pinned-записи (fix-cfapi-events-v02-semantics 6.1, решение № 2; прежде —
+// skip).
 type freshCounters struct {
 	revalidated  int // ревалидаций backend-новее: markSelfEvent + Update(VerifyInSync|Dehydrate)
 	queuedUpload int // локальнее — в очередь выгрузки (reconcile-механизм)
 	readonly     int // локальнее при --read-only — только Warn, без очереди
-	pinned       int // backend-новее, но pinned — skip + Warn
+	pinned       int // обновлённые pinned-записи: unpin → Update → re-pin → гидрация
 	ambiguous    int // размер разошёлся при |Δmtime| ≤ допуск — skip + Warn
-	outOfSync    int // skip: локальная запись вне in-sync (ветка за очередью сверки/конфликт)
+	outOfSync    int // skip: конфликтная копия не создана / применителя нет
 }
 
 func (c *freshCounters) add(d freshCounters) {
@@ -187,15 +190,48 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		fc.counts.queuedUpload++
 		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
 	case freshBackendNewer:
-		// Backend новее: гейты — skip + Warn (design.md A2).
-		if assess.pinned {
-			fc.counts.pinned++
-			logger.Warnf("walk fresh: %s: pinned stale (backend newer); skipped", rel)
+		// Backend новее (fix-cfapi-events-v02-semantics 6.1, design.md D6).
+		// Правленная запись (вне in-sync) — конфликтная копия правленной
+		// записи (makeConflictCopy), затем ревалидация: запись снята с пути,
+		// плейсхолдер версии hub строится заново createEntry-примитивом —
+		// identity inode НЕ изменен (backend-newer той же записи), запись
+		// индекса остаётся валидной (сверка в индекс не пишет); отказ копии —
+		// прежний skip + Warn. Pinned — ревалидация с сохранением pin и
+		// гидрацией (решение владельца № 2; резерв спайка 5.2 —
+		// revalidatePlaceholder: unpin → Update → re-pin → гидрация чтением).
+		if !assess.inSync {
+			if p.events == nil {
+				// применителя нет (подписка выключена) — копию создать нечем:
+				// прежний skip + Warn (повтор на следующем walk/рестарте)
+				fc.counts.outOfSync++
+				logger.Warnf("walk fresh: %s: backend newer, out-of-sync (both sides edited); skipped", rel)
+				return fc
+			}
+			parentRel, _ := splitEventPath(rel)
+			if _, ok := p.events.makeConflictCopy(parentRel, rel, localPath, assess.mtime); !ok {
+				fc.counts.outOfSync++
+				logger.Warnf("walk fresh: %s: conflict copy failed; skipped", rel)
+				return fc
+			}
+			if kind, cerr := createEntry(p, parentRel, e); kind != resultCreated {
+				// копия правок сохранена; записи плейсхолдера на пути нет,
+				// индекс освобождается — рекреация следующим walk
+				// (имя свободно, inode вне индекса → to-create)
+				if derr := p.idx.Delete(e.Inode); derr != nil {
+					logger.Warnf("walk fresh: %s: index delete failed: %v", rel, derr)
+				}
+				logger.Warnf("walk fresh: %s: placeholder recreate failed: %v", rel, cerr)
+				return fc
+			}
+			fc.counts.revalidated++
 			return fc
 		}
-		if !assess.inSync {
-			fc.counts.outOfSync++
-			logger.Warnf("walk fresh: %s: backend newer, out-of-sync (both sides edited); skipped", rel)
+		if assess.pinned {
+			if err := p.revalidatePlaceholder(e, rel, localPath, true); err != nil {
+				logger.Warnf("walk fresh: %s: pinned revalidation failed: %v", rel, err)
+				return fc
+			}
+			fc.counts.pinned++ // обновлённые pinned-записи (решение № 2)
 			return fc
 		}
 		// Ревалидация: супрессия собственного watcher-события ОБЯЗАТЕЛЬНА до
@@ -205,9 +241,8 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		// walk). Update обновляет size/mtime до записи hub и дегидратирует
 		// (DEHYDRATE обязателен: гидратированный stale-контент без него
 		// остался бы старым; следующее чтение FETCH'нет новую версию).
-		p.markSelfEvent(strings.ToLower(rel))
-		if uerr := p.store.Update(localPath, makeFsMetadata(e), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate); uerr != nil {
-			logger.Warnf("walk fresh: %s: revalidation failed: %v", rel, uerr)
+		if err := p.revalidatePlaceholder(e, rel, localPath, false); err != nil {
+			logger.Warnf("walk fresh: %s: revalidation failed: %v", rel, err)
 			return fc
 		}
 		fc.counts.revalidated++
