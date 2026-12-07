@@ -270,6 +270,8 @@ CANCEL_FETCH_DATA SHALL останавливать задание между п�
 
 Удаление, переименование и создание каталога в sync root SHALL передаваться в backend только для записей, известных провайдеру как плейсхолдеры. Удаление sync root SHALL NOT передаваться в backend.
 
+Уведомление об удалении, путь которого находится в окне супрессии собственного события (мутация применителя событий), SHALL завершаться успешным ответом без обращения к backend и без изменения индекса. Уведомление о переименовании SHALL считаться эхом переноса, выполненного применителем событий, только если его пара путей (старый, новый) совпадает с парой, записанной применителем в пределах окна супрессии; такое эхо SHALL завершаться успешным ответом без обращения к backend и без изменения индекса. Уведомление о переименовании с иной парой путей SHALL обрабатываться как операция пользователя независимо от окна супрессии.
+
 #### Scenario: Удаление плейсхолдера
 - **WHEN** пользователь удаляет файл-плейсхолдер
 - **THEN** `juicefs clouddrive ls <каталог>` больше не содержит запись
@@ -288,7 +290,28 @@ CANCEL_FETCH_DATA SHALL останавливать задание между п�
 
 #### Scenario: Удаление sync root
 - **WHEN** пользователь удаляет каталог sync root
-- **THEN** `ls /` не пуст, при повторном запуске `serve` каталог пересоздаётся и регистрация действует
+- **THEN** `ls /` не пуст, при повторном запуске serve каталог пересоздаётся и регистрация действует
+
+#### Scenario: Эхо удаления применителя
+
+- **WHEN** применитель событий удалил плейсхолдер, и фильтр доставил уведомление об удалении того же пути
+- **THEN** уведомление завершено успешным ответом, обращений удаления к backend нет, индекс не изменён
+
+#### Scenario: Эхо переноса применителя
+
+- **WHEN** применитель событий перенёс запись из O в N, и фильтр доставил уведомление о переименовании с парой путей (O, N)
+- **THEN** уведомление завершено успешным ответом, обращений переименования к backend нет, индекс не изменён
+
+#### Scenario: Переименование пользователя в окне
+
+- **WHEN** применитель событий перенёс запись из O в N, затем в пределах окна супрессии пользователь переименовал N в M
+- **THEN** переименование N в M передано в backend: `ls` показывает M без N
+
+Verified-by: pkg/cfprovider/ingest_test.go (существующие тесты распространения удаления и переименования)
+Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsFileDeletedEchoSuppressedInIngest [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsDirDeletedEchoSuppressedInIngest [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsFileRenamedEchoSuppressedInIngest [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsUserRenameAfterApplierRenamePropagated [НОВЫЙ ТЕСТ]
 
 ### Requirement: Отложенные операции при недоступном hub
 
@@ -313,57 +336,64 @@ CANCEL_FETCH_DATA SHALL останавливать задание между п�
 
 Часть по листингу hub SHALL в полном обходе: walk SHALL сверять каждую свою
 запись-файл (известную индексу или усыновлённую) с записью hub по размеру (строго) и
-времени модификации (с допуском 2 секунды): при совпадении — без мутаций и строк
+временем модификации (с допуском 2 секунды): при совпадении — без мутаций и строк
 журнала; при более новом локальном файле — постановка в очередь выгрузки существующим
 механизмом (при `--read-only` — только предупреждение; при out-of-sync по фильтру —
 ветка остаётся за очередью выгрузки сверки); при более новой записи hub — ревалидация
 плейсхолдера: обновление size/mtime с дегидратацией (`CfUpdatePlaceholder`,
 `UpdateFlagVerifyInSync|UpdateFlagDehydrate`) после супрессии собственного
-watcher-события; при pinned или out-of-sync локальной записи — пропуск с
-предупреждением; при разошедшемся размере и времени в пределах допуска — пропуск с
-предупреждением без мутаций. Каталоги SHALL быть исключены из сверки свежести. Сверка
+watcher-события, а для pinned записи — с сохранением pinned и повторной гидратацией
+(содержимое новой версии доступно офлайн); при разошедшемся размере и времени в
+пределах допуска — пропуск с предупреждением без мутаций. Локальная запись с
+невыгруженными правками при более новой записи hub SHALL сначала сохраняться
+конфликтной копией по правилу требования «Конфликтные копии» capability
+`domain-cfapi-events-consumer`, затем ревалидироваться; при невозможности создать копию —
+пропуск с предупреждлением. Каталоги SHALL быть исключены из сверки свежести. Сверка
 SHALL NOT писать в индекс и SHALL быть идемпотентной: рестарт без изменений выводит
 ноль строк свежести. Строка `walk fresh: revalidated=<N> queued-upload=<N>
 readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводиться при ненулевой
-сумме счётчиков.
+сумме счётчиков; `pinned` SHALL считать обновлённые pinned-записи.
 
 Режим при запуске SHALL выбираться так: флаг `--events-subscription` выключен — полный
-обход через `StartWalk`, как до этого изменения; флаг включён и курсор подписки
-подтверждён — только локальная часть через `RunLocalScan`, листинг hub не
-запрашивается; флаг включён и курсора нет, курсор отклонён или канал в `degraded` на
-старте — полный обход через `RunWalk`.
+обход через `StartWalk`, как до этого изменения; флаг включён, курсор подписки
+подтверждён, полный обход завершался в пределах периода периодического обхода
+(`last_full_walk_at` в `events.cursor` свежая) и незавершённого обхода нет — только
+локальная часть через `RunLocalScan`, листинг hub не запрашивается; флаг включён и
+курсора нет, курсор отклонён, канал в `degraded` на старте, отметка полного обхода
+отсутствует или устарела либо прошлый полный обход не завершён — полный обход через
+`RunWalk`.
 
-При включённом флаге полный обход SHALL удалять локальные own-плейсхолдеры in-sync,
-не pinned, без операций журнала, отсутствующие в успешно полученном листинге своего
-каталога. Каталог, листинг которого не получен, SHALL обходиться без удалений.
+При включённом флаге полный обход SHALL удалять локальные own-плейсхолдеры in-sync (в
+том числе pinned), без операций журнала, отсутствующие в успешно полученном листинге
+своего каталога. Каталог, листинг которого не получен, SHALL обходиться без удалений.
 
 #### Scenario: Восстановление после сбоя
 
-- **WHEN** `serve` запускается после сбоя, в sync root есть изменённый плейсхолдер вне in-sync и удалённый плейсхолдер в наполненном каталоге
+- **WHEN** serve запускается после сбоя, в sync root есть изменённый плейсхолдер вне in-sync и удалённый плейсхолдер в наполненном каталоге
 - **THEN** первый выгружается, второй удаляется в backend
 
 #### Scenario: Правка с другой машины подтягивается на рестарте
 
-- **WHEN** файл-плейсхолдер изменён клиентом с другой машины при выключенном `serve` (размер или время записи hub новее локального), затем `serve` перезапускается
+- **WHEN** файл-плейсхолдер изменён клиентом с другой машины при выключенном serve (размер или время записи hub новее локального), затем serve перезапускается
 - **THEN** при выключенном флаге `--events-subscription` walk ревалидирует плейсхолдер: size/mtime обновлены, локальный контент дегидратирован
-- **AND** при включённом флаге и подтверждённом курсоре запись обновляется повтором событий с сохранённого курсора, а при отклонённом курсоре — полным обходом
+- **AND** при включённом флаге и подтверждённом курсоре запись обновляется повтором событий с сохранённого курсора, а при отклонённом курсоре, устаревшей отметке полного обхода или незавершённом обходе — полным обходом
 - **AND** первое чтение файла возвращает новую версию содержимого (FETCH_DATA)
 
 #### Scenario: Локальная правка при выключенном serve выгружается
 
-- **WHEN** гидратированный файл-плейсхолдер изменён локально при выключенном `serve` (локальный mtime новее записи hub), затем `serve` перезапускается
+- **WHEN** гидратированный файл-плейсхолдер изменён локально при выключенном serve (локальный mtime новее записи hub), затем serve перезапускается
 - **THEN** при любом режиме локальная часть сверки ставит файл в очередь выгрузки
 - **AND** после выгрузки содержимое и время доступны другим клиентам
 
 #### Scenario: Рестарт без изменений
 
-- **WHEN** `serve` перезапускается на неизменном корне
+- **WHEN** serve перезапускается на неизменном корне
 - **THEN** строка `walk fresh:` не выводится, ни один плейсхолдер не обновляется и не ставится в очередь
 
 #### Scenario: Pinned устарел
 
-- **WHEN** ревалидация встречает pinned-плейсхолдер с более новой записью hub
-- **THEN** пропуск с предупреждением, без мутаций
+- **WHEN** ревалидация встречает pinned-плейсхолдер in-sync с более новой записью hub
+- **THEN** плейсхолдер обновлён до записи hub (size/mtime), запись остаётся pinned, содержимое новой версии гидратировано, счётчик `pinned` увеличен
 
 #### Scenario: Двусторонняя правка
 
@@ -372,7 +402,7 @@ readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводитьс�
 
 #### Scenario: Старт с подтверждённым курсором без листинга hub
 
-- **WHEN** serve запущен с `--events-subscription` и `events.cursor` с принятым курсором
+- **WHEN** serve запущен с `--events-subscription`, `events.cursor` с принятым курсором и отметкой полного обхода моложе 24 часов
 - **THEN** `StartWalk` и `RunWalk` не вызваны, `RunLocalScan` вызван один раз, запросов листинга hub нет
 
 #### Scenario: Устаревший листинг не вызывает выгрузку
@@ -382,8 +412,18 @@ readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводитьс�
 
 #### Scenario: Призрак удаляется полным обходом
 
-- **WHEN** при включённом флаге локальный own-плейсхолдер in-sync, не pinned, без операций журнала отсутствует в листинге hub
+- **WHEN** при включённом флаге локальный own-плейсхолдер in-sync (pinned или нет), без операций журнала, отсутствует в листинге hub
 - **THEN** плейсхолдер и запись индекса удалены
+
+#### Scenario: Старт с подтверждённым курсором и устаревшей отметкой
+
+- **WHEN** serve запущен с `--events-subscription`, `events.cursor` с принятым курсором и без отметки полного обхода (или отметка старше 24 часов, или прошлый обход не завершён)
+- **THEN** `RunWalk` вызван один раз до перехода канала в `live`, `RunLocalScan` не вызван
+
+#### Scenario: Правленная запись при более новой записи hub
+
+- **WHEN** ревалидация встречает own-плейсхолдер вне in-sync с более новой записью hub
+- **THEN** создана конфликтная копия локальной записи, плейсхолдер обновлён до записи hub, счётчик `revalidated` увеличен
 
 Verified-by: pkg/cfprovider/freshness_test.go::TestCompareVersion
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessEqualNoMutations
@@ -394,16 +434,20 @@ Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessLocalNewerQueue
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessLocalNewerReadOnly
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessLocalNewerOutOfSyncLeftToReconcile
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerRevalidates
-Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerPinnedSkips
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerOutOfSyncSkips
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessAmbiguousSkipsNoMutations
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessStateUnavailableSkips
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessAdoptDivergedSkipsNormalization
 Verified-by: pkg/cfprovider/walk_test.go::TestWalkIdempotentSecondRun
-Verified-by: TestEventsRunLiveSkipsHubWalk [НОВЫЙ ТЕСТ]
+Verified-by: TestEventsRunLiveSkipsHubWalk [fix-cfapi-events-reconcile-schedule]
 Verified-by: TestRunLocalScanQueuesPlainAndOutOfSync [НОВЫЙ ТЕСТ]
 Verified-by: TestWalkLocalNewerInSyncNoJournalSkipsUpload [НОВЫЙ ТЕСТ]
-Verified-by: TestWalkRemovesGhostPlaceholders [НОВЫЙ ТЕСТ или существующий тест walk — сверить по фактуре]
+Verified-by: TestWalkRemovesGhostPlaceholders [fix-cfapi-events-v02-semantics: сценарий «Призрак удаляется полным обходом» без pinned остаётся в силе]
+Verified-by: TestEventsStartupStaleMarkRunsFullWalk [fix-cfapi-events-reconcile-schedule]
+Verified-by: TestEventsStartupFreshMarkArmsReconcileFromMark [fix-cfapi-events-reconcile-schedule]
+Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerPinnedRevalidates [ЗАМЕНЯЕТ TestCheckFreshnessBackendNewerPinnedSkips, fix-cfapi-events-v02-semantics]
+Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerOutOfSyncConflictCopy [ЗАМЕНЯЕТ TestCheckFreshnessBackendNewerOutOfSyncSkips, fix-cfapi-events-v02-semantics]
+Verified-by: pkg/cfprovider/events_walk_test.go::TestWalkRemovesPinnedGhost [НОВЫЙ ТЕСТ, fix-cfapi-events-v02-semantics; гейт Q6]
 
 ### Requirement: Изоляция пула гидратации
 
@@ -592,14 +636,15 @@ Verified-by: TestRunWalkReentrantAndExclusive [НОВЫЙ ТЕСТ], TestProvide
 
 ### Requirement: Согласование обхода с применителем
 
-Во время выполнения обхода применитель событий SHALL записывать каждый мутированный
-путь в журнал касаний с номером последовательности. Обход SHALL запоминать номер
-последовательности на старте и перед мутацией записи пропускать её, если путь записи
-или какой-либо её родительский каталог записан в журнал касаний после старта обхода;
-пропуск SHALL учитываться счётчиком. Журнал касаний SHALL хранить до 32768 записей;
+Во время выполнения обхода применитель событий SHALL записывать каждый мутируемый путь в
+журнал касаний с номером последовательности — до начала мутации и повторно после её
+завершения. Обход — полный обход и локальная часть сверки `RunLocalScan` — SHALL
+запоминать номер последовательности на старте и перед мутацией записи пропускать её, если
+путь записи или какой-либо её родительский каталог записан в журнал касаний после старта
+обхода; пропуск SHALL учитываться счётчиком. Журнал касаний SHALL хранить до 32768 записей;
 при переполнении текущий обход SHALL отменяться и перезапускаться, не более двух
-перезапусков на запуск, далее — без журнала касаний с Warn и счётчиком. Вне
-выполнения обхода журнал касаний SHALL очищаться.
+перезапусков на запуск, далее — без журнала касаний с Warn и счётчиком. Вне выполнения
+обхода журнал касаний SHALL очищаться.
 
 #### Scenario: Путь, изменённый применителем, обход не мутирует
 
@@ -616,4 +661,59 @@ Verified-by: TestRunWalkReentrantAndExclusive [НОВЫЙ ТЕСТ], TestProvide
 - **WHEN** во время обхода применитель мутировал 32769 путей
 - **THEN** обход отменён и перезапущен; после третьего переполнения продолжен без журнала касаний с Warn
 
+#### Scenario: Мутация в работе
+
+- **WHEN** применитель удалил локальный файл записи, но ещё не снял её запись индекса, а очередь удаления сверки рассматривает эту запись
+- **THEN** операция удаления в журнал не поставлена, счётчик пропусков увеличен
+
+#### Scenario: Локальная часть сверки
+
+- **WHEN** во время `RunLocalScan` применитель мутировал путь, который локальная часть сверки собиралась поставить в очередь удаления
+- **THEN** запись пропущена, как в полном обходе
+
 Verified-by: TestWalkTouchLogSkipsTouchedPaths [НОВЫЙ ТЕСТ], TestWalkTouchLogPrefixSkip [НОВЫЙ ТЕСТ], TestWalkTouchLogOverflowRestartsWalk [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/events_walk_test.go::TestLocalScanSkipsTouchedEntries [НОВЫЙ ТЕСТ, fix-cfapi-events-echo-identity]
+
+### Requirement: Ключ задания выгрузки
+
+Каждое задание, которое сверка ставит в очередь выгрузки (локальная часть сверки `RunLocalScan` и `reconcileDir` полного обхода), SHALL использовать в качестве ключа задания полный относительный путь записи в нижнем регистре — тот же формат, что у заданий классификации закрытия, сверки свежести и повторов журнала. Коалесцирование SHALL объединять только задания одной и той же записи: одноимённые записи разных каталогов SHALL ставиться как отдельные задания и SHALL выгружаться оба.
+
+#### Scenario: Одноимённые записи в локальной сверке
+
+- **WHEN** локальная часть сверки находит `a/doc.txt` без плейсхолдера и `b/doc.txt` — плейсхолдер вне in-sync
+- **THEN** в очередь выгрузки переданы два задания с ключами `/a/doc.txt` и `/b/doc.txt`
+
+#### Scenario: Одноимённые записи в reconcileDir
+
+- **WHEN** `reconcileDir` вызывается для двух каталогов, в каждом есть одноимённая запись, подлежащая выгрузке
+- **THEN** поставлены два задания с ключами, равными нижнему регистру полных путей записей
+
+#### Scenario: Одноимённые записи не схлопываются
+
+- **WHEN** коалесер получает задания с ключами `/a/doc.txt` и `/b/doc.txt` до истечения задержки
+- **THEN** в пул выгрузки выходят оба задания
+
+Verified-by: pkg/cfprovider/events_walk_test.go::TestLocalScanQueuesUploadKeyedByPath [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/reconcile_test.go::TestReconcileQueuesUploadKeyedByPath [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestDebouncerKeepsSameNameInDifferentDirs [НОВЫЙ ТЕСТ]
+
+### Requirement: Идентичность при повторе удаления
+
+Повтор удаления из журнала операций, операция которого несёт ненулевой inode, SHALL перед обращением к backend сверять inode записи backend по пути операции. Запись backend с иным inode SHALL NOT удаляться: операция снимается с учёта как исполненная, устаревшая запись индекса снимается, пишется предупреждение. При совпадении inode, нулевом inode операции или недоступном запросе записи SHALL выполняться удаление по пути, как прежде.
+
+#### Scenario: По пути другой inode
+
+- **WHEN** операция удаления несёт inode 41, а по её пути в backend находится запись с inode 42
+- **THEN** удаления в backend нет, операция снята, записи 41 в индексе нет
+
+#### Scenario: Inode совпадает
+
+- **WHEN** inode записи backend совпадает с inode операции
+- **THEN** запись удалена в backend, как прежде
+
+#### Scenario: Inode операции неизвестен
+
+- **WHEN** операция удаления несёт нулевой inode
+- **THEN** запись удаляется в backend по пути, как прежде
+
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalDeleteVerifiesInode [НОВЫЙ ТЕСТ]
