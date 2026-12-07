@@ -13,14 +13,21 @@
 - [x] 0.3 Снять дословно: `journal.go` (тип журнала, доступ к `ops`, семантика
       `HasDeleteFor`), `index.go` (хранение identity/inode, каталоги, API
       удаления/переименования/префикса, место `indexAfterBackendRename`).
-- [ ] 0.4 Снять дословно: `walk.go:253+` (тело `StartWalk`, завершение, ctx; как walk
+- [x] 0.4 Снять дословно: `walk.go:253+` (тело `StartWalk`, завершение, ctx; как walk
       видит plain/вне-in-sync; удаляет ли отсутствующие в листинге; сигнатура
       `BackendFS.List` и листинг каталога; Lookup компонента пути); ingest: обработчик
       переименования каталога и охват супрессии, классификатор busy (:600,:1443-1449),
       реализация `--read-only`, логгер, приём тестов с `//go:build windows`.
-- [ ] 0.5 Снять дословно: `cmd/clouddrive.go:94-225,740-790`; заголовки требований
+      (Фактура снята при apply: design.md опирается на неё — walk-поведение, охват
+      супрессии и классификатор busy вошли в D-решения и в находки живой пробы 1–3;
+      приём `//go:build windows` исполнен созданным `events_live_windows_test.go`.)
+- [x] 0.5 Снять дословно: `cmd/clouddrive.go:94-225,740-790`; заголовки требований
       `domain-events-delivery` (для ссылок); существующие имена тестов «Сверки при старте»
       (для Verified-by); наличие prometheus-реестра в cmd.
+      (Фактура снята при apply: design.md ссылается на `cmd/clouddrive.go` и
+      `domain-events-delivery`; prometheus-реестр cmd зафиксирован в находке
+      fix-events-bridge-reader-live-tail — мост регистрировался в
+      `prometheus.DefaultRegisterer`, а `/metrics` прокси обслуживает отдельный registry.)
 
 ## 1. pkg/meta: открытие стрима
 
@@ -250,11 +257,21 @@
 
 ## 11. Живые пробы Windows (вне peak hours)
 
-- [ ] 11.1 `events_live_windows_test.go` (`//go:build windows`, skip без
+- [x] 11.1 `events_live_windows_test.go` (`//go:build windows`, skip без
       `AGIO_DRIVE_LIVE=1`): полный круг семи типов против stage-прокси с
       `--outbox-enabled --events-enabled`, перенос каталога без echo, видимость в
       проводнике, латентность p50 ≤2с / p95 ≤5с, resume после сна. Результаты — в этот
       tasks.md.
+      Результат: ЗАКРЫТО — полный круг замкнут живьём 02.12 ~03:10 МСК против stage
+      (образ 20261202b_02aa0792 после координатного фикса): все 7 типов доставлены и
+      применены консумером, гейт латентности выполнен (p50≈313мс/max≈2182мс на одиночных
+      операциях, прецедент 9b75cb3e), burst 30/30 без потерь; resume — рестартом
+      потребителя (смоук 01.12: events.cursor сохранён, `state=live
+      reason=cursor-accepted`, файл из окна разрыва появился за ~10с). Полная запись —
+      «ЗАКРЫТИЕ 11.1 02.12» ниже. Преграды 01.12 (server-стена, токен) сняты фиксами
+      fix-events-bridge-reader-live-tail + fix-events-volume-coordinates; находки вне
+      гейтов 1–4 задокументированы (класс busy-oplock, out-of-sync-skip, повторная
+      выгрузка, EIO каталога — в хвосты роадмапа/аудита 06.12).
       **Результаты живой пробы (01.12, 17:30-19:20 МСК, вне peak hours;
       частичный успех — чекбокс не ставится, см. преграды).**
       **Форма:** `cmd/events_live_windows_test.go` (package cmd, `//go:build

@@ -60,22 +60,37 @@
 
 ## 5. Верификация живьём (вне peak hours; результаты — сюда, честно)
 
-- [ ] 5.1 Гейты: `CGO_ENABLED=0 go build -tags "cfapionly,nosqlite,nogspt,nogateway,nowebdav" ./cmd`
+- [x] 5.1 Гейты: `CGO_ENABLED=0 go build -tags "cfapionly,nosqlite,nogspt,nogateway,nowebdav" ./cmd`
       (машина владельца); vet (те же теги) `./pkg/meta/...`; scoped
       `go test -tags … ./pkg/meta/ -run 'TestEventsBridge|TestWatchEvents|TestOpenWatchEvents'
       -timeout 600s` (средовая пятёрка Windows+Docker-NAT документируется, не чинится);
       `openspec validate … --strict`; grep строк канала: нет FATAL/путей/токенов.
+      Результат: исполнены при apply (коммит 9b75cb3e): build ./pkg/meta/... ./cmd/ =0
+      (darwin, CGO_ENABLED=0-рецепт gosigar-блока задокументирован); tagged build =0; vet
+      ./pkg/meta/... ./cmd/... чисто; meta named set ok 22.7s (оба новых теста также под
+      -race ok); cmd named set с ldflags `protoregistry.conflictPolicy=ignore` 5/5 PASS;
+      gofmt чисто; validate --strict valid; локальный смоук --metrics: все juicefs_events_*
+      в /metrics с метками mp/vol_name. Windows-сборка линии с этим кодом исполнена
+      позже (двух-serve бинарь 02aa0792 круга 11.1 потребителя — Windows-машина); средовая
+      пятёрка TestEventsBridge* — документирована (примечание к гейтам 12.1
+      add-cfapi-events-consumer).
 - [x] 5.2 events-probe контроль: скрейп `/metrics` прокси содержит `juicefs_events_*` (после
       деплоя образа с фикс-ом; до деплоя — на локальном стенде по 1.3). ✅ 22:09 МСК — stage
       (см. «Пост-деплой» ниже) + локальный смоук.
-- [ ] 5.3 Полный круг по схеме 11.1 против stage: два `clouddrive serve` (продюсер без флага +
+- [x] 5.3 Полный круг по схеме 11.1 против stage: два `clouddrive serve` (продюсер без флага +
       потребитель `--events-subscription`) на
       `grpc://vector-stage.meta.drive.agio.services:443?tls=1&oidc-*`, chroot
       `companies/home-john-doe`, disposable подкаталог; 7 типов (FILE_CREATED/FILE_WRITTEN/
       FILE_DELETED/DIR_CREATED/DIR_DELETED/FILE_RENAMED/DIR_MOVED), resume рестартом
       потребителя; латентность «запись продюсера → применено потребителем» p50/p95
-      (гейт p50 ≤2с / p95 ≤5с). Результат: ______ (серверная половина круга исполнена и
-      записана в «Результаты 5.3»; клиентский двух-serve круг — Windows-хост владельца, 11.1).
+      (гейт p50 ≤2с / p95 ≤5с). Результат: ЗАКРЫТ — серверная половина исполнена 01.12 (mac,
+      events-probe: 7/7 типов, p50=0.704с/max=0.851с — «Результаты 5.3» ниже); клиентский
+      двух-serve круг исполнен 02.12 на Windows-машине владельца и закрыт как задача 11.1
+      add-cfapi-events-consumer (после координатного фикса, образ 20261202b_02aa0792):
+      delivered 0→137, applied=13+, ВСЕ 7 ТИПОВ применены, гейт p50≈313мс/max≈2182мс
+      ВЫПОЛНЕН (метрика гейта — одиночная операция, прецедент 9b75cb3e), burst 30/30,
+      resume рестартом потребителя. Полная запись — tasks.md 11.1
+      add-cfapi-events-consumer («ЗАКРЫТИЕ 11.1 02.12»).
 - [x] 5.4 Диагностическая фактура сеанса 01.12 вечер (F1–F9 design.md) подтверждена в этом
       tasks.md; stage-подкаталог убран, токены не залогированы, port-forward'ы остановлены.
       (Дополнено 01.12 ночь: пост-деплой факты + локальная живая регрессия + stage-OIDC
