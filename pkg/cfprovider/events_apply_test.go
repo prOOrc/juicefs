@@ -163,6 +163,71 @@ func evDir(typ pb.WatchEventType, path string, ino uint64, mtimeNs int64) *pb.Wa
 // baseTime — общая база времён фикстур.
 func baseTime() time.Time { return time.Unix(1_000_000, 0) }
 
+// newEchoEvents — тот же стенд, что newApplyEvents, плюс fakeIngestStore:
+// факты ACK подавленных уведомлений (fix-cfapi-events-echo-identity,
+// задачи 1.3–1.6: ровно один успешный ответ на уведомление без backend).
+func newEchoEvents(t *testing.T, tune func(cfg *EventsConfig)) (*Provider, *Events, *fakeIngestBackend, *fakeIngestStore, *fakeStore, *Index, *Journal) {
+	t.Helper()
+	p, backend, istore, fstore, idx, _ := newIngestTestProvider(t)
+	j, err := NewJournal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	t.Cleanup(func() { _ = j.Close() })
+	p.journal = j
+	p.backend = &fakeBackend{dirs: map[string][]BackendEntry{}}
+	cfg := applyCfg()
+	if tune != nil {
+		tune(&cfg)
+	}
+	p.WithEvents(&fakeEventsMeta{}, cfg, EventsHooks{})
+	return p, p.Events(), backend, istore, fstore, idx, j
+}
+
+// echoRemover — localRemover с инъекцией ПОСЛЕ успешного удаления (до
+// записи индекса применителем): эхо watcher'а приходит в середине мутации
+// (задачи 1.3/1.4), либо другое действие в окне мутации (задача 2.2 —
+// инъекция часов).
+type echoRemover struct {
+	inner localRemover
+	after func()
+}
+
+func (r echoRemover) Remove(path string) error {
+	if err := r.inner.Remove(path); err != nil {
+		return err
+	}
+	if r.after != nil {
+		r.after()
+	}
+	return nil
+}
+
+// modelRemovingRemover — localRemover, синхронизирующий модель фильтра
+// (fakeStore) с реальным удалением: запись снята с диска — STANDARD-ответ
+// по ней больше не отдаётся (os.Remove реального osStore модель fakeStore
+// не уведомляет; без синхронизации проверка D6 «осталась запись без
+// индекса» видела бы устаревшую модель).
+type modelRemovingRemover struct {
+	inner localRemover
+	store *fakeStore
+}
+
+func (r modelRemovingRemover) Remove(path string) error {
+	if err := r.inner.Remove(path); err != nil {
+		return err
+	}
+	r.store.mu.Lock()
+	delete(r.store.local, path)
+	delete(r.store.localReal, path)
+	delete(r.store.localClean, path)
+	delete(r.store.standard, path)
+	delete(r.store.identities, path)
+	delete(r.store.stats, path)
+	r.store.mu.Unlock()
+	return nil
+}
+
 // busyRemover — localRemover с инъекцией занятости (sharing violation) на
 // выбранные пути: busy-сценарии спеки без реальных открытых дескрипторов.
 type busyRemover struct {
@@ -740,13 +805,18 @@ func TestEventsApplyFileRenamedOldMissingCreatesNew(t *testing.T) {
 }
 
 // TestEventsApplyFileRenamedTargetBusyOrJournaledSkip — спека «Новое имя
-// занято»: мутаций нет, Warn, запись остаётся на пути O (занятая цель и
-// операция журнала на N — оба skip).
+// занято»: мутаций нет, Warn, запись остаётся на пути O (занятая НЕ-чистая
+// цель и операция журнала на N — оба skip). Цель — правленная (вне
+// in-sync): с fix-cfapi-events-echo-identity D6 чистая own-цель (призрак)
+// удаляется и перенос выполняется — отдельный тест
+// TestEventsFileRenamedOverCleanGhost; правка 07.12 (обоснование в
+// tasks.md 5.2): прежде цель была чистой, и тест проходил через частичную
+// мутацию ветви D6 — «занятая цель → skip» здесь проверяется честно.
 func TestEventsApplyFileRenamedTargetBusyOrJournaledSkip(t *testing.T) {
 	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
 	base := baseTime()
 	seedPlaceholder(t, p, fstore, "/src.txt", 442, 6, base, true, false)
-	seedPlaceholder(t, p, fstore, "/dst.txt", 443, 2, base, true, false)
+	seedPlaceholder(t, p, fstore, "/dst.txt", 443, 2, base, false, false)
 
 	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/dst.txt", 442, 6, base.UnixNano())
 	ev.OldPath = "/src.txt"
@@ -1488,5 +1558,457 @@ func TestEventsBatchCursorAdvancesAfterLastEvent(t *testing.T) {
 	}
 	if got := string(e.cursor.Applied()); got != string(batchEnd) {
 		t.Fatalf("после маркера конца батча Applied() = %q, ожидается курсор батча %q", got, batchEnd)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Эхо мутаций применителя в ingest и перевставка окна
+// (fix-cfapi-events-echo-identity, задачи 1.3–1.6, 2.2).
+// ---------------------------------------------------------------------------
+
+// TestEventsFileDeletedEchoSuppressedInIngest — обязательный R-A (задача
+// 1.3): применитель применяет FILE_DELETED; эхо notifyDeletePath подаётся
+// инъекцией внутри remover (между удалением файла и записью индекса) и
+// повторно после мутации — backend.deletes == 0, журнал пуст, записи
+// индекса нет, оба уведомления завершены успешным ACK_DELETE.
+func TestEventsFileDeletedEchoSuppressedInIngest(t *testing.T) {
+	p, e, backend, istore, fstore, idx, j := newEchoEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/echo-del.txt", 560, 3, base, true, false)
+
+	// Эхо watcher'а в середине мутации (гвард D1 стоит до knownPlaceholder:
+	// известный плейсхолдер не уходит в backend вторично).
+	echoed := 0
+	p.remover = echoRemover{inner: osRemover{}, after: func() {
+		echoed++
+		p.notifyDeletePath(local, 560, false, testConn, testTransfer, testRequest)
+	}}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/echo-del.txt", 560, 0, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	// Повторное эхо после завершённой мутации (последовательная доставка).
+	p.notifyDeletePath(local, 560, false, testConn, testTransfer, testRequest)
+
+	if n := backend.deletes; n != 0 {
+		t.Fatalf("deletes = %d, ожидается 0: эхо удаления ушло в backend", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Fatalf("журнал = %+v, ожидается пустой", ops)
+	}
+	if _, ok := idx.Path(560); ok {
+		t.Error("запись индекса не удалена применителем")
+	}
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Errorf("файл не удалён применителем: %v", err)
+	}
+	if echoed != 1 {
+		t.Errorf("инъекций эха = %d, ожидается 1", echoed)
+	}
+	if n := istore.deleteAckCount(); n != 2 {
+		t.Fatalf("ack'ов = %d, ожидается 2 (эхо в мутации + после неё)", n)
+	}
+	if ack := istore.lastDeleteAck(); ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+}
+
+// TestEventsDirDeletedEchoSuppressedInIngest — задача 1.4: то же для
+// DIR_DELETED: эхо notifyDeletePath(isDir=true) в remover и после мутации —
+// backend (Unlink/Rmdir) не тронут, журнал пуст, индекс и потомки сняты
+// применителем, ACK_DELETE успешен.
+func TestEventsDirDeletedEchoSuppressedInIngest(t *testing.T) {
+	p, e, backend, istore, fstore, idx, j := newEchoEvents(t, nil)
+	local := seedDir(t, p, fstore, "/echo-dir", 561)
+
+	echoed := 0
+	p.remover = echoRemover{inner: osRemover{}, after: func() {
+		echoed++
+		p.notifyDeletePath(local, 0, true, testConn, testTransfer, testRequest)
+	}}
+
+	ev := evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED, "/echo-dir", 561, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	p.notifyDeletePath(local, 0, true, testConn, testTransfer, testRequest)
+
+	if n := backend.deletes; n != 0 {
+		t.Fatalf("deletes = %d, ожидается 0", n)
+	}
+	if n := backend.rmdirs; n != 0 {
+		t.Fatalf("rmdirs = %d, ожидается 0: эхо удаления каталога ушло в backend", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Fatalf("журнал = %+v, ожидается пустой", ops)
+	}
+	if _, ok := idx.Path(561); ok {
+		t.Error("запись индекса каталога не удалена применителем")
+	}
+	if echoed != 1 {
+		t.Errorf("инъекций эха = %d, ожидается 1", echoed)
+	}
+	if n := istore.deleteAckCount(); n != 2 {
+		t.Fatalf("ack'ов = %d, ожидается 2", n)
+	}
+	if ack := istore.lastDeleteAck(); ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+}
+
+// TestEventsFileRenamedEchoSuppressedInIngest — обязательный R-A (задача
+// 1.5): эхо notifyRenamePaths(..., isDir=false) внутри renameFn — до
+// os.Rename (пара записана ДО мутации) и после os.Rename до переноса
+// индекса (гонка доставки), затем после полной мутации — backend.renames
+// == 0, журнал пуст (задание выгрузки не поставлено), индекс на новом
+// пути, все три уведомления завершены успешным ACK_RENAME.
+func TestEventsFileRenamedEchoSuppressedInIngest(t *testing.T) {
+	p, e, backend, istore, fstore, idx, j := newEchoEvents(t, nil)
+	base := baseTime()
+	oldLocal := seedPlaceholder(t, p, fstore, "/echo-old.txt", 562, 4, base, true, false)
+	newLocal := localJoin(p.root, "/echo-new.txt")
+
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		// (а) эхо ДО os.Rename — пара уже в реестре применителя.
+		p.notifyRenamePaths(context.Background(), o, n, 0, false, testConn, testTransfer, testRequest)
+		if err := inner(o, n); err != nil {
+			return err
+		}
+		// (б) эхо после os.Rename, до переноса индекса (гонка доставки).
+		p.notifyRenamePaths(context.Background(), o, n, 0, false, testConn, testTransfer, testRequest)
+		return nil
+	}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/echo-new.txt", 562, 4, base.UnixNano())
+	ev.OldPath = "/echo-old.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	// (в) повторное эхо после завершённой мутации.
+	p.notifyRenamePaths(context.Background(), oldLocal, newLocal, 0, false, testConn, testTransfer, testRequest)
+
+	if n := backend.renames; n != 0 {
+		t.Fatalf("renames = %d, ожидается 0: эхо переноса ушло в backend вторично", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Fatalf("журнал = %+v, ожидается пустой (задание выгрузки не поставлено)", ops)
+	}
+	if got, ok := idx.Path(562); !ok || got != "/echo-new.txt" {
+		t.Errorf("idx.Path(562) = (%q, %v), ожидается /echo-new.txt", got, ok)
+	}
+	if _, err := os.Stat(oldLocal); !os.IsNotExist(err) {
+		t.Errorf("старый путь жив: %v", err)
+	}
+	if b, err := os.ReadFile(newLocal); err != nil || len(b) != 4 {
+		t.Errorf("контент не перенесён: %q err=%v", b, err)
+	}
+	if n := istore.renameAckCount(); n != 3 {
+		t.Fatalf("ack'ов = %d, ожидается 3 (эхо до, в середине и после мутации)", n)
+	}
+	if ack := istore.lastRenameAck(); ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+}
+
+// TestEventsUserRenameAfterApplierRenamePropagated — задача 1.6 (регрессия
+// «окно по пути глотает mv пользователя»): применитель перенёс O→N;
+// перенос пользователя N→M в пределах окна супрессии — пара иная, это НЕ
+// эхо: backend.renames == 1, индекс на пути M.
+func TestEventsUserRenameAfterApplierRenamePropagated(t *testing.T) {
+	p, e, backend, istore, fstore, idx, j := newEchoEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/u-old.txt", 563, 4, base, true, false)
+	// Запись backend уже на новом пути: событие отражает перенос,
+	// выполненный сервером (producer'ом).
+	backend.mu.Lock()
+	backend.files["/u-new.txt"] = []byte("vvvv")
+	backend.inodes["/u-new.txt"] = 563
+	backend.mu.Unlock()
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/u-new.txt", 563, 4, base.UnixNano())
+	ev.OldPath = "/u-old.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+
+	// mv пользователя N→M в пределах окна супрессии: пара (N, M) не
+	// совпадает с записанной (O, N) — обрабатывается как обычно.
+	newLocal := localJoin(p.root, "/u-new.txt")
+	userLocal := localJoin(p.root, "/u-mine.txt")
+	p.notifyRenamePaths(context.Background(), newLocal, userLocal, 0, false, testConn, testTransfer, testRequest)
+
+	if n := backend.renames; n != 1 {
+		t.Fatalf("renames = %d, ожидается 1: mv пользователя не дошёл до backend", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Fatalf("журнал = %+v, ожидается пустой (mv исполнен)", ops)
+	}
+	if got, ok := idx.Path(563); !ok || got != "/u-mine.txt" {
+		t.Errorf("idx.Path(563) = (%q, %v), ожидается /u-mine.txt", got, ok)
+	}
+	if got := backend.content("/u-mine.txt"); len(got) != 4 {
+		t.Errorf("backend-запись по M: %q, ожидается 4 байта", got)
+	}
+	if ack := istore.lastRenameAck(); ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+}
+
+// TestEventsSuppressionRearmedAfterMutation — задача 2.2: инъекция часов —
+// markSelfEvent в t0, мутация завершается на 9-й секунде окна
+// (rearmSelfEvents); на 15-й секунде путь всё ещё подавлен (окно
+// перевставлено от ЗАВЕРШЕНИЯ мутации, [9c; 19c]), после 19-й — снято.
+func TestEventsSuppressionRearmedAfterMutation(t *testing.T) {
+	p, e, _, _, fstore, _, _ := newEchoEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/rearm.txt", 565, 3, base, true, false)
+	clock := newFakeClock(base)
+	p.clock = clock
+
+	// Мутация завершается на 9-й секунде окна (инъекция внутри remover).
+	p.remover = echoRemover{inner: osRemover{}, after: func() {
+		clock.advance(9 * time.Second)
+	}}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/rearm.txt", 565, 0, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	clock.advance(6 * time.Second) // t=9c+6c=15c
+	if ok, _ := p.selfEventSuppressed("/rearm.txt"); !ok {
+		t.Error("на 15-й секунде окна супрессии нет — перевставка после мутации не сработала")
+	}
+	clock.advance(5 * time.Second) // t=20c: перевставленное окно [9c;19c] истекло
+	if ok, _ := p.selfEventSuppressed("/rearm.txt"); ok {
+		t.Error("на 20-й секунде подавление ещё стоит, ожидается истечение в 19c")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Identity-first в разрушающих и перемещающих событиях (задача 4.3).
+// ---------------------------------------------------------------------------
+
+// TestEventsIdentityMismatchSkips — задача 4.3: таблица четырёх типов при
+// чужом ненулевом inode (мутаций нет, счётчик конфликтов +1 на каждый) и
+// при нулевом inode (применение по пути, как прежде).
+
+// renMismatchEv — FILE_RENAMED с inode события, отличным от inode записи
+// по старому пути (событие относилось к другой записи).
+func renMismatchEv(t *testing.T, base time.Time, ino uint64) *pb.WatchEvent {
+	t.Helper()
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/id-n.txt", ino, 3, base.UnixNano())
+	ev.OldPath = "/id-o.txt"
+	return ev
+}
+
+// mvMismatchEv — DIR_MOVED с inode события, совпадающим с inode записи по
+// старому пути, но отличным от inode записи нового (сценарий «Другой
+// каталог по пути», второй случай).
+func mvMismatchEv(t *testing.T, base time.Time, ino uint64) *pb.WatchEvent {
+	t.Helper()
+	ev := evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED, "/id-mn", ino, base.UnixNano())
+	ev.OldPath = "/id-md"
+	return ev
+}
+
+func TestEventsIdentityMismatchSkips(t *testing.T) {
+	p, e, _, _, fstore, idx, _ := newEchoEvents(t, nil)
+	base := baseTime()
+
+	// Стенд «чужой inode»: записи с identity, отличной от inode события.
+	fDelLocal := seedPlaceholder(t, p, fstore, "/id-f.txt", 610, 3, base, true, false)
+	fDir := seedDir(t, p, fstore, "/id-d", 612)
+	seedPlaceholder(t, p, fstore, "/id-o.txt", 614, 3, base, true, false)
+	// Цель FILE_RENAMED занята правленной записью с другим inode: ветка
+	// FILE_CREATED (mismatch по старому) завершится конфликтом без мутаций.
+	seedPlaceholder(t, p, fstore, "/id-n.txt", 615, 2, base, false, false)
+	seedDir(t, p, fstore, "/id-md", 617)
+	seedPlaceholder(t, p, fstore, "/id-md/kid.txt", 619, 2, base, true, false)
+	seedDir(t, p, fstore, "/id-mn", 618)
+
+	fDelBefore, err := os.Stat(fDelLocal)
+	if err != nil {
+		t.Fatalf("stat /id-f.txt: %v", err)
+	}
+	renOldContent, err := os.ReadFile(localJoin(p.root, "/id-o.txt"))
+	if err != nil {
+		t.Fatalf("read /id-o.txt: %v", err)
+	}
+	renNewContent, err := os.ReadFile(localJoin(p.root, "/id-n.txt"))
+	if err != nil {
+		t.Fatalf("read /id-n.txt: %v", err)
+	}
+
+	mismatch := []struct {
+		name string
+		ev   *pb.WatchEvent
+	}{
+		{"file-deleted", evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/id-f.txt", 611, 0, 0)},
+		{"dir-deleted", evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED, "/id-d", 613, 0)},
+		{"file-renamed", renMismatchEv(t, base, 616)},
+		{"dir-moved", mvMismatchEv(t, base, 617)},
+	}
+	for _, row := range mismatch {
+		before := e.counter(cntConflict)
+		if v := applyOne(e, row.ev); v == verdictApplied {
+			t.Errorf("%s: verdict = %v, применён вопреки чужому inode", row.name, v)
+		}
+		if delta := e.counter(cntConflict) - before; delta != 1 {
+			t.Errorf("%s: счётчик конфликтов +%d, ожидается +1", row.name, delta)
+		}
+	}
+	// Ни одна локальная запись не удалена и не перенесена.
+	if fi, err := os.Stat(fDelLocal); err != nil || fi.Size() != fDelBefore.Size() {
+		t.Errorf("файл /id-f.txt затронут: stat=%v err=%v", fi, err)
+	}
+	if _, ok := idx.Path(610); !ok {
+		t.Error("запись /id-f.txt снята")
+	}
+	if _, err := os.Stat(fDir); err != nil {
+		t.Errorf("каталог /id-d затронут: %v", err)
+	}
+	if _, ok := idx.Path(612); !ok {
+		t.Error("запись /id-d снята")
+	}
+	if b, err := os.ReadFile(localJoin(p.root, "/id-o.txt")); err != nil || string(b) != string(renOldContent) {
+		t.Errorf("источник /id-o.txt затронут: %q err=%v", b, err)
+	}
+	if b, err := os.ReadFile(localJoin(p.root, "/id-n.txt")); err != nil || string(b) != string(renNewContent) {
+		t.Errorf("правленная цель /id-n.txt затронута: %q err=%v", b, err)
+	}
+	if got, ok := idx.LookupPath("/id-o.txt"); !ok || got != 614 {
+		t.Errorf("индекс O = (%d, %v), ожидается (614, true)", got, ok)
+	}
+	if got, ok := idx.LookupPath("/id-n.txt"); !ok || got != 615 {
+		t.Errorf("индекс N = (%d, %v), ожидается (615, true)", got, ok)
+	}
+	if _, err := os.Stat(localJoin(p.root, "/id-md/kid.txt")); err != nil {
+		t.Errorf("ребёнок старого поддерева затронут: %v", err)
+	}
+	if _, err := os.Stat(fDir); err != nil {
+		t.Errorf("каталог старого поддерева удалён: %v", err)
+	}
+	if got, ok := idx.LookupPath("/id-mn"); !ok || got != 618 {
+		t.Errorf("индекс N поддерева = (%d, %v), ожидается (618, true)", got, ok)
+	}
+	if e.counter(cntConflict) != 4 {
+		t.Errorf("суммарный счётчик конфликтов = %d, ожидается 4", e.counter(cntConflict))
+	}
+
+	// Нулевой inode события — прежнее поведение по пути (4 применения).
+	if v := applyOne(e, evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/id-f.txt", 0, 0, 0)); v != verdictApplied {
+		t.Errorf("file-deleted inode=0: verdict = %v, ожидается applied", v)
+	}
+	if _, err := os.Stat(fDelLocal); !os.IsNotExist(err) {
+		t.Errorf("файл по пути не удалён при нулевом inode: %v", err)
+	}
+	if v := applyOne(e, evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED, "/id-d", 0, 0)); v != verdictApplied {
+		t.Errorf("dir-deleted inode=0: verdict = %v, ожидается applied", v)
+	}
+	if _, err := os.Stat(fDir); !os.IsNotExist(err) {
+		t.Errorf("каталог по пути не удалён при нулевом inode: %v", err)
+	}
+	seedPlaceholder(t, p, fstore, "/zi-o.txt", 621, 2, base, true, false)
+	ziRen := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/zi-n.txt", 0, 2, base.UnixNano())
+	ziRen.OldPath = "/zi-o.txt"
+	if v := applyOne(e, ziRen); v != verdictApplied {
+		t.Errorf("file-renamed inode=0: verdict = %v, ожидается applied", v)
+	}
+	if got, ok := idx.LookupPath("/zi-n.txt"); !ok || got != 621 {
+		t.Errorf("индекс после переноса inode=0 = (%d, %v), ожидается (621, true)", got, ok)
+	}
+	seedDir(t, p, fstore, "/zi-md", 622)
+	ziMv := evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED, "/zi-mn", 0, base.UnixNano())
+	ziMv.OldPath = "/zi-md"
+	if v := applyOne(e, ziMv); v != verdictApplied {
+		t.Errorf("dir-moved inode=0: verdict = %v, ожидается applied", v)
+	}
+	if got, ok := idx.LookupPath("/zi-mn"); !ok || got != 622 {
+		t.Errorf("индекс поддерева после переноса inode=0 = (%d, %v), ожидается (622, true)", got, ok)
+	}
+	if delta := e.counter(cntConflict) - 4; delta != 0 {
+		t.Errorf("нулевые inode добавили конфликтов: +%d, ожидается 0", delta)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Перенос с занятым именем и in-sync (fix-cfapi-events-echo-identity,
+// задачи 5.2, 5.4).
+// ---------------------------------------------------------------------------
+
+// TestEventsFileRenamedOverCleanGhost — задача 5.2 (спека «Новое имя занято
+// чистым плейсхолдером»): цель — чистый own-плейсхолдер (inode 700,
+// in-sync, не pinned, без журнала) — удаляется (файл → индекс), источник
+// перенесён: индекс — inode источника на новом пути, записи 700 нет.
+func TestEventsFileRenamedOverCleanGhost(t *testing.T) {
+	p, e, _, _, fstore, idx, _ := newEchoEvents(t, nil)
+	base := baseTime()
+	srcLocal := seedPlaceholder(t, p, fstore, "/g-src.txt", 701, 6, base, true, false)
+	ghostLocal := seedPlaceholder(t, p, fstore, "/g-dst.txt", 700, 2, base, true, false)
+	// Модель фильтра синхронно с удалением: снятая с диска запись больше не
+	// отдаёт STANDARD-ответ (см. modelRemovingRemover).
+	p.remover = modelRemovingRemover{inner: osRemover{}, store: fstore}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/g-dst.txt", 701, 6, base.UnixNano())
+	ev.OldPath = "/g-src.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied (чистая цель удаляется)", v)
+	}
+	if _, err := os.Stat(srcLocal); !os.IsNotExist(err) {
+		t.Errorf("источник остался на старом пути: %v", err)
+	}
+	if _, err := os.Stat(ghostLocal); err != nil {
+		t.Fatalf("запись источника не на пути цели: %v", err)
+	}
+	if b, err := os.ReadFile(ghostLocal); err != nil || len(b) != 6 {
+		t.Errorf("контент источника не перенесён: %q err=%v", b, err)
+	}
+	if _, ok := idx.Path(700); ok {
+		t.Error("запись цели-призрака (700) осталась")
+	}
+	if got, ok := idx.LookupPath("/g-dst.txt"); !ok || got != 701 {
+		t.Errorf("индекс N = (%d, %v), ожидается (701, true)", got, ok)
+	}
+	if _, ok := idx.LookupPath("/g-src.txt"); ok {
+		t.Error("индекс O остался")
+	}
+	assertSuppressed(t, p, "/g-dst.txt") // markSelfEvent на цель до её удаления
+}
+
+// TestEventsFileRenamedKeepsInSync — задача 5.4 (спека «In-sync сохраняется
+// после переноса»): подмена хранилища возвращает «не in-sync» после
+// renameFn — SetInSync вызван ровно один раз по новому пути.
+func TestEventsFileRenamedKeepsInSync(t *testing.T) {
+	p, e, _, istore, fstore, _, _ := newEchoEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/k-src.txt", 720, 4, base, true, false)
+	newLocal := localJoin(p.root, "/k-dst.txt")
+
+	// После renameFn запись по новому пути — own вне in-sync (модель сброса
+	// in-sync платформой при переносе процессом провайдера, живая находка
+	// 11.1).
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		if err := inner(o, n); err != nil {
+			return err
+		}
+		info := fakeStdInfoWithIdentity(720)
+		info.InSyncState = cfapi.InSyncStateNotInSync
+		fstore.mu.Lock()
+		fstore.local[n] = true
+		fstore.standard[n] = info
+		fstore.mu.Unlock()
+		return nil
+	}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/k-dst.txt", 720, 4, base.UnixNano())
+	ev.OldPath = "/k-src.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	if n := len(istore.setSyncs); n != 1 || istore.setSyncs[0] != newLocal {
+		t.Errorf("SetInSync = %v, ожидается ровно один вызов по %s", istore.setSyncs, newLocal)
 	}
 }

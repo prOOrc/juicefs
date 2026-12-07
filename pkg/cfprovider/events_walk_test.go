@@ -346,6 +346,74 @@ func TestLocalScanQueuesUploadKeyedByPath(t *testing.T) {
 	}
 }
 
+// hookLocalLister — localLister с вызовом хука перед перечислением каталога
+// (синхронизация: применитель мутирует путь, пока скан идёт — тест
+// TestLocalScanSkipsTouchedEntries).
+type hookLocalLister struct {
+	inner localLister
+	hook  func(localDir string)
+}
+
+func (h hookLocalLister) ListNames(localDir string) ([]string, error) {
+	if h.hook != nil {
+		h.hook(localDir)
+	}
+	return h.inner.ListNames(localDir)
+}
+
+// TestLocalScanSkipsTouchedEntries — спека «Локальная часть сверки» /
+// «Мутация в работе» (fix-cfapi-events-echo-identity D4, задача 3.2): во
+// время RunLocalScan применитель прошёл мутацию удаления (касание до
+// мутации) по записи, чей файл уже снят, а индекс ещё нет — очередь
+// удаления пуста, счётчик пропусков увеличен, как в полном обходе.
+func TestLocalScanSkipsTouchedEntries(t *testing.T) {
+	root := t.TempDir()
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	store := newFakeStore()
+	p, idx := newTestProvider(t, root, backend, store)
+	j := withJournal(t, p)
+	e := withEvents(t, p)
+
+	// Запись индекса без файла на диске: без журнала касаний очередь
+	// удаления сверки взяла бы её. STANDARD-состояние — own вне in-sync:
+	// FILE_DELETED применителя завершится skip (индекс останется), но путь
+	// будет записан в журнал касаний ДО мутации (touch до dispatch, D3).
+	if err := idx.Put(310, "/gone-during-scan.bin"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	local := localJoin(root, "gone-during-scan.bin")
+	info := fakeStdInfoWithIdentity(310)
+	info.InSyncState = cfapi.InSyncStateNotInSync
+	store.mu.Lock()
+	store.local[local] = true
+	store.standard[local] = info
+	store.mu.Unlock()
+
+	// Применитель применяет FILE_DELETED во время скана (инъекция перед
+	// перечислением корня — до обхода очереди удаления).
+	p.local = hookLocalLister{inner: p.local, hook: func(localDir string) {
+		if localDir == root {
+			ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/gone-during-scan.bin", 310, 0, 0)
+			if v := applyOne(e, ev); v != verdictSkipped {
+				t.Errorf("FILE_DELETED во время скана = %v, ожидается skipped (own вне in-sync)", v)
+			}
+		}
+	}}
+
+	if err := p.RunLocalScan(context.Background()); err != nil {
+		t.Fatalf("RunLocalScan: %v", err)
+	}
+	if j.HasPending(OpDelete, "/gone-during-scan.bin") {
+		t.Error("очередь удаления поставила запись, мутированную применителем во время скана")
+	}
+	if _, ok := idx.Path(310); !ok {
+		t.Error("запись индекса снята (ожидался skip применителя)")
+	}
+	if c := e.counter(cntWalkSkippedTouched); c == 0 {
+		t.Error("счётчик пропусков walk_skipped_touched не увеличен")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Задача 7.1: журнал касаний (design.md D15).
 // ---------------------------------------------------------------------------

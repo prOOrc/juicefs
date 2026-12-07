@@ -729,6 +729,21 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
+	// Identity при повторе удаления (fix-cfapi-events-echo-identity D8):
+	// операция несёт ненулевой inode — запись backend по пути с ИНЫМ
+	// inode не удаляется: по пути уже другой файл (создан другим клиентом
+	// или событием после локального удаления). Операция снимается как
+	// исполненная (перманентно), устаревшая запись индекса — тоже. Ino == 0
+	// или недоступный Stat — прежнее поведение по пути.
+	if op.Ino != 0 {
+		if bino, _, serr := p.ibackend.Stat(mctx, op.Path); serr == 0 && bino != 0 && bino != op.Ino {
+			logger.Warnf("journal delete %s: backend entry is inode %d, not %d; dropped", op.Path, bino, op.Ino)
+			if err := p.idx.Delete(op.Ino); err != nil {
+				logger.Warnf("journal delete %s: index: %v", op.Path, err)
+			}
+			return permanentOpErrorf("backend entry %s holds another identity", op.Path)
+		}
+	}
 	eno := p.ibackend.Delete(mctx, op.Path)
 	if eno == syscall.EISDIR {
 		// Каталог — тип по отказу Unlink (fallback Rmdir).

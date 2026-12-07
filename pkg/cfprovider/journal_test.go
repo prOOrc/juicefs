@@ -317,6 +317,67 @@ func TestJournalDeleteENOENTAsSuccess(t *testing.T) {
 	}
 }
 
+// TestJournalDeleteVerifiesInode — спека «Идентичность при повторе
+// удаления» (fix-cfapi-events-echo-identity D8, задача 6.2): операция с
+// ненулевым inode сверяет запись backend по пути. По пути в backend inode
+// 42, операция несёт 41 — Delete не вызван, операция снята как исполненная,
+// записи 41 в индексе нет; совпадающий inode и Ino == 0 — прежнее
+// поведение (удаление по пути).
+func TestJournalDeleteVerifiesInode(t *testing.T) {
+	p, backend, _, _, idx, _, _, _ := newJournalTestProvider(t)
+	backend.mu.Lock()
+	backend.files["/x.txt"] = []byte("data")
+	backend.inodes["/x.txt"] = 42
+	backend.mu.Unlock()
+	if err := idx.Put(41, "/x.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	// Чужой inode: удаления в backend нет, операция снята, запись 41 снята.
+	err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/x.txt", Ino: 41})
+	if !isPermanentOpError(err) {
+		t.Fatalf("executeDeleteOp = %v, ожидается перманентное снятие", err)
+	}
+	if n := backend.deletes; n != 0 {
+		t.Errorf("deletes = %d, ожидается 0 (чужая запись backend не удаляется)", n)
+	}
+	if _, ok := idx.Path(41); ok {
+		t.Error("устаревшая запись индекса 41 не удалена")
+	}
+
+	// Совпадающий inode — прежнее поведение: запись удалена в backend.
+	if err := idx.Put(42, "/x.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	if err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/x.txt", Ino: 42}); err != nil {
+		t.Fatalf("executeDeleteOp(совпадающий inode) = %v, ожидается nil", err)
+	}
+	if n := backend.deletes; n != 1 {
+		t.Errorf("deletes = %d, ожидается 1", n)
+	}
+	if _, ok := idx.Path(42); ok {
+		t.Error("индекс не почищен после удаления")
+	}
+	if got := backend.content("/x.txt"); len(got) != 0 {
+		t.Error("backend-запись не удалена")
+	}
+
+	// Нулевой inode операции — прежнее поведение по пути.
+	backend.mu.Lock()
+	backend.files["/y.txt"] = []byte("dd")
+	backend.inodes["/y.txt"] = 43
+	backend.mu.Unlock()
+	if err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/y.txt", Ino: 0}); err != nil {
+		t.Fatalf("executeDeleteOp(Ino=0) = %v, ожидается nil", err)
+	}
+	if n := backend.deletes; n != 2 {
+		t.Errorf("deletes = %d, ожидается 2", n)
+	}
+	if got := backend.content("/y.txt"); len(got) != 0 {
+		t.Error("backend-запись не удалена при Ino=0")
+	}
+}
+
 // TestJournalReplayRenameAndMkdir — повторы переименования и создания
 // каталога: rename переносит записи индекса (каталог — с потомками),
 // mkdir доводит локальный каталог до плейсхолдера.

@@ -584,7 +584,11 @@ func (p *Provider) listDirWalk(ctx context.Context, stop chan struct{}, dir stri
 // не сверяются (как в walk); чужие/plain поддеревья не спускаются (как
 // конфликт-каталоги walk). Идемпотентна: рестарт без изменений не ставит
 // ничего в очереди и не выводит строк. --read-only отключает постановки в
-// очереди (как reconcileDir — спека «Режим без записи»).
+// очереди (как reconcileDir — спека «Режим без записи»). Поверх скана —
+// журнал касаний (fix-cfapi-events-echo-identity D4): тот же wrap, что
+// walkCore — применитель пишет мутированные пути, localScanDir гейтит
+// постановки очередей (walkSkipTouched), иначе очередь удаления читала бы
+// промежуточное состояние мутации применителя («файл снят, индекс ещё нет»).
 func (p *Provider) RunLocalScan(ctx context.Context) error {
 	if !p.hasDataPath() {
 		return nil // режим этапа 1: сверять нечего
@@ -592,6 +596,22 @@ func (p *Provider) RunLocalScan(ctx context.Context) error {
 	if p.readOnly {
 		logger.Debugf("local scan skipped: read-only mode")
 		return nil
+	}
+	// Журнал касаний (fix-cfapi-events-echo-identity D4): тот же wrap, что
+	// в walkCore — снимок seq в walkTouchSince, включение записи применителя
+	// до возврата. Вне скана снимок остаётся выключенным.
+	var ev *Events
+	if p.events.touchJournalActive() {
+		ev = p.events
+		p.walkMu.Lock()
+		p.walkTouchSince = ev.beginTouchWalk()
+		p.walkMu.Unlock()
+		defer func() {
+			p.walkMu.Lock()
+			p.walkTouchSince = walkTouchDisabled
+			p.walkMu.Unlock()
+			ev.endTouchWalk()
+		}()
 	}
 	dirs := []string{"/"}
 	for len(dirs) > 0 {
@@ -616,10 +636,16 @@ func (p *Provider) RunLocalScan(ctx context.Context) error {
 // (хелпер RunLocalScan): усыновление/очередь выгрузки/конфликт по записям
 // и очередь удаления по записям индекса без файла. Спуск в подкаталоги —
 // через dirs (known и усыновлённые каталоги; конфликтные — нет, как walk).
+// Мутации записей гейтятся журналом касаний (walkSkipTouched —
+// fix-cfapi-events-echo-identity D4, как в reconcileDir: запись,
+// мутированная применителем во время скана, в очереди не участвует).
 func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 	for _, name := range names {
 		rel := fsJoin(dir, name)
 		local := localJoin(p.root, rel)
+		if p.walkSkipTouched(rel) {
+			continue // путь мутирован применителем после старта скана
+		}
 		if _, known := p.idx.LookupPath(rel); known {
 			// Запись индекса: каталог — спуск; файл — сверка состояния
 			// in-sync (один STANDARD-запрос, как reconcileDir). Файла нет —
@@ -686,6 +712,9 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 		} else if !os.IsNotExist(err) {
 			logger.Warnf("local scan %s: stat: %v", ie.Path, err)
 			continue
+		}
+		if p.walkSkipTouched(ie.Path) {
+			continue // путь мутирован применителем после старта скана
 		}
 		if p.journal != nil && p.journal.HasPending(OpDelete, ie.Path) {
 			continue // повтор уже ведёт replayer

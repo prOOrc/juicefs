@@ -145,6 +145,16 @@ type Provider struct {
 	selfEventMu    sync.Mutex
 	selfEventUntil map[string]time.Time
 
+	// Реестр переносов, выполненных применителем событий
+	// (fix-cfapi-events-echo-identity D2): эхо переноса опознаётся по ПАРЕ
+	// путей (lower(old)\x00lower(new)) — окно супрессии по пути глотало бы и
+	// mv пользователя тех же путей (proposal п. 6). Перед os.Rename
+	// применитель записывает пару со сроком selfEventSuppressWindow (те же
+	// часы, что markSelfEvent); notifyRenamePaths сверяет пару уведомления.
+	// Записи истекают лениво (при обращении), как selfEventUntil.
+	selfRenameMu    sync.Mutex
+	selfRenameUntil map[string]time.Time
+
 	// Подписчик на серверные события hub (add-cfapi-events-consumer,
 	// design.md D2/D13; ставится WithEvents из serve после WithJournal):
 	// конфиг P1–P14, клиент меты (EventsMeta), курсор events.cursor, кольцо
@@ -230,6 +240,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		ingestMaxRetryDelay:  30 * time.Second,
 		stateQueryTimeout:    stateQueryTimeout,
 		selfEventUntil:       make(map[string]time.Time),
+		selfRenameUntil:      make(map[string]time.Time),
 		clock:                wallClock{},
 		journalRetryBase:     journalRetryBase,
 		journalRetryMax:      journalRetryMax,

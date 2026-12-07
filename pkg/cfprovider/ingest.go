@@ -597,6 +597,41 @@ func (p *Provider) markSelfEvent(key string) {
 	p.selfEventUntil[key] = p.clock.Now().Add(selfEventSuppressWindow)
 }
 
+// selfRenameKey — ключ пары путей переноса в реестре применителя
+// (fix-cfapi-events-echo-identity D2): "lower(old)\x00lower(new)".
+func selfRenameKey(oldFsPath, newFsPath string) string {
+	return strings.ToLower(oldFsPath) + "\x00" + strings.ToLower(newFsPath)
+}
+
+// markSelfRename — записать пару путей переноса, выполненного применителем
+// событий: notifyRenamePaths опознаёт эхо по СОВПАДЕНИЮ ПАРЫ (окно супрессии
+// по пути подавляло бы и mv пользователя тех же путей). Вызывается ДО
+// os.Rename применителя (design.md D2) — запись пары закрывает гонку «эхо
+// раньше переноса индекса». Срок — selfEventSuppressWindow, часы — те же,
+// что у markSelfEvent (injectable — тесты).
+func (p *Provider) markSelfRename(oldFsPath, newFsPath string) {
+	p.selfRenameMu.Lock()
+	defer p.selfRenameMu.Unlock()
+	p.selfRenameUntil[selfRenameKey(oldFsPath, newFsPath)] = p.clock.Now().Add(selfEventSuppressWindow)
+}
+
+// selfRenameSuppressed — стоит ли запись о переносе применителя на пару
+// путей (old, new); истекшая запись удаляется лениво (при обращении).
+func (p *Provider) selfRenameSuppressed(oldFsPath, newFsPath string) bool {
+	p.selfRenameMu.Lock()
+	defer p.selfRenameMu.Unlock()
+	key := selfRenameKey(oldFsPath, newFsPath)
+	until, ok := p.selfRenameUntil[key]
+	if !ok {
+		return false
+	}
+	if p.clock.Now().Before(until) {
+		return true
+	}
+	delete(p.selfRenameUntil, key)
+	return false
+}
+
 // placeholderSyncState — честное состояние записи sync root через
 // CF_PLACEHOLDER_STANDARD_INFO (CfGetPlaceholderInfo): isPlaceholder —
 // у записи есть плейсхолдерность, inSync — она помечена синхронизированной.
@@ -911,6 +946,14 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 		})
 		return
 	}
+	// Эхо мутации применителя (fix-cfapi-events-echo-identity D1): в окне
+	// супрессии пути удаление — собственное событие применителя (записи в
+	// backend уже нет, индекс убран — или убирается — самой мутацией).
+	// ACK успехом (defer), без обращения к backend и без изменения индекса.
+	if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
+		logger.Debugf("delete %s: self event suppressed (applier mutation window)", fsPath)
+		return
+	}
 	ino, known := p.knownPlaceholder(fileID, fsPath)
 	if !known {
 		logger.Debugf("delete %s: not a known placeholder; ignored (local entries are never propagated)", fsPath)
@@ -1026,25 +1069,20 @@ func (p *Provider) notifyRenamePaths(ctx context.Context, sourcePath, targetPath
 	if oldFsPath == newFsPath {
 		return // no-op переименование (потерянная пара dir-событий)
 	}
-	// Супрессия собственных событий (FR-RACE-005, design.md D5 риск 1):
-	// перенос каталога применителем событий (DIR_MOVED) виден watcher'у
-	// парой RENAMED_OLD/NEW_NAME и приходит сюда; markSelfEvent стоит ДО
-	// os.Rename применителя, поэтому окно ловит эхо при любом порядке
-	// доставки. Без консультации в гонке (событие раньше переноса индекса
-	// применителем) известный плейсхолдер передавался бы в backend вторично:
-	// hub уже перенёс запись (источник события) → ENOENT → idx.Delete по
-	// inode снял бы запись индекса с НОВОГО пути. Реальный mv пользователя
-	// в 10-с окно после мутации тех же путей применителем восполняет
-	// сверка (тот же компромисс, что D11 для close-completion).
-	if isDir {
-		if suppressed, _ := p.selfEventSuppressed(strings.ToLower(oldFsPath)); suppressed {
-			logger.Debugf("dir rename %s -> %s: self event suppressed (dir move window)", oldFsPath, newFsPath)
-			return
-		}
-		if suppressed, _ := p.selfEventSuppressed(strings.ToLower(newFsPath)); suppressed {
-			logger.Debugf("dir rename %s -> %s: self event suppressed (dir move window)", oldFsPath, newFsPath)
-			return
-		}
+	// Эхо переноса применителя (fix-cfapi-events-echo-identity D2):
+	// опознаётся по ПАРЕ путей, записанной применителем ДО os.Rename
+	// (markSelfRename), — для файлов и каталогов одинаково. Окно супрессии
+	// по пути (прежде — только для каталогов) подавляло бы и реальный mv
+	// пользователя тех же путей: перенос в этом месте — собственный только
+	// при точном совпадении пары (FR-RACE-005, design.md D5 риск 1: в гонке
+	// «событие раньше переноса индекса» известный плейсхолдер передавался бы
+	// в backend вторично — ENOENT снял бы запись индекса с НОВОГО пути).
+	// Уведомление с иной парой (mv пользователя в любом окне) обрабатывается
+	// как обычно; даже без совпадения пары повторный перенос безвреден
+	// (ENOENT при существующей цели переносит индекс, fix-1.8).
+	if p.selfRenameSuppressed(oldFsPath, newFsPath) {
+		logger.Debugf("rename %s -> %s: self event suppressed (applier rename)", oldFsPath, newFsPath)
+		return
 	}
 	ino, known := p.knownPlaceholder(fileID, oldFsPath)
 	if !known {
