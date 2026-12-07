@@ -108,17 +108,45 @@ echo-identity применены). Дефолт `--events-subscription` = true �
 
 ## 5. Спайки Windows (до реализации 2.1; Windows-хост владельца)
 
-- [ ] 5.1 Revert из процесса serve: `cfapi.RevertPlaceholderByPath` на гидратированном
+- [x] 5.1 Revert из процесса serve: `cfapi.RevertPlaceholderByPath` на гидратированном
       правленном плейсхолдере при живом провайдере — результат, код ошибки при отказе,
-      состояние после (STANDARD: не плейсхолдер). Результат: ______. Если revert из serve
-      невозможен — в 1.2 остаётся только резервное копирование (правка задачи фиксируется
-      здесь). Вторая часть apply (спайк — исполняет основная сессия на живом стенде).
-- [ ] 5.2 Pinned-обновление: `CfUpdatePlaceholder` с `VERIFY_IN_SYNC|DEHYDRATE` на
+      состояние после (STANDARD: не плейсхолдер). Результат (07.12 19:39–19:41 МСК, стенд
+      95a321fd, продюсер live): **из ПОСТОРОННЕГО процесса revert ОТКЛОНЯЕТСЯ фильтром —
+      HRESULT 0x8007018B («Access to the cloud file is denied»), 3/3** (in-sync hydrated,
+      dirty hydrated сразу после append в окне дебаунса, повтор) — ручка открывается
+      (GENERIC_READ|GENERIC_WRITE, openRevertHandle), отказ даёт сам CfRevertPlaceholder.
+      Это согласуется с живым фактом репробы U-C4 (28.11, cleanup.go): revert —
+      provider-mediated операция, на мёртвом провайдере фильтр отвечает 0x80070194
+      («The cloud file provider exited unexpectedly» — декодировано 07.12). Из ПРОЦЕССА
+      ПРОВАЙДЕРА напрямую не проверено (требует применённого 1.2 — вызов живёт в
+      применителе serve-процесса; второй процесс на зарегистрированный корень не
+      становится провайдером — single-instance mutex); финальное подтверждение —
+      этап-3 круг (конфликтная копия на живом применителе). Дизайн НЕ меняется:
+      makeConflictCopy зовёт Revert из serve-процесса (разрешённый субъект для
+      provider-restricted CF-API — Update/Delete из serve работают живьём, ACK 0x0
+      07.12); резерв-путь (copyAsPlainFile) в 1.2 сохраняется как защита.
+      Спайк-пробник (jfs-tmp/v3-echo-stand/spike-probe, replace на форк, тег nogspt) —
+      временный, удалён после записи результатов.
+- [x] 5.2 Pinned-обновление: `CfUpdatePlaceholder` с `VERIFY_IN_SYNC|DEHYDRATE` на
       pinned-плейсхолдере и `CfHydratePlaceholder` из процесса serve (новая связка в
       `pkg/cfapi`): допустимость, результат, данные после гидрации (STANDARD: pinned,
-      in-sync, гидратирован). Результат: ______. При отказе платформы — выбрать резерв
-      (unpin/update/repin/hydrate либо гидрация чтением через локальный путь) и записать
-      сюда. Вторая часть apply (спайк — исполняет основная сессия на живом стенде).
+      in-sync, гидратирован). Результат (07.12 19:41–19:44 МСК, консумер live):
+      (1) **`Update(VIS|DEHYDRATE)` на PINNED-записи ОТКЛОНЁН платформой — HRESULT
+      0x80070188 = «The operation cannot be performed on pinned cloud files»**
+      (декодировано Win32 392) — связка из design D3 на pinned невозможна ПРИНЦИПИАЛЬНО,
+      резерв ОБЯЗАТЕЛЕН. (2) `Update(VIS)` без DEHYDRATE на pinned — УСПЕХ (err=nil).
+      (3) Сырой `CfHydratePlaceholder` из пробника — 0xC0000005 AV внутри cldapi при
+      обеих попытках сигнатуры (by-value LARGE_INTEGER/указатели; обёртки в pkg/cfapi
+      нет — вопрос отдельного аккуратного заворачивания, не блокер резерва). (4)
+      Гидрация ЧТЕНИЕМ через локальный путь — FETCH_DATA заводится живьём (fetch.go:188,
+      19:43:31); EOF-неудача конкретного чтения — артефакт пробника (Update(VIS, nil-
+      метаданные) испортил размер записи — продукт передаёт makeFsMetadata(entry),
+      этого дефекта не будет). **Выбранный резерв для 2.1/6.1 (pinned-ветка):
+      unpin → Update(VIS|DEHYDRATE) → pin → гидрация чтением через локальный путь**
+      (os.ReadFile; FETCH_DATA подтверждён живьём; pinned после re-pin сохраняется,
+      содержимое — новая версия из backend). Пин до/после: SetPinStateByPath
+      PinStatePinned/Unpinned — оба прошли (err=nil, 19:41:55/проверка 19:42+).
+      Спайк-пробник удалён.
 
 ## 6. Обход (гейт 0.2 — только удаление)
 
