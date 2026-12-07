@@ -30,7 +30,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
@@ -162,6 +164,67 @@ func TestReconcilePlainFileQueued(t *testing.T) {
 	}
 	if n := backend.creates; n != 0 {
 		t.Errorf("сверка тронула backend: creates=%d", n)
+	}
+}
+
+// TestReconcileQueuesUploadKeyedByPath — спека «Ключ задания выгрузки»,
+// сценарий «Одноимённые записи в reconcileDir»: два каталога с одноимённой
+// записью, подлежащей выгрузке (plain без записи backend и плейсхолдер вне
+// in-sync), — два задания с ключами нижнего регистра полных путей записей.
+func TestReconcileQueuesUploadKeyedByPath(t *testing.T) {
+	p, backend, store, _, _, _, _ := newReconcileProvider(t)
+	// Перехват заданий: коалисер без воркера (queueUpload кладёт в reqs).
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+
+	// Каталог /a: локальный файл doc.txt без записи backend (потерянные
+	// события watcher'а).
+	dirA := filepath.Join(p.root, "a")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatalf("mkdir a: %v", err)
+	}
+	plain := filepath.Join(dirA, "doc.txt")
+	if err := os.WriteFile(plain, []byte("never uploaded"), 0o644); err != nil {
+		t.Fatalf("write plain: %v", err)
+	}
+	populateDirectory(context.Background(), p, "/a", nil)
+
+	// Каталог /b: own-плейсхолдер doc.txt вне in-sync с записью hub.
+	dirB := filepath.Join(p.root, "b")
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatalf("mkdir b: %v", err)
+	}
+	local := filepath.Join(dirB, "doc.txt")
+	if err := os.WriteFile(local, []byte("changed"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := p.idx.Put(42, "/b/doc.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateNotInSync) // вне in-sync
+	entries := []BackendEntry{{Name: "doc.txt", Inode: 42, Size: 7, MtimeSec: 1}}
+	populateDirectory(context.Background(), p, "/b", entries)
+
+	if n := backend.creates; n != 0 {
+		t.Errorf("сверка тронула backend: creates=%d", n)
+	}
+	var keys []string
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-db.reqs:
+			keys = append(keys, got.key)
+		default:
+			t.Fatalf("перехвачено %d заданий выгрузки, ожидается 2", len(keys))
+		}
+	}
+	sort.Strings(keys)
+	if keys[0] != "/a/doc.txt" || keys[1] != "/b/doc.txt" {
+		t.Errorf("ключи заданий = %v, ожидается [/a/doc.txt /b/doc.txt]", keys)
+	}
+	select {
+	case got := <-db.reqs:
+		t.Errorf("лишнее задание в очереди: %+v", got)
+	default:
 	}
 }
 

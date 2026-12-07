@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -1072,6 +1073,42 @@ func TestIngestCoalescing(t *testing.T) {
 	if first.fsPath == second.fsPath {
 		t.Fatalf("разные пути слились: %+v и %+v", first, second)
 	}
+}
+
+// TestDebouncerKeepsSameNameInDifferentDirs — спека «Ключ задания
+// выгрузки», сценарий «Одноимённые записи не схлопываются»: задания с
+// ключами /a/doc.txt и /b/doc.txt (одноимённые записи разных каталогов,
+// поставленные до истечения delay) выходят в out ОБА — коалесер
+// объединяет только задания одной и той же записи.
+func TestDebouncerKeepsSameNameInDifferentDirs(t *testing.T) {
+	clock := newFakeClock(time.Unix(0, 0))
+	db := newIngestDebouncer(2*time.Second, clock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		db.run(ctx, stop)
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	db.submit(ingestTask{fsPath: "/a/doc.txt", local: "a", key: "/a/doc.txt"})
+	db.submit(ingestTask{fsPath: "/b/doc.txt", local: "b", key: "/b/doc.txt"})
+	waitFor(t, func() bool { return db.Received() == 2 })
+	clock.advance(2 * time.Second)
+	waitFor(t, func() bool { return db.FiredConsumed() == 1 })
+	first := recvTask(t, db.out)
+	second := recvTask(t, db.out)
+	keys := []string{first.key, second.key}
+	sort.Strings(keys)
+	if keys[0] != "/a/doc.txt" || keys[1] != "/b/doc.txt" {
+		t.Fatalf("ключи заданий = %v, ожидается [/a/doc.txt /b/doc.txt]", keys)
+	}
+	assertNoTask(t, db.out) // оба задания различны — третьего нет
 }
 
 // TestIngestSharingViolationRetries — design.md D8 шаг 3: отказ открытия

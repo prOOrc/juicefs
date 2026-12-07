@@ -109,7 +109,7 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 				continue
 			}
 			logger.Debugf("reconcile %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: low})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 			continue
 		}
 		// Имени нет в hub: локальный plain-файл без записи backend
@@ -123,7 +123,7 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 		}
 		if fi, serr := os.Stat(local); serr == nil && !fi.IsDir() {
 			logger.Debugf("reconcile %s: local file without backend entry; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: low})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 		}
 	}
 	// (б) очередь удаления: записи индекса каталога без локального файла.

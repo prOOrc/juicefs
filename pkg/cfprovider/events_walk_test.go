@@ -34,6 +34,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -292,6 +293,55 @@ func TestRunLocalScanQueuesPlainAndOutOfSync(t *testing.T) {
 	}
 	if after := j.Len(); after != before {
 		t.Errorf("повторный RunLocalScan изменил очередь: %d → %d", before, after)
+	}
+}
+
+// TestLocalScanQueuesUploadKeyedByPath — спека «Ключ задания выгрузки»,
+// сценарий «Одноимённые записи в локальной сверке»: plain-файл a/doc.txt и
+// плейсхолдер вне in-sync b/doc.txt — два задания с ключами полного
+// относительного пути (не именем записи): одноимённые записи разных
+// каталогов коалесером не схлопываются.
+func TestLocalScanQueuesUploadKeyedByPath(t *testing.T) {
+	root := t.TempDir()
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	store := newFakeStore()
+	p, _ := newTestProvider(t, root, backend, store)
+	// Каталоги a и b — own с записями индекса: BFS локальной сверки
+	// спускается в них.
+	seedDir(t, p, store, "/a", 101)
+	seedDir(t, p, store, "/b", 102)
+	// plain-файл без плейсхолдера и записи индекса (реальный диск + модель).
+	plain := filepath.Join(root, "a", "doc.txt")
+	if err := os.WriteFile(plain, []byte("user data"), 0o644); err != nil {
+		t.Fatalf("write plain: %v", err)
+	}
+	store.localReal[plain] = true
+	// own-плейсхолдер вне in-sync.
+	seedPlaceholder(t, p, store, "/b/doc.txt", 201, 5, baseTime(), false, false)
+	// Перехват заданий: коалисер без воркера (queueUpload кладёт в reqs).
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+
+	if err := p.RunLocalScan(context.Background()); err != nil {
+		t.Fatalf("RunLocalScan: %v", err)
+	}
+	var keys []string
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-db.reqs:
+			keys = append(keys, got.key)
+		default:
+			t.Fatalf("перехвачено %d заданий выгрузки, ожидается 2", len(keys))
+		}
+	}
+	sort.Strings(keys)
+	if keys[0] != "/a/doc.txt" || keys[1] != "/b/doc.txt" {
+		t.Errorf("ключи заданий = %v, ожидается [/a/doc.txt /b/doc.txt]", keys)
+	}
+	select {
+	case got := <-db.reqs:
+		t.Errorf("лишнее задание в очереди: %+v", got)
+	default:
 	}
 }
 
