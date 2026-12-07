@@ -29,7 +29,9 @@
 // или раз в 5с и только при изменении позиции; безусловно — после
 // WatchStarted (Reset) и при завершении (SaveForced). Файл отсутствующий,
 // не разбираемый, длиннее лимита или с protocol_version ≠ 1 считается
-// отсутствующим.
+// отсутствующим. Старт окна удержания сервера «0-0» на диске не живёт:
+// записывается и читается как пустой курсор (в памяти процесса — легитимная
+// позиция повтора; fix-cfapi-events-cursor-precision D4).
 package cfprovider
 
 import (
@@ -45,6 +47,24 @@ import (
 
 // eventsCursorName — имя файла курсора в каталоге состояния.
 const eventsCursorName = "events.cursor"
+
+// eventsCursorWindowStart — старт окна удержания сервера (pkg/meta/
+// events_bridge.go eventsCursorWindowStart): в памяти — легитимная позиция
+// повтора, на диске — нет. Сервер принимает 0-0 вечно («с начала окна»),
+// поэтому переживший рестарт 0-0 означал бы хвост окна, давно обрезанный
+// мимо применённой позиции клиента, без полного обхода
+// (fix-cfapi-events-cursor-precision D4).
+const eventsCursorWindowStart = "0-0"
+
+// onDiskCursor — позиция в виде, который хранится в файле: 0-0 → пустой
+// курсор (Load вернёт «отсутствует»: следующий старт — хвост и полный
+// обход).
+func onDiskCursor(cursor []byte) []byte {
+	if string(cursor) == eventsCursorWindowStart {
+		return nil
+	}
+	return cursor
+}
 
 // eventsCursorProtocolVersion — версия протокола событий, записываемая в
 // файл (константа spec-формата design.md D8; численно совпадает с
@@ -137,6 +157,11 @@ func (c *eventsCursor) Load() []byte {
 	if err != nil {
 		return nil
 	}
+	if cur = onDiskCursor(cur); len(cur) == 0 {
+		// 0-0 на диске не живёт: файл с ним (записан прежней версией)
+		// считается отсутствующим сразу, без ожидания первой перезаписи.
+		return nil
+	}
 	c.mu.Lock()
 	c.lastSaved = append([]byte(nil), cur...)
 	c.lastSave = c.now()
@@ -145,17 +170,20 @@ func (c *eventsCursor) Load() []byte {
 }
 
 // MarkApplied — сообщить применённую позицию (после применения батча;
-// heartbeats — по тем же правилам, design.md D8: позиция остаётся у хвоста,
-// иначе нерелевантные записи кольца вытеснят её). Троттлинг внутри: запись
-// выполняется, когда с последней записи применено не менее saveEvery
-// позиций ИЛИ прошёл saveInterval, и только при изменении позиции; иначе
-// позиция только запоминается (SaveForced при завершении её не потеряет).
+// маркеры сердцебиений — по тем же правилам, design.md D8: позиция остаётся
+// у хвоста, иначе нерелевантные записи кольца вытеснят её). Троттлинг
+// внутри: запись выполняется, когда с последней записи применено не менее
+// saveEvery позиций ИЛИ прошёл saveInterval, и только при изменении позиции;
+// иначе позиция только запоминается (SaveForced при завершении её не
+// потеряет). Сравнение с сохранённой — по нормализованной позиции
+// (onDiskCursor), чтобы сердцебиения пустого кольца (0-0) не перезаписывали
+// файл и не накручивали счётчик записей.
 func (c *eventsCursor) MarkApplied(cursor []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastApplied = append([]byte(nil), cursor...)
-	if len(cursor) == 0 || bytes.Equal(cursor, c.lastSaved) {
-		return nil // позиция не изменилась — писать нечего
+	if len(cursor) == 0 || bytes.Equal(onDiskCursor(cursor), c.lastSaved) {
+		return nil // позиция на диске не изменилась — писать нечего
 	}
 	c.appliedSinceSave++
 	if c.appliedSinceSave < c.saveEvery && c.now().Sub(c.lastSave) < c.saveInterval {
@@ -188,18 +216,25 @@ func (c *eventsCursor) Applied() []byte {
 }
 
 // Reset — безусловная запись новой базовой позиции (design.md D8 «после
-// WatchStarted»): прежняя история применённого курсора забывается,
-// сохранённая позиция становится стартовой для повторов после рестарта.
-// Пустая позиция (хвост) записывается как есть — Load вернёт «отсутствует».
+// WatchStarted»): прежняя история применённого курсора забывается, включая
+// применённую позицию в памяти (fix-cfapi-events-cursor-precision D3:
+// позиция предыдущего поколения недействительна — иначе реконнект до
+// первого применённого события нового поколения повторит запрос
+// отклонённого курсора), сохранённая позиция становится стартовой для
+// повторов после рестарта. Пустая позиция (хвост) записывается как есть —
+// Load вернёт «отсутствует».
 func (c *eventsCursor) Reset(cursor []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.lastApplied = append([]byte(nil), cursor...)
 	return c.saveLocked(cursor)
 }
 
 // saveLocked — атомарная запись (mu держится вызывающим): tmp в том же
-// каталоге → Write → Sync → Close → Rename поверх events.cursor.
+// каталоге → Write → Sync → Close → Rename поверх events.cursor. Пишет и
+// запоминает в lastSaved нормализованную позицию (onDiskCursor).
 func (c *eventsCursor) saveLocked(cursor []byte) error {
+	cursor = onDiskCursor(cursor) // 0-0 на диске не живёт (D4)
 	rec := eventsCursorRecord{
 		ProtocolVersion: eventsCursorProtocolVersion,
 		Cursor:          base64.StdEncoding.EncodeToString(cursor),

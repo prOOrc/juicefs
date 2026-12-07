@@ -66,9 +66,9 @@ const (
 )
 
 // streamSignal — сигнал читателя стрима в Run: вердиктные кадры (Started/
-// CursorRejected) и окончание стрима. События батчей и сердцебиения
-// читатель разбирает сам (буфер применителя, MarkApplied) — в Run идут
-// только решения о состояниях и реконнектах.
+// CursorRejected) и окончание стрима. События батчей и сердцебиения читатель
+// ставит в буфер применителя (применённую позицию двигает только применитель)
+// — в Run идут только решения о состояниях и реконнектах.
 type streamSignal struct {
 	kind     int // sigStarted | sigRejected | sigEnded
 	started  *pb.WatchStarted
@@ -461,9 +461,13 @@ func (e *Events) handleStarted(ctx context.Context, firstVerdict, genTail, genHa
 // по типам. WatchStarted сохраняет стартовую позицию курсора безусловно
 // (design.md D8; resync: «сохранить WatchStarted.cursor до начала обхода»)
 // и сообщает её Run (вердикт старта); батч — в буфер применителя целиком
-// (push блокируется при заполнении — backpressure, design.md D9; каждое
-// событие несёт курсор батча); сердцебиение — MarkApplied (троттлинг
-// внутри); любой кадр будит watchdog Run.
+// (push блокируется при заполнении — backpressure, design.md D9): события
+// несут позицию, предшествующую батчу, а после последнего события ставится
+// маркер конца батча с курсором батча — применённая позиция двигается
+// только маркером; сердцебиение — маркер в той же очереди (позиция
+// применяется применителем после всего полученного до него; при тишине
+// позиция остаётся у хвоста и по троттлингу записи — design.md D8); любой
+// кадр будит watchdog Run.
 func (e *Events) pumpStream(ctx context.Context, stream pb.MetaService_WatchEventsClient, sigs chan<- streamSignal, frames chan<- struct{}) {
 	ping := func() {
 		select {
@@ -472,6 +476,13 @@ func (e *Events) pumpStream(ctx context.Context, stream pb.MetaService_WatchEven
 		}
 	}
 	var lastErr error
+	// delivered — позиция, полностью доставленная в буфер до текущего
+	// батча (fix-cfapi-events-cursor-precision D1): события батча несут её,
+	// потому что курсор батча станет применённым только его маркером конца.
+	// Копия (не переиспользование среза): элементы буфера хранят срез
+	// курсора как есть — запись в общий backing array искажала бы курсоры
+	// уже поставленных событий.
+	var delivered []byte
 	defer func() {
 		sigs <- streamSignal{kind: sigEnded, err: lastErr}
 	}()
@@ -488,24 +499,37 @@ func (e *Events) pumpStream(ctx context.Context, stream pb.MetaService_WatchEven
 			if err := e.cursor.Reset(f.Started.GetCursor()); err != nil {
 				logger.Warnf("events cursor: %v", err)
 			}
+			delivered = append([]byte(nil), f.Started.GetCursor()...)
 			sigs <- streamSignal{kind: sigStarted, started: f.Started}
 		case *pb.WatchEventsResponse_Events:
 			eventsFramesTotal.WithLabelValues("batch").Inc()
 			batch := f.Events
+			end := batch.GetCursor()
 			for _, ev := range batch.GetEvents() {
-				if !e.buf.push(ev, batch.GetCursor()) {
+				if !e.buf.push(ev, delivered) { // позиция ДО батча: событие ещё не в применённой позиции
 					lastErr = ctx.Err() // буфер закрыт при остановке serve
 					return
 				}
 			}
+			if n := len(batch.GetEvents()); n > 0 {
+				if !e.buf.push(nil, end) { // маркер конца батча: позиция двигается только здесь
+					lastErr = ctx.Err()
+					return
+				}
+			}
+			delivered = append([]byte(nil), end...)
 		case *pb.WatchEventsResponse_CursorRejected:
 			eventsFramesTotal.WithLabelValues("rejected").Inc()
 			sigs <- streamSignal{kind: sigRejected, rejected: f.CursorRejected}
 		case *pb.WatchEventsResponse_Heartbeat:
 			eventsFramesTotal.WithLabelValues("heartbeat").Inc()
-			// Позиция остаётся у хвоста и по троттлингу (design.md D8).
-			if err := e.cursor.MarkApplied(f.Heartbeat.GetCursor()); err != nil {
-				logger.Warnf("events cursor: %v", err)
+			// Позиция сердцебиения применяется только после всего полученного
+			// по стриму до него: маркер идёт через буфер за событиями
+			// предыдущих батчей (FIFO). При тишине позиция остаётся у хвоста
+			// и по троттлингу записи (design.md D8).
+			if !e.buf.push(nil, f.Heartbeat.GetCursor()) {
+				lastErr = ctx.Err()
+				return
 			}
 		default:
 			// Кадр без полезной нагрузки — только обновление времени.

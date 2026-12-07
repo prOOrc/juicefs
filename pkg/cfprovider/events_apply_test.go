@@ -1444,3 +1444,49 @@ func TestEventsCacheInvalidationAfterApply(t *testing.T) {
 		t.Errorf("InvalidateAttr(540) не вызван: %v", inv.attrs)
 	}
 }
+
+// TestEventsBatchCursorAdvancesAfterLastEvent — спека «Позиция батча
+// становится применённой только после его последнего события»
+// (fix-cfapi-events-cursor-precision D1): раскладка читателя pumpStream —
+// три события с позицией, предшествующей батчу, и маркер конца батча с
+// курсором батча; применитель с перехватом после каждого элемента. После
+// первого и второго события Applied() равна позиции до батча, после
+// третьего (маркер конца) — курсору батча.
+func TestEventsBatchCursorAdvancesAfterLastEvent(t *testing.T) {
+	_, e, _, _, _, _ := newApplyEvents(t, nil)
+	defer e.buf.close()
+
+	before := []byte("pos-before-batch")
+	batchEnd := []byte("batch-end")
+	evs := []*pb.WatchEvent{
+		{Type: pb.WatchEventType_WATCH_EVENT_TYPE_UNKNOWN, Uuid: "u-1"},
+		{Type: pb.WatchEventType_WATCH_EVENT_TYPE_UNKNOWN, Uuid: "u-2"},
+		{Type: pb.WatchEventType_WATCH_EVENT_TYPE_UNKNOWN, Uuid: "u-3"},
+	}
+	// В буфере — ровно то, что ставит pumpStream (events_stream.go D1).
+	for _, ev := range evs {
+		if !e.buf.push(ev, before) {
+			t.Fatalf("push отклонил событие %q — отбрасывание запрещено", ev.GetUuid())
+		}
+	}
+	if !e.buf.push(nil, batchEnd) {
+		t.Fatal("push маркера конца батча отклонён")
+	}
+
+	total := len(evs) + 1 // события + маркер конца батча
+	for i := 0; i < total; i++ {
+		it, ok := e.buf.pop()
+		if !ok {
+			t.Fatalf("буфер закрыт после %d из %d элементов", i, total)
+		}
+		e.applyItem(context.Background(), it)
+		if it.ev != nil { // перехват после каждого события (до маркера)
+			if got := string(e.cursor.Applied()); got != string(before) {
+				t.Fatalf("после события %d/%d Applied() = %q, ожидается позиция до батча %q", i+1, total, got, before)
+			}
+		}
+	}
+	if got := string(e.cursor.Applied()); got != string(batchEnd) {
+		t.Fatalf("после маркера конца батча Applied() = %q, ожидается курсор батча %q", got, batchEnd)
+	}
+}
