@@ -46,10 +46,10 @@ import (
 // ---------------------------------------------------------------------------
 
 // applyCfg — сокращённые тайминги отложенных (спеки D12: busy/journal TTL
-// и опрос в тестах — миллисекунды).
+// и тик опроса в тестах — миллисекунды).
 func applyCfg() EventsConfig {
 	cfg := DefaultEventsConfig()
-	cfg.DeferredPoll = 20 * time.Millisecond
+	cfg.DeferTick = 20 * time.Millisecond
 	return cfg
 }
 
@@ -139,6 +139,19 @@ func seedDir(t *testing.T, p *Provider, fstore *fakeStore, rel string, ino uint6
 // applyOne — применить событие напрямую применителем (без буфера и Run).
 func applyOne(e *Events, ev *pb.WatchEvent) applyVerdict {
 	return e.applyWatchEvent(context.Background(), ev)
+}
+
+// releaseDeferredPauses — снять паузу повтора у всех отложенных (fix-
+// cfapi-events-v02-semantics 7.1: повтор отложенного ждёт retryAt — базовый
+// тик 1с; тесты вызывают retryDeferred сразу после освобождения пути, в проде
+// паузу отсчитывает тикер применителя). Механика теста, ожидания не меняет.
+func releaseDeferredPauses(e *Events) {
+	e.defq.mu.Lock()
+	for k, d := range e.defq.items {
+		d.retryAt = time.Time{}
+		e.defq.items[k] = d
+	}
+	e.defq.mu.Unlock()
 }
 
 // evFile/evDir — события спеки: путь fs-стиля, inode, size, mtime (ns).
@@ -410,6 +423,7 @@ func TestEventsApplyFileWrittenJournalDefers(t *testing.T) {
 			t.Fatalf("Ack: %v", err)
 		}
 	}
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
 	updates := fstore.updateCalls()
 	if len(updates) != 1 {
@@ -636,6 +650,7 @@ func TestEventsApplyFileCreatedDeferredByJournal(t *testing.T) {
 			t.Fatalf("Ack: %v", err)
 		}
 	}
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
 	if n := e.defq.len(); n != 0 {
 		t.Fatalf("очередь после повтора = %d, ожидается 0", n)
@@ -736,6 +751,7 @@ func TestEventsApplyFileDeletedBusyDefers(t *testing.T) {
 		t.Fatalf("очередь отложенных = %d, ожидается 1", n)
 	}
 	delete(br.busy, strings.ToLower(local)) // дескриптор освобождён
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
 	if _, err := os.Stat(local); !os.IsNotExist(err) {
 		t.Fatalf("после освобождения файл не удалён: %v", err)
@@ -743,6 +759,27 @@ func TestEventsApplyFileDeletedBusyDefers(t *testing.T) {
 	if _, ok := idx.Path(433); ok {
 		t.Error("запись индекса не удалена после повтора")
 	}
+}
+
+// TestEventsApplyFileDeletedPinnedRemoves — дельта «Pinned файл» (3.2,
+// решение владельца № 1: pinned не защищает чистую запись): чистый pinned
+// own-плейсхолдер удаляется событием FILE_DELETED — файл и запись индекса
+// сняты. Правленная запись остаётся (TestEventsApplyFileDeletedDirtySkip).
+func TestEventsApplyFileDeletedPinnedRemoves(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	local := seedPlaceholder(t, p, fstore, "/pin-gone.txt", 530, 3, baseTime(), true, true)
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/pin-gone.txt", 530, 0, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Errorf("pinned файл не удалён: %v", err)
+	}
+	if _, ok := idx.Path(530); ok {
+		t.Error("запись индекса pinned не удалена")
+	}
+	assertSuppressed(t, p, "/pin-gone.txt")
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +878,90 @@ func TestEventsApplyFileRenamedTargetBusyOrJournaledSkip(t *testing.T) {
 	}
 	if _, err := os.Stat(localJoin(p.root, "/src.txt")); err != nil {
 		t.Errorf("файл на O удалён (журнал): %v", err)
+	}
+}
+
+// TestEventsApplyFileRenamedPinnedSourceMoves — дельта «Pinned источник»
+// (4.1, решение владельца № 1): чистый pinned источник переносится на N,
+// оставаясь pinned (os.Rename переносит атрибуты записи), запись индекса —
+// на N, на O записи нет.
+func TestEventsApplyFileRenamedPinnedSourceMoves(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	oldLocal := seedPlaceholder(t, p, fstore, "/pin-src.txt", 532, 6, base, true, true)
+	newLocal := localJoin(p.root, "/pin-dst.txt")
+	// Модель фильтра синхронно с os.Rename: плейсхолдер переносится (модель
+	// fakeStore хранит STANDARD-ответы по путям — переключаем на новый).
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		if err := inner(o, n); err != nil {
+			return err
+		}
+		fstore.mu.Lock()
+		if info, ok := fstore.standard[o]; ok {
+			fstore.standard[n] = info
+			delete(fstore.standard, o)
+		}
+		if ino, ok := fstore.identities[o]; ok {
+			fstore.identities[n] = ino
+			delete(fstore.identities, o)
+		}
+		delete(fstore.local, o)
+		fstore.local[n] = true
+		fstore.mu.Unlock()
+		return nil
+	}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/pin-dst.txt", 532, 6, base.UnixNano())
+	ev.OldPath = "/pin-src.txt"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	if _, err := os.Stat(oldLocal); !os.IsNotExist(err) {
+		t.Errorf("старый путь жив: %v", err)
+	}
+	if b, err := os.ReadFile(newLocal); err != nil || len(b) != 6 {
+		t.Errorf("файл не на N: %q err=%v", b, err)
+	}
+	if got, ok := idx.LookupPath("/pin-dst.txt"); !ok || got != 532 {
+		t.Errorf("индекс N = (%d, %v), ожидается (532, true)", got, ok)
+	}
+	if _, ok := idx.LookupPath("/pin-src.txt"); ok {
+		t.Error("индекс O остался")
+	}
+	// Pin сохранён после переноса (STANDARD-ответ по новому пути).
+	fstore.mu.Lock()
+	info := fstore.standard[newLocal]
+	fstore.mu.Unlock()
+	if info == nil || info.PinState != cfapi.PinStatePinned {
+		t.Error("pin потерян при переносе")
+	}
+}
+
+// TestEventsApplyFileRenamedDirtySourceStays — дельта «Правленый источник»
+// (4.1, решение владельца № 4): источник вне in-sync — мутаций нет, Warn,
+// счётчик out-of-sync, запись остаётся на пути O.
+func TestEventsApplyFileRenamedDirtySourceStays(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	oldLocal := seedPlaceholder(t, p, fstore, "/d-src.txt", 533, 6, base, false, false)
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/d-dst.txt", 533, 6, base.UnixNano())
+	ev.OldPath = "/d-src.txt"
+	if v := applyOne(e, ev); v != verdictSkipped {
+		t.Fatalf("verdict = %v, ожидается skipped", v)
+	}
+	if _, err := os.Stat(oldLocal); err != nil {
+		t.Errorf("файл на O удалён: %v", err)
+	}
+	if got, ok := idx.LookupPath("/d-src.txt"); !ok || got != 533 {
+		t.Errorf("индекс O = (%d, %v), ожидается (533, true)", got, ok)
+	}
+	if _, ok := idx.LookupPath("/d-dst.txt"); ok {
+		t.Error("перенос исполнен вопреки правкам источника")
+	}
+	if e.counter(cntOutOfSync) == 0 {
+		t.Error("счётчик out-of-sync не увеличен")
 	}
 }
 
@@ -948,13 +1069,13 @@ func TestEventsApplyDirDeletedDefersBehindBusyChildren(t *testing.T) {
 	p, e, _, fstore, idx, _ := newApplyEvents(t, func(cfg *EventsConfig) { cfg.BusyDeferTTL = 5 * time.Second })
 	seedDir(t, p, fstore, "/homedir", 462)
 	childLocal := seedPlaceholder(t, p, fstore, "/homedir/kid.txt", 463, 2, baseTime(), true, false)
-	// Ребёнок ждёт закрытия дескриптора: busy-удаление уже в очереди.
+	// Ребёнок ждёт закрытия дескриптора: busy-удаление уже в очереди
+	// (пауза повтора снимается тестом перед retryDeferred — releaseDeferredPauses).
 	if !e.defq.put(deferredEvent{
 		typ: "FILE_DELETED", path: "/homedir/kid.txt",
 		low: "/homedir/kid.txt", ino: 463, reason: deferReasonBusy,
-		until: time.Now().Add(5 * time.Second),
-		ev:    evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/homedir/kid.txt", 463, 0, 0),
-	}) {
+		ev: evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/homedir/kid.txt", 463, 0, 0),
+	}, time.Now(), 5*time.Second, time.Millisecond, 32*time.Millisecond) {
 		t.Fatal("put deferred")
 	}
 	br := &busyRemover{inner: osRemover{}, busy: map[string]bool{strings.ToLower(childLocal): true}}
@@ -974,13 +1095,39 @@ func TestEventsApplyDirDeletedDefersBehindBusyChildren(t *testing.T) {
 	// Дескриптор ребёнка освободился: retryDeferred применяет busy-удаление
 	// ребёнка (мета-записи нет — design.md D12), затем удаляет каталог.
 	delete(br.busy, strings.ToLower(childLocal))
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
 	if _, err := os.Stat(localJoin(p.root, "/homedir")); !os.IsNotExist(err) {
 		t.Fatalf("каталог не удалён после освобождения ребёнка: %v", err)
 	}
 	if _, ok := idx.Path(462); ok {
 		t.Error("запись индекса каталога не удалена")
+	}
+}
+
+// TestEventsApplyDirDeletedPinnedRemoves — дельта «Pinned каталог» (3.3,
+// решение владельца № 1): пустой pinned own-каталог без операций журнала
+// удаляется событием DIR_DELETED — каталог и запись индекса сняты.
+func TestEventsApplyDirDeletedPinnedRemoves(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	local := seedDir(t, p, fstore, "/pin-dir", 531)
+	// pinned каталог: STANDARD-ответ с PinState=Pinned (seedDir ставит
+	// in-sync, PinState по умолчанию распиннут).
+	fstore.mu.Lock()
+	fstore.standard[local].PinState = cfapi.PinStatePinned
+	fstore.mu.Unlock()
+
+	ev := evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_DELETED, "/pin-dir", 531, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Errorf("pinned каталог не удалён: %v", err)
+	}
+	if _, ok := idx.Path(531); ok {
+		t.Error("запись индекса pinned каталога не удалена")
 	}
 }
 
@@ -1099,6 +1246,7 @@ func TestEventsApplyDirMovedBusyDefers(t *testing.T) {
 		t.Fatalf("каталог O удалён при busy: %v", err)
 	}
 	rn.busy = false // дескрипторы освобождены
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
 	if _, err := os.Stat(localJoin(p.root, "/lockdir")); !os.IsNotExist(err) {
 		t.Fatalf("перенос после освобождения не выполнен: %v", err)
@@ -1106,6 +1254,49 @@ func TestEventsApplyDirMovedBusyDefers(t *testing.T) {
 	if ino, ok := idx.LookupPath("/lockdir-new"); !ok || ino != 475 {
 		t.Errorf("индекс N = (%d, %v), ожидается (475, true)", ino, ok)
 	}
+}
+
+// TestEventsApplyDirMovedPinnedOldSubtreeRemoved — дельта «Pinned в старом
+// поддереве» (4.2, решение владельца № 1/№ 5): «новое поддерево уже
+// построено» — pinned записи под старым путём не препятствуют его удалению;
+// поддерево O удалено, N не изменён.
+func TestEventsApplyDirMovedPinnedOldSubtreeRemoved(t *testing.T) {
+	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	seedDir(t, p, fstore, "/stale", 476)
+	pinnedChild := seedPlaceholder(t, p, fstore, "/stale/old.txt", 477, 3, base, true, true)
+	seedDir(t, p, fstore, "/fresh", 476)
+	seedPlaceholder(t, p, fstore, "/fresh/old.txt", 477, 3, base, true, false)
+	if err := os.WriteFile(localJoin(p.root, "/fresh/marker.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+
+	ev := evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED, "/fresh", 476, base.UnixNano())
+	ev.OldPath = "/stale"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	if _, err := os.Stat(pinnedChild); !os.IsNotExist(err) {
+		t.Errorf("старое поддерево с pinned записью не удалено: %v", err)
+	}
+	if _, err := os.Stat(localJoin(p.root, "/stale")); !os.IsNotExist(err) {
+		t.Errorf("старый каталог жив: %v", err)
+	}
+	if b, err := os.ReadFile(localJoin(p.root, "/fresh/marker.txt")); err != nil || string(b) != "keep" {
+		t.Errorf("N изменён: %q err=%v", b, err)
+	}
+	if _, ok := idx.Path(477); ok && !idxHasPath(idx, "/fresh/old.txt", 477) {
+		t.Errorf("индекс под старым префиксом остался")
+	}
+	if ino, ok := idx.LookupPath("/fresh"); !ok || ino != 476 {
+		t.Errorf("индекс N = (%d, %v), ожидается (476, true)", ino, ok)
+	}
+}
+
+// idxHasPath — запись inode в индексе указывает на путь path.
+func idxHasPath(idx *Index, path string, ino uint64) bool {
+	got, ok := idx.LookupPath(path)
+	return ok && got == ino
 }
 
 // ---------------------------------------------------------------------------
@@ -1329,6 +1520,7 @@ func TestEventsDeferredRereadsFromMeta(t *testing.T) {
 			t.Fatalf("Ack: %v", err)
 		}
 	}
+	releaseDeferredPauses(e)
 	e.retryDeferred(context.Background())
 	fi, err := os.Stat(localJoin(p.root, "/later.txt"))
 	if err != nil {
@@ -1340,6 +1532,107 @@ func TestEventsDeferredRereadsFromMeta(t *testing.T) {
 	}
 	if ino, ok := idx.LookupPath("/later.txt"); !ok || ino != 513 {
 		t.Errorf("индекс = (%d, %v), ожидается (513, true)", ino, ok)
+	}
+}
+
+// TestEventsDeferredBackoffAndDeadline — дельта «Нарастающая пауза», сроки
+// «Busy-таймаут»/«Таймаут ожидания журнала» (7.1, решение владельца № 4):
+// пауза повтора 1→2→4… с потолком DeferRetryMax, повтор ТОЙ ЖЕ записи дедлайн
+// не перезапускает, новое событие с тем же ключом сбрасывает паузу и дедлайн;
+// срок 60с для busy и journal (в тесте укорочен) снимает отложенное с Warn и
+// счётчиком. Часы инъектируются — паузы проверяются без реального сна.
+func TestEventsDeferredBackoffAndDeadline(t *testing.T) {
+	p, e, _, fstore, _, _ := newApplyEvents(t, func(cfg *EventsConfig) {
+		cfg.DeferTick = 10 * time.Millisecond
+		cfg.DeferRetryMax = 40 * time.Millisecond
+		cfg.BusyDeferTTL = 120 * time.Millisecond
+	})
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/back.txt", 540, 2, base, true, false)
+	br := &busyRemover{inner: osRemover{}, busy: map[string]bool{strings.ToLower(local): true}}
+	p.remover = br
+	p.backend.(*fakeBackend).mu.Lock()
+	p.backend.(*fakeBackend).dirs["/"] = []BackendEntry{} // мета: записи нет (повтор удаления исполняется)
+	p.backend.(*fakeBackend).mu.Unlock()
+	cur := time.Now()
+	e.now = func() time.Time { return cur }
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/back.txt", 540, 0, 0)
+	if v := applyOne(e, ev); v != verdictDeferred {
+		t.Fatalf("verdict = %v, ожидается deferred", v)
+	}
+	pauseOf := func() time.Duration {
+		t.Helper()
+		snap := e.defq.snapshot()
+		if len(snap) != 1 {
+			t.Fatalf("записей в очереди = %d, ожидается 1", len(snap))
+		}
+		return snap[0].nextRetry
+	}
+	if got := pauseOf(); got != 10*time.Millisecond {
+		t.Fatalf("первая пауза = %v, ожидается 10мс (DeferTick)", got)
+	}
+	// Неудачные повторы: пауза 10 → 20 → 40 → 40 (потолок, не 80); дедлайн
+	// повтором той же записи не перезапускается.
+	for i, w := range []time.Duration{20, 40, 40, 40} {
+		cur = cur.Add(pauseOf() + time.Millisecond)
+		e.retryDeferred(context.Background())
+		if got := pauseOf(); got != w*time.Millisecond {
+			t.Fatalf("пауза после неудачного повтора %d = %v, ожидается %vмс", i+1, got, w)
+		}
+		if e.counter(cntDeferExpired) != 0 {
+			t.Fatalf("дедлайн истёк на повторе %d вопреки сроку BusyDeferTTL", i+1)
+		}
+	}
+	// Новое событие с тем же ключом (другой uuid): пауза сброшена на базовую.
+	cre := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_CREATED, "/back.txt", 541, 5, base.UnixNano())
+	if v := applyOne(e, cre); v != verdictDeferred {
+		t.Fatalf("verdict (замена) = %v, ожидается deferred", v)
+	}
+	if got := pauseOf(); got != 10*time.Millisecond {
+		t.Fatalf("пауза после нового события = %v, ожидается 10мс (сброс)", got)
+	}
+	// Дедлайн (60с для busy; здесь 120мс): событие снято с Warn и счётчиком.
+	cur = cur.Add(2 * e.cfg.BusyDeferTTL)
+	e.retryDeferred(context.Background())
+	if e.counter(cntDeferExpired) != 1 {
+		t.Errorf("счётчик истёкших отложений = %d, ожидается 1", e.counter(cntDeferExpired))
+	}
+	if n := e.defq.len(); n != 0 {
+		t.Errorf("очередь = %d, ожидается 0", n)
+	}
+	if _, err := os.Stat(local); err != nil {
+		t.Errorf("файл удалён вопреки занятости: %v", err)
+	}
+
+	// Срок journal — тоже 60с (укорочен): отложенное по журналу снимается
+	// по истечении срока, даже пока операция журнала держится.
+	p2, e2, _, fstore2, _, j2 := newApplyEvents(t, func(cfg *EventsConfig) {
+		cfg.JournalDeferTTL = 50 * time.Millisecond
+	})
+	base2 := baseTime()
+	seedPlaceholder(t, p2, fstore2, "/jrnl.txt", 542, 7, base2, true, false)
+	if err := j2.Add(JournalOp{Type: OpUpload, Path: "/jrnl.txt"}); err != nil {
+		t.Fatalf("journal Add: %v", err)
+	}
+	cur2 := time.Now()
+	e2.now = func() time.Time { return cur2 }
+	ev2 := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/jrnl.txt", 542, 9, base2.Add(time.Hour).UnixNano())
+	if v := applyOne(e2, ev2); v != verdictDeferred {
+		t.Fatalf("verdict (journal) = %v, ожидается deferred", v)
+	}
+	// До retryAt событие не повторяется и не снимается.
+	e2.retryDeferred(context.Background())
+	if n := e2.defq.len(); n != 1 {
+		t.Fatalf("пауза не удержала событие: очередь = %d, ожидается 1", n)
+	}
+	cur2 = cur2.Add(2 * e2.cfg.JournalDeferTTL)
+	e2.retryDeferred(context.Background())
+	if e2.counter(cntDeferExpired) != 1 {
+		t.Errorf("счётчик истёкших по журналу = %d, ожидается 1", e2.counter(cntDeferExpired))
+	}
+	if n := e2.defq.len(); n != 0 {
+		t.Errorf("очередь после срока журнала = %d, ожидается 0", n)
 	}
 }
 

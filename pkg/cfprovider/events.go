@@ -102,10 +102,13 @@ type EventsConfig struct {
 	BufferMaxBytes  int64
 	MemoryBudget    int64
 
-	// Журнал касаний (design.md D15) и отложенные события (design.md D12).
+	// Журнал касаний (design.md D15) и отложенные события (design.md D12,
+	// fix-cfapi-events-v02-semantics D4: нарастающая пауза 1→32с, срок 60с
+	// по обеим причинам).
 	TouchJournalMax int
 	DeferredMax     int
-	DeferredPoll    time.Duration // опрос отложенных
+	DeferTick       time.Duration // базовый тик применителя и первая пауза повтора
+	DeferRetryMax   time.Duration // потолок паузы повтора отложенного
 	BusyDeferTTL    time.Duration // срок отложения по busy
 	JournalDeferTTL time.Duration // срок отложения по журналу
 
@@ -123,13 +126,10 @@ type EventsConfig struct {
 	DegradedRetry    time.Duration // повтор попыток в degraded
 	StreamTimeout    time.Duration // стрим не устанавливается дольше — degraded
 
-	// Обходы (design.md D16): лимит полных обходов, периодический обход,
-	// окно пик-часов в UTC (секунды от полуночи, понедельник–пятница).
+	// Обходы (design.md D16): лимит полных обходов, периодический обход.
 	WalkMinInterval   time.Duration
 	ReconcileInterval time.Duration
 	ReconcileJitter   time.Duration
-	PeakStartUTC      int // 06:00:00 UTC (включительно)
-	PeakEndUTC        int // 10:00:00 UTC (не включительно)
 
 	// Применение (design.md D4/D7): допуск сравнения mtime, строка stats.
 	MtimeSlack    time.Duration
@@ -154,13 +154,15 @@ func DefaultEventsConfig() EventsConfig {
 		BufferMaxBytes:  16 << 20,
 		MemoryBudget:    32 << 20,
 
-		// Журнал касаний 32768; очередь отложенных 4096, опрос 2с,
-		// busy 60с / журнал 600с.
+		// Журнал касаний 32768; очередь отложенных 4096, тик 1с, пауза
+		// повтора до 32с, срок 60с по обеим причинам (busy и журнал —
+		// fix-cfapi-events-v02-semantics, решение владельца № 4).
 		TouchJournalMax: 32768,
 		DeferredMax:     4096,
-		DeferredPoll:    2 * time.Second,
+		DeferTick:       time.Second,
+		DeferRetryMax:   32 * time.Second,
 		BusyDeferTTL:    60 * time.Second,
-		JournalDeferTTL: 600 * time.Second,
+		JournalDeferTTL: 60 * time.Second,
 
 		// Курсор: файл ≤4096 байт, запись после 500 применённых событий
 		// или раз в 5с (и только при изменении позиции).
@@ -180,12 +182,11 @@ func DefaultEventsConfig() EventsConfig {
 		StreamTimeout:    120 * time.Second,
 
 		// Обходы: не чаще одного полного за 10 мин; периодический — через 24ч
-		// + джиттер ≤30 мин; пик-часы UTC пн–пт 06:00:00–09:59:59.
+		// + джиттер ≤30 мин, в любой день и час (окно пик-часов снято —
+		// fix-cfapi-events-v02-semantics, решение владельца № 8).
 		WalkMinInterval:   10 * time.Minute,
 		ReconcileInterval: 24 * time.Hour,
 		ReconcileJitter:   30 * time.Minute,
-		PeakStartUTC:      6 * 3600,
-		PeakEndUTC:        10 * 3600,
 
 		// Применение: допуск mtime 2с (конвенция freshMtimeSlack); строка
 		// [events] stats раз в 10 мин.
@@ -240,7 +241,7 @@ type Events struct {
 	// Планировщик обходов (design.md D16; точка расширения задачи 8.1):
 	// момент окончания последнего полного обхода и окно ожидания первого
 	// кадра старта (design.md D13: 30с). now — часы подписчика (задача 8.1):
-	// точка инъекции для тестов расписания (peak-окно, rate-limit,
+	// точка инъекции для тестов расписания (rate-limit,
 	// reconciliation — реальные часы в тестах не спятся); nil — time.Now.
 	// ws — состояние планировщика (eventsWalkState, events_walk.go):
 	// таймер отложенного обхода и служебные признаки; нулевое значение

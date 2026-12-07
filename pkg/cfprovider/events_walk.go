@@ -24,11 +24,12 @@
 // RunLocalScan (localScanIdentity). Переполнение журнала (TouchJournalMax)
 // отменяет текущий BFS — перезапуск у walkCore, не более 2 за процесс
 // (claimTouchRestart), далее — без журнала касаний (Warn). Планировщик
-// обходов (requestWalk: rate-limit одного полного за WalkMinInterval, окно
-// пик-часов в UTC, отложенные обходы с единственным таймером, периодический
-// reconciliation 24ч, обход по смене поколения полномочий) и пик-часы —
-// здесь же (design.md D16/D17, задача 8.1). Обращений к cldapi.dll здесь
-// нет — только интерфейсы провайдера.
+// обходов (requestWalk: rate-limit одного полного за WalkMinInterval,
+// отложенные обходы с единственным таймером, периодический reconciliation
+// 24ч, обход по смене поколения полномочий) — здесь же (design.md D16/D17,
+// задача 8.1; окно пик-часов снято — fix-cfapi-events-v02-semantics,
+// решение владельца № 8). Обращений к cldapi.dll здесь нет — только
+// интерфейсы провайдера.
 package cfprovider
 
 import (
@@ -241,10 +242,12 @@ func localScanIdentity(info *cfapi.CFPlaceholderStandardInfo, isPlaceholder bool
 // — вызов из reconcileDir с УСПЕШНО полученным листингом каталога:
 // каталог с не полученным листингом обходится без удалений, populateDirectory
 // не вызывается после ошибки listDirWalk). Призрак — own-плейсхолдер in-sync,
-// не pinned, без операций журнала, отсутствующий в листинге своего каталога.
-// Гонки с применителем закрывает журнал касаний (walkSkipTouched); занятая
-// запись (открытый дескриптор) — пропуск: призрак дойдёт на следующем
-// обходе. Порядок мутаций — «файл → индекс» (design.md D3).
+// без операций журнала, отсутствующий в листинге своего каталога; pinned
+// призрак удаляется так же (fix-cfapi-events-v02-semantics 6.2: решение
+// владельца B0 v0.2 № 3, гейт Q6 снят владельцем 07.12). Гонки с применителем
+// закрывает журнал касаний (walkSkipTouched); занятая запись (открытый
+// дескриптор) — пропуск: призрак дойдёт на следующем обходе. Порядок мутаций
+// — «файл → индекс» (design.md D3).
 func (p *Provider) removeGhost(ctx context.Context, rel, local string) {
 	if p.events == nil {
 		return // прежнее поведение (stale U16 — не трогаем)
@@ -262,8 +265,8 @@ func (p *Provider) removeGhost(ctx context.Context, rel, local string) {
 		return // исполнится replayer'ом — не призрак
 	}
 	st := p.localPlaceholderState(local, ino)
-	if st.identity != identityOwn || st.pinned || !st.inSync {
-		return // правки/закрепления/чужая запись — не призрак
+	if st.identity != identityOwn || !st.inSync {
+		return // правки/чужая запись — не призрак (pinned не защищает)
 	}
 	parentRel, name := splitEventPath(rel)
 	parentIno := p.events.parentInoOf(ctx, parentRel) // до мутации (design.md D6)
@@ -283,24 +286,15 @@ func (p *Provider) removeGhost(ctx context.Context, rel, local string) {
 // Планировщик обходов (design.md D16/D17, задача 8.1).
 // ---------------------------------------------------------------------------
 
-// Окно пик-часов (design.md D16, спека «Окно пик-часов»): UTC независимо от
-// локальной зоны, понедельник–пятница, [06:00:00; 10:00:00) — секунды от
-// полуночи. Константы — дефолт P-значений конфига (EventsConfig.Peak*UTC,
-// неположительные лечатся здесь же).
-const (
-	peakStartUTC = 6 * 3600  // 09:00:00 МСК, включительно
-	peakEndUTC   = 10 * 3600 // 13:00:00 МСК, не включительно
-)
-
 // walkRetryRunning — повторная проверка планировщика, когда полный обход уже
 // идёт (спека «Периодический reconciliation-walk»: RunWalk вернул
 // ErrWalkRunning — повторно проверять через час, второй обход не запускать).
 const walkRetryRunning = time.Hour
 
 // errWalkDeferred — обход не исполнен, а запланирован планировщиком (лимит
-// 10 мин / окно пик-часов): requestWalk возвращает его вызывающим, решающим
-// по нему (handleStarted оставляет хвостовой обход отложенным — состояние
-// syncing сохраняется, события применяются).
+// 10 мин): requestWalk возвращает его вызывающим, решающим по нему
+// (handleStarted оставляет хвостовой обход отложенным — состояние syncing
+// сохраняется, события применяются).
 var errWalkDeferred = errors.New("cfprovider: events: walk deferred by the scheduler")
 
 // walkRequest — отложенный обход планировщика: слот один (новый момент
@@ -312,7 +306,6 @@ type walkRequest struct {
 	need   WalkNeed
 	reason WalkReason
 	at     time.Time
-	peak   bool // запрошен в окне пик-часов (peak_deferred строки журнала)
 }
 
 // eventsWalkState — состояние планировщика (поле Events.ws, нулевое значение
@@ -341,23 +334,20 @@ type eventsWalkState struct {
 
 // requestWalk — планировщик обходов (design.md D13/D16, задача 8.1). Локальная
 // часть сверки (NeedLocalScan) исполняется немедленно — листинг hub не
-// запрашивается, лимит и окно пик-часов на неё не действуют. Полный обход:
-// rate-limit — не более одного полного за WalkMinInterval на процесс (точка
-// отсчёта — окончание предыдущего, lastFullWalkEnd), окно пик-часов — в окне
-// автоматические обходы не запускаются. Запрошенный в лимите/окне обход
-// переносится: момент = max(конец лимита, конец окна) + джиттер ≤30 мин для
-// пик-окна, ровно конец лимита для чистого rate-limit (спека «Лимит
-// частоты»: «обход запущен через 1 минуту»); строка журнала design.md D7
-// (`resync reason=… scheduled_at=… peak_deferred=…` / `reconcile
-// scheduled_at=…`). Первый полный обход до первого live (старт serve:
-// no-cursor, degraded-recovery) — исключение: допускается немедленно, в том
-// числе в окне (спека «Окно пик-часов»: «Старт в окне»). Повторный запрос
-// ТОЙ ЖЕ причины не перезаказывает запланированный обход (повторные
-// WatchStarted хвоста не плодят таймеры); запрос другой причины ставится в
-// единственный слот, если его момент раньше (поздний reconciliation не
-// отменяет более ранний resync/authz — design.md D16 «таймер один»).
-// Возвращаемое значение: nil — обход исполнен; errWalkDeferred — запланирован
-// (состояние syncing сохраняет вызывающий); прочая ошибка — отказ хука.
+// запрашивается, лимит на неё не действует. Полный обход: rate-limit — не
+// более одного полного за WalkMinInterval на процесс (точка отсчёта —
+// окончание предыдущего, lastFullWalkEnd). Запрошенный в лимите обход
+// переносится ровно на конец лимита (спека «Лимит частоты»: «обход запущен
+// через 1 минуту»); строка журнала design.md D7 (`resync reason=…
+// scheduled_at=…` / `reconcile scheduled_at=…`). Первый полный обход до
+// первого live (старт serve: no-cursor, degraded-recovery) — исключение:
+// допускается немедленно. Повторный запрос ТОЙ ЖЕ причины не перезаказывает
+// запланированный обход (повторные WatchStarted хвоста не плодят таймеры);
+// запрос другой причины ставится в единственный слот, если его момент раньше
+// (поздний reconciliation не отменяет более ранний resync/authz — design.md
+// D16 «таймер один»). Возвращаемое значение: nil — обход исполнен;
+// errWalkDeferred — запланирован (состояние syncing сохраняет вызывающий);
+// прочая ошибка — отказ хука.
 func (e *Events) requestWalk(ctx context.Context, need WalkNeed, reason WalkReason) error {
 	if e.hooks.Walk == nil {
 		return nil
@@ -370,7 +360,6 @@ func (e *Events) requestWalk(ctx context.Context, need WalkNeed, reason WalkReas
 	}
 	now := e.nowFn()
 	exempt := e.walkStartupExempt()
-	peak := e.inPeakWindow(now)
 	limitAt := time.Time{}
 	if mi := e.walkMinInterval(); mi > 0 {
 		if end := e.lastFullWalkEndTime(); !end.IsZero() {
@@ -378,26 +367,14 @@ func (e *Events) requestWalk(ctx context.Context, need WalkNeed, reason WalkReas
 		}
 	}
 	var deferTo time.Time
-	if !exempt {
-		switch {
-		case limitAt.After(now) && peak:
-			// лимит и окно: max(конец лимита, конец окна) + джиттер (design.md D16)
-			at := limitAt
-			if pEnd := e.peakEndOfDay(now); pEnd.After(at) {
-				at = pEnd
-			}
-			deferTo = at.Add(e.walkJitter())
-		case limitAt.After(now):
-			deferTo = limitAt // ровно конец лимита (спека «Лимит частоты»)
-		case peak:
-			deferTo = e.nextOutsidePeak(now) // конец окна того же дня + джиттер
-		}
+	if !exempt && limitAt.After(now) {
+		deferTo = limitAt // ровно конец лимита (спека «Лимит частоты»)
 	}
 	if deferTo.IsZero() || !deferTo.After(now) {
 		return e.executeWalk(ctx, need, reason)
 	}
-	e.wsSchedule(walkRequest{ctx: ctx, need: need, reason: reason, at: deferTo, peak: peak},
-		e.walkLogLine(reason, deferTo, peak))
+	e.wsSchedule(walkRequest{ctx: ctx, need: need, reason: reason, at: deferTo},
+		e.walkLogLine(reason, deferTo))
 	return errWalkDeferred
 }
 
@@ -489,15 +466,11 @@ func (e *Events) armReconcileFromMark(ctx context.Context) {
 
 // scheduleReconcileAt — назначить периодический обход от базового момента
 // base (сейчас — по завершении обхода, отметка — на старте со свежей
-// отметкой): base + ReconcileInterval + джиттер [0;30мин]; момент в окне
-// пик-часов — перенос на конец окна того же дня (+ джиттер, сценарий
-// «Попадание в окно»; пока действует требование «Окно пик-часов» — их судьбу
-// решает fix-cfapi-events-v02-semantics).
+// отметкой): base + ReconcileInterval + джиттер [0;30мин], в любой день и час
+// (спека «Периодический reconciliation-walk»; окно пик-часов снято —
+// fix-cfapi-events-v02-semantics, решение владельца № 8).
 func (e *Events) scheduleReconcileAt(ctx context.Context, base time.Time) {
 	at := base.Add(e.reconcileInterval()).Add(e.walkJitter())
-	if e.inPeakWindow(at) { // пока действует требование «Окно пик-часов»
-		at = e.peakEndOfDay(at).Add(e.walkJitter())
-	}
 	e.wsSchedule(walkRequest{ctx: ctx, need: NeedFullWalk, reason: WalkReasonScheduled24h, at: at},
 		fmt.Sprintf("[events] reconcile scheduled_at=%s", at.UTC().Format(time.RFC3339)))
 }
@@ -516,7 +489,7 @@ func (e *Events) wsRun() {
 	if errors.Is(err, ErrWalkRunning) {
 		at := e.nowFn().Add(walkRetryRunning)
 		e.wsSchedule(walkRequest{ctx: req.ctx, need: req.need, reason: req.reason, at: at},
-			e.walkLogLine(req.reason, at, false))
+			e.walkLogLine(req.reason, at))
 	}
 }
 
@@ -651,9 +624,9 @@ func (e *Events) wsResetTail() {
 	e.ws.mu.Unlock()
 }
 
-// walkStartupExempt — исключение стартового обхода (design.md D16: «стартовый
-// обход при запуске — исключение», спека «Окно пик-часов»: «Старт в окне»):
-// первый полный обход процесса, пока канал ни разу не был live.
+// walkStartupExempt — исключение стартового обхода (design.md D16:
+// «стартовый обход при запуске — исключение»): первый полный обход процесса,
+// пока канал ни разу не был live.
 func (e *Events) walkStartupExempt() bool {
 	e.ws.mu.Lock()
 	defer e.ws.mu.Unlock()
@@ -661,12 +634,11 @@ func (e *Events) walkStartupExempt() bool {
 }
 
 // pendingWalk — отложенный обход планировщика (диагностика и тесты задачи
-// 8.1): причина, момент исполнения, признак peak-переноса; ok=false —
-// ничего не запланировано.
-func (e *Events) pendingWalk() (reason WalkReason, at time.Time, peak, ok bool) {
+// 8.1): причина и момент исполнения; ok=false — ничего не запланировано.
+func (e *Events) pendingWalk() (reason WalkReason, at time.Time, ok bool) {
 	e.ws.mu.Lock()
 	defer e.ws.mu.Unlock()
-	return e.ws.pending.reason, e.ws.pending.at, e.ws.pending.peak, e.ws.hasPending
+	return e.ws.pending.reason, e.ws.pending.at, e.ws.hasPending
 }
 
 // lastFullWalkEndTime — момент окончания последнего полного обхода
@@ -679,59 +651,13 @@ func (e *Events) lastFullWalkEndTime() time.Time {
 
 // walkLogLine — строка планирования обхода (design.md D7): reconcile — для
 // периодического обхода (только момент), resync — для повторных синхронизаций
-// и authz (причина + peak_deferred). RFC3339 UTC, без путей и курсоров.
-func (e *Events) walkLogLine(reason WalkReason, at time.Time, peak bool) string {
+// и authz (причина). RFC3339 UTC, без путей и курсоров.
+func (e *Events) walkLogLine(reason WalkReason, at time.Time) string {
 	if reason == WalkReasonScheduled24h {
 		return fmt.Sprintf("[events] reconcile scheduled_at=%s", at.UTC().Format(time.RFC3339))
 	}
-	return fmt.Sprintf("[events] resync reason=%s scheduled_at=%s peak_deferred=%t",
-		reason, at.UTC().Format(time.RFC3339), peak)
-}
-
-// inPeakWindow — окно пик-часов для момента t (design.md D16): UTC независимо
-// от локальной зоны, понедельник–пятница, [PeakStartUTC; PeakEndUTC);
-// неположительные границы конфига лечатся константами по умолчанию.
-func (e *Events) inPeakWindow(t time.Time) bool {
-	u := t.UTC()
-	if wd := u.Weekday(); wd == time.Saturday || wd == time.Sunday {
-		return false
-	}
-	s := u.Hour()*3600 + u.Minute()*60 + u.Second()
-	start, end := e.peakBounds()
-	return s >= start && s < end
-}
-
-// nextOutsidePeak — ближайший момент вне окна (design.md D16): сегодня
-// 10:00:00 UTC + джиттер [0;30мин]; если момент не позже now — сейчас
-// (вызывающий проверит лимит: исполнение без отсрочки проходит requestWalk).
-func (e *Events) nextOutsidePeak(now time.Time) time.Time {
-	at := e.peakEndOfDay(now).Add(e.walkJitter())
-	if !at.After(now) {
-		return now
-	}
-	return at
-}
-
-// peakEndOfDay — конец окна пик-часов дня момента t (перенос «на конец окна
-// того же дня» — design.md D16).
-func (e *Events) peakEndOfDay(t time.Time) time.Time {
-	_, end := e.peakBounds()
-	u := t.UTC()
-	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC).
-		Add(time.Duration(end) * time.Second)
-}
-
-// peakBounds — границы окна в секундах от полуночи UTC (P-значения; у
-// DefaultEventsConfig это peakStartUTC/peakEndUTC).
-func (e *Events) peakBounds() (start, end int) {
-	start, end = e.cfg.PeakStartUTC, e.cfg.PeakEndUTC
-	if start <= 0 {
-		start = peakStartUTC
-	}
-	if end <= 0 {
-		end = peakEndUTC
-	}
-	return start, end
+	return fmt.Sprintf("[events] resync reason=%s scheduled_at=%s",
+		reason, at.UTC().Format(time.RFC3339))
 }
 
 // walkMinInterval — минимальный интервал между полными обходами

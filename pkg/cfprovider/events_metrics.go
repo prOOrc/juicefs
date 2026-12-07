@@ -31,7 +31,7 @@
 // надёжнее: значения точны на любой срез скрейпа, нет второго источника
 // правды. Скалярные gauges буфера и очереди отложенных (у структур уже есть
 // потокобезопасные Len/Bytes/len) синхронизируются периодически — из тика
-// опроса отложенных применителя (syncEventGauges, раз в DeferredPoll).
+// опроса отложенных применителя (syncEventGauges, раз в DeferTick).
 package cfprovider
 
 import (
@@ -183,7 +183,7 @@ func (e *Events) markStateMetrics(st EventsState) {
 
 // syncEventGauges — скалярные gauges буфера и очереди отложенных (вид над
 // готовыми потокобезопасными Len/Bytes/len); вызывается из тика опроса
-// отложенных применителя (events_apply.go, раз в DeferredPoll).
+// отложенных применителя (events_apply.go, раз в DeferTick).
 func (e *Events) syncEventGauges() {
 	eventsDeferredGauge.Set(float64(e.defq.len()))
 	eventsBufferedEvents.Set(float64(e.buf.Len()))

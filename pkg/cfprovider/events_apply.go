@@ -155,11 +155,7 @@ func (e *Events) startApplier(ctx context.Context) {
 	}()
 	go func() {
 		defer close(e.applyStop)
-		poll := e.cfg.DeferredPoll
-		if poll <= 0 {
-			poll = DefaultEventsConfig().DeferredPoll
-		}
-		ticker := time.NewTicker(poll)
+		ticker := time.NewTicker(e.deferTick())
 		defer ticker.Stop()
 		for {
 			select {
@@ -438,9 +434,12 @@ func (e *Events) journalHoldsUnder(rel string) bool {
 	return e.p.journal != nil && e.p.journal.HasOpsUnder(rel)
 }
 
-// deferEvent — снять событие в отложенные (design.md D12): ключ lower(path),
-// новое заменяет старое; срок по причине (busy 60с, journal 600с). Курсор
-// при этом НЕ удерживается (позиция сообщена в обычном порядке).
+// deferEvent — снять событие в отложенные (design.md D12; нарастающая пауза
+// fix-cfapi-events-v02-semantics 7.1 — решение владельца № 4): ключ
+// lower(path), первое отложение — пауза DeferTick (1с), повтор той же записи
+// — удвоенная до DeferRetryMax (32с), новое событие с тем же ключом —
+// пауза сброшена; срок 60с для busy и для journal. Курсор при этом НЕ
+// удерживается (позиция сообщена в обычном порядке).
 func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -452,7 +451,7 @@ func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 		ttl = e.cfg.JournalDeferTTL
 	}
 	if ttl <= 0 {
-		ttl = DefaultEventsConfig().BusyDeferTTL
+		ttl = DefaultEventsConfig().JournalDeferTTL
 	}
 	if !e.defq.put(deferredEvent{
 		typ:    eventTypeToken(ev.GetType()),
@@ -460,9 +459,8 @@ func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 		low:    strings.ToLower(rel),
 		ino:    ev.GetInode(),
 		reason: reason,
-		until:  time.Now().Add(ttl),
 		ev:     ev,
-	}) {
+	}, e.nowFn(), ttl, e.deferTick(), e.deferRetryMax()) {
 		e.incCounter(cntDeferDropped)
 		logger.Warnf("events apply %s: deferred queue overflow; skipped (inode %d)", eventTypeToken(ev.GetType()), ev.GetInode())
 		return verdictSkipped
@@ -473,6 +471,24 @@ func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 		e.incCounter(cntJournal)
 	}
 	return verdictDeferred
+}
+
+// deferTick — базовый тик применителя и первая пауза повтора отложенных
+// (P-значение); неположительное лечится дефолтом (конвенция Run).
+func (e *Events) deferTick() time.Duration {
+	if e.cfg.DeferTick <= 0 {
+		return DefaultEventsConfig().DeferTick
+	}
+	return e.cfg.DeferTick
+}
+
+// deferRetryMax — потолок паузы повтора отложенных (P-значение);
+// неположительное лечится дефолтом.
+func (e *Events) deferRetryMax() time.Duration {
+	if e.cfg.DeferRetryMax <= 0 {
+		return DefaultEventsConfig().DeferRetryMax
+	}
+	return e.cfg.DeferRetryMax
 }
 
 // lookupBackendEntry — Lookup записи меты по родителю/имени (design.md D12
@@ -515,10 +531,11 @@ func metaEventOf(ev *pb.WatchEvent, en BackendEntry) *pb.WatchEvent {
 }
 
 // retryDeferred — один проход опроса отложенных (вызывается применителем
-// раз в cfg.DeferredPoll): истёкшие снимаются с Warn и счётчиком;
-// освободившиеся — перечитываются из меты и применяются (design.md D12).
+// раз в cfg.DeferTick): истёкшие снимаются с Warn и счётчиком; не дозревшие
+// до retryAt ждут следующего тика; освободившиеся — перечитываются из меты
+// и применяются (design.md D12).
 func (e *Events) retryDeferred(ctx context.Context) {
-	now := time.Now()
+	now := e.nowFn()
 	for _, d := range e.defq.snapshot() {
 		if ctx.Err() != nil {
 			return
@@ -529,6 +546,9 @@ func (e *Events) retryDeferred(ctx context.Context) {
 				logger.Warnf("events apply %s: deferred %s expired; skipped (inode %d)", d.typ, d.reason, d.ino)
 			}
 			continue
+		}
+		if d.retryAt.After(now) {
+			continue // пауза повтора ещё не истекла (нарастающая пауза — 7.1)
 		}
 		if d.reason == deferReasonJournal && e.journalHolds(d.path) {
 			continue // операция журнала ещё в работе — ждём дальше
@@ -763,10 +783,11 @@ func (e *Events) createRecord(ctx context.Context, parentRel, rel, local string,
 	}
 }
 
-// applyFileDeleted — FILE_DELETED по таблице design.md D4: записи нет →
-// без действий; own in-sync, не pinned, без журнала → markSelfEvent →
-// удалить файл → удалить запись индекса → InvalidateEntry; правки/pinned/
-// журнал/plain/foreign → skip + Warn; busy → отложить. Файл удаляется
+// applyFileDeleted — FILE_DELETED по таблице design.md D4 (в редакции B0
+// v0.2: pinned не защищает чистую запись — решение владельца № 1): записи
+// нет → без действий; own in-sync (pinned или нет) без журнала →
+// markSelfEvent → удалить файл → удалить запись индекса → InvalidateEntry;
+// правки/журнал/plain/foreign → skip + Warn; busy → отложить. Файл удаляется
 // раньше записи индекса (design.md D3: сбой между шагами оставляет запись
 // индекса без файла — её уберёт очередь удаления при следующей сверке).
 func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
@@ -798,12 +819,9 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned {
-		e.incCounter(cntPinned)
-		logger.Warnf("events apply FILE_DELETED: pinned; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
 	if !st.inSync {
+		// правленная запись остаётся: правки выгружаются по своему пути
+		// (конфликтная копия удалению не нужна — решение владельца № 4)
 		e.incCounter(cntOutOfSync)
 		logger.Warnf("events apply FILE_DELETED: out-of-sync; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
@@ -831,18 +849,21 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 	return verdictApplied
 }
 
-// applyFileRenamed — FILE_RENAMED по таблице design.md D4 и
+// applyFileRenamed — FILE_RENAMED по таблице design.md D4 (в редакции B0
+// v0.2: чистый pinned источник переносится — решение владельца № 1; правленый
+// источник — skip, остаётся на старом пути — решение № 4) и
 // fix-cfapi-events-echo-identity D5–D7: old_path пуст, записи по old_path
 // нет или её inode отличен от ненулевого inode события → как
 // FILE_CREATED(new_path) (identity-first: по старому пути другой файл —
-// перенести нечего); журнал на старом или новом, старый pinned/вне
-// in-sync → skip + Warn; новое имя занято не-чистой целью (plain, foreign,
-// правки, pinned, журнал) → skip + Warn + счётчик; занято чистым
-// own-плейсхолдером (призрак) → цель удаляется (файл → индекс; busy —
-// отложить) и перенос выполняется; иначе markSelfEvent на оба пути,
-// markSelfRename пары ДО os.Rename (эхо опознаётся по паре), os.Rename
-// (identity сохраняется), восстановление in-sync записи, indexAfterBackendRename →
-// инвалидация обоих входов и атрибута; busy → отложить.
+// перенести нечего); журнал на старом или новом → skip + Warn; источник вне
+// in-sync → skip + Warn + счётчик (запись остаётся на старом пути); новое
+// имя занято не-чистой целью (plain, foreign, правки, pinned, журнал) →
+// skip + Warn + счётчик; занято чистым own-плейсхолдером (призрак) → цель
+// удаляется (файл → индекс; busy — отложить) и перенос выполняется; иначе
+// markSelfEvent на оба пути, markSelfRename пары ДО os.Rename (эхо
+// опознаётся по паре), os.Rename (identity сохраняется), восстановление
+// in-sync записи, indexAfterBackendRename → инвалидация обоих входов и
+// атрибута; busy → отложить.
 func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	newRel, ok := eventPathOf(ev.GetPath())
 	oldRel, oldOK := eventPathOf(ev.GetOldPath())
@@ -870,7 +891,9 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 	newParentIno := e.parentInoOf(ctx, newParentRel) // до мутации
 	oldParentIno := e.parentInoOf(ctx, oldParentRel)
 	// Гейты skip + Warn (спека: вторая проверка — до решения о занятой
-	// цели): журнал на любом из путей, старый pinned/вне in-sync.
+	// цели): журнал на любом из путей, источник вне in-sync. Pinned источник
+	// переносится наравне с чистым (fix-cfapi-events-v02-semantics 4.1 —
+	// решение владельца № 1).
 	if e.journalHolds(oldRel) || e.journalHolds(newRel) {
 		logger.Warnf("events apply FILE_RENAMED: journal operation pending; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
@@ -880,8 +903,11 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_RENAMED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned || !st.inSync {
-		logger.Warnf("events apply FILE_RENAMED: source pinned or edited; skipped (inode %d)", ev.GetInode())
+	if !st.inSync {
+		// правленый источник остаётся на старом пути (решение владельца № 4):
+		// правки выгружаются по нему, серверная версия появится на новом имени
+		e.incCounter(cntOutOfSync)
+		logger.Warnf("events apply FILE_RENAMED: source edited; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
 	}
 	// Занятое имя (fix-cfapi-events-echo-identity D6): чистый own-плейсхолдер
@@ -1163,16 +1189,12 @@ func (e *Events) applyDirDeleted(ctx context.Context, ev *pb.WatchEvent) applyVe
 
 // removeDirRecord — удалить пустой каталог и его запись (общий хвост
 // DIR_DELETED: файл раньше индекса, инвалидация после; busy — отложить
-// исходное событие).
+// исходное событие). Pinned каталог не защищён (fix-cfapi-events-v02-semantics
+// 3.3: решение владельца № 1).
 func (e *Events) removeDirRecord(ctx context.Context, rel, local string, ino, parentIno uint64, name string, ev *pb.WatchEvent) applyVerdict {
 	st := e.p.localPlaceholderState(local, ino)
 	if st.identity != identityOwn {
 		logger.Warnf("events apply DIR_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
-		return verdictSkipped
-	}
-	if st.pinned {
-		e.incCounter(cntPinned)
-		logger.Warnf("events apply DIR_DELETED: pinned; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
 	}
 	e.p.markSelfEvent(strings.ToLower(rel))
@@ -1194,14 +1216,15 @@ func (e *Events) removeDirRecord(ctx context.Context, rel, local string, ino, pa
 	return verdictApplied
 }
 
-// applyDirMoved — DIR_MOVED по таблице design.md D4/D5 и
-// fix-cfapi-events-echo-identity D5: old_path пуст, записи по old_path нет
-// или её inode отличен от ненулевого inode события → как
+// applyDirMoved — DIR_MOVED по таблице design.md D4/D5 (в редакции B0 v0.2:
+// pinned в старом поддереве не препятствует его удалению — решение владельца
+// № 1/№ 5) и fix-cfapi-events-echo-identity D5: old_path пуст, записи по
+// old_path нет или её inode отличен от ненулевого inode события → как
 // DIR_CREATED(new_path) (identity-first: по старому пути другой каталог —
 // перенести нечего); old_path и new_path существуют → новое авторитетно
 // ТОЛЬКО при совпадении inode записи нового пути с inode события, иначе —
 // skip + Warn + счётчик: удалить старое поддерево (нет журнала под
-// old_path, нет pinned, нет занятых дескрипторов — иначе skip + Warn);
+// old_path и нет занятых дескрипторов — иначе skip + Warn);
 // old_path есть, new_path нет, под old_path журнал → skip + Warn; иначе —
 // достроить родителей new_path → markSelfEvent на оба пути, markSelfRename
 // пары ДО os.Rename → os.Rename → indexAfterBackendDirRename → инвалидация
@@ -1254,9 +1277,10 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 			logger.Warnf("events apply DIR_MOVED: target holds another directory; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
-		// новое авторитетно, старое долой
-		if e.journalHoldsUnder(oldRel) || e.hasPinnedUnder(oldRel) {
-			logger.Warnf("events apply DIR_MOVED: old subtree journaled or pinned; skipped (inode %d)", ev.GetInode())
+		// новое авторитетно, старое долой (pinned под старым не препятствует:
+		// копия поддерева построена обходом без pin — решение владельца № 1/№ 5)
+		if e.journalHoldsUnder(oldRel) {
+			logger.Warnf("events apply DIR_MOVED: old subtree journaled; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
 		e.p.markSelfEvent(strings.ToLower(oldRel))
@@ -1312,19 +1336,4 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	e.invalidateAttr(ev.GetInode())
 	e.incCounter(cntApplied)
 	return verdictApplied
-}
-
-// hasPinnedUnder — есть ли pinned записи в каталоге rel или под ним
-// (гейт DIR_MOVED «новое поддерево уже построено»).
-func (e *Events) hasPinnedUnder(rel string) bool {
-	entries := e.p.idx.PathsInDir(rel)
-	if ino, ok := e.p.idx.LookupPath(rel); ok {
-		entries = append(entries, IndexPathEntry{Ino: ino, Path: rel})
-	}
-	for _, en := range entries {
-		if st := e.p.localPlaceholderState(localJoin(e.p.root, en.Path), en.Ino); st.pinned {
-			return true
-		}
-	}
-	return false
 }

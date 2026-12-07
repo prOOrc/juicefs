@@ -528,12 +528,12 @@ func TestEventsStartupFreshMarkArmsReconcileFromMark(t *testing.T) {
 		t.Fatalf("хук Walk = %+v, ожидается один NeedLocalScan/startup без полного обхода", calls)
 	}
 	// Периодический обход — от отметки: mark + 24 ч + джиттер [0;30мин].
-	reason, at, peak, ok := e.pendingWalk()
+	reason, at, ok := e.pendingWalk()
 	mark := now.Add(-2 * time.Hour)
 	lo := mark.Add(24 * time.Hour) // вторник 18:00 UTC
 	hi := lo.Add(30 * time.Minute)
-	if !ok || reason != WalkReasonScheduled24h || peak {
-		t.Fatalf("pendingWalk = (%s, %s, peak=%v, %v), ожидается scheduled-24h вне окна", reason, at, peak, ok)
+	if !ok || reason != WalkReasonScheduled24h {
+		t.Fatalf("pendingWalk = (%s, %s, %v), ожидается scheduled-24h", reason, at, ok)
 	}
 	if at.Before(lo) || at.After(hi) {
 		t.Fatalf("scheduled_at = %s, ожидается [%s; %s] (отметка + 24 ч + джиттер, не «сейчас»)", at, lo, hi)

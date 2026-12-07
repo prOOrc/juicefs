@@ -249,7 +249,7 @@ func TestEventsBufferMemoryBudget(t *testing.T) {
 
 	payload := strings.Repeat("x", 2048) // полезная нагрузка события ~2 КиБ
 	const total = 8192
-	var peak int64
+	var highWater int64
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -259,8 +259,8 @@ func TestEventsBufferMemoryBudget(t *testing.T) {
 				t.Errorf("push отклонил событие %d — отбрасывание запрещено", i)
 				return
 			}
-			if b := buf.Bytes(); b > peak {
-				peak = b
+			if b := buf.Bytes(); b > highWater {
+				highWater = b
 			}
 		}
 	}()
@@ -280,8 +280,8 @@ func TestEventsBufferMemoryBudget(t *testing.T) {
 	if received != total {
 		t.Fatalf("принято %d событий, ожидается %d (ничего не отброшено)", received, total)
 	}
-	if peak <= 0 || peak > cfg.MemoryBudget {
-		t.Fatalf("учтённый размер буфера в пике = %d, ожидается (0; %d]", peak, cfg.MemoryBudget)
+	if highWater <= 0 || highWater > cfg.MemoryBudget {
+		t.Fatalf("учтённый размер буфера в пике = %d, ожидается (0; %d]", highWater, cfg.MemoryBudget)
 	}
 	if buf.Len() != 0 || buf.Bytes() != 0 {
 		t.Fatalf("буфер не опустошён: len=%d bytes=%d", buf.Len(), buf.Bytes())
@@ -306,9 +306,10 @@ func TestEventsDefaultConfigValues(t *testing.T) {
 		{"MemoryBudget", float64(cfg.MemoryBudget), float64(32 << 20)},
 		{"TouchJournalMax", float64(cfg.TouchJournalMax), 32768},
 		{"DeferredMax", float64(cfg.DeferredMax), 4096},
-		{"DeferredPoll", float64(cfg.DeferredPoll), float64(2 * time.Second)},
+		{"DeferTick", float64(cfg.DeferTick), float64(time.Second)},
+		{"DeferRetryMax", float64(cfg.DeferRetryMax), float64(32 * time.Second)},
 		{"BusyDeferTTL", float64(cfg.BusyDeferTTL), float64(60 * time.Second)},
-		{"JournalDeferTTL", float64(cfg.JournalDeferTTL), float64(600 * time.Second)},
+		{"JournalDeferTTL", float64(cfg.JournalDeferTTL), float64(60 * time.Second)},
 		{"CursorMaxBytes", float64(cfg.CursorMaxBytes), 4096},
 		{"CursorSaveEvents", float64(cfg.CursorSaveEvents), 500},
 		{"CursorSaveInterval", float64(cfg.CursorSaveInterval), float64(5 * time.Second)},
@@ -322,8 +323,6 @@ func TestEventsDefaultConfigValues(t *testing.T) {
 		{"WalkMinInterval", float64(cfg.WalkMinInterval), float64(10 * time.Minute)},
 		{"ReconcileInterval", float64(cfg.ReconcileInterval), float64(24 * time.Hour)},
 		{"ReconcileJitter", float64(cfg.ReconcileJitter), float64(30 * time.Minute)},
-		{"PeakStartUTC", float64(cfg.PeakStartUTC), 6 * 3600},
-		{"PeakEndUTC", float64(cfg.PeakEndUTC), 10 * 3600},
 		{"MtimeSlack", float64(cfg.MtimeSlack), float64(2 * time.Second)},
 		{"StatsInterval", float64(cfg.StatsInterval), float64(10 * time.Minute)},
 		{"ShutdownTimeout", float64(cfg.ShutdownTimeout), float64(5 * time.Second)},
