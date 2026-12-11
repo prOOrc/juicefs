@@ -28,6 +28,9 @@
 //	    события watcher'а) → очередь выгрузки (коалисер пула; до его
 //	    поднятия — журнал операций, спека «Сверка при старте»: «локальные
 //	    файлы без плейсхолдера и плейсхолдеры вне состояния in-sync»);
+//	    dirty-плейсхолдер без записи backend — страховка переживания правки
+//	    (change cfapi-surviving-edit): идемпотентная постановка в журнал
+//	    операций вместо призрака;
 //	(б) записи индекса без локального файла → очередь удаления backend
 //	    через журнал («записи индекса, отсутствующие на диске в каталогах
 //	    с завершённым наполнением»; только созданные провайдером — по
@@ -116,8 +119,24 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 		// (потерянные события watcher'а) — выгрузка; плейсхолдер без записи
 		// backend — при выключенной подписке stale (U16) — не трогаем, при
 		// включённой — кандидат в призраки (design.md D15, задача 7.1).
-		isPh, _, err := p.standardOnce(local)
+		isPh, inSync, err := p.standardOnce(local)
 		if err == nil && isPh {
+			if !inSync {
+				// Страховка переживания правки (change cfapi-surviving-edit):
+				// dirty-запись без записи hub — правка пережила серверное
+				// удаление/переименование, а постановка применителя потеряна
+				// (skip до падения serve; состояние dirty в индексе
+				// осталось). Идемпотентная постановка OpUpload — гард
+				// HasPending (повтор уже ведёт replayer); запись известна по
+				// индексу — без неё identity недоказуема (как у removeGhost).
+				// removeGhost для dirty по-прежнему не трогает (правка — не
+				// призрак), его защита для не-dirty не менялась.
+				if _, known := p.idx.LookupPath(rel); known && (p.journal == nil || !p.journal.HasPending(OpUpload, rel)) {
+					logger.Infof("reconcile %s: surviving edit absent from hub; upload queued [surviving_edit_reconcile]", rel)
+					p.journalAdd(JournalOp{Type: OpUpload, Path: rel})
+				}
+				continue
+			}
 			p.removeGhost(ctx, rel, local)
 			continue
 		}

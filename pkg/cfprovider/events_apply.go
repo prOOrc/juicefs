@@ -23,7 +23,9 @@
 // каждой мутацией, порядок «файл → индекс» при удалении, инвалидация
 // fs.InvalidateEntry/InvalidateAttr после мутаций. В журнал выгрузки
 // применитель не пишет ни в одном режиме (design.md D18); xattrs
-// игнорируются. Строки журнала — без путей: корреляция по типу и inode.
+// игнорируются. Строки журнала — без путей: корреляция по типу и inode
+// (исключение — маркеры переживания правки surviving_edit_* в logger'е:
+// путь по требованию учёта, change cfapi-surviving-edit).
 package cfprovider
 
 import (
@@ -73,6 +75,11 @@ const (
 	cntInvalid   // невалидные пути событий
 	cntRootMoved // DIR_DELETED пути "/" (design.md D6)
 	cntOutOfSync // skip: запись вне in-sync
+	// Пережившая правка (change cfapi-surviving-edit): серверное удаление/
+	// переименование dirty-записи — правка побеждает, выгрузка поставлена
+	// (наблюдаемость цикла восстановления записи).
+	cntSurvivedDelete
+	cntSurvivedRename
 	cntReconnects
 	// Счётчики согласования обхода с применителем (design.md D15, задача
 	// 7.1): пропуск мутации walk по журналу касаний, предохранитель
@@ -869,9 +876,12 @@ func (e *Events) createRecord(ctx context.Context, parentRel, rel, local string,
 // v0.2: pinned не защищает чистую запись — решение владельца № 1): записи
 // нет → без действий; own in-sync (pinned или нет) без журнала →
 // markSelfEvent → удалить файл → удалить запись индекса → InvalidateEntry;
-// правки/журнал/plain/foreign → skip + Warn; busy → отложить. Файл удаляется
-// раньше записи индекса (design.md D3: сбой между шагами оставляет запись
-// индекса без файла — её уберёт очередь удаления при следующей сверке).
+// правка (вне in-sync) → правка побеждает: файл остаётся, выгрузка
+// поставлена по текущему пути + счётчик и маркер surviving_edit_delete
+// (change cfapi-surviving-edit); журнал/plain/foreign → skip + Warn;
+// busy → отложить. Файл удаляется раньше записи индекса (design.md D3:
+// сбой между шагами оставляет запись индекса без файла — её уберёт очередь
+// удаления при следующей сверке).
 func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -902,11 +912,25 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 		return verdictSkipped
 	}
 	if !st.inSync {
-		// правленная запись остаётся: правки выгружаются по своему пути
-		// (конфликтная копия удалению не нужна — решение владельца № 4)
-		e.incCounter(cntOutOfSync)
-		logger.Warnf("events apply FILE_DELETED: out-of-sync; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
+		// Правка побеждает удаление (change cfapi-surviving-edit, решение
+		// владельца 11.12: довыгрузка пережившей правки — приоритет над
+		// skip-веткой применителя): файл остаётся на диске, выгрузка
+		// ставится по текущему пути — запись backend возникает снова, после
+		// выгрузки файл in-sync. Конфликтная копия при удалении не
+		// создаётся (решение владельца № 4). Постановка — journalAdd-форма;
+		// HasPending и дедупликация журнала (ключ Type+lower(Path))
+		// гардируют дубли. verdictApplied: событие доведено до разрешающего
+		// действия — постановки выгрузки (локальных мутаций применитель не
+		// делает, skip-исхода нет); исполнение — штатный конвейер runIngest:
+		// dirty-плейсхолдер, state query успешен → not-in-sync → upload
+		// (skip-гейт skipKnownUnchanged не задействован — файл остаётся
+		// плейсхолдером, NOT_A_CLOUD_FILE не возникает).
+		if e.p.journal == nil || !e.p.journal.HasPending(OpUpload, rel) {
+			e.p.journalAdd(JournalOp{Type: OpUpload, Path: rel})
+		}
+		e.incCounter(cntSurvivedDelete)
+		logger.Infof("events apply FILE_DELETED: surviving edit; upload queued [surviving_edit_delete] %s (inode %d)", rel, ev.GetInode())
+		return verdictApplied
 	}
 	if e.journalHolds(rel) {
 		logger.Warnf("events apply FILE_DELETED: journal operation pending; skipped (inode %d)", ev.GetInode())
@@ -941,8 +965,10 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 // нет или её inode отличен от ненулевого inode события →
 // как FILE_CREATED(new_path) (identity-first: по старому пути другой файл —
 // перенести нечего); журнал на старом или новом → skip + Warn; источник
-// вне in-sync → skip + Warn + счётчик (запись остаётся на старом пути);
-// новое имя занято plain/foreign/журналом → skip + Warn + счётчик; занято
+// вне in-sync → правка побеждает, сплит по именам: файл остаётся на старом
+// пути, выгрузка ставится по нему + счётчик и маркер surviving_edit_rename
+// (change cfapi-surviving-edit); новое имя занято plain/foreign/журналом →
+// skip + Warn + счётчик; занято
 // правленой own-целью (вне in-sync) → конфликтная копия цели
 // (makeConflictCopy; отказ — конфликт без мутаций) и перенос; занято
 // чистым own-плейсхолдером (in-sync, pinned или нет — призрак) → цель
@@ -991,11 +1017,21 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 		return verdictSkipped
 	}
 	if !st.inSync {
-		// правленый источник остаётся на старом пути (решение владельца № 4):
-		// правки выгружаются по нему, серверная версия появится на новом имени
-		e.incCounter(cntOutOfSync)
-		logger.Warnf("events apply FILE_RENAMED: source edited; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
+		// Правка побеждает переименование — сплит по именам (change
+		// cfapi-surviving-edit, решение владельца 11.12 — приоритет над
+		// skip-веткой): правленый источник остаётся на СТАРОМ пути и
+		// довыгружается туда — на сервере существуют обе записи (прежнее
+		// имя с правкой, новое — версия без правки), без потери и
+		// перезаписи. Следование переименованию (перенацеливание отложенной
+		// выгрузки на новый путь) — follow-up. Постановка — journalAdd-форма,
+		// дедупликация журнала (ключ Type+lower(Path)) гардирует дубли
+		// (гейт журнала выше и так снимает события на путь с ожидающей
+		// операцией — до этой ветки дубликаты постановки не доходят).
+		// Вердикт — как в ветке переживания удаления (см. applyFileDeleted).
+		e.p.journalAdd(JournalOp{Type: OpUpload, Path: oldRel})
+		e.incCounter(cntSurvivedRename)
+		logger.Infof("events apply FILE_RENAMED: surviving edit; upload queued [surviving_edit_rename] %s (inode %d)", oldRel, ev.GetInode())
+		return verdictApplied
 	}
 	// Занятое имя (fix-cfapi-events-echo-identity D6 в редакции B0 v0.2 —
 	// fix-cfapi-events-v02-semantics 4.1): правленая own-цель (вне in-sync;

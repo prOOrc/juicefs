@@ -376,8 +376,10 @@ func TestLocalScanSkipsTouchedEntries(t *testing.T) {
 
 	// Запись индекса без файла на диске: без журнала касаний очередь
 	// удаления сверки взяла бы её. STANDARD-состояние — own вне in-sync:
-	// FILE_DELETED применителя завершится skip (индекс останется), но путь
-	// будет записан в журнал касаний ДО мутации (touch до dispatch, D3).
+	// FILE_DELETED применителя завершится постановкой выгрузки переживания
+	// (change cfapi-surviving-edit — правка побеждает; индекс останется),
+	// но путь будет записан в журнал касаний ДО мутации (touch до
+	// dispatch, D3).
 	if err := idx.Put(310, "/gone-during-scan.bin"); err != nil {
 		t.Fatalf("idx.Put: %v", err)
 	}
@@ -394,8 +396,8 @@ func TestLocalScanSkipsTouchedEntries(t *testing.T) {
 	p.local = hookLocalLister{inner: p.local, hook: func(localDir string) {
 		if localDir == root {
 			ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/gone-during-scan.bin", 310, 0, 0)
-			if v := applyOne(e, ev); v != verdictSkipped {
-				t.Errorf("FILE_DELETED во время скана = %v, ожидается skipped (own вне in-sync)", v)
+			if v := applyOne(e, ev); v != verdictApplied {
+				t.Errorf("FILE_DELETED во время скана = %v, ожидается applied (выгрузка переживания поставлена)", v)
 			}
 		}
 	}}

@@ -912,21 +912,53 @@ func TestEventsApplyFileDeletedRemovesPlaceholder(t *testing.T) {
 	assertSuppressed(t, p, "/gone.txt")
 }
 
-// TestEventsApplyFileDeletedDirtySkip — спека «Локальная правка»: вне
-// in-sync → файл не удалён, Warn.
-func TestEventsApplyFileDeletedDirtySkip(t *testing.T) {
-	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
-	local := seedPlaceholder(t, p, fstore, "/edit.txt", 431, 3, baseTime(), false, false)
+// TestEventsApplyFileDeletedDirtySurvivesUpload — спека «Серверное удаление
+// dirty-файла» (change cfapi-surviving-edit, «правка побеждает удаление» —
+// решение владельца 11.12): FILE_DELETED на правленной записи — skip-ветки
+// нет: файл остаётся на диске, OpUpload поставлена в журнал (идемпотентно:
+// повтор события дубли не плодит), конфликтной копии нет, запись индекса на
+// месте, счётчик survived-delete и маркер [surviving_edit_delete] в логе.
+// Заменяет TestEventsApplyFileDeletedDirtySkip (ожидание skip — до change).
+func TestEventsApplyFileDeletedDirtySurvivesUpload(t *testing.T) {
+	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/edit.txt", 431, 3, base, false, false)
+	buf := captureProviderLog(t)
 
 	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/edit.txt", 431, 0, 0)
-	if v := applyOne(e, ev); v != verdictSkipped {
-		t.Fatalf("verdict = %v, ожидается skipped", v)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied (выгрузка переживания поставлена)", v)
 	}
 	if _, err := os.Stat(local); err != nil {
 		t.Errorf("файл с правками удалён: %v", err)
 	}
 	if _, ok := idx.Path(431); !ok {
-		t.Error("запись индекса удалена при skip")
+		t.Error("запись индекса удалена при переживании правки")
+	}
+	ops := j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpUpload || ops[0].Path != "/edit.txt" {
+		t.Fatalf("операции журнала = %+v, ожидается одна OpUpload /edit.txt", ops)
+	}
+	if e.counter(cntSurvivedDelete) != 1 {
+		t.Errorf("счётчик survived-delete = %d, ожидается 1", e.counter(cntSurvivedDelete))
+	}
+	if !strings.Contains(buf.String(), "[surviving_edit_delete]") {
+		t.Error("маркер [surviving_edit_delete] в логе отсутствует")
+	}
+	// Идемпотентность: повтор события дубли в журнале не плодит (HasPending).
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("повторный verdict = %v, ожидается applied", v)
+	}
+	if n := j.Len(); n != 1 {
+		t.Errorf("операций журнала после повтора = %d, ожидается 1 (дедуп)", n)
+	}
+	// Конфликтной копии нет: в каталоге одна запись с прежним именем.
+	names, err := os.ReadDir(p.root)
+	if err != nil {
+		t.Fatalf("readdir root: %v", err)
+	}
+	if len(names) != 1 || names[0].Name() != "edit.txt" {
+		t.Errorf("записи каталога = %v, ожидается только edit.txt (конфликтная копия запрещена)", names)
 	}
 }
 
@@ -979,7 +1011,8 @@ func TestEventsApplyFileDeletedBusyDefers(t *testing.T) {
 // TestEventsApplyFileDeletedPinnedRemoves — дельта «Pinned файл» (3.2,
 // решение владельца № 1: pinned не защищает чистую запись): чистый pinned
 // own-плейсхолдер удаляется событием FILE_DELETED — файл и запись индекса
-// сняты. Правленная запись остаётся (TestEventsApplyFileDeletedDirtySkip).
+// сняты. Правленная запись остаётся
+// (TestEventsApplyFileDeletedDirtySurvivesUpload).
 func TestEventsApplyFileDeletedPinnedRemoves(t *testing.T) {
 	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
 	local := seedPlaceholder(t, p, fstore, "/pin-gone.txt", 530, 3, baseTime(), true, true)
@@ -1167,21 +1200,31 @@ func TestEventsApplyFileRenamedPinnedSourceMoves(t *testing.T) {
 	}
 }
 
-// TestEventsApplyFileRenamedDirtySourceStays — дельта «Правленый источник»
-// (4.1, решение владельца № 4): источник вне in-sync — мутаций нет, Warn,
-// счётчик out-of-sync, запись остаётся на пути O.
-func TestEventsApplyFileRenamedDirtySourceStays(t *testing.T) {
-	p, e, _, fstore, idx, _ := newApplyEvents(t, nil)
+// TestEventsApplyFileRenamedDirtySourceSplit — спека «Серверное
+// переименование dirty-источника» (change cfapi-surviving-edit, сплит по
+// именам — решение владельца 11.12): FILE_RENAMED на правленом источнике —
+// skip-ветки нет: файл остаётся на СТАРОМ пути, OpUpload ставится по
+// старому пути (идемпотентно: повтор события дубли не плодит), новое имя
+// локально не появляется и запись индекса на N нет, счётчик survived-rename
+// и маркер [surviving_edit_rename] в логе. Заменяет
+// TestEventsApplyFileRenamedDirtySourceStays (ожидание skip — до change).
+func TestEventsApplyFileRenamedDirtySourceSplit(t *testing.T) {
+	p, e, _, fstore, idx, j := newApplyEvents(t, nil)
 	base := baseTime()
 	oldLocal := seedPlaceholder(t, p, fstore, "/d-src.txt", 533, 6, base, false, false)
+	newLocal := localJoin(p.root, "/d-dst.txt")
+	buf := captureProviderLog(t)
 
 	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/d-dst.txt", 533, 6, base.UnixNano())
 	ev.OldPath = "/d-src.txt"
-	if v := applyOne(e, ev); v != verdictSkipped {
-		t.Fatalf("verdict = %v, ожидается skipped", v)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied (выгрузка переживания поставлена)", v)
 	}
 	if _, err := os.Stat(oldLocal); err != nil {
 		t.Errorf("файл на O удалён: %v", err)
+	}
+	if _, err := os.Stat(newLocal); !os.IsNotExist(err) {
+		t.Errorf("новое имя локально занято (не перезаписывается): %v", err)
 	}
 	if got, ok := idx.LookupPath("/d-src.txt"); !ok || got != 533 {
 		t.Errorf("индекс O = (%d, %v), ожидается (533, true)", got, ok)
@@ -1189,8 +1232,76 @@ func TestEventsApplyFileRenamedDirtySourceStays(t *testing.T) {
 	if _, ok := idx.LookupPath("/d-dst.txt"); ok {
 		t.Error("перенос исполнен вопреки правкам источника")
 	}
-	if e.counter(cntOutOfSync) == 0 {
-		t.Error("счётчик out-of-sync не увеличен")
+	ops := j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpUpload || ops[0].Path != "/d-src.txt" {
+		t.Fatalf("операции журнала = %+v, ожидается одна OpUpload /d-src.txt (старый путь)", ops)
+	}
+	if e.counter(cntSurvivedRename) != 1 {
+		t.Errorf("счётчик survived-rename = %d, ожидается 1", e.counter(cntSurvivedRename))
+	}
+	if !strings.Contains(buf.String(), "[surviving_edit_rename]") {
+		t.Error("маркер [surviving_edit_rename] в логе отсутствует")
+	}
+	// Повтор события при ожидающей выгрузке снимается гейтом журнала
+	// (journalHolds старого пути — до ветки переживания) и дубли в журнале
+	// не плодит.
+	if v := applyOne(e, ev); v != verdictSkipped {
+		t.Fatalf("повторный verdict = %v, ожидается skipped (гейт журнала)", v)
+	}
+	if n := j.Len(); n != 1 {
+		t.Errorf("операций журнала после повтора = %d, ожидается 1 (дедуп)", n)
+	}
+}
+
+// TestReconcileSurvivingEditUploadQueued — спека «Страховка сверкой»
+// (change cfapi-surviving-edit): absent-from-hub + dirty-плейсхолдер —
+// идемпотентная постановка OpUpload (повторная сверка дубли не плодит —
+// гард HasPending), файл и запись индекса не тронуты (removeGhost для
+// dirty по-прежнему не трогает); in-sync запись без записи hub — прежнее
+// поведение: удаляется как призрак.
+func TestReconcileSurvivingEditUploadQueued(t *testing.T) {
+	p, _, _, istore, fstore, _, j := newEchoEvents(t, nil)
+	base := baseTime()
+	dirty := seedPlaceholder(t, p, fstore, "/surv.txt", 621, 5, base, false, false)
+	// STANDARD-ответ сверке (standardOnce читает ingestStore, а не модель
+	// применителя): dirty-плейсхолдер.
+	istore.mu.Lock()
+	dirtyInfo := fakeStdInfoWithIdentity(621)
+	dirtyInfo.InSyncState = cfapi.InSyncStateNotInSync
+	istore.standard[dirty] = dirtyInfo
+	istore.mu.Unlock()
+
+	present := map[string]string{"surv.txt": "surv.txt"}
+	reconcileDir(context.Background(), p, "/", nil, present)
+	if !j.HasPending(OpUpload, "/surv.txt") {
+		t.Fatal("страховка: OpUpload для dirty-записи без записи hub не поставлена")
+	}
+	if _, err := os.Stat(dirty); err != nil {
+		t.Errorf("dirty-файл тронут сверкой: %v", err)
+	}
+	if _, ok := p.idx.Path(621); !ok {
+		t.Error("запись индекса dirty-записи удалена сверкой (removeGhost dirty не трогает)")
+	}
+	// Идемпотентность: повторная сверка — по-прежнему одна запись.
+	reconcileDir(context.Background(), p, "/", nil, present)
+	if n := j.Len(); n != 1 {
+		t.Errorf("операций журнала после повторной сверки = %d, ожидается 1 (гард HasPending)", n)
+	}
+
+	// In-sync плейсхолдер без записи hub — прежнее поведение: призрак
+	// удаляется (защита removeGhost для не-dirty не менялась).
+	ghost := seedPlaceholder(t, p, fstore, "/ghost.txt", 622, 5, base, true, false)
+	istore.mu.Lock()
+	ghostInfo := fakeStdInfoWithIdentity(622)
+	ghostInfo.InSyncState = cfapi.InSyncStateInSync
+	istore.standard[ghost] = ghostInfo
+	istore.mu.Unlock()
+	reconcileDir(context.Background(), p, "/", nil, map[string]string{"ghost.txt": "ghost.txt"})
+	if _, err := os.Stat(ghost); !os.IsNotExist(err) {
+		t.Errorf("призрак (in-sync) не удалён — прежнее поведение изменено: %v", err)
+	}
+	if _, ok := p.idx.Path(622); ok {
+		t.Error("запись индекса призрака не удалена")
 	}
 }
 
