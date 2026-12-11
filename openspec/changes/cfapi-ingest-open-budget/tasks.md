@@ -46,11 +46,18 @@ TestIngestSharingViolationRetries (:1121-1155) адаптируется под �
 
 ## 3. Верификация
 
-- [ ] 3.1 Tagged-гейты: build, vet, сьют cfprovider (cfapi не затронут).
-- [ ] 3.2 Стенд P-A1 (после apply, основная сессия): PowerShell держит файл
-      монопольно 3 мин → ≤3 попыток, `ingest_source_blocked`, OpUpload в
-      pending, чужой файл выгружается за 5с; после освобождения — один
-      retry, in-sync.
+- [x] 3.1 Tagged-гейты: build, vet, сьют cfprovider (cfapi не затронут) — зелёные
+      (apply 8ffc6739; reviewer: -count=3 6/6 PASS).
+- [x] 3.2 Стенд P-A1 (движок 7b1e90f5, двух-serve): РЕЗУЛЬТАТ — воркер СВОБОДЕН
+      при занятом файле (other.txt выгружается) ✓; blocked-исход в живом прогоне
+      НЕ сработал — УЗКАЯ ДОСЯГАЕМОСТЬ: любой хендл, блокирующий os.Open (share=0/
+      DELETE-доступ), блокирует и state-query (CfGetPlaceholderInfo) → 3с таймаут →
+      волновой timeout-known-skip снимает задачу до открытия (спайк P-A2 ×4:
+      пользовательский FSCTL-оплок отклонён фильтром Access denied; share=READ
+      совместим с os.Open). Бюджет — юнит-верифицированная защита редкой
+      классифай/воркер-гонки; реальный вес F-08.1 — фаза финализации (№4
+      cfapi-ingest-read-deadline, finalize-бюджет 30с). Дефинитивная базовая линия
+      №4 — двух-serve событийная модель (хелперы jfs-tmp/pa2-spike-20261211).
 
 ## Definition of Done
 

@@ -28,10 +28,13 @@
 
 ## 3. Верификация
 
-- [ ] 3.1 Tagged-гейты: build, vet, сьюты cfapi + cfprovider.
-- [ ] 3.2 Стенд P-ACK (после apply, основная сессия): серверный перенос
-      каталога — нет Warn «ack rename ... 0x80070057», перенос доносится ≤2с,
-      пользовательский rename каталога регрессии не имеет.
+- [x] 3.1 Tagged-гейты: build, vet, сьюты cfapi 0.305s + cfprovider 4.967s ok
+      (apply 1f968b2e; reviewer 10/10 целевых+зеркал PASS).
+- [x] 3.2 Стенд P-ACK (движок 7b1e90f5, двух-serve: продюсер mv каталога →
+      cons применитель DIR_MOVED): Warn «ack rename» до=0 после=0 ✓ — ШУМА НЕТ;
+      перенесённый контент виден на cons ✓; Debug-строки «self event suppressed
+      (applier rename)» / «ACK_RENAME skipped (self rename)» в логе. Критерий
+      отката не потребовался.
 
 ## Definition of Done
 
