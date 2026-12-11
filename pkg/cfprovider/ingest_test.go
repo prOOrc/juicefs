@@ -3424,7 +3424,7 @@ func TestRunIngestNotACloudFileUnknownUploadsWithoutBackendStat(t *testing.T) {
 }
 
 // TestRunIngestOtherHRESULTKnownUploadsAsBefore — G10: прочий HRESULT
-// (не 0x80070178 — sharing violation) при известной записи — вердикт как до
+// (не 0x80070178) при известной записи — вердикт как до
 // change'а: plain → upload, гейт не начинается, backend не вызывается.
 func TestRunIngestOtherHRESULTKnownUploadsAsBefore(t *testing.T) {
 	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
@@ -3442,8 +3442,9 @@ func TestRunIngestOtherHRESULTKnownUploadsAsBefore(t *testing.T) {
 		t.Fatalf("idx.Put: %v", err)
 	}
 	store.mu.Lock()
-	// 0x80070020 (HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) — прочий
-	// HRESULT: знаковое представление -2147024544 = 0x80070020 - 2^32.
+	// 0x80070160 (Win32 352, ERROR_OPLOCK_NOT_GRANTED; литерал в знаковой форме
+	// 0x80070160 - 2^32 = -2147024544) — прочий HRESULT, семантика для гейта
+	// не важна: IsNotAPlaceholder на нём false.
 	store.standardErr = &cfapi.HRESULTError{Call: "CfGetPlaceholderInfo", Code: cfapi.HRESULT(-2147024544)}
 	store.mu.Unlock()
 
