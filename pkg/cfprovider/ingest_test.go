@@ -39,6 +39,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1115,16 +1116,53 @@ func TestDebouncerKeepsSameNameInDifferentDirs(t *testing.T) {
 	assertNoTask(t, db.out) // оба задания различны — третьего нет
 }
 
-// TestIngestSharingViolationRetries — design.md D8 шаг 3: отказ открытия
-// локального файла в совместном доступе — задание повторяется, выгрузка
-// завершается после освобождения файла.
+// stubIngestOpen подменяет точку открытия источника (ingestOpenLocal) на f
+// со счётчиком вызовов (бюджет попыток, change cfapi-ingest-open-budget):
+// тесты пакета идут последовательно — восстановление через defer.
+func stubIngestOpen(f func(name string) (*os.File, error)) (*atomic.Int64, func()) {
+	var opens atomic.Int64
+	prev := ingestOpenLocal
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		opens.Add(1)
+		return f(name)
+	}
+	return &opens, func() { ingestOpenLocal = prev }
+}
+
+// sharingOpenErr — синтетический отказ совместного доступа os.Open (класс
+// реального exclusive-хендла: isSharingViolation → true).
+func sharingOpenErr(name string) error {
+	return &os.PathError{Op: "open", Path: name, Err: windows.ERROR_SHARING_VIOLATION}
+}
+
+// blockedEntryOf — запись кулдауна пути (ключ — lower fsPath) для проверок
+// тестов (change cfapi-ingest-open-budget).
+func blockedEntryOf(p *Provider, key string) (ingestBlockedEntry, bool) {
+	p.blockedMu.Lock()
+	defer p.blockedMu.Unlock()
+	e, ok := p.blockedUntil[key]
+	return e, ok
+}
+
+// TestIngestSharingViolationRetries — design.md D8 шаг 3 + change
+// cfapi-ingest-open-budget (тест 2.6): отказ открытия локального файла в
+// совместном доступе повторяется в рамках бюджета попыток; освобождение
+// файла во время паузы — вторая попытка открывает источник, выгрузка
+// завершается (исход errSourceBlocked не возвращается — это же сценарий
+// теста 2.2 «Освобождение на второй попытке»).
 func TestIngestSharingViolationRetries(t *testing.T) {
 	p, backend, _, _, _, _ := newIngestTestProvider(t)
+	// Пауза между попытками длиннее окна теста: освобождение хендла успевает
+	// до второй попытки (с тестовыми 1 мс бюджет исчерпался бы раньше).
+	p.ingestRetryDelay = 150 * time.Millisecond
+	p.ingestMaxRetryDelay = time.Second
 	local := filepath.Join(p.root, "busy.txt")
 	data := []byte("eventual upload")
 	if err := os.WriteFile(local, data, 0o644); err != nil {
 		t.Fatalf("write local: %v", err)
 	}
+	opens, restoreOpen := stubIngestOpen(os.Open)
+	defer restoreOpen()
 	// Чужой exclusive-хендл (share mode 0): os.Open получает
 	// ERROR_SHARING_VIOLATION.
 	path16, err := windows.UTF16PtrFromString(local)
@@ -1137,10 +1175,9 @@ func TestIngestSharingViolationRetries(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
-		p.runIngest(ctx, ingestTask{fsPath: "/busy.txt", local: local, key: "/busy.txt"})
+		done <- p.runIngest(ctx, ingestTask{fsPath: "/busy.txt", local: local, key: "/busy.txt"})
 	}()
 	time.Sleep(50 * time.Millisecond)
 	if got := backend.content("/busy.txt"); len(got) != 0 {
@@ -1151,7 +1188,320 @@ func TestIngestSharingViolationRetries(t *testing.T) {
 		t.Fatalf("close exclusive handle: %v", err)
 	}
 	waitFor(t, func() bool { return bytes.Equal(backend.content("/busy.txt"), data) })
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil (освобождение на второй попытке)", err)
+	}
+	if n := opens.Load(); n != 2 {
+		t.Errorf("вызовов открытия = %d, ожидается 2 (первый отказ, второй успешен)", n)
+	}
+}
+
+// TestIngestSourceBlockedBudgetExhausted — change cfapi-ingest-open-budget,
+// тест 2.1 (спека «Источник монопольно занят другим процессом»): хендл
+// занят всю задачу — ровно ingestOpenAttempts вызовов открытия, исход
+// errSourceBlocked, задача завершается (суммарное ожидание много меньше
+// потолка сценария 3.5 c), воркер освобождён — следующая задача другого
+// пути исполняется; отказ открытия — журнальная запись OpUpload и кулдаун
+// пути с базовым TTL.
+func TestIngestSourceBlockedBudgetExhausted(t *testing.T) {
+	p, backend, _, _, _, j, _ := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "locked.txt")
+	data := []byte("held by another process")
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	opens, restoreOpen := stubIngestOpen(os.Open)
+	defer restoreOpen()
+	path16, err := windows.UTF16PtrFromString(local)
+	if err != nil {
+		t.Fatalf("utf16: %v", err)
+	}
+	h, err := windows.CreateFile(path16, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Skipf("не удалось взять exclusive-хендл (окружение): %v", err)
+	}
+	defer func() {
+		if err := windows.CloseHandle(h); err != nil {
+			t.Errorf("close exclusive handle: %v", err)
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(ctx, ingestTask{fsPath: "/locked.txt", local: local, key: "/locked.txt"})
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errSourceBlocked) {
+			t.Fatalf("runIngest = %v, ожидается errSourceBlocked", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("задача не завершилась после исчерпания бюджета (воркер занят)")
+	}
+	if elapsed := time.Since(started); elapsed > 3500*time.Millisecond {
+		t.Errorf("задача заняла %s, потолок сценария 3.5 c", elapsed)
+	}
+	if n := opens.Load(); n != ingestOpenAttempts {
+		t.Errorf("вызовов открытия = %d, ожидается ровно %d", n, ingestOpenAttempts)
+	}
+	if got := backend.content("/locked.txt"); len(got) != 0 {
+		t.Errorf("выгрузка выполнена при занятом файле: %d байт", len(got))
+	}
+	ops := j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpUpload || ops[0].Path != "/locked.txt" {
+		t.Fatalf("журнал = %+v, ожидается upload /locked.txt", ops)
+	}
+	e, ok := blockedEntryOf(p, "/locked.txt")
+	if !ok {
+		t.Fatal("кулдаун пути не поставлен после исхода «занят»")
+	}
+	if e.ttl != ingestBlockedCooldown {
+		t.Errorf("TTL кулдауна = %s, ожидается базовый %s", e.ttl, ingestBlockedCooldown)
+	}
+	// Воркер освобождён: следующая задача другого пути исполняется.
+	other := filepath.Join(p.root, "free.txt")
+	free := []byte("next task")
+	if err := os.WriteFile(other, free, 0o644); err != nil {
+		t.Fatalf("write other: %v", err)
+	}
+	if err := p.runIngest(ctx, ingestTask{fsPath: "/free.txt", local: other, key: "/free.txt"}); err != nil {
+		t.Fatalf("runIngest free: %v", err)
+	}
+	if got := backend.content("/free.txt"); !bytes.Equal(got, free) {
+		t.Errorf("следующая задача не исполнена: %d байт", len(got))
+	}
+}
+
+// TestIngestOpenBudgetReleaseSecondAttempt — change cfapi-ingest-open-budget,
+// тест 2.2 (спека «Освобождение на второй попытке», детерминированная
+// подмена вместо реального хендла): первый вызов открытия вернул нарушение
+// совместного доступа, второй успешен — источник открыт, исход
+// errSourceBlocked не возвращается, выгрузка in-sync, кулдауна нет.
+func TestIngestOpenBudgetReleaseSecondAttempt(t *testing.T) {
+	p, backend, _, _, _, _, _ := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "releases.txt")
+	data := []byte("released for second attempt")
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	var opens atomic.Int64
+	prev := ingestOpenLocal
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		if opens.Add(1) == 1 {
+			return nil, sharingOpenErr(name)
+		}
+		return os.Open(name)
+	}
+	defer func() { ingestOpenLocal = prev }()
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/releases.txt", local: local, key: "/releases.txt"}); err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil (errSourceBlocked нет)", err)
+	}
+	if n := opens.Load(); n != 2 {
+		t.Errorf("вызовов открытия = %d, ожидается 2", n)
+	}
+	if got := backend.content("/releases.txt"); !bytes.Equal(got, data) {
+		t.Errorf("выгрузка не завершилась: %d байт", len(got))
+	}
+	if _, blocked := blockedEntryOf(p, "/releases.txt"); blocked {
+		t.Error("кулдаун поставлен при успешном открытии со второй попытки")
+	}
+}
+
+// TestIngestOpenBudgetCancelDuringPause — change cfapi-ingest-open-budget,
+// тест 2.3 (спека «Отмена во время паузы»): отмена ctx между попытками —
+// выход без последующих попыток, без записи в журнал и без кулдауна.
+func TestIngestOpenBudgetCancelDuringPause(t *testing.T) {
+	p, backend, _, _, _, j, _ := notifyJournalTestProvider(t)
+	// Пауза между попытками длиннее окна теста: отмена гарантированно
+	// попадает в sleepCtx, а не после неё.
+	p.ingestRetryDelay = 500 * time.Millisecond
+	p.ingestMaxRetryDelay = time.Second
+	local := filepath.Join(p.root, "canceled.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	var opens atomic.Int64
+	prev := ingestOpenLocal
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		opens.Add(1)
+		return nil, sharingOpenErr(name)
+	}
+	defer func() { ingestOpenLocal = prev }()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(ctx, ingestTask{fsPath: "/canceled.txt", local: local, key: "/canceled.txt"})
+	}()
+	waitFor(t, func() bool { return opens.Load() == 1 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil (отмена — не ошибка)", err)
+	}
+	if n := opens.Load(); n != 1 {
+		t.Errorf("вызовов открытия = %d, ожидается 1 (после отмены попыток нет)", n)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (отмена без записи)", j.Ops())
+	}
+	if _, blocked := blockedEntryOf(p, "/canceled.txt"); blocked {
+		t.Error("кулдаун поставлен при отменённой задаче")
+	}
+	if got := backend.content("/canceled.txt"); len(got) != 0 {
+		t.Errorf("выгрузка выполнена: %d байт", len(got))
+	}
+}
+
+// TestIngestBlockedCooldownGateAndReset — change cfapi-ingest-open-budget,
+// тест 2.4 (спеки «Повторная задача в период кулдауна» и «Сброс кулдауна»):
+// повторная задача после «занят» — НОЛЬ вызовов открытия, немедленный
+// исход; TTL удваивается, срок не переносится; после истечения (фейковые
+// часы — паттерн boundedSyncState-тестов) и успеха кулдаун снят.
+func TestIngestBlockedCooldownGateAndReset(t *testing.T) {
+	p, backend, _, _, _, _, _ := notifyJournalTestProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+	local := filepath.Join(p.root, "cooldown.txt")
+	data := []byte("cooldown subject")
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	var opens atomic.Int64
+	var failOpen atomic.Bool
+	failOpen.Store(true)
+	prev := ingestOpenLocal
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		opens.Add(1)
+		if failOpen.Load() {
+			return nil, sharingOpenErr(name)
+		}
+		return os.Open(name)
+	}
+	defer func() { ingestOpenLocal = prev }()
+	task := ingestTask{fsPath: "/cooldown.txt", local: local, key: "/cooldown.txt"}
+
+	// Первый исход: бюджет исчерпан (3 вызова), кулдаун с базовым TTL от
+	// текущего момента часов.
+	if err := p.runIngest(context.Background(), task); !errors.Is(err, errSourceBlocked) {
+		t.Fatalf("runIngest = %v, ожидается errSourceBlocked", err)
+	}
+	if n := opens.Load(); n != ingestOpenAttempts {
+		t.Fatalf("вызовов открытия = %d, ожидается %d", n, ingestOpenAttempts)
+	}
+	e, ok := blockedEntryOf(p, "/cooldown.txt")
+	if !ok || e.ttl != ingestBlockedCooldown {
+		t.Fatalf("запись кулдауна = (ttl=%s, ok=%v), ожидается TTL %s", e.ttl, ok, ingestBlockedCooldown)
+	}
+	firstUntil := e.until
+
+	// Повторная задача в период кулдауна: НОЛЬ вызовов, немедленный исход,
+	// TTL удвоен, СРОК не перенесён (иначе replayer, повторяющий чаще TTL,
+	// отодвигал бы его бесконечно).
+	if err := p.runIngest(context.Background(), task); !errors.Is(err, errSourceBlocked) {
+		t.Fatalf("повторный runIngest = %v, ожидается errSourceBlocked (гейт кулдауна)", err)
+	}
+	if n := opens.Load(); n != ingestOpenAttempts {
+		t.Errorf("вызовов открытия после гейта = %d, ожидается %d (нуль новых)", n, ingestOpenAttempts)
+	}
+	e, ok = blockedEntryOf(p, "/cooldown.txt")
+	if !ok || e.ttl != 2*ingestBlockedCooldown {
+		t.Errorf("TTL после гейта = %s (ok=%v), ожидается удвоение %s", e.ttl, ok, 2*ingestBlockedCooldown)
+	}
+	if !e.until.Equal(firstUntil) {
+		t.Errorf("срок кулдауна перенесён гейтом: %v -> %v (ожидается без переноса)", firstUntil, e.until)
+	}
+
+	// Истечение по фейковым часам + успешное открытие: выгрузка in-sync,
+	// кулдаун снят.
+	failOpen.Store(false)
+	clock.advance(ingestBlockedCooldown + time.Second)
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest после истечения = %v, ожидается nil", err)
+	}
+	if got := backend.content("/cooldown.txt"); !bytes.Equal(got, data) {
+		t.Errorf("выгрузка после истечения не выполнена: %d байт", len(got))
+	}
+	if _, blocked := blockedEntryOf(p, "/cooldown.txt"); blocked {
+		t.Error("кулдаун не снят успешным запуском")
+	}
+}
+
+// TestIngestBlockedJournalRetainedCooldownDoubles — change
+// cfapi-ingest-open-budget, тест 2.5 (спеки «Ошибка чтения источника» и
+// «Занятый источник не расходует лимит»): отказ чтения источника ставит
+// OpUpload в журнал (дескриптор без GENERIC_READ — Stat работает, Read
+// отвечает отказом доступа, не sharing violation); N повторов «занят»
+// запись не сбрасывают (дедуп заменяет), кулдаун удваивается.
+func TestIngestBlockedJournalRetainedCooldownDoubles(t *testing.T) {
+	p, _, _, _, _, j, _ := notifyJournalTestProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+	local := filepath.Join(p.root, "retained.txt")
+	if err := os.WriteFile(local, []byte("read failure subject"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	task := ingestTask{fsPath: "/retained.txt", local: local, key: "/retained.txt"}
+
+	// 1) Отказ чтения источника: write-only хендл читается ошибкой доступа.
+	path16, err := windows.UTF16PtrFromString(local)
+	if err != nil {
+		t.Fatalf("utf16: %v", err)
+	}
+	h, err := windows.CreateFile(path16, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Skipf("не удалось взять write-only хендл (окружение): %v", err)
+	}
+	var opens atomic.Int64
+	prev := ingestOpenLocal
+	defer func() { ingestOpenLocal = prev }()
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		opens.Add(1)
+		return os.NewFile(uintptr(h), name), nil
+	}
+	if err := p.runIngest(context.Background(), task); err == nil || errors.Is(err, errSourceBlocked) {
+		t.Fatalf("runIngest = %v, ожидается отказ чтения источника", err)
+	}
+	ops := j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpUpload || ops[0].Path != "/retained.txt" {
+		t.Fatalf("журнал после отказа чтения = %+v, ожидается upload /retained.txt", ops)
+	}
+
+	// 2) Повторы «занят»: запись не сбрасывается, кулдаун ставится и
+	// удваивается при каждом исходе.
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		opens.Add(1)
+		return nil, sharingOpenErr(name)
+	}
+	if err := p.runIngest(context.Background(), task); !errors.Is(err, errSourceBlocked) {
+		t.Fatalf("runIngest = %v, ожидается errSourceBlocked", err)
+	}
+	if n := opens.Load(); n != 4 { // 1 (отказ чтения) + 3 (бюджет)
+		t.Errorf("вызовов открытия = %d, ожидается 4", n)
+	}
+	if n := len(j.Ops()); n != 1 {
+		t.Fatalf("журнал после «занят» = %d записей, ожидается 1 (дедуп)", n)
+	}
+	e, ok := blockedEntryOf(p, "/retained.txt")
+	if !ok || e.ttl != ingestBlockedCooldown {
+		t.Fatalf("TTL кулдауна = %s (ok=%v), ожидается базовый %s", e.ttl, ok, ingestBlockedCooldown)
+	}
+	// Второй исход — гейт кулдауна: ноль вызовов, TTL удвоен, запись на
+	// месте после N исходов «занят».
+	if err := p.runIngest(context.Background(), task); !errors.Is(err, errSourceBlocked) {
+		t.Fatalf("повторный runIngest = %v, ожидается errSourceBlocked", err)
+	}
+	if n := opens.Load(); n != 4 {
+		t.Errorf("гейт кулдауна сделал вызовов открытия: +%d, ожидается 0", n-4)
+	}
+	if n := len(j.Ops()); n != 1 {
+		t.Errorf("журнал после 2 исходов «занят» = %d записей, ожидается 1 (не сброшена)", n)
+	}
+	e, ok = blockedEntryOf(p, "/retained.txt")
+	if !ok || e.ttl != 2*ingestBlockedCooldown {
+		t.Errorf("TTL кулдауна = %s (ok=%v), ожидается удвоение %s", e.ttl, ok, 2*ingestBlockedCooldown)
+	}
 }
 
 // TestIngestPoolEndToEnd — сквозной прогон: close-уведомление из очереди

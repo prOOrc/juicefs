@@ -134,6 +134,17 @@ type Provider struct {
 	dirRenamePending  []string // FIFO OLD_NAME-событий (пары по смежности с NEW)
 	dirRenameOldLimit int
 
+	// Кулдаун заблокированных источников выгрузки (change
+	// cfapi-ingest-open-budget): после исхода «источник занят» повторные
+	// задачи пути не делают ни одного вызова открытия до истечения срока
+	// (первый исход — 30с, удвоение при повторных исходах до 5м; сброс —
+	// первый успешный запуск по пути). В памяти процесса — рестарт
+	// сбрасывает (by design: replayer-бэкофф продолжает держать темп);
+	// записи снимаются успешным открытием, а не по сроку — TTL нужен для
+	// удвоения (рост ограничен числом путей с исходом «занят»).
+	blockedMu    sync.Mutex
+	blockedUntil map[string]ingestBlockedEntry
+
 	// Супрессия собственных событий watcher'а (U18-α replace-after-upload):
 	// финализация удаляет и пересоздаёт локальную запись — remove/create
 	// события watcher'а на САМОГО себя классифицировались как «plain →
@@ -242,6 +253,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		stateQueryTimeout:    stateQueryTimeout,
 		selfEventUntil:       make(map[string]time.Time),
 		selfRenameUntil:      make(map[string]time.Time),
+		blockedUntil:         make(map[string]ingestBlockedEntry),
 		clock:                wallClock{},
 		journalRetryBase:     journalRetryBase,
 		journalRetryMax:      journalRetryMax,

@@ -128,6 +128,28 @@ const ingestDebounceDelay = 2 * time.Second
 // выгружен, повторит следующий close/рестарт.
 const ingestRemoveAttempts = 5
 
+// ingestOpenAttempts — бюджет вызовов открытия источника в рамках ОДНОЙ
+// задачи (change cfapi-ingest-open-budget): занятый чужим процессом файл
+// (PST, база) больше не держит воркер пула вечно — после третьего отказа
+// задача завершается исходом errSourceBlocked, повтор — replayer'ом журнала
+// с бэкоффом (ротации journal.go дают цикл 8×+пауза).
+const ingestOpenAttempts = 3
+
+// ingestBlockedCooldown — базовый TTL кулдауна пути после исхода «источник
+// занят» (change cfapi-ingest-open-budget): до истечения повторные задачи
+// пути не делают НИ ОДНОГО вызова открытия — воркер свободен немедленно.
+const ingestBlockedCooldown = 30 * time.Second
+
+// ingestBlockedCooldownMax — потолок TTL кулдауна (удвоение при каждом
+// повторном исходе «занят» до этого предела).
+const ingestBlockedCooldownMax = 5 * time.Minute
+
+// errSourceBlocked — исход «источник занят»: бюджет попыток открытия
+// исчерпан отказами совместного доступа (isSharingViolation). Транзиентный:
+// запись журнала повторяется replayer'ом; снимается только успешной
+// выгрузкой либо исчезновением файла.
+var errSourceBlocked = errors.New("cfprovider: upload source blocked by another process")
+
 // ingestFile — открытый на запись файл backend: минимальная поверхность
 // *fs.File, нужная выгрузке. Реальная реализация — *fs.File
 // (fs.Create / fs.Open с vfs.MODE_MASK_W); подменная — в тестах.
@@ -325,10 +347,21 @@ func (p *Provider) uploadPathLock(key string) func() {
 	mu.Lock()
 	// Ожидание захвата (задача 1.5): Warn с ключом пути — единый
 	// корреляционный ключ таймлайна.
-	if waited := time.Since(waitStart); waited > uploadLockWaitWarn {
+	waited := time.Since(waitStart)
+	if waited > uploadLockWaitWarn {
 		logger.Warnf("ingest %s: per-path mutex waited %s (> %s); another upload of this path is running", key, waited.Truncate(time.Millisecond), uploadLockWaitWarn)
 	}
-	return mu.Unlock
+	// Удержание (change cfapi-ingest-open-budget): замер от захвата до
+	// снятия в defer-замыкании вызывающего; Warn при удержании дольше
+	// порога — наблюдаемость съедания воркера затянувшейся выгрузкой
+	// (ожидание и удержание — обе длительности в строке).
+	acquired := time.Now()
+	return func() {
+		mu.Unlock()
+		if held := time.Since(acquired); held > uploadLockWaitWarn {
+			logger.Warnf("ingest %s: per-path mutex held %s (waited %s, > %s) [ingest_path_lock_hold]", key, held.Truncate(time.Millisecond), waited.Truncate(time.Millisecond), uploadLockWaitWarn)
+		}
+	}
 }
 
 // trackUpload регистрирует активную выгрузку по ключу пути.
@@ -346,6 +379,94 @@ func (p *Provider) untrackUpload(key string, h *uploadHandle) {
 		delete(p.activeUploads, key)
 	}
 	p.activeMu.Unlock()
+}
+
+// ingestBlockedEntry — запись кулдауна заблокированного источника (change
+// cfapi-ingest-open-budget): срок (часы провайдера — injectable, тесты) и
+// текущий TTL (удваивается от исхода к исходу до потолка).
+type ingestBlockedEntry struct {
+	until time.Time
+	ttl   time.Duration
+}
+
+// ingestBlockedActive — кулдаун пути не истёк (остаток — до срока).
+// Истекшая запись НЕ удаляется: TTL нужен для удвоения при повторном исходе;
+// снимается запись только успешным открытием источника (ingestBlockedReset).
+func (p *Provider) ingestBlockedActive(key string) (time.Duration, bool) {
+	p.blockedMu.Lock()
+	defer p.blockedMu.Unlock()
+	e, ok := p.blockedUntil[key]
+	if !ok {
+		return 0, false
+	}
+	now := p.clock.Now()
+	if !now.Before(e.until) {
+		return 0, false
+	}
+	return e.until.Sub(now), true
+}
+
+// ingestBlockedMark — фиксация исхода «источник занят» (change
+// cfapi-ingest-open-budget). Первый исход — базовый TTL; повторный —
+// удвоение до потолка. Исход с вызовами открытия (attempted — бюджет
+// попыток исчерпан реальной пробой) переносит и СРОК кулдауна; исход-гейт
+// (задача завершилась без единого вызова) — только TTL: срок, поставленный
+// реальной пробой, должен истекать независимо от частоты холостых исходов,
+// иначе replayer, повторяющий чаще TTL, отодвигал бы его бесконечно и
+// источник не проверялся бы никогда. Возврат — (TTL, первый исход, вырос ли
+// TTL): уровень строки лога вызывающего.
+func (p *Provider) ingestBlockedMark(key string, attempted bool) (time.Duration, bool, bool) {
+	p.blockedMu.Lock()
+	defer p.blockedMu.Unlock()
+	now := p.clock.Now()
+	if e, ok := p.blockedUntil[key]; ok {
+		ttl := e.ttl * 2
+		if ttl > ingestBlockedCooldownMax {
+			ttl = ingestBlockedCooldownMax
+		}
+		until := e.until
+		if attempted {
+			until = now.Add(ttl)
+		}
+		p.blockedUntil[key] = ingestBlockedEntry{until: until, ttl: ttl}
+		return ttl, false, ttl > e.ttl
+	}
+	p.blockedUntil[key] = ingestBlockedEntry{until: now.Add(ingestBlockedCooldown), ttl: ingestBlockedCooldown}
+	return ingestBlockedCooldown, true, false
+}
+
+// ingestBlockedReset — сброс кулдауна первым успешным запуском по пути
+// (успешное открытие источника); true — запись была (для строки лога).
+func (p *Provider) ingestBlockedReset(key string) bool {
+	p.blockedMu.Lock()
+	defer p.blockedMu.Unlock()
+	if _, ok := p.blockedUntil[key]; !ok {
+		return false
+	}
+	delete(p.blockedUntil, key)
+	return true
+}
+
+// blockedSourceOutcome — общий хвост исхода «источник занят» (change
+// cfapi-ingest-open-budget): кулдаун пути (первый исход — базовый TTL,
+// повторный — удвоение до потолка; attempted — исход с вызовами открытия),
+// журнальная запись OpUpload (форма соседей-отказов backend; дедуп по
+// Type+lower(пути) заменяет прежнюю запись — ack-гвард по ts повторов не
+// снимает; запись НЕ сбрасывается — снятие только для исчезнувшего файла,
+// executeUploadOp/permanentOpErrorf) и одна строка лога: Warn на первом
+// исходе и каждом удвоении TTL, Debug — повторные исходы на потолке.
+// attempts — число вызовов открытия исхода (0 — гейт кулдауна).
+// Возврат — errSourceBlocked: транзиентный исход (replayer повторяет).
+func (p *Provider) blockedSourceOutcome(task ingestTask, attempts int, reason error) error {
+	ttl, first, grew := p.ingestBlockedMark(task.key, attempts > 0)
+	msg := fmt.Sprintf("ingest %s: source blocked (attempts=%d, reason=%v); upload queued in journal, cooldown %s [ingest_source_blocked]", task.fsPath, attempts, reason, ttl.Truncate(time.Second))
+	if first || grew {
+		logger.Warn(msg)
+	} else {
+		logger.Debug(msg)
+	}
+	p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
+	return errSourceBlocked
 }
 
 // handleLocalRemoved — событие REMOVED watcher'а (задача 6.5):
@@ -1612,11 +1733,13 @@ func (p *Provider) ingestWorker(ctx context.Context, in <-chan ingestTask, stop 
 }
 
 // runIngest выгружает один файл (design.md D8 шаги 3–5, D9): локальный файл
-// открывается на чтение (повтор при отказе в совместном доступе),
-// содержимое пишется в backend порциями не больше BlockSize, Truncate
-// доводит длину, Flush подтверждает версию атомарно; только после
-// успешного Flush — финализация (finalizeIngest): заменой на плейсхолдер
-// (U18-α) либо пометкой in-sync изменённого плейсхолдера.
+// открывается на чтение (не более ingestOpenAttempts попыток при отказе в
+// совместном доступе — change cfapi-ingest-open-budget; кулдаун пути
+// пропускает открытие целиком), содержимое пишется в backend порциями не
+// больше BlockSize, Truncate доводит длину, Flush подтверждает версию
+// атомарно; только после успешного Flush — финализация (finalizeIngest):
+// заменой на плейсхолдер (U18-α) либо пометкой in-sync изменённого
+// плейсхолдера.
 //
 // Неуспешные операции пишутся в журнал (задача 6.3, design.md D9): отказ
 // записи/Truncate/Flush (недоступный hub — спека «Отложенные операции при
@@ -1697,16 +1820,42 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
 		return nil
 	}
+	// Кулдаун заблокированного источника (change cfapi-ingest-open-budget,
+	// после skip-гейта до mctx): недавний исход «занят» по пути — задача
+	// завершается тем же исходом БЕЗ единого вызова открытия (воркер
+	// свободен немедленно; повтор — replayer'ом). TTL удваивается, но СРОК
+	// не переносится (см. ingestBlockedMark).
+	if remain, blocked := p.ingestBlockedActive(task.key); blocked {
+		return p.blockedSourceOutcome(task, 0, fmt.Errorf("cooldown active, %s left", remain.Truncate(time.Second)))
+	}
 	src, fi, err := p.openLocalSharedRead(ctx, task.local)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Остановка во время паузы между попытками (задача 2.3):
+			// задание снимается без исхода «занят» и без записи в журнал
+			// (недоведённое повторится следующим событием/рестартом).
+			return nil
+		}
+		if errors.Is(err, errSourceBlocked) {
+			// Исход «источник занят»: бюджет попыток открытия исчерпан
+			// (change cfapi-ingest-open-budget) — журнал и кулдаун, воркер
+			// свободен; причина — последний отказ совместного доступа.
+			cause := errors.Unwrap(err)
+			if cause == nil {
+				cause = err
+			}
+			return p.blockedSourceOutcome(task, ingestOpenAttempts, cause)
+		}
 		// Файл удалён до выгрузки (или нечитаем): задание отменяется —
 		// задание не ставится в журнал (выгружать нечего); защита
 		// подтверждённых версий — REMOVED/ReplaceUploadWithDelete (6.5).
-		if ctx.Err() == nil {
-			logger.Warnf("ingest %s: open local: %v; skipped", task.fsPath, err)
-			return permanentOpErrorf("local file %s is gone", task.fsPath)
-		}
-		return nil
+		logger.Warnf("ingest %s: open local: %v; skipped", task.fsPath, err)
+		return permanentOpErrorf("local file %s is gone", task.fsPath)
+	}
+	// Первый успешный запуск по пути снимает кулдаун (change
+	// cfapi-ingest-open-budget): запись была — Info, иначе тихо.
+	if p.ingestBlockedReset(task.key) {
+		logger.Infof("ingest %s: source unblocked by successful open [ingest_source_unblocked]", task.fsPath)
 	}
 	// Закрыть ДО финализации (defer-страховка — для ранних выходов): convert/
 	// update плейсхолдера не должен видеть лишних открытых хендлов процесса
@@ -1797,6 +1946,11 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			break
 		}
 		logger.Warnf("ingest %s: read local: %v; skipped", task.fsPath, rerr)
+		// Отказ чтения источника — журнальная запись OpUpload, как у отказов
+		// записи в backend (change cfapi-ingest-open-budget): голый rerr
+		// для replayer'а транзиентный без записи — вечная ротация без
+		// бэкоффа по операции (8 ротаций за цикл → skip → новый цикл).
+		p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
 		return rerr
 	}
 	// Снимок гвардии финализации (design B-(i), change
@@ -2048,6 +2202,12 @@ func uploadedEntry(task ingestTask, ino uint64, size int64, mtime time.Time) Bac
 	}
 }
 
+// ingestOpenLocal — точка открытия источника выгрузки (os.Open в проде):
+// переменная уровня пакета — подмена в тестах (счётчик вызовов бюджета
+// попыток; тесты 2.1–2.4 change cfapi-ingest-open-budget). Тесты одного
+// пакета идут последовательно — подмена с восстановлением через defer.
+var ingestOpenLocal = os.Open
+
 // openLocalSharedRead открывает локальный файл источника только на чтение.
 //
 // ФАКТ (Go): os.Open передаёт шаринг FILE_SHARE_READ|FILE_SHARE_WRITE —
@@ -2056,12 +2216,15 @@ func uploadedEntry(task ingestTask, ino uint64, size int64, mtime time.Time) Bac
 // читается целостной версией: каждая выгрузка атомарна в backend — Flush,
 // а новое закрытие файла ставит новое задание, последняя версия выгружается
 // повторно). Отказ открытия (no-share-писатель или file mapping) — повтор с
-// нарастающей паузой до успеха, остановки или отмены ctx (design.md D8
-// шаг 3: «при отказе в совместном доступе задание повторяется»).
+// нарастающей паузой, НЕ БОЛЕЕ ingestOpenAttempts вызовов в рамках одной
+// задачи (change cfapi-ingest-open-budget: занятый чужим процессом файл не
+// держит воркер пула вечно) — после третьего отказа исход errSourceBlocked,
+// повтор — replayer'ом журнала с бэкоффом. Выход по остановке/отмене ctx —
+// прежний, без исхода «занят» (design.md D8 шаг 3).
 func (p *Provider) openLocalSharedRead(ctx context.Context, path string) (*os.File, os.FileInfo, error) {
 	delay := p.ingestRetryDelay
 	for attempt := 1; ; attempt++ {
-		f, err := os.Open(path)
+		f, err := ingestOpenLocal(path)
 		if err == nil {
 			fi, ferr := f.Stat()
 			if ferr == nil {
@@ -2073,10 +2236,16 @@ func (p *Provider) openLocalSharedRead(ctx context.Context, path string) (*os.Fi
 		if !isSharingViolation(err) {
 			return nil, nil, err
 		}
-		logger.Debugf("ingest %s: local file busy (attempt %d): %v; retrying in %s", path, attempt, err, delay)
+		if attempt >= ingestOpenAttempts {
+			// Бюджет попыток исчерпан (change cfapi-ingest-open-budget):
+			// исход errSourceBlocked с последним отказом в обёртке.
+			logger.Debugf("ingest %s: local file busy (attempt %d): %v; giving up (budget %d attempts)", path, attempt, err, ingestOpenAttempts)
+			return nil, nil, fmt.Errorf("%w: %v", errSourceBlocked, err)
+		}
 		// stop может быть nil (тесты логики без Start): sleepCtx ждёт
 		// реальное время; остановка провайдера доходит закрытием stop либо
 		// отменой ctx (serve отменяет его при завершении).
+		logger.Debugf("ingest %s: local file busy (attempt %d): %v; retrying in %s [ingest_source_open_retry]", path, attempt, err, delay)
 		if !sleepCtx(ctx, p.stopChan(), delay) {
 			return nil, nil, err
 		}
