@@ -733,8 +733,12 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 	// операция несёт ненулевой inode — запись backend по пути с ИНЫМ
 	// inode не удаляется: по пути уже другой файл (создан другим клиентом
 	// или событием после локального удаления). Операция снимается как
-	// исполненная (перманентно), устаревшая запись индекса — тоже. Ino == 0
-	// или недоступный Stat — прежнее поведение по пути.
+	// исполненная (перманентно), устаревшая запись индекса — тоже. Гарт
+	// общий для файлов и каталогов (IsDir=true отложенных удалений,
+	// change cfapi-delete-dir-defer — Stat возвращает inode каталога) и
+	// стоит ДО Delete/Rmdir и декомпозиции: decomposeDeleteDir не разбирает
+	// чужой каталог. Ino == 0 или недоступный Stat — прежнее поведение по
+	// пути.
 	if op.Ino != 0 {
 		if bino, _, serr := p.ibackend.Stat(mctx, op.Path); serr == 0 && bino != 0 && bino != op.Ino {
 			logger.Warnf("journal delete %s: backend entry is inode %d, not %d; dropped", op.Path, bino, op.Ino)
@@ -774,13 +778,16 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 
 // decomposeDeleteDir — ENOTEMPTY: прямые потомки каталога (по индексу)
 // ставятся в ГОЛОВУ очереди (исполнятся раньше родителя), родитель
-// переносится в хвост (анти-livelock). Известных потомков нет, а каталог
+// переносится в хвост (анти-livelock). Вызывается из executeDeleteOp — после
+// identity-гарта op.Ino (переиспользованный путь снимается ДО декомпозиции,
+// change cfapi-delete-dir-defer). Известных потомков нет, а каталог
 // непуст (чужие записи от другого клиента, U17) — декомпозировать нечего:
-// перманентное снятие (fix-ре-чек: иначе errNeedsDecompose без счётчиков
-// ротаций давал горячий цикл без бэкофа — replayer долбил backend каждый
-// цикл, сбрасывая паузу прочих). Запись сохраняется — консистентно с
-// fix-1.5; пересечение с U15/U16 помечено. Порядок детей —
-// детерминированный (по пути): PathsInDir читает карту.
+// перманентное снятие с первого прохода (≤ ingestRemoveAttempts попыток,
+// маркер delete_dir_foreign_left; fix-ре-чек: иначе errNeedsDecompose без
+// счётчиков ротаций давал горячий цикл без бэкофа — replayer долбил backend
+// каждый цикл, сбрасывая паузу прочих). Чужие записи не удаляются; запись
+// сохраняется — консистентно с fix-1.5; пересечение с U15/U16 помечено.
+// Порядок детей — детерминированный (по пути): PathsInDir читает карту.
 func (p *Provider) decomposeDeleteDir(op *JournalOp) error {
 	if p.journal == nil {
 		return permanentOpErrorf("directory %s not empty and journal is unavailable", op.Path)
@@ -795,7 +802,11 @@ func (p *Provider) decomposeDeleteDir(op *JournalOp) error {
 		}
 	}
 	if len(children) == 0 {
-		return permanentOpErrorf("directory %s not empty; no known children (foreign entries); delete dropped", op.Path)
+		// Чужие записи (change cfapi-delete-dir-defer): терминально с первого
+		// прохода (перманентное снятие ≤ ingestRemoveAttempts попыток), записи
+		// неизвестные индексу не удаляются; различимый маркер для поиска по
+		// таймлайну.
+		return permanentOpErrorf("directory %s not empty; no known children (foreign entries); delete dropped [delete_dir_foreign_left]", op.Path)
 	}
 	sort.Slice(children, func(i, k int) bool { return children[i].Path < children[k].Path })
 	p.journal.PrependAll(children)

@@ -212,6 +212,19 @@ func (b *fakeIngestBackend) Rmdir(ctx meta.Context, path string) syscall.Errno {
 	if !b.dirs[path] {
 		return syscall.ENOENT
 	}
+	// Модель fs.Rmdir: непустой каталог — ENOTEMPTY (отложенное удаление
+	// live-пути, change cfapi-delete-dir-defer) — та же семантика, что у
+	// Delete ниже.
+	for other := range b.dirs {
+		if other != path && strings.HasPrefix(other, path+"/") {
+			return syscall.ENOTEMPTY
+		}
+	}
+	for other := range b.files {
+		if strings.HasPrefix(other, path+"/") {
+			return syscall.ENOTEMPTY
+		}
+	}
 	delete(b.dirs, path)
 	delete(b.inodes, path)
 	b.log.add("rmdir:" + path)
@@ -2312,6 +2325,226 @@ func TestNotifyDirDelete(t *testing.T) {
 	}
 	if ack := store.lastDeleteAck(); ack.status != cfapi.StatusSuccess {
 		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+}
+
+// --- change cfapi-delete-dir-defer: отложенное удаление каталога ---
+
+// journalAtAckStore — fakeIngestStore с проверкой порядка «журнал до ACK»
+// (тест 2.2): на момент AnswerDelete отложенная операция уже обязана ждать
+// в журнале.
+type journalAtAckStore struct {
+	*fakeIngestStore
+	journal      *Journal
+	fsPath       string
+	pendingAtAck bool
+}
+
+func (s *journalAtAckStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
+	if s.journal.HasPending(OpDelete, s.fsPath) {
+		s.pendingAtAck = true
+	}
+	return s.fakeIngestStore.AnswerDelete(conn, transferKey, requestKey, flags, status)
+}
+
+// TestNotifyDirNotEmptyDefersToJournal — тест 2.2 (спека «В backend остались
+// записи»): rm известного каталога, backend-каталог непуст (ENOTEMPTY) —
+// OpDelete «по inode» в журнале ДО ACK, ACK_DELETE StatusSuccess (rm
+// завершается), запись каталога остаётся в индексе, маркер
+// delete_dir_deferred с числом известных детей.
+func TestNotifyDirNotEmptyDefersToJournal(t *testing.T) {
+	p, backend, store, _, idx, j, _ := notifyJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	if err := idx.Put(70, "/defer"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	if err := idx.Put(71, "/defer/kid.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	backend.mu.Lock()
+	backend.dirs["/defer"] = true
+	backend.inodes["/defer"] = 70
+	backend.files["/defer/kid.txt"] = []byte("x") // backend-остаток — ENOTEMPTY
+	backend.inodes["/defer/kid.txt"] = 71
+	backend.mu.Unlock()
+	ackStore := &journalAtAckStore{fakeIngestStore: store, journal: j, fsPath: "/defer"}
+	p.istore = ackStore
+
+	p.notifyDeletePath(filepath.Join(p.root, "defer"), 70, true, testConn, testTransfer, testRequest)
+
+	// OpDelete «по inode» в журнале ДО ACK (форма close-ветки), IsDir:true.
+	ops := j.Ops()
+	if len(ops) != 1 {
+		t.Fatalf("журнал = %+v, ожидается одна запись", journalOpPaths(ops))
+	}
+	if ops[0].Type != OpDelete || ops[0].Path != "/defer" || ops[0].Ino != 70 || !ops[0].IsDir {
+		t.Fatalf("op = %+v, ожидается delete /defer ino=70 isDir=true", *ops[0])
+	}
+	if !ackStore.pendingAtAck {
+		t.Error("ACK ушёл раньше записи в журнал")
+	}
+	// ACK StatusSuccess: rm пользователя завершается, донесение — журнал.
+	if n := store.deleteAckCount(); n != 1 {
+		t.Fatalf("ack'ов = %d, ожидается ровно 1", n)
+	}
+	if ack := store.lastDeleteAck(); ack.status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+	}
+	// Запись каталога осталась в индексе (нужна decomposeDeleteDir).
+	if got, ok := idx.LookupPath("/defer"); !ok || got != 70 {
+		t.Errorf("idx.LookupPath(/defer) = (%d, %v), ожидается (70, true)", got, ok)
+	}
+	if got, ok := idx.LookupPath("/defer/kid.txt"); !ok || got != 71 {
+		t.Errorf("idx.LookupPath потомка = (%d, %v), ожидается (71, true)", got, ok)
+	}
+	// Маркер deferred с числом известных детей (один прямой ребёнок).
+	if n := hook.count("delete_dir_deferred"); n != 1 {
+		t.Errorf("маркеров delete_dir_deferred = %d, ожидается 1", n)
+	}
+	if n := hook.count("(1 known children)"); n != 1 {
+		t.Errorf("маркер без числа известных детей: %v", hook.messages)
+	}
+	// Backend не тронут отложенной веткой (родитель и ребёнок на месте).
+	if !backend.hasDir("/defer") || len(backend.content("/defer/kid.txt")) == 0 {
+		t.Error("backend изменён отложенной веткой")
+	}
+}
+
+// TestNotifyDirDeleteAckRulesUnchanged — тест 2.3: пустой каталог (успех
+// Rmdir) и чужие ошибки backend — ACK по прежним правилам; отложенной ветки
+// нет, журнал не пишется.
+func TestNotifyDirDeleteAckRulesUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deleteErr syscall.Errno
+		wantAck   cfapi.NTStatus
+	}{
+		{"success", 0, cfapi.StatusSuccess},
+		{"EACCES", syscall.EACCES, cfapi.StatusAccessDenied},
+		{"EIO", syscall.EIO, cfapi.StatusFromErrno(syscall.EIO)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, _, idx, j, _ := notifyJournalTestProvider(t)
+			hook := &logCapture{}
+			logger.AddHook(hook)
+			if err := idx.Put(80, "/plain-dir"); err != nil {
+				t.Fatalf("idx.Put: %v", err)
+			}
+			backend.mu.Lock()
+			backend.dirs["/plain-dir"] = true
+			backend.inodes["/plain-dir"] = 80
+			backend.deleteErr = tc.deleteErr
+			backend.mu.Unlock()
+
+			p.notifyDeletePath(filepath.Join(p.root, "plain-dir"), 80, true, testConn, testTransfer, testRequest)
+
+			if n := store.deleteAckCount(); n != 1 {
+				t.Fatalf("ack'ов = %d, ожидается ровно 1", n)
+			}
+			if ack := store.lastDeleteAck(); ack.status != tc.wantAck {
+				t.Errorf("ack status = 0x%x, ожидается 0x%x", ack.status, tc.wantAck)
+			}
+			if n := len(j.Ops()); n != 0 {
+				t.Errorf("журнал = %+v, ожидается пуст (ветка не отложенная)", journalOpPaths(j.Ops()))
+			}
+			if n := hook.count("delete_dir_deferred"); n != 0 {
+				t.Errorf("маркер deferred при %s — ветка сработала ошибочно", tc.name)
+			}
+			if tc.deleteErr == 0 {
+				if backend.hasDir("/plain-dir") {
+					t.Error("каталог backend не удалён при успехе")
+				}
+				if _, ok := idx.Path(80); ok {
+					t.Error("индекс не почищен при успехе")
+				}
+			} else {
+				if !backend.hasDir("/plain-dir") {
+					t.Errorf("%s: каталог backend удалён при отказе", tc.name)
+				}
+				if _, ok := idx.Path(80); !ok {
+					t.Errorf("%s: индекс потерял запись при отказе", tc.name)
+				}
+			}
+		})
+	}
+}
+
+// TestNotifyDirDeferredDuplicateOpIdempotent — тест 2.7 (design п. 4):
+// дубликаты OpDelete после live-ветки идемпотентны. Повторный rm-notify при
+// ждущей записи — HasPending-гард не сбрасывает ts (запись та же); guard B
+// (finalizeIngest vanished) ставит OpDelete тем же ключом — дедуп
+// Type+lower(Path) схлопывает в одну запись; исполнение одно — родитель
+// удаляется ровно один раз.
+func TestNotifyDirDeferredDuplicateOpIdempotent(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	ctx := context.Background()
+	if err := idx.Put(90, "/dup"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	if err := idx.Put(91, "/dup/kid.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	backend.mu.Lock()
+	backend.dirs["/dup"] = true
+	backend.inodes["/dup"] = 90
+	backend.files["/dup/kid.txt"] = []byte("x")
+	backend.inodes["/dup/kid.txt"] = 91
+	backend.mu.Unlock()
+
+	// Live-ветка: отложенная запись (ts1, IsDir:true).
+	p.notifyDeletePath(filepath.Join(p.root, "dup"), 90, true, testConn, testTransfer, testRequest)
+	first := j.Ops()
+	if len(first) != 1 || first[0].Ino != 90 || !first[0].IsDir {
+		t.Fatalf("журнал после live-ветки = %+v, ожидается одна запись /dup", journalOpPaths(first))
+	}
+	ts1 := first[0].Ts
+
+	// Повторный rm-notify при ждущей записи: HasPending — запись НЕ заменяется
+	// (ts сохранён).
+	p.notifyDeletePath(filepath.Join(p.root, "dup"), 90, true, testConn, testTransfer, testRequest)
+	again := j.Ops()
+	if len(again) != 1 || again[0].Ts != ts1 {
+		t.Fatalf("повторный notify сбросил запись: %+v (ts %d -> %d)", journalOpPaths(again), ts1, again[0].Ts)
+	}
+
+	// Guard B (форма finalizeIngest vanished): OpDelete по тому же пути —
+	// дедуп ключом, одна запись (свежий ts заменяет — гвард Ack её снимет).
+	p.journalAdd(JournalOp{Type: OpDelete, Path: "/dup", Ino: 90})
+	dup := j.Ops()
+	if len(dup) != 1 {
+		t.Fatalf("журнал после guard B = %+v, ожидается одна запись (дедуп)", journalOpPaths(dup))
+	}
+
+	// Одно исполнение: декомпозиция — ребёнок, затем родитель; журнальная
+	// операция исполняется ровно один раз (live-попытки двух notify выше
+	// не считаются).
+	if err := p.executeJournalOp(ctx, dup[0]); !errors.Is(err, errNeedsDecompose) {
+		t.Fatalf("executeJournalOp = %v, ожидается errNeedsDecompose", err)
+	}
+	logBefore := len(backend.log.snapshot())
+	for _, op := range j.Ops() {
+		if err := p.executeJournalOp(ctx, op); err != nil {
+			t.Fatalf("executeJournalOp(%s %s): %v", op.Type, op.Path, err)
+		}
+		if err := j.Ack(op); err != nil {
+			t.Fatalf("Ack(%s): %v", op.Key(), err)
+		}
+	}
+	if j.Len() != 0 {
+		t.Errorf("журнал = %+v, ожидается пуст", journalOpPaths(j.Ops()))
+	}
+	if backend.hasDir("/dup") || len(backend.content("/dup/kid.txt")) != 0 {
+		t.Error("backend не дочищен после исполнения")
+	}
+	removed := 0
+	for _, e := range backend.log.snapshot()[logBefore:] {
+		if e == "rmdir:/dup" {
+			removed++
+		}
+	}
+	if removed != 1 {
+		t.Errorf("журнальных удалений родителя = %d, ожидается 1 (одно исполнение)", removed)
 	}
 }
 

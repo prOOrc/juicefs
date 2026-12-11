@@ -37,6 +37,7 @@ const (
 	StatusDiskFull              NTStatus = 0xC000007F // STATUS_DISK_FULL
 	StatusInsufficientResources NTStatus = 0xC000009A // STATUS_INSUFFICIENT_RESOURCES
 	StatusCancelled             NTStatus = 0xC0000120 // STATUS_CANCELLED
+	StatusDirectoryNotEmpty     NTStatus = 0xC0000101 // STATUS_DIRECTORY_NOT_EMPTY
 	StatusInternalError         NTStatus = 0xC00000E5 // STATUS_INTERNAL_ERROR
 	StatusIODeviceError         NTStatus = 0xC0000185 // STATUS_IO_DEVICE_ERROR
 
@@ -69,6 +70,11 @@ func StatusFromErrno(errno syscall.Errno) NTStatus {
 		return StatusObjectNameNotFound
 	case syscall.EBUSY:
 		return StatusSharingViolation
+	case syscall.ENOTEMPTY:
+		// Непустой каталог (change cfapi-delete-dir-defer): узнаваемый отказ
+		// вместо STATUS_INTERNAL_ERROR; основной путь — отложенное удаление
+		// через журнал (ACK со StatusSuccess), маппинг — для прочих путей.
+		return StatusDirectoryNotEmpty
 	case syscall.ENOSPC:
 		return StatusDiskFull
 	case syscall.ENOMEM:

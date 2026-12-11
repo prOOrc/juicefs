@@ -1340,7 +1340,9 @@ func (p *Provider) propagateDelete(mctx meta.Context, fsPath string, ino uint64,
 // backend → код отказа — фильтр завершает rm ошибкой, локальная запись
 // остаётся, состояние консистентно, повтор — rm пользователя после
 // восстановления (спека «Удаление офлайн»: «после повтора» ls не содержит
-// запись); unknown/plain/sync-root/read-only — StatusSuccess (не блокировать
+// запись); ENOTEMPTY каталога — исключение (change cfapi-delete-dir-defer):
+// ACK StatusSuccess с отложенным донесением через журнал; unknown/plain/
+// sync-root/read-only — StatusSuccess (не блокировать
 // пользователя; удаление plain-файла — локальное, backend не трогается).
 // Тело удаления (гейты, супрессия, propagateDelete, errno-ветки) — общее
 // с веткой CLOSE_COMPLETION флага Deleted: deletePlaceholderCore.
@@ -1390,9 +1392,10 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 type deleteOutcome string
 
 const (
-	outcomeNotApplicable deleteOutcome = "not-applicable" // досрочный выход без подавления и без передачи (readOnly/этап-1/sync root)
-	outcomeSuppressed    deleteOutcome = "suppressed"     // собственное событие применителя — в backend не передавалось
-	outcomePropagated    deleteOutcome = "propagated"     // передано в backend, включая идемпотентный ENOENT
+	outcomeNotApplicable  deleteOutcome = "not-applicable" // досрочный выход без подавления и без передачи (readOnly/этап-1/sync root)
+	outcomeSuppressed     deleteOutcome = "suppressed"     // собственное событие применителя — в backend не передавалось
+	outcomePropagated     deleteOutcome = "propagated"     // передано в backend, включая идемпотентный ENOENT
+	outcomeDeleteDeferred deleteOutcome = "deferred"       // ENOTEMPTY каталога: в backend сейчас не передано, донесение через журнал (change cfapi-delete-dir-defer)
 )
 
 // deletePlaceholderCore — ядро распространения удаления ИЗВЕСТНОЙ записи в
@@ -1409,7 +1412,9 @@ const (
 // inode — на вызывающем (ветка Deleted знает «известность» шире индекса —
 // активная/ожидающая выгрузка); ino == 0 допустим — чистка индекса no-op.
 // Возврат — статус исхода для ACK NOTIFY_DELETE (неуспех — только отказ
-// backend; повтор: у notify-пути rm пользователя, у close-ветки журнал) и
+// backend; повтор: у notify-пути rm пользователя, у close-ветки журнал; ENOTEMPTY
+// каталога — исключение (change cfapi-delete-dir-defer): ACK StatusSuccess с
+// отложенным донесением через журнал, исход outcomeDeleteDeferred) и
 // фактический исход для строки лога вызывающего (design п. 6): строка
 // «delete propagated» безусловно — лжива при подавлении (живой таймлайн
 // 11.12), исход печатает вызывающий по фактическому выходу ядра.
@@ -1439,6 +1444,28 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) 
 	switch {
 	case eno == 0:
 		logger.Debugf("delete %s: removed from backend", fsPath)
+	case eno == syscall.ENOTEMPTY:
+		// Отложенное удаление каталога (change cfapi-delete-dir-defer, форма
+		// проверки — как в executeDeleteOp): backend-каталог непуст (удаления
+		// детей в полёте, лаг меты, чужие записи). Локально каталог уже пуст —
+		// rm пользователя завершаем успехом, донесение берёт на себя журнал:
+		// запись «по inode» (идентичность) ДО ACK, индекс НЕ снимается (он
+		// нужен decomposeDeleteDir для потомков и сверке). Replayer исполнит
+		// через executeDeleteOp → decomposeDeleteDir (дети из индекса в
+		// голову, родитель в хвост); дубликат от guard B дедуплицируется
+		// ключом Type+lower(Path). ENOTEMPTY из backend доказывает
+		// каталог-ность записи, поэтому в журнале IsDir:true независимо от
+		// ветки вызова (файловая Delete-ветка ENOTEMPTY не встречает — ветка
+		// безопасна и для неё: executeDeleteOp различает тип по EISDIR).
+		if p.journal != nil && p.journal.HasPending(OpDelete, fsPath) {
+			// Дубликат (guard B / прежний отказ поставили OpDelete раньше) —
+			// запись уже ждёт, свежий ts не нужен (гвард Ack не сбрасывается).
+			logger.Debugf("delete %s: directory not empty; delete already pending in journal", fsPath)
+		} else {
+			p.journalAdd(JournalOp{Type: OpDelete, Path: fsPath, Ino: ino, IsDir: true})
+		}
+		logger.Warnf("delete %s: backend directory not empty; removal deferred to journal (%d known children) [delete_dir_deferred]", fsPath, len(p.idx.PathsInDir(fsPath)))
+		return cfapi.StatusSuccess, outcomeDeleteDeferred
 	case permanentJournalErrno(eno):
 		// fix-1.5 (data-safe): индекс НЕ снимать — запись остаётся и в
 		// backend, и в индексе; notify-путь завершает rm ошибкой, состояние
