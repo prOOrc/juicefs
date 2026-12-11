@@ -965,9 +965,12 @@ func TestIngestClassifyCloseRouting(t *testing.T) {
 	}
 }
 
-// TestIngestClassifyQueryErrorAsPlain — отказ STANDARD-запроса (не
-// sharing violation — те повторяются в placeholderSyncState) трактуется
-// как plain-файл → to-upload (живая семантика фикса U6-эвристики).
+// TestIngestClassifyQueryErrorAsPlain — DEFINITIVE-отказ STANDARD-запроса
+// (не sharing violation — те повторяются в placeholderSyncState; не таймаут —
+// тот с change cfapi-ingest-sync-guard разобран как «unknown»: см.
+// TestClassifyTimeoutUnknownFallsBackToPlain / TestClassifyTimeoutKnownSkipsUpload)
+// трактуется как plain-файл → to-upload (живая семантика фикса U6-эвристики;
+// design B-(ii): основной путь новых файлов, семантика не менялась).
 func TestIngestClassifyQueryErrorAsPlain(t *testing.T) {
 	p, backend, store, _, _, _ := newIngestTestProvider(t)
 	local := filepath.Join(p.root, "qerr.txt")
@@ -2643,5 +2646,433 @@ func TestClassifyStateQueryTimeoutKeepsRouterAlive(t *testing.T) {
 	task = recvTask(t, db.out)
 	if task.fsPath != "/next.txt" {
 		t.Fatalf("второе задание = %+v, ожидается /next.txt (роутер не должен быть мёртв)", task)
+	}
+}
+
+// --- change cfapi-ingest-sync-guard: гвардия финализации (design B-(i)) ---
+// --- и таймаут state-query как явный «unknown» (design B-(ii)).          ---
+
+// TestFinalizeGuardOutcomes — задача 1.1, прямая матрица исходов гвардии
+// финализации на finalizeIngest (design B-(i)): не изменился / заменён другим
+// файлом (тот же размер и mtime — различает только identity) / исчез, в обеих
+// ветках финализации (SetInSync и replace-after-upload). Клетка «не изменён»
+// на полном пути runIngest покрыта TestIngestModifiedPlaceholder /
+// TestIngestNewFileRecreatedAsPlaceholder, «изменён» — flushGate-инжекциями
+// ниже (TestFinalizeGuardChangedDuringUpload /
+// TestFinalizeGuardChangedPlaceholderKeepsDirty).
+func TestFinalizeGuardOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          string // unchanged | replaced | vanished
+		isPlaceholder bool   // true — ветка SetInSync, false — replace-after-upload
+		wantInSync    int    // вызовов SetInSync
+		wantConverts  int    // конверсий recreate (U18-α)
+	}{
+		{"unchanged-placeholder", "unchanged", true, 1, 0},
+		{"replaced-placeholder", "replaced", true, 0, 0},
+		{"vanished-placeholder", "vanished", true, 0, 0},
+		{"replaced-newfile", "replaced", false, 0, 0},
+		{"vanished-newfile", "vanished", false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, fstore, idx, j, _ := notifyJournalTestProvider(t)
+			local := filepath.Join(p.root, "guard.txt")
+			data := patternBytes(100)
+			if err := os.WriteFile(local, data, 0o644); err != nil {
+				t.Fatalf("write local: %v", err)
+			}
+			// Снимок — Stat ОТКРЫТОГО хендла (как в runIngest): os.SameFile
+			// надёжен только для пары «handle-stat против path-stat» —
+			// os.Stat по пути identity не несёт (ленивая загрузка) и при
+			// SameFile перечитывает ТЕКУЩЕЕ содержимое пути, поэтому парой
+			// path-stat'ов замену файла не детектировать (Go
+			// os/stat_windows.go, GetFileAttributesEx-ветка + loadFileId).
+			src, err := os.Open(local)
+			if err != nil {
+				t.Fatalf("open local: %v", err)
+			}
+			snap, err := src.Stat()
+			_ = src.Close()
+			if err != nil {
+				t.Fatalf("stat local: %v", err)
+			}
+			const ino = uint64(123)
+			backend.mu.Lock()
+			backend.files["/guard.txt"] = data
+			backend.inodes["/guard.txt"] = ino
+			backend.mu.Unlock()
+			switch tc.mode {
+			case "unchanged":
+				// Файл на месте — состояние конца чтения не менялось.
+			case "replaced":
+				// Замена файлом с ТЕМ ЖЕ размером и mtime — исход обязан
+				// различить только identity. Преемник создаётся РЯДОМ и
+				// переносится rename'ом: его MFT-запись существовала
+				// одновременно с исходной, fileID гарантированно другой
+				// (remove+create не детерминировано — NTFS может отдать
+				// новому файлу освободившуюся запись).
+				repl := local + ".repl"
+				if err := os.WriteFile(repl, data, 0o644); err != nil {
+					t.Fatalf("write replacement: %v", err)
+				}
+				if err := os.Chtimes(repl, snap.ModTime(), snap.ModTime()); err != nil {
+					t.Fatalf("chtimes: %v", err)
+				}
+				if err := os.Remove(local); err != nil {
+					t.Fatalf("remove: %v", err)
+				}
+				if err := os.Rename(repl, local); err != nil {
+					t.Fatalf("rename: %v", err)
+				}
+			case "vanished":
+				if err := os.Remove(local); err != nil {
+					t.Fatalf("remove: %v", err)
+				}
+			}
+			f := &fakeIngestFile{b: backend, path: "/guard.txt", ino: ino}
+			p.finalizeIngest(context.Background(), ingestTask{fsPath: "/guard.txt", local: local, key: "/guard.txt"}, tc.isPlaceholder, f, int64(len(data)), snap.ModTime(), snap)
+
+			if n := len(store.setSyncs); n != tc.wantInSync {
+				t.Errorf("SetInSync = %d, ожидается %d", n, tc.wantInSync)
+			}
+			if n := len(fstore.convertCalls()); n != tc.wantConverts {
+				t.Errorf("конверсий recreate = %d, ожидается %d", n, tc.wantConverts)
+			}
+			ops := j.Ops()
+			switch tc.mode {
+			case "vanished":
+				// Исчез: удаление подтверждённой версии ожидает в журнале
+				// формой «по inode» (спека «Файл удалён во время выгрузки»);
+				// replay чистит backend, ENOENT — исполнено.
+				if len(ops) != 1 || ops[0].Type != OpDelete || ops[0].Path != "/guard.txt" || ops[0].Ino != ino {
+					t.Fatalf("журнал = %+v, ожидается ровно delete /guard.txt (ino=%d)", ops, ino)
+				}
+				if err := p.executeJournalOp(context.Background(), ops[0]); err != nil {
+					t.Fatalf("executeJournalOp: %v", err)
+				}
+				if len(backend.content("/guard.txt")) != 0 {
+					t.Error("подтверждённая версия не вычищена replay'ем")
+				}
+			default:
+				if n := len(ops); n != 0 {
+					t.Errorf("журнал = %+v, ожидается пусто (исход %s не журналируется)", ops, tc.mode)
+				}
+			}
+			if tc.mode == "unchanged" && tc.isPlaceholder {
+				if got, ok := idx.Path(ino); !ok || got != "/guard.txt" {
+					t.Errorf("idx.Path(%d) = (%q, %v), ожидается /guard.txt (финализация как раньше)", ino, got, ok)
+				}
+			}
+		})
+	}
+}
+
+// TestFinalizeGuardChangedDuringUpload — задача 1.1, клетка «изменён при
+// выгрузке» на полном пути runIngest: os.Open читает с FILE_SHARE_WRITE,
+// поэтому правка инжектируется между снимком конца чтения и финализацией —
+// Flush блокируется backend-гейтом (снимок снят до Truncate/Flush, факт
+// Truncate в журнале backend синхронизирует тест), файл мутируется, Flush
+// отпускается. Гвардия: ни замены локального файла, ни записи в индекс и
+// журнал; выгрузка №2 по следующему close правки доносит новый контент и
+// доводит запись до плейсхолдера in-sync (конечный автомат).
+func TestFinalizeGuardChangedDuringUpload(t *testing.T) {
+	p, backend, store, fstore, idx, log := newIngestTestProvider(t)
+	local := filepath.Join(p.root, "changed.txt")
+	data := patternBytes(100)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	task := ingestTask{fsPath: "/changed.txt", local: local, key: "/changed.txt"}
+
+	gate := make(chan struct{})
+	backend.mu.Lock()
+	backend.flushGate = gate
+	backend.mu.Unlock()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- p.runIngest(context.Background(), task)
+	}()
+	waitFor(t, func() bool {
+		for _, op := range log.snapshot() {
+			if op == fmt.Sprintf("truncate:/changed.txt:%d", len(data)) {
+				return true
+			}
+		}
+		return false
+	})
+	edited := []byte("user edit")
+	if err := os.WriteFile(local, edited, 0o644); err != nil {
+		t.Fatalf("edit local: %v", err)
+	}
+	close(gate) // Flush завершается — финализация попадает в гвардию
+	if err := <-errCh; err != nil {
+		t.Fatalf("runIngest #1: %v", err)
+	}
+	if got := backend.content("/changed.txt"); !bytes.Equal(got, data) {
+		t.Fatalf("содержимое backend = %d байт, ожидается исходная версия (%d)", len(got), len(data))
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync при изменённом файле: %d, ожидается 0", n)
+	}
+	if n := len(fstore.convertCalls()); n != 0 {
+		t.Errorf("замена выполнена при изменённом файле: %d конверсий", n)
+	}
+	if _, ok := idx.Path(backend.inodeOf("/changed.txt")); ok {
+		t.Error("индекс получил запись при изменённом файле")
+	}
+	if got, err := os.ReadFile(local); err != nil || !bytes.Equal(got, edited) {
+		t.Errorf("локальная правка не сохранена: %v", err)
+	}
+
+	// Выгрузка №2 (конечный автомат): следующее закрытие правки — новый
+	// контент в backend, запись доведена до плейсхолдера in-sync.
+	backend.mu.Lock()
+	backend.flushGate = nil
+	backend.mu.Unlock()
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest #2: %v", err)
+	}
+	if got := backend.content("/changed.txt"); !bytes.Equal(got, edited) {
+		t.Errorf("правка не донесена при выгрузке №2: %d байт", len(backend.content("/changed.txt")))
+	}
+	converts := fstore.convertCalls()
+	if len(converts) != 1 || converts[0].flags != cfapi.ConvertFlagMarkInSync|cfapi.ConvertFlagDehydrate {
+		t.Errorf("конверсии = %+v, ожидается одна MARK_IN_SYNC|DEHYDRATE (in sync)", converts)
+	}
+}
+
+// TestFinalizeGuardChangedPlaceholderKeepsDirty — клетка «изменён» для
+// изменённого плейсхолдера (ветка SetInSync): in-sync не ставится (спека
+// «Файл изменён во время выгрузки»), локальная правка сохраняется; выгрузка
+// №2 подтверждает новый контент и ставит in sync.
+func TestFinalizeGuardChangedPlaceholderKeepsDirty(t *testing.T) {
+	p, backend, store, _, _, log := newIngestTestProvider(t)
+	local := filepath.Join(p.root, "doc2.txt")
+	data := patternBytes(80)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateNotInSync) // изменённый плейсхолдер
+	task := ingestTask{fsPath: "/doc2.txt", local: local, key: "/doc2.txt"}
+
+	gate := make(chan struct{})
+	backend.mu.Lock()
+	backend.flushGate = gate
+	backend.mu.Unlock()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- p.runIngest(context.Background(), task)
+	}()
+	waitFor(t, func() bool {
+		for _, op := range log.snapshot() {
+			if op == fmt.Sprintf("truncate:/doc2.txt:%d", len(data)) {
+				return true
+			}
+		}
+		return false
+	})
+	edited := []byte("second edit")
+	if err := os.WriteFile(local, edited, 0o644); err != nil {
+		t.Fatalf("edit local: %v", err)
+	}
+	close(gate)
+	if err := <-errCh; err != nil {
+		t.Fatalf("runIngest #1: %v", err)
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync при изменённом файле: %d, ожидается 0 (гвардия)", n)
+	}
+	if st := store.stateOf(local); st&cfapi.PlaceholderStateInSync != 0 {
+		t.Errorf("состояние записи in-sync (0x%x), ожидается вне in-sync", st)
+	}
+	if got, err := os.ReadFile(local); err != nil || !bytes.Equal(got, edited) {
+		t.Errorf("локальная правка не сохранена: %v", err)
+	}
+
+	// Выгрузка №2: следующий close правки — новый контент, in sync.
+	backend.mu.Lock()
+	backend.flushGate = nil
+	backend.mu.Unlock()
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest #2: %v", err)
+	}
+	if got := backend.content("/doc2.txt"); !bytes.Equal(got, edited) {
+		t.Errorf("правка не донесена при выгрузке №2: %d байт", len(backend.content("/doc2.txt")))
+	}
+	if n := len(store.setSyncs); n != 1 || store.setSyncs[0] != local {
+		t.Errorf("SetInSync = %v, ожидается [%s] (in sync после выгрузки №2)", store.setSyncs, local)
+	}
+}
+
+// TestClassifyTimeoutKnownSkipsUpload — design B-(ii): таймаут STANDARD-
+// запроса в роутере для ИЗВЕСТНОЙ записи — ни задачи, ни выгрузки (живой
+// таймлайн 11.12: hydrated in-sync плейсхолдер классифицировался «plain →
+// upload» и пере-выгружался). Синхронного retry нет — роутер возвращается
+// сразу (TestClassifyStateQueryTimeoutKeepsRouterAlive).
+func TestClassifyTimeoutKnownSkipsUpload(t *testing.T) {
+	p, backend, store, _, idx, _ := newIngestTestProvider(t)
+	p.stateQueryTimeout = 50 * time.Millisecond
+	local := filepath.Join(p.root, "known-t.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := idx.Put(7, "/known-t.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateInSync) // hydrated in-sync — как в таймлайне 11.12
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standardGate = gate
+	store.standardGatePath = local
+	store.mu.Unlock()
+	defer close(gate)
+
+	if task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local}, false); ok {
+		t.Fatalf("таймаут известной записи создал задание %+v", task)
+	}
+	if backend.creates != 0 {
+		t.Errorf("backend затронут: creates=%d, ожидается 0", backend.creates)
+	}
+}
+
+// TestClassifyTimeoutUnknownFallsBackToPlain — design B-(ii): таймаут для
+// НЕИЗВЕСТНОЙ записи — прежний фолбэк plain → upload + Warn (массовая
+// выгрузка новых файлов при congestion фильтра не голодает); классификация
+// backend не трогает.
+func TestClassifyTimeoutUnknownFallsBackToPlain(t *testing.T) {
+	p, backend, store, _, _, _ := newIngestTestProvider(t)
+	p.stateQueryTimeout = 50 * time.Millisecond
+	local := filepath.Join(p.root, "unknown-t.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standardGate = gate
+	store.standardGatePath = local
+	store.mu.Unlock()
+	defer close(gate)
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local}, false)
+	if !ok || task.fsPath != "/unknown-t.txt" {
+		t.Fatalf("таймаут неизвестной записи не поставил plain-файл в очередь: ok=%v task=%+v", ok, task)
+	}
+	if backend.creates != 0 {
+		t.Errorf("классификация не должна трогать backend: creates=%d", backend.creates)
+	}
+}
+
+// TestRunIngestTimeoutKnownDropsTask — design B-(ii), вторая точка
+// (повторная классификация воркера): таймаут для известной записи — задание
+// снимается БЕЗ записи в backend (спека «Таймаут при повторной
+// классификации воркера»); повтор — следующий close правки.
+func TestRunIngestTimeoutKnownDropsTask(t *testing.T) {
+	p, _, store, _, idx, log := newIngestTestProvider(t)
+	p.stateQueryTimeout = 50 * time.Millisecond
+	local := filepath.Join(p.root, "worker-k.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := idx.Put(9, "/worker-k.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standardGate = gate
+	store.standardGatePath = local
+	store.mu.Unlock()
+	defer close(gate)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/worker-k.txt", local: local, key: "/worker-k.txt"}); err != nil {
+		t.Fatalf("runIngest: %v (задание должно сниматься без ошибки)", err)
+	}
+	if n := len(log.snapshot()); n != 0 {
+		t.Errorf("операций backend = %d, ожидается 0: %v", n, log.snapshot())
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestTimeoutUnknownUploadsAsNewFile — design B-(ii): таймаут в
+// воркере для неизвестной записи — прежний фолбэк «uploading as new file»
+// + Warn (definitive-ветка не затронута).
+func TestRunIngestTimeoutUnknownUploadsAsNewFile(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	p.stateQueryTimeout = 50 * time.Millisecond
+	local := filepath.Join(p.root, "worker-u.txt")
+	data := []byte("brand new")
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standardGate = gate
+	store.standardGatePath = local
+	store.mu.Unlock()
+	defer close(gate)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/worker-u.txt", local: local, key: "/worker-u.txt"}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if got := backend.content("/worker-u.txt"); !bytes.Equal(got, data) {
+		t.Errorf("содержимое backend = %q, ожидается %q", got, data)
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1 (новый файл)", n)
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync = %d, ожидается 0 (plain → replace-after-upload)", n)
+	}
+}
+
+// TestScenario1212HydratedInSyncNoReupload — задача 1.3, регрессия живого
+// таймлайна 11.12 (стенд B3-круга): FETCH-гидрация 32-байтного известного
+// in-sync плейсхолдера, close, ДВА STANDARD-таймаута (роутер + повторная
+// классификация воркера) → провайдер НЕ классифицирует свой плейсхолдер как
+// plain: ни задания, ни записи в backend, ни DEHYDRATE (пере-выгрузка
+// hydrated-записи в таймлайне вела к зависанию чтения >40 c).
+func TestScenario1212HydratedInSyncNoReupload(t *testing.T) {
+	p, backend, store, _, idx, _, log := notifyJournalTestProvider(t)
+	p.stateQueryTimeout = 50 * time.Millisecond
+	local := filepath.Join(p.root, "reg.txt")
+	if err := os.WriteFile(local, patternBytes(32), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := idx.Put(555, "/reg.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	// Hydrated in-sync плейсхолдер после FETCH-гидрации; STANDARD-запрос
+	// блокируется гейтом — оба таймаута таймлайна инжектируются (смотри
+	// TestClassifyStateQueryTimeoutKeepsRouterAlive).
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standard[local] = &cfapi.CFPlaceholderStandardInfo{InSyncState: cfapi.InSyncStateInSync, OnDiskDataSize: 32}
+	store.standardGate = gate
+	store.standardGatePath = local
+	store.mu.Unlock()
+	defer close(gate)
+
+	// Точка 1 — роутер: close с таймаутом → известная запись → задачи нет.
+	if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local}, false); ok {
+		t.Fatal("роутер создал задание выгрузки для известной in-sync записи")
+	}
+	// Точка 2 — воркер: задание, уже стоявшее в коалисере, при таймауте
+	// повторной классификации снимается без записи в backend.
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/reg.txt", local: local, key: "/reg.txt"}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if n := len(log.snapshot()); n != 0 {
+		t.Errorf("операций backend = %d, ожидается 0: %v", n, log.snapshot())
+	}
+	if backend.creates != 0 {
+		t.Errorf("попыток Create = %d, ожидается 0", backend.creates)
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync: %d, ожидается 0", n)
+	}
+	if n := store.dehydrateAckCount(); n != 0 {
+		t.Errorf("ACK_DEHYDRATE: %d, ожидается 0 (дегидратации нет)", n)
 	}
 }

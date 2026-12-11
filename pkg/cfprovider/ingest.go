@@ -803,8 +803,27 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// ignore; placeholder без in-sync — изменённый → to-upload.
 	isPlaceholder, inSync, err := p.boundedSyncState(ctx, local)
 	if err != nil {
-		// Класс ошибки (задача 1.1): timeout — поздний результат
-		// соберёт сборщик boundedSyncState, прочее — errno/статусы.
+		// Таймаут запроса — состояние НЕдоступно (unknown), а не «не
+		// плейсхолдер» (design B-(ii), change cfapi-ingest-sync-guard;
+		// живой таймлайн 11.12: два STANDARD-таймаута по 3 c после
+		// FETCH-гидрации классифицировали СВОЙ hydrated in-sync плейсхолдер
+		// как plain → пере-выгрузка). Известная запись — ни задачи, ни
+		// выгрузки (синхронный retry в роутере запрещён тестом
+		// TestClassifyStateQueryTimeoutKeepsRouterAlive); неизвестная —
+		// прежний фолбэк plain → upload (массовая выгрузка новых файлов при
+		// congestion фильтра не голодает). Префикс «state query timed out» —
+		// различимый от F-08.2 лог решения с путём (design «Пересечения»).
+		if errors.Is(err, errStateQueryTimeout) {
+			if _, known := p.knownPlaceholder(job.FileID, fsPath); known {
+				logger.Warnf("close completion %s: state query timed out; known record; skip (no upload queued)", fsPath)
+				return ingestTask{}, false
+			}
+			logger.Warnf("close completion %s: state query timed out; unknown record -> plain file -> upload", fsPath)
+			return ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)}, true
+		}
+		// Definitive-отказ (не таймаут) — у записи нет плейсхолдерности
+		// (plain-файл): основной путь новых файлов, семантика прежняя.
+		// Класс ошибки — в лог (задача 1.1).
 		logger.Debugf("close completion %s: no placeholder record (%v; class=%s) -> plain file -> upload", fsPath, err, filterErrorClassOf(err))
 		return ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)}, true
 	}
@@ -1521,11 +1540,28 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			// (недоведённое повторится следующим событием/рестартом).
 			return nil
 		}
-		// Отказ запроса — у записи нет плейсхолдерности (plain-файл):
-		// выгружаем как новый (семантика классификации). Класс ошибки —
-		// в лог (задача 1.1).
-		logger.Debugf("ingest %s: no placeholder record (%v; class=%s) -> uploading as new file", task.fsPath, serr, filterErrorClassOf(serr))
-		isPlaceholder, inSync = false, false
+		if errors.Is(serr, errStateQueryTimeout) {
+			// Таймаут — unknown, а не «не плейсхолдер» (design B-(ii),
+			// change cfapi-ingest-sync-guard): вторая точка обработки
+			// (живой таймлайн 11.12 — второй таймаут здесь). Известная
+			// запись (FileID задания до задачи не доносится — только по
+			// пути) — задание снимается БЕЗ записи в backend (спека
+			// «Таймаут при повторной классификации воркера»); повтор —
+			// следующий close правки. Неизвестная — прежний фолбэк
+			// plain → upload + Warn. Префикс лога различим от F-08.2.
+			if _, known := p.idx.LookupPath(task.fsPath); known {
+				logger.Warnf("ingest %s: state query timed out on reclassification; known record; task dropped (no upload)", task.fsPath)
+				return nil
+			}
+			logger.Warnf("ingest %s: state query timed out on reclassification; unknown record -> uploading as new file", task.fsPath)
+			isPlaceholder, inSync = false, false
+		} else {
+			// Definitive-отказ запроса — у записи нет плейсхолдерности
+			// (plain-файл): выгружаем как новый (семантика классификации).
+			// Класс ошибки — в лог (задача 1.1).
+			logger.Debugf("ingest %s: no placeholder record (%v; class=%s) -> uploading as new file", task.fsPath, serr, filterErrorClassOf(serr))
+			isPlaceholder, inSync = false, false
+		}
 	}
 	if isPlaceholder && inSync {
 		logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
@@ -1626,6 +1662,20 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Warnf("ingest %s: read local: %v; skipped", task.fsPath, rerr)
 		return rerr
 	}
+	// Снимок гвардии финализации (design B-(i), change
+	// cfapi-ingest-sync-guard): Stat по ОТКРЫТОМУ хендлу сразу после
+	// последнего прочитанного байта — до Truncate/Flush. Identity/размер/
+	// mtime снимка — эталон для сверки пути при финализации (os.Open
+	// допускает параллельную запись — FILE_SHARE_WRITE; файл не
+	// переоткрывается, новые режимы ожидания F-08.1 не создаются).
+	snapFi, snapErr := src.Stat()
+	if snapErr != nil {
+		// Stat по открытому хендлу в штатных сценариях не отказывает; без
+		// снимка гвардии не с чем сверять — финализация ведёт себя как до
+		// change'а (Warn для трассировки).
+		logger.Warnf("ingest %s: finalization snapshot: %v; guard skipped", task.fsPath, snapErr)
+		snapFi = nil
+	}
 	if h.cancel.Load() {
 		// Удаление в окне выгрузки до подтверждения (задача 6.5): версия не
 		// подтверждена — задание снимается без журнала.
@@ -1662,7 +1712,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Debugf("ingest %s: close local: %v", task.fsPath, err)
 	}
 	srcClosed = true
-	p.finalizeIngest(ctx, task, isPlaceholder, f, size, fi.ModTime())
+	p.finalizeIngest(ctx, task, isPlaceholder, f, size, fi.ModTime(), snapFi)
 	logger.Debugf("ingest done: %s bytes=%d dur=%s", task.fsPath, size, time.Since(started).Truncate(time.Microsecond))
 	return nil
 }
@@ -1683,8 +1733,66 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 // EEXIST при пересоздании (пользователь пересоздал файл между удалением
 // и созданием) — переклассификация как в walk (classifyOccupied).
 // Индекс актуализируется при изменении пути (D6.7).
-func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceholder bool, f ingestFile, size int64, mtime time.Time) {
+//
+// Гвардия in-sync (design B-(i), change cfapi-ingest-sync-guard): ПЕРЕД
+// любым финализирующим действием путь сверяется со снимком конца чтения
+// (snap — Stat открытого хендла в runIngest). Четыре исхода:
+// не изменился — финализация как раньше; изменился / заменён другим
+// файлом — ни SetInSync, ни markSelfEvent/removeUploadedLocal/recreate
+// (в журнал не пишется: выгрузка в backend состоялась и валидна, правка
+// донесётся следующим close через коалисер — открытый write-handle
+// писателя даёт CLOSE_COMPLETION, задача остаётся за per-path mutex);
+// исчез (not-exist, включая delete-pending) — журнал OpDelete «по inode»
+// (страхующая половина фикса дефекта №1 — журнал закрывает случай, когда
+// запись к моменту сигнала нигде не зарегистрирована). Стат-ошибка вне
+// класса not-exist — состояние unverifiable: dirty сохраняется, без
+// удаления. Гонки с собственной заменой нет: окно remove+recreate
+// создаётся НИЖЕ гвардии (markSelfEvent ставится после неё), а per-path
+// mutex сериализует выгрузки одного пути — os.Stat не может попасть в
+// чужое окно своего же применителя.
+//
+// os.SameFile здесь надёжен потому, что снимок — Stat ОТКРЫТОГО хендла
+// (src.Stat в runIngest): identity зафиксирована в момент снимка, тогда
+// как os.Stat по пути identity не несёт — она загружается лениво, при
+// SameFile перечитывается ТЕКУЩЕЕ содержимое пути (Go os/stat_windows.go,
+// GetFileAttributesEx-ветка + loadFileId), и парой path-stat'ов замену
+// файла не детектировать вовсе. Снимок от os.Stat недопустим и в тестах.
+func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceholder bool, f ingestFile, size int64, mtime time.Time, snap os.FileInfo) {
 	ino := uint64(f.Inode())
+	if snap != nil {
+		cur, gerr := os.Stat(task.local)
+		switch {
+		case gerr == nil && os.SameFile(snap, cur) && cur.Size() == snap.Size() && cur.ModTime().Equal(snap.ModTime()):
+			// Не изменился с конца чтения — финализация как раньше.
+		case gerr == nil && os.SameFile(snap, cur):
+			logger.Warnf("ingest %s: local file changed during upload (size %d -> %d, mtime %v -> %v); keeping dirty, finalization skipped (next close re-uploads)", task.fsPath, snap.Size(), cur.Size(), snap.ModTime(), cur.ModTime())
+			return
+		case gerr == nil:
+			// Заменён другим файлом (identity отличается; размер/mtime могут
+			// совпасть) — не in sync, путь не пересоздаётся; преемник идёт
+			// своими событиями.
+			logger.Warnf("ingest %s: local file replaced during upload (identity changed); keeping dirty, finalization skipped", task.fsPath)
+			return
+		case os.IsNotExist(gerr):
+			// Исчез до финализации (delete-pending входит: Windows-probe
+			// change cfapi-close-completion-deleted — os.Stat отвечает
+			// ERROR_FILE_NOT_FOUND, класс not-exist). Не in sync, путь не
+			// пересоздаётся; подтверждённая версия подлежит удалению —
+			// журнал формой «по inode» (канон runIngest после Flush:
+			// executeDeleteOp верифицирует identity, ENOENT — исполнено).
+			// Дубли с removeUploadedLocal-ENOENT нет: гвардия возвращается
+			// раньше ветки replace-after-upload.
+			logger.Infof("ingest %s: upload confirmed, local file gone before finalization; delete queued by inode %d", task.fsPath, ino)
+			p.journalAdd(JournalOp{Type: OpDelete, Path: task.fsPath, Ino: ino})
+			return
+		default:
+			// Стат-ошибка вне класса not-exist (доступ и т.п.) — состояние
+			// файла неизвестно: ни in sync, ни удаления (файл может быть
+			// жив); повтор — следующий close.
+			logger.Warnf("ingest %s: stat local before finalization: %v; keeping dirty, finalization skipped", task.fsPath, gerr)
+			return
+		}
+	}
 	if isPlaceholder {
 		if err := p.istore.SetInSync(task.local); err != nil {
 			logger.Warnf("ingest %s: mark in sync: %v (content uploaded; state pending)", task.fsPath, err)
