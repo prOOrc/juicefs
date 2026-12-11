@@ -2179,6 +2179,383 @@ func TestRemovedOwnEventSuppressed(t *testing.T) {
 	}
 }
 
+// --- CLOSE_COMPLETION с флагом Deleted (change cfapi-close-completion-
+// --- deleted): ветка ingestRouter до классификации.
+
+// closeDeletedJob — задание CLOSE_COMPLETION с флагом Deleted для имени
+// внутри sync root (те же поля, что строит thunk
+// notifyFileCloseCompletionCallback; FileID — как в задании).
+func closeDeletedJob(p *Provider, name string, fileID uint64) *cfapi.NotifyFileCloseCompletionJob {
+	return &cfapi.NotifyFileCloseCompletionJob{
+		ConnectionKey: testConn,
+		TransferKey:   testTransfer,
+		RequestKey:    testRequest,
+		Flags:         cfapi.CallbackCloseCompletionFlagDeleted,
+		Path:          filepath.Join(p.root, name),
+		FileID:        fileID,
+	}
+}
+
+// TestCloseDeletedRoutingMatrix — задача 1.1: матрица роутинга Deleted ×
+// {запись известна (индекс), неизвестна} × {файл отсутствует, существует,
+// ошибка stat вне класса not-exist}. Известная запись с отсутствующим
+// файлом — удаление ядром (backend чистится, индекс снят); живой файл —
+// обычная классификация (задание выгрузки, спека «Флаг Deleted при живом
+// файле»); ошибка stat — ни выгрузки, ни удаления; неизвестная запись —
+// ничего и НИКОГДА не «plain → upload» (журнал без OpUpload).
+func TestCloseDeletedRoutingMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		known    bool
+		mode     string // missing | exists | staterror
+		wantTask bool   // true — колбэк уходит в обычную классификацию
+		wantDel  int    // вызовов backend Delete
+	}{
+		{"known-missing", true, "missing", false, 1},
+		{"known-exists", true, "exists", true, 0},
+		{"known-staterror", true, "staterror", false, 0},
+		{"unknown-missing", false, "missing", false, 0},
+		{"unknown-exists", false, "exists", true, 0},
+		{"unknown-staterror", false, "staterror", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+			const ino = uint64(42)
+			name := "f.txt"
+			if tc.known {
+				if err := idx.Put(ino, "/f.txt"); err != nil {
+					t.Fatalf("idx.Put: %v", err)
+				}
+			}
+			switch tc.mode {
+			case "exists":
+				if err := os.WriteFile(filepath.Join(p.root, name), []byte("alive"), 0o644); err != nil {
+					t.Fatalf("write local: %v", err)
+				}
+			case "staterror":
+				// Недопустимое в Windows имя: os.Stat отвечает
+				// ERROR_INVALID_NAME (123) — вне класса not-exist и
+				// delete-pending (файл на диске создать нельзя).
+				name = "bad<name.txt"
+			}
+			job := closeDeletedJob(p, name, ino)
+
+			if proceed := p.handleCloseCompletionDeleted(job); proceed != tc.wantTask {
+				t.Fatalf("ветка вернула «обычная классификация» = %v, ожидается %v", proceed, tc.wantTask)
+			}
+			if backend.deletes != tc.wantDel {
+				t.Errorf("backend deletes = %d, ожидается %d", backend.deletes, tc.wantDel)
+			}
+			if n := len(j.Ops()); n != 0 {
+				t.Errorf("журнал = %+v, ожидается пусто (выгрузки в полёте нет)", j.Ops())
+			}
+			if p.journal.HasPending(OpUpload, "/"+name) {
+				t.Error("журнал получил OpUpload (зомби-задание «plain → upload»)")
+			}
+			if tc.wantTask {
+				// Обычная классификация того же задания ставит выгрузку
+				// (зеркало TestIngestClassifyCloseRouting: plain-файл).
+				task, ok := p.classifyNotifyClose(context.Background(), job, false)
+				if !ok || task.fsPath != "/"+name {
+					t.Errorf("классификация живого файла не поставила выгрузку: ok=%v task=%+v", ok, task)
+				}
+			} else if tc.known && tc.mode == "missing" {
+				if _, ok := idx.Path(ino); ok {
+					t.Error("индекс не почищен ядром удаления")
+				}
+			}
+		})
+	}
+}
+
+// TestCloseDeletedUploadInFlight — задача 1.2: CLOSE_COMPLETION Deleted при
+// активной выгрузке (ручка зарегистрирована, как в runIngest; файл уже
+// отсутствует — rm пользователя при повторе занятости/перед открытием) —
+// отмена выгрузки и OpDelete в журнале (форма «по inode»: ino=0 — записи в
+// индексе нет), без SetInSync и пересоздания; повторные сигналы (REMOVED и
+// повторный колбэк) идемпотентны — OpUpload не появляется, OpDelete не
+// дублируется.
+func TestCloseDeletedUploadInFlight(t *testing.T) {
+	p, backend, store, _, _, j, _ := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "inflight.txt")
+	h := &uploadHandle{}
+	p.trackUpload("/inflight.txt", h)
+
+	if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "inflight.txt", 0)); proceed {
+		t.Fatal("ветка Deleted вернула обычную классификацию для отсутствующего файла")
+	}
+	if !h.cancel.Load() {
+		t.Error("флаг отмены активной выгрузки не выставлен")
+	}
+	ops := j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpDelete || ops[0].Path != "/inflight.txt" {
+		t.Fatalf("журнал = %+v, ожидается ровно delete /inflight.txt", ops)
+	}
+	if ops[0].Ino != 0 {
+		t.Errorf("op.Ino = %d, ожидается 0 (запись не в индексе — индекс не трогается)", ops[0].Ino)
+	}
+	if backend.creates != 0 || backend.deletes != 0 {
+		t.Errorf("backend затронут: creates=%d deletes=%d, ожидается 0/0 (удаление — через журнал)", backend.creates, backend.deletes)
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync при отмене: %d, ожидается 0", n)
+	}
+	// Идемпотентность: REMOVED после колбэка и повторный колбэк.
+	p.handleLocalRemoved(local)
+	if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "inflight.txt", 0)); proceed {
+		t.Fatal("повторный колбэк вернул обычную классификацию")
+	}
+	ops = j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpDelete || ops[0].Path != "/inflight.txt" {
+		t.Fatalf("журнал после повторов = %+v, ожидается тот же delete /inflight.txt", ops)
+	}
+	// Частичная версия в backend (если Create успел) вычищается replay'ем
+	// (ENOENT при пустом backend — исполнено, journal_test.go:303).
+	if err := p.executeJournalOp(context.Background(), ops[0]); err != nil {
+		t.Fatalf("executeJournalOp: %v", err)
+	}
+}
+
+// TestCloseDeletedReplacesPendingUpload — задача 1.2: ожидающая в журнале
+// выгрузка (задание снято занятостью/остановкой) заменяется OpDelete;
+// REMOVED до и после колбэка OpUpload не оставляет; известная запись несёт
+// inode в замене (fix-1.4), replay чистит backend.
+func TestCloseDeletedReplacesPendingUpload(t *testing.T) {
+	for _, order := range []string{"removed-first", "callback-first"} {
+		t.Run(order, func(t *testing.T) {
+			p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+			local := filepath.Join(p.root, "busy3.txt")
+			if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+				t.Fatalf("write local: %v", err)
+			}
+			if err := j.Add(JournalOp{Type: OpUpload, Path: "/busy3.txt"}); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			backend.mu.Lock()
+			backend.files["/busy3.txt"] = []byte("confirmed")
+			backend.inodes["/busy3.txt"] = 22
+			backend.mu.Unlock()
+			if err := idx.Put(22, "/busy3.txt"); err != nil {
+				t.Fatalf("idx.Put: %v", err)
+			}
+			// rm пользователя; сигналы в любом порядке (design D5:
+			// недетерминизм порядка REMOVED/колбэка — оба пути идемпотентны).
+			if err := os.Remove(local); err != nil {
+				t.Fatalf("remove local: %v", err)
+			}
+			if order == "removed-first" {
+				p.handleLocalRemoved(local)
+			}
+			if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "busy3.txt", 22)); proceed {
+				t.Fatal("ветка Deleted вернула обычную классификацию")
+			}
+			if order != "removed-first" {
+				p.handleLocalRemoved(local)
+			}
+			ops := j.Ops()
+			if len(ops) != 1 || ops[0].Type != OpDelete || ops[0].Path != "/busy3.txt" {
+				t.Fatalf("журнал = %+v, ожидается ровно delete /busy3.txt", ops)
+			}
+			if ops[0].Ino != 22 {
+				t.Errorf("op.Ino = %d, ожидается 22 (inode из индекса, fix-1.4)", ops[0].Ino)
+			}
+			if err := p.executeJournalOp(context.Background(), ops[0]); err != nil {
+				t.Fatalf("executeJournalOp: %v", err)
+			}
+			if len(backend.content("/busy3.txt")) != 0 {
+				t.Error("подтверждённая версия не вычищена replay'ем")
+			}
+		})
+	}
+}
+
+// TestCloseDeletedSelfEventSuppressed — паритет с NOTIFY_DELETE (задача
+// 1.3): удаление известной записи в окне супрессии собственных событий
+// применителя (эхо replace-after-upload) не доходит до backend и не
+// журналируется — как в notifyDeletePath.
+func TestCloseDeletedSelfEventSuppressed(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	if err := idx.Put(33, "/echo.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	p.markSelfEvent("/echo.txt")
+
+	if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "echo.txt", 33)); proceed {
+		t.Fatal("ветка Deleted вернула обычную классификацию")
+	}
+	if backend.deletes != 0 {
+		t.Errorf("backend deletes = %d, ожидается 0 (супрессия эха)", backend.deletes)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (исход успех — журнал не нужен)", j.Ops())
+	}
+	if _, ok := idx.Path(33); !ok {
+		t.Error("индекс потерял запись (супрессия должна выйти до propagateDelete)")
+	}
+}
+
+// TestCloseDeletedReadOnly — паритет read-only (зеркало
+// TestIngestReadOnlyIgnoresClose и гейта notifyDeletePath): ветка ничего не
+// делает — ни отмены выгрузки, ни удаления, ни журнала.
+func TestCloseDeletedReadOnly(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	p.readOnly = true
+	if err := idx.Put(44, "/ro.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	h := &uploadHandle{}
+	p.trackUpload("/ro.txt", h)
+
+	if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "ro.txt", 44)); proceed {
+		t.Fatal("read-only вернул обычную классификацию")
+	}
+	if h.cancel.Load() {
+		t.Error("read-only отменил активную выгрузку (гейт должен выйти раньше)")
+	}
+	if backend.deletes != 0 || backend.creates != 0 {
+		t.Errorf("backend затронут: deletes=%d creates=%d, ожидается 0/0", backend.deletes, backend.creates)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто", j.Ops())
+	}
+}
+
+// TestCloseDeletedOffline — паритет offline (зеркало
+// TestNotifyDeleteOfflineAcksError): ibackend недоступен — известная запись
+// не удаляется (ядро выходит по гейту этапа 1), журнал пуст (у close-ветки
+// ACK-отказа нет; повтор — reconcile/следующий сигнал после восстановления).
+func TestCloseDeletedOffline(t *testing.T) {
+	p, _, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	p.ibackend = nil // hub недоступен
+	if err := idx.Put(45, "/off.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "off.txt", 45)); proceed {
+		t.Fatal("ветка Deleted вернула обычную классификацию")
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (как в notifyDeletePath offline)", j.Ops())
+	}
+	if _, ok := idx.Path(45); !ok {
+		t.Error("индекс потерял запись (гейт offline должен выйти до propagateDelete)")
+	}
+}
+
+// TestCloseDeletedRouterFlagsZeroSkipsBranch — задача 1.4: watcher собирает
+// job вручную с нулевым Flags/FileID (watcher.go) — ветка Deleted не
+// задействуется: существующая классификация (:906) и отмена выгрузки
+// (:1383) работают без правок. Роутер прогоняется с реальным диспетчером и
+// коалисером: Flags=0 по живому файлу ставит выгрузку, флаг Deleted на
+// известном отсутствующем пути удаляет ядром и в коалисер ничего не ставит.
+func TestCloseDeletedRouterFlagsZeroSkipsBranch(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "wplain.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := idx.Put(7, "/wknown.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	d := cfapi.NewDispatcher(cfapi.DefaultQueueOptions())
+	clock := newFakeClock(time.Unix(0, 0))
+	db := newIngestDebouncer(2*time.Second, clock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	routerDone := make(chan struct{})
+	dbDone := make(chan struct{})
+	go func() {
+		defer close(routerDone)
+		p.ingestRouter(ctx, db, d, stop)
+	}()
+	go func() {
+		defer close(dbDone)
+		db.run(ctx, stop)
+	}()
+	defer func() {
+		close(stop)
+		<-routerDone
+		<-dbDone
+	}()
+
+	// Watcher-style job (Flags=0, как watcher.go): классификация — выгрузка.
+	_ = d.OnNotifyFileCloseCompletion(&cfapi.NotifyFileCloseCompletionJob{Path: local})
+	// Callback-путь с флагом Deleted на известном отсутствующем пути — ветка.
+	_ = d.OnNotifyFileCloseCompletion(closeDeletedJob(p, "wknown.txt", 7))
+
+	// Ветка отработала (индекс чистится ядром) и НЕ ставила заданий.
+	waitFor(t, func() bool {
+		_, ok := idx.Path(7)
+		return !ok
+	})
+	waitFor(t, func() bool { return db.Received() == 1 }) // только Flags=0
+	select {
+	case task := <-db.out:
+		t.Errorf("ветка Deleted поставила задание в коалисер: %+v", task)
+	default:
+	}
+	if backend.deletes != 1 {
+		t.Errorf("backend deletes = %d, ожидается 1 (ветка Deleted удалила известную запись)", backend.deletes)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (исполнено сразу)", j.Ops())
+	}
+
+	// Flags=0 вышел из коалисера обычным порядком (классификация не сломана).
+	clock.advance(2 * time.Second)
+	waitFor(t, func() bool { return db.FiredConsumed() == 1 })
+	select {
+	case task := <-db.out:
+		if task.fsPath != "/wplain.txt" {
+			t.Errorf("задание из коалисера = %+v, ожидается /wplain.txt", task)
+		}
+	default:
+		t.Error("Flags=0 не поставил задание выгрузки (классификация сломана)")
+	}
+}
+
+// TestCloseDeletedStatDeletePendingProbe — задача 1.5 (Windows-probe):
+// что отвечает os.Stat файлу в окне delete-pending (чужой хендл держится с
+// FILE_SHARE_DELETE, имя уже удалено пользователем). Результат на стенде
+// (Windows 10.0.26300, os.Stat через GetFileAttributesEx): ERROR_FILE_NOT_FOUND
+// — класс not-exist, гейт «not-exist, включая delete-pending» (design D2 шаг
+// 3) срабатывает без специального случая, а гипотеза B design D5 («файл
+// жив» до исчезновения имени) не подтверждается — FileID-сверка не нужна.
+// ERROR_DELETE_PENDING (303) через os.Stat не воспроизводится; проверка 303
+// в handleCloseCompletionDeleted остаётся страховкой для CreateFile-путей
+// и других сборок Windows.
+func TestCloseDeletedStatDeletePendingProbe(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "pending.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(local), windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	if err := os.Remove(local); err != nil {
+		t.Fatalf("remove открытого файла (FILE_SHARE_DELETE): %v", err)
+	}
+	_, statErr := os.Stat(local)
+	switch {
+	case statErr == nil:
+		// Гипотеза B design D5: ветка считает файл живым — зафиксировать
+		// и вернуться к FileID-сверке (design D5).
+		t.Fatal("os.Stat delete-pending файла ответил успех — гейт ветки не сработает (см. design D5)")
+	case os.IsNotExist(statErr):
+		// Наблюдаемое на стенде: имя уже не видно — гейт работает напрямую.
+		t.Logf("os.Stat delete-pending = not-exist (%v) — гейт работает без специального случая", statErr)
+	default:
+		// Прочий класс (например 303): гейт «включая delete-pending»
+		// покрывает через errors.Is(ERROR_DELETE_PENDING) в ветке.
+		t.Logf("os.Stat delete-pending = %v (не not-exist) — гейт опирается на проверку ERROR_DELETE_PENDING", statErr)
+	}
+}
+
 // TestNotifyRenameFalseENOENTKeepsEntry — fix-1.8: ENOENT при rename при
 // существующей цели — гонка (переименование уже исполнено другим источником);
 // валидная запись не сносится, индекс переносится на новый путь.

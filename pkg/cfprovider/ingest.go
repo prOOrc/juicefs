@@ -838,6 +838,18 @@ func (p *Provider) ingestRouter(ctx context.Context, db *ingestDebouncer, d *cfa
 				continue
 			}
 			logger.Debugf("NOTIFY_FILE_CLOSE_COMPLETION: path=%q size=%d flags=%#x", job.Path, job.FileSize, job.Flags)
+			// Флаг Deleted (rm файла с незавершённой выгрузкой, change
+			// cfapi-close-completion-deleted): обработка удаления ДО
+			// классификации — исчезнувшая запись классифицировалась
+			// «plain → upload» и рождала зомби-задание «cannot find;
+			// skipped», объект оставался в backend до сверки. Watcher-путь
+			// в ветку не попадает: job собирается вручную с нулевым Flags
+			// (watcher.go). true — файл жив, ниже обычная классификация.
+			if job.Flags&cfapi.CallbackCloseCompletionFlagDeleted != 0 {
+				if !p.handleCloseCompletionDeleted(job) {
+					continue
+				}
+			}
 			// Фильтр не шлёт CLOSE_COMPLETION на провайдерские
 			// MARK_IN_SYNC-создания: callback-путь — всегда правка
 			// пользователя, супрессия не применяется (fromWatcher=false).
@@ -882,6 +894,144 @@ func (p *Provider) ingestRouter(ctx context.Context, db *ingestDebouncer, d *cfa
 			p.notifyDeletePath(job.Path, 0, true, job.ConnectionKey, job.TransferKey, job.RequestKey)
 		}
 	}
+}
+
+// handleCloseCompletionDeleted — ветка CLOSE_COMPLETION с флагом Deleted
+// (CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED 0x1, change
+// cfapi-close-completion-deleted): rm файла с незавершённой выгрузкой не
+// доставляет NOTIFY_DELETE — фильтр отвечает только CLOSE_COMPLETION с этим
+// флагом; классификатор флаги не читал и ставил исчезнувшую запись в
+// выгрузку («plain → upload») — зомби-задание «cannot find; skipped»
+// (runIngest: отказ открытия), объект оставался в backend до сверки.
+//
+// Гейты (design D2): read-only — как notifyDeletePath (игнор с одним
+// notice); вне sync root — игнор; файл жив — Warn и ОБЫЧНАЯ классификация
+// (ложный флаг даёт максимум лишние delete/create в потоке событий, без
+// потери данных); ошибка stat вне класса not-exist/delete-pending — выход
+// без выгрузки и без удаления; файла НЕТ (не существует либо delete-pending
+// — окно удаления, design D5: имя уже снято, хендлы ещё держат, os.Stat
+// отвечает ERROR_DELETE_PENDING вместо not-exist) — снятие активной
+// выгрузки (то же действие, что REMOVED watcher'а, без раннего выхода),
+// замена ожидающей выгрузки журнала на OpDelete (ReplaceUploadWithDelete)
+// и удаление известной записи. «Известна» = поиск в индексе (knownPlaceholder
+// по FileID/пути) ИЛИ активная/ожидающая выгрузка пути — у незавершённой
+// выгрузки нового файла записи в реестре плейсхолдеров нет (plain-файлы не
+// индексируются). Неизвестная запись — ничего, НИКОГДА не «plain → upload».
+//
+// Удаление подтверждённой/частичной версии при выгрузке пути — через журнал
+// формой «по inode» (как в runIngest после Flush): прямое propagateDelete
+// здесь гоняло бы удаление с порциями записи активной выгрузки; replay
+// чистит backend (ENOENT — исполнено, inode проверяется при replay).
+// Известная запись БЕЗ выгрузки — тем же ядром, что NOTIFY_DELETE
+// (deletePlaceholderCore, БЕЗ ACK — у CLOSE_COMPLETION нет ack-операции);
+// отказ backend — повтор через журнал.
+//
+// Возврат true — колбэк подлежит обычной классификации classifyNotifyClose.
+// Каталоги не обрабатываются: CF_CALLBACK_CLOSE_COMPLETION_FLAGS признака
+// каталога не несёт (только Deleted), stat-гейт отсеивает каталоги так же,
+// как классификатор; все прочие задания ветки обрабатываются как файлы.
+// Одна строка следа на исход (задача 2.4): путь, FileID, результат stat,
+// источник известности, решение.
+func (p *Provider) handleCloseCompletionDeleted(job *cfapi.NotifyFileCloseCompletionJob) bool {
+	if p.readOnly {
+		p.readOnlyNotice()
+		return false
+	}
+	fsPath := p.fsPathOf(job.Path)
+	if fsPath == "" || fsPath == "/" {
+		logger.Debugf("close deleted %q: outside sync root, ignored", job.Path)
+		return false
+	}
+	key := strings.ToLower(fsPath)
+	local := localJoin(p.root, fsPath)
+	fi, statErr := os.Stat(local)
+	var statNote string
+	switch {
+	case statErr == nil && fi.IsDir():
+		logger.Debugf("close deleted %s: directory close, ignored (no dir marker in job)", fsPath)
+		return false
+	case statErr == nil:
+		// Файл жив: флаг ложный либо окно delete-pending не наступило —
+		// удаление не распространяется и не журналируется (спека «Флаг
+		// Deleted при живом файле»).
+		logger.Warnf("close deleted %s: deleted flag set but the file is on disk (fileID=%d size=%d); normal classification", fsPath, job.FileID, job.FileSize)
+		return true
+	case os.IsNotExist(statErr):
+		statNote = "missing"
+	case errors.Is(statErr, windows.ERROR_DELETE_PENDING):
+		// Окно delete-pending (design D5): тот же исход «файла нет»
+		// (design D2 шаг 3 «not-exist, включая delete-pending»).
+		statNote = "delete-pending"
+	default:
+		logger.Warnf("close deleted %s: stat: %v (fileID=%d); no upload and no delete", fsPath, statErr, job.FileID)
+		return false
+	}
+	// Файла нет: выгрузка невозможна — иначе зомби-задание; снятие активной
+	// выгрузки и ведение журнала ДО гейта известности (инварианты design D3
+	// не зависят от того, известна ли запись индексу).
+	p.activeMu.Lock()
+	h, active := p.activeUploads[key]
+	p.activeMu.Unlock()
+	pending := p.journal != nil && p.journal.HasPending(OpUpload, fsPath)
+	// inode — из индекса (по FileID либо пути); не известна — 0 (форма «по
+	// inode»: replay проверит identity; 0 — по пути, индекс не трогается,
+	// fix-1.4).
+	ino, knownIdx := uint64(0), false
+	if p.idx != nil {
+		ino, knownIdx = p.knownPlaceholder(job.FileID, fsPath)
+	}
+	if active {
+		// Отмена активной выгрузки — то же действие, что ветка REMOVED
+		// (handleLocalRemoved), но БЕЗ раннего выхода: продолжаем журнал.
+		h.cancel.Store(true)
+	}
+	if pending {
+		// Ожидающая выгрузка заменяется удалением (nil «нечего заменять» —
+		// не ошибка); путь/регистр — от заменённой операции.
+		if err := p.journal.ReplaceUploadWithDelete(fsPath, ino); err != nil {
+			logger.Warnf("close deleted %s: journal replace upload with delete: %v", fsPath, err)
+		}
+	}
+	var known []string
+	if active {
+		known = append(known, "active-upload")
+	}
+	if pending {
+		known = append(known, "pending-upload")
+	}
+	if knownIdx {
+		known = append(known, "index")
+	}
+	switch {
+	case active || pending:
+		// Выгрузка пути была: удаление — через журнал (спека «Активная
+		// выгрузка отменяется»: OpDelete ожидает в журнале; замену pending
+		// уже поставила ReplaceUploadWithDelete).
+		if p.journal == nil {
+			// Журнала нет (нет каталога состояния): повторов не будет —
+			// частичную запись backend снимает ядро сразу (ino может быть 0).
+			p.deletePlaceholderCore(fsPath, ino, false)
+			logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> upload canceled, delete propagated (no journal, ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
+			break
+		}
+		if active && !pending {
+			p.journalAdd(JournalOp{Type: OpDelete, Path: fsPath, Ino: ino})
+		}
+		logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> upload canceled, delete queued (ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
+	case knownIdx:
+		// Известная запись без выгрузки — та же логика, что NOTIFY_DELETE,
+		// но БЕЗ ACK (ack-операции у CLOSE_COMPLETION нет); отказ backend —
+		// повтор через журнал (rm пользователя здесь ретраить нечем).
+		if status := p.deletePlaceholderCore(fsPath, ino, false); status != cfapi.StatusSuccess {
+			p.journalAdd(JournalOp{Type: OpDelete, Path: fsPath, Ino: ino})
+		}
+		logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> delete propagated (ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
+	default:
+		// Неизвестная запись — ничего (спека «Флаг Deleted на
+		// неотслеживаемом отсутствующем пути»), никогда не «plain → upload».
+		logger.Debugf("close deleted %s: fileID=%d stat=%s; entry unknown to the provider, nothing to upload or propagate", fsPath, job.FileID, statNote)
+	}
+	return false
 }
 
 // readOnlyNotice — однократный лог режима без записи для notify-операций
@@ -961,6 +1111,8 @@ func (p *Provider) propagateDelete(mctx meta.Context, fsPath string, ino uint64,
 // восстановления (спека «Удаление офлайн»: «после повтора» ls не содержит
 // запись); unknown/plain/sync-root/read-only — StatusSuccess (не блокировать
 // пользователя; удаление plain-файла — локальное, backend не трогается).
+// Тело удаления (гейты, супрессия, propagateDelete, errno-ветки) — общее
+// с веткой CLOSE_COMPLETION флага Deleted: deletePlaceholderCore.
 func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool, conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey) {
 	// Трассировка U19: вход задания и исход ack — по ним ретест отличает
 	// «фильтр не вызвал callback», «задание не дошло до движка» и «hang
@@ -985,26 +1137,48 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 		logger.Debugf("delete %q: outside sync root, ignored", localPath)
 		return
 	}
+	ino, known := p.knownPlaceholder(fileID, fsPath)
+	if !known {
+		logger.Debugf("delete %s: not a known placeholder; ignored (local entries are never propagated)", fsPath)
+		return
+	}
+	status = p.deletePlaceholderCore(fsPath, ino, isDir)
+}
+
+// deletePlaceholderCore — ядро распространения удаления ИЗВЕСТНОЙ записи в
+// backend, общее для NOTIFY_DELETE / NOTIFY_DIRECTORY_DELETED
+// (notifyDeletePath — статус идёт в ACK_DELETE defer'ом) и ветки
+// CLOSE_COMPLETION с флагом Deleted (handleCloseCompletionDeleted —
+// ack-операции у колбэка НЕТ, статус игнорируется; отказ backend повторит
+// журнал, см. ветку). Гейты: read-only (спека «Режим без записи»), режим
+// этапа 1 (без data path), sync root (никогда не удаляется, однократный
+// Warn), эхо мутации применителя (fix-cfapi-events-echo-identity D1: в окне
+// супрессии пути удаление — собственное событие применителя — записи в
+// backend уже нет, индекс убран — или убирается — самой мутацией; без
+// обращения к backend и без изменения индекса). Гейт известности и резолв
+// inode — на вызывающем (ветка Deleted знает «известность» шире индекса —
+// активная/ожидающая выгрузка); ino == 0 допустим — чистка индекса no-op.
+// Возврат — статус исхода для ACK NOTIFY_DELETE (неуспех — только отказ
+// backend; повтор: у notify-пути rm пользователя, у close-ветки журнал).
+func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) cfapi.NTStatus {
+	if p.readOnly {
+		p.readOnlyNotice()
+		return cfapi.StatusSuccess
+	}
+	if p.ibackend == nil || p.idx == nil {
+		return cfapi.StatusSuccess // режим этапа 1 (без data path) — распространять нечем
+	}
 	if fsPath == "/" {
 		// Инвариант design.md: удаление sync root никогда не передаётся в
 		// backend — serve при следующем старте пересоздаёт каталог.
 		p.syncRootWarnOnce.Do(func() {
 			logger.Warnf("sync root %s deletion is never propagated to the backend", p.root)
 		})
-		return
+		return cfapi.StatusSuccess
 	}
-	// Эхо мутации применителя (fix-cfapi-events-echo-identity D1): в окне
-	// супрессии пути удаление — собственное событие применителя (записи в
-	// backend уже нет, индекс убран — или убирается — самой мутацией).
-	// ACK успехом (defer), без обращения к backend и без изменения индекса.
 	if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
 		logger.Debugf("delete %s: self event suppressed (applier mutation window)", fsPath)
-		return
-	}
-	ino, known := p.knownPlaceholder(fileID, fsPath)
-	if !known {
-		logger.Debugf("delete %s: not a known placeholder; ignored (local entries are never propagated)", fsPath)
-		return
+		return cfapi.StatusSuccess
 	}
 	mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
@@ -1013,14 +1187,17 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 	case eno == 0:
 		logger.Debugf("delete %s: removed from backend", fsPath)
 	case permanentJournalErrno(eno):
-		// fix-1.5 (data-safe): индекс НЕ снимать; с ack-отказом rm
-		// завершается ошибкой и локальная запись остаётся — расхождения нет.
+		// fix-1.5 (data-safe): индекс НЕ снимать — запись остаётся и в
+		// backend, и в индексе; notify-путь завершает rm ошибкой, состояние
+		// консистентно. close-ветка повторит через журнал (replayer снимет
+		// перманентно — повтор невозможен по определению).
 		logger.Warnf("delete %s: %v (delete denied; entry kept in backend and index)", fsPath, eno)
-		status = cfapi.StatusFromErrno(eno)
+		return cfapi.StatusFromErrno(eno)
 	default:
-		logger.Warnf("delete %s: %v; acknowledged with error (retry via user rm or next reconcile)", fsPath, eno)
-		status = cfapi.StatusFromErrno(eno)
+		logger.Warnf("delete %s: %v (transient; retry via user rm, journal or next reconcile)", fsPath, eno)
+		return cfapi.StatusFromErrno(eno)
 	}
+	return cfapi.StatusSuccess
 }
 
 // notifyDehydrate — NOTIFY_DEHYDRATE (fix-cfapi-followups 29.11, дефект
@@ -1421,8 +1598,13 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		}
 		if h.cancel.Load() {
 			// Удаление в окне выгрузки до Flush (задача 6.5): версия не
-			// подтверждена — задание снимается без журнала; удаление
-			// существовавшей версии донесёт NOTIFY_FILE_DELETED (плейсхолдер).
+			// подтверждена — задание снимается без журнала. Донесение
+			// удаления существовавшей версии: NOTIFY_FILE_DELETED для
+			// плейсхолдера либо — для незавершённой выгрузки нового файла,
+			// где NOTIFY_DELETE фильтр не доставляет вовсе, — ветка
+			// CLOSE_COMPLETION с флагом Deleted (handleCloseCompletionDeleted;
+			// прежний комментарий обещал NOTIFY_FILE_DELETED во всех случаях,
+			// задача 2.5 change cfapi-close-completion-deleted).
 			logger.Infof("ingest %s: canceled (local file removed before flush)", task.fsPath)
 			return nil
 		}
