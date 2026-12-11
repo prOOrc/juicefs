@@ -2404,7 +2404,10 @@ func TestEventsDirDeletedEchoSuppressedInIngest(t *testing.T) {
 // os.Rename (пара записана ДО мутации) и после os.Rename до переноса
 // индекса (гонка доставки), затем после полной мутации — backend.renames
 // == 0, журнал пуст (задание выгрузки не поставлено), индекс на новом
-// пути, все три уведомления завершены успешным ACK_RENAME.
+// пути. СОЗНАТЕЛЬНОЕ изменение контракта (change cfapi-self-rename-ack):
+// ACK само-переименования больше не отправляется — все три уведомления
+// суть эхо переноса применителя и завершаются БЕЗ ACK_RENAME (было 3 ACK
+// Success, и каждый эхо-ACK падал 0x80070057 E_INVALIDARG с Warn).
 func TestEventsFileRenamedEchoSuppressedInIngest(t *testing.T) {
 	p, e, backend, istore, fstore, idx, j := newEchoEvents(t, nil)
 	base := baseTime()
@@ -2446,11 +2449,106 @@ func TestEventsFileRenamedEchoSuppressedInIngest(t *testing.T) {
 	if b, err := os.ReadFile(newLocal); err != nil || len(b) != 4 {
 		t.Errorf("контент не перенесён: %q err=%v", b, err)
 	}
-	if n := istore.renameAckCount(); n != 3 {
-		t.Fatalf("ack'ов = %d, ожидается 3 (эхо до, в середине и после мутации)", n)
+	// change cfapi-self-rename-ack: ожидание снижено 3 → 0 (СОЗНАТЕЛЬНОЕ
+	// изменение контракта) — ACK само-переименования больше не отправляется,
+	// все три эхо-уведомления завершаются гейтом без AnswerRename.
+	if n := istore.renameAckCount(); n != 0 {
+		t.Fatalf("ack'ов = %d, ожидается 0 (эхо переноса завершается без ACK_RENAME, change cfapi-self-rename-ack)", n)
 	}
-	if ack := istore.lastRenameAck(); ack.status != cfapi.StatusSuccess {
-		t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+}
+
+// TestEventsSelfRenameEchoWithoutAck — change cfapi-self-rename-ack (спека
+// «Само-переименование без подтверждения фильтру», задача 2.1): эхо переноса
+// применителя (пара записана markSelfRename до мутации, гейт
+// selfRenameSuppressed) — backend не вызывается, ACK_RENAME не отправляется
+// (счётчик ack'ов = 0), журнал пуст; Debug-лог ветки сохраняется. До этого
+// изменения эхо завершалось заведомо невалидным CfExecute(ACK_RENAME) —
+// 0x80070057 (E_INVALIDARG) с Warn на каждый перенос.
+func TestEventsSelfRenameEchoWithoutAck(t *testing.T) {
+	p, _, backend, istore, fstore, _, j := newEchoEvents(t, nil)
+	base := baseTime()
+	oldLocal := seedPlaceholder(t, p, fstore, "/self-old.txt", 571, 4, base, true, false)
+	newLocal := localJoin(p.root, "/self-new.txt")
+	// Пара записана применителем ДО мутации (как applyFileRenamed перед
+	// os.Rename); сам перенос исполняем — эхо имитирует уведомление фильтра
+	// о РЕАЛЬНОМ переносе известного плейсхолдера.
+	p.markSelfRename("/self-old.txt", "/self-new.txt")
+	if err := os.Rename(oldLocal, newLocal); err != nil {
+		t.Fatalf("os.Rename: %v", err)
+	}
+	buf := captureProviderLog(t)
+
+	p.notifyRenamePaths(context.Background(), oldLocal, newLocal, 0, false, testConn, testTransfer, testRequest)
+
+	if n := backend.renames; n != 0 {
+		t.Fatalf("renames = %d, ожидается 0: эхо переноса ушло в backend вторично", n)
+	}
+	if n := istore.renameAckCount(); n != 0 {
+		t.Fatalf("ack'ов = %d, ожидается 0: ACK_RENAME на эхо переноса не отправляется", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Fatalf("журнал = %+v, ожидается пустой (задание выгрузки не поставлено)", ops)
+	}
+	// Ветка гейта отработала именно она (Debug-лог сохранён), defer ушёл по
+	// пути «без ACK»: нет строки статуса ACK_RENAME и нет Warn об отказе.
+	for _, want := range []string{"self event suppressed (applier rename)", "ACK_RENAME skipped (self rename)"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("в логе нет %q", want)
+		}
+	}
+	for _, gone := range []string{"ack rename", "ACK_RENAME status"} {
+		if strings.Contains(buf.String(), gone) {
+			t.Errorf("в логе лишняя строка %q", gone)
+		}
+	}
+}
+
+// TestEventsDirMovedEchoWithoutAck — change cfapi-self-rename-ack (задача
+// 2.4): эхо серверного переноса каталога — DIR_MOVED применителя
+// (applyDirMoved → markSelfRename до os.Rename) + уведомление фильтра
+// notifyRenamePaths(..., isDir=true): перенос применяется, backend не
+// вызывается, ACK_RENAME не отправляется, Warn об отказе ACK_RENAME в логе
+// нет (раньше каждый DIR_MOVED рожал заведомо невалидный CfExecute —
+// 0x80070057 E_INVALIDARG).
+func TestEventsDirMovedEchoWithoutAck(t *testing.T) {
+	p, e, backend, istore, fstore, idx, _ := newEchoEvents(t, nil)
+	base := baseTime()
+	oldLocal := seedDir(t, p, fstore, "/old-dir", 470)
+	seedPlaceholder(t, p, fstore, "/old-dir/kid.txt", 471, 4, base, true, false)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	ev := evDir(pb.WatchEventType_WATCH_EVENT_TYPE_DIR_MOVED, "/new-dir", 470, base.UnixNano())
+	ev.OldPath = "/old-dir"
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	// Эхо уведомления фильтра о переносе каталога (isDir=true) — пара
+	// (old-dir, new-dir) записана применителем до os.Rename.
+	newLocal := localJoin(p.root, "/new-dir")
+	p.notifyRenamePaths(context.Background(), oldLocal, newLocal, 0, true, testConn, testTransfer, testRequest)
+
+	// Перенос применён: старого каталога нет, ребёнок на новом пути, индекс
+	// перенесён.
+	if _, err := os.Stat(oldLocal); !os.IsNotExist(err) {
+		t.Errorf("старый каталог жив: %v", err)
+	}
+	if b, err := os.ReadFile(localJoin(p.root, "/new-dir/kid.txt")); err != nil || len(b) != 4 {
+		t.Errorf("ребёнок не перенесён: %q err=%v", b, err)
+	}
+	if ino, ok := idx.LookupPath("/new-dir"); !ok || ino != 470 {
+		t.Errorf("индекс N = (%d, %v), ожидается (470, true)", ino, ok)
+	}
+	// Эхо прошло гейт без backend и без ACK_RENAME; в логе нет Warn об
+	// отказе ACK_RENAME (0x80070057).
+	if n := backend.renames; n != 0 {
+		t.Fatalf("renames = %d, ожидается 0: эхо переноса ушло в backend вторично", n)
+	}
+	if n := istore.renameAckCount(); n != 0 {
+		t.Fatalf("ack'ов = %d, ожидается 0: ACK_RENAME на эхо переноса каталога не отправляется", n)
+	}
+	if n := hook.count("ack rename"); n != 0 {
+		t.Errorf("Warn об отказе ack rename: %d, ожидается 0", n)
 	}
 }
 

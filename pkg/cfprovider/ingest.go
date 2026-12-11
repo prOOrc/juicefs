@@ -1507,7 +1507,12 @@ func (p *Provider) propagateRename(mctx meta.Context, oldFsPath, newFsPath strin
 // (inode сохраняется/пере-резолвится); sync root и неизвестные записи — игнор
 // (plain-файл пользователя по новому пути выгрузит классификация
 // watcher-события RENAMED_NEW_NAME). ЛЮБОЙ исход — РОВНО ОДИН AnswerRename
-// (defer): backend-успех и ложный ENOENT (гонка — цель уже существует,
+// (defer), КРОМЕ эха переноса применителя: гейт selfRenameSuppressed
+// (change cfapi-self-rename-ack) завершает уведомление БЕЗ ACK_RENAME —
+// фильтр подтверждения эха не ждёт (факт DIR_MOVED: перенос проходит
+// мгновенно), а CfExecute на нём заведомо невалиден (0x80070057,
+// E_INVALIDARG — запрос фильтр уже не знает). Для остальных исходов:
+// backend-успех и ложный ENOENT (гонка — цель уже существует,
 // fix-1.8) → StatusSuccess; отказ backend → код отказа — фильтр завершает mv
 // ошибкой, запись остаётся на старом имени (локально и в backend),
 // состояние консистентно, повтор — mv пользователя после восстановления.
@@ -1518,7 +1523,17 @@ func (p *Provider) notifyRenamePaths(ctx context.Context, sourcePath, targetPath
 	// Трассировка U19 — см. notifyDeletePath.
 	logger.Debugf("notify rename: %q -> %q fileID=%d isDir=%v", sourcePath, targetPath, fileID, isDir)
 	status := cfapi.StatusSuccess
+	// ACK_RENAME эха переноса применителя не отправляется (change
+	// cfapi-self-rename-ack): фильтр уведомление-эхо ни на что не ждёт
+	// (факт DIR_MOVED), а CfExecute на нём заведомо невалиден — 0x80070057
+	// (E_INVALIDARG) с Warn на каждый перенос применителя. ACK пользовательских
+	// rename и всех прочих веток — без изменений.
+	ackFilter := true
 	defer func() {
+		if !ackFilter {
+			logger.Debugf("notify rename %q -> %q: handled; ACK_RENAME skipped (self rename)", sourcePath, targetPath)
+			return
+		}
 		logger.Debugf("notify rename %q -> %q: handled; ACK_RENAME status=0x%x", sourcePath, targetPath, status)
 		if err := p.istore.AnswerRename(conn, transferKey, requestKey, cfapi.OperationAckRenameFlagNone, status); err != nil {
 			logger.Warnf("ack rename %q -> %q: %v", sourcePath, targetPath, err)
@@ -1559,6 +1574,7 @@ func (p *Provider) notifyRenamePaths(ctx context.Context, sourcePath, targetPath
 	// (ENOENT при существующей цели переносит индекс, fix-1.8).
 	if p.selfRenameSuppressed(oldFsPath, newFsPath) {
 		logger.Debugf("rename %s -> %s: self event suppressed (applier rename)", oldFsPath, newFsPath)
+		ackFilter = false // эхо переноса — без ACK_RENAME (cfapi-self-rename-ack)
 		return
 	}
 	ino, known := p.knownPlaceholder(fileID, oldFsPath)

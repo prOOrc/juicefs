@@ -24,6 +24,8 @@ import (
 	"errors"
 	"io"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 // Классы ошибок фильтра/гидрации (change cfapi-filter-timeout-diagnostics,
@@ -59,6 +61,7 @@ const (
 	FilterErrorIODevice                             // ошибка устройства (EIO, StatusIODeviceError)
 	FilterErrorInternal                             // внутренняя ошибка (нераспознанные ошибки/статусы — как fetchStatusOf)
 	FilterErrorNotAPlaceholder                      // запись не плейсхолдер (ERROR_NOT_A_CLOUD_FILE 0x80070178 — определённый ответ STANDARD-запроса, IsNotAPlaceholder)
+	FilterErrorStaleRequest                         // устаревший запрос фильтра (E_INVALIDARG 0x80070057 — ACK_RENAME на эхо переноса применителя, change cfapi-self-rename-ack)
 )
 
 // String — имя класса для логов.
@@ -88,17 +91,27 @@ func (c FilterErrorClass) String() string {
 		return "internal"
 	case FilterErrorNotAPlaceholder:
 		return "not_a_placeholder"
+	case FilterErrorStaleRequest:
+		return "stale_request"
 	default:
 		return "unknown"
 	}
 }
+
+// errStaleRequestCode — HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)
+// 0x80070057 (E_INVALIDARG): определённый ответ фильтра на заведомо
+// устаревший запрос (change cfapi-self-rename-ack: ACK_RENAME на эхо
+// переноса применителя — сам вызов больше не отправляется, класс оставлен
+// диагностике прочих вхождений кода на живых стендах).
+var errStaleRequestCode = hresultFromWin32(uint32(windows.ERROR_INVALID_PARAMETER))
 
 // ClassifyFilterError — ошибка операции провайдера (чтение backend,
 // STANDARD-запрос, вызов cldapi) → именованный класс. Порядок распознавания:
 // sentinel'ы контекста (DeadlineExceeded — таймаут, Canceled — отмена),
 // io.EOF, errno — через таблицу StatusFromErrno (её же использует
 // fetchStatusOf при ответе TRANSFER_DATA), определённый ответ «не
-// плейсхолдер» (ERROR_NOT_A_CLOUD_FILE — IsNotAPlaceholder), остальное —
+// плейсхолдер» (ERROR_NOT_A_CLOUD_FILE — IsNotAPlaceholder), прочие
+// HRESULT — по коду (0x80070057 — «устаревший запрос фильтра»), остальное —
 // internal.
 // Провайдерский сентинел errStateQueryTimeout (pkg/cfprovider) классифицируется
 // как timeout обёрткой на стороне провайдера: классы — SoT здесь, а
@@ -126,6 +139,18 @@ func ClassifyFilterError(err error) FilterErrorClass {
 	// обёртку).
 	if IsNotAPlaceholder(err) {
 		return FilterErrorNotAPlaceholder
+	}
+	// Прочие HRESULT-ошибки (change cfapi-self-rename-ack): IsNotAPlaceholder
+	// выше распознал только ERROR_NOT_A_CLOUD_FILE — код 0x80070057
+	// (E_INVALIDARG: ACK_RENAME на эхо переноса применителя до его гварда)
+	// — отдельный класс «устаревший запрос фильтра» (Debug у потребителя),
+	// прочие коды — internal, как прежде.
+	var hr *HRESULTError
+	if errors.As(err, &hr) {
+		if hr.Code == errStaleRequestCode {
+			return FilterErrorStaleRequest
+		}
+		return FilterErrorInternal
 	}
 	return FilterErrorInternal
 }

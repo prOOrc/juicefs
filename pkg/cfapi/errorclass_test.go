@@ -68,6 +68,11 @@ func TestClassifyFilterError(t *testing.T) {
 		// E2: тот же код через %w-обёртку — As-проверка предиката терпит
 		// обёртку.
 		{"wrapped not a cloud file", fmt.Errorf("standard: %w", &HRESULTError{Call: "CfGetPlaceholderInfo", Code: hresultFromWin32(0x178)}), FilterErrorNotAPlaceholder},
+		// change cfapi-self-rename-ack: 0x80070057 (E_INVALIDARG) — новый
+		// класс «устаревший запрос фильтра» вместо internal.
+		{"HRESULT invalid parameter", &HRESULTError{Call: "CfExecute", Code: hresultFromWin32(0x57)}, FilterErrorStaleRequest},
+		// Тот же код через %w-обёртку — As-проверка терпит обёртку.
+		{"wrapped stale request", fmt.Errorf("ack rename: %w", &HRESULTError{Call: "CfExecute", Code: hresultFromWin32(0x57)}), FilterErrorStaleRequest},
 	}
 	for _, tc := range cases {
 		if got := ClassifyFilterError(tc.err); got != tc.want {
@@ -155,6 +160,7 @@ func TestFilterErrorClassString(t *testing.T) {
 		{FilterErrorIODevice, "io_device"},
 		{FilterErrorInternal, "internal"},
 		{FilterErrorNotAPlaceholder, "not_a_placeholder"},
+		{FilterErrorStaleRequest, "stale_request"},
 		{FilterErrorClass(99), "unknown"},
 	}
 	for _, tc := range cases {
