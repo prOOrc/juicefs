@@ -32,6 +32,7 @@ package cfprovider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -3074,5 +3075,611 @@ func TestScenario1212HydratedInSyncNoReupload(t *testing.T) {
 	}
 	if n := store.dehydrateAckCount(); n != 0 {
 		t.Errorf("ACK_DEHYDRATE: %d, ожидается 0 (дегидратации нет)", n)
+	}
+}
+
+// --- Гейт «не плейсхолдер + известен + неизменён» и исход удаления
+// --- (change cfapi-not-a-cloud-file-known-skip, задачи 3–6).
+
+// errNotAPlaceholderHRESULT — HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE),
+// бит-паттерн 0x80070178 (HRESULT — int32; знаковое представление
+// -2147024520 = 0x80070178 - 2^32): тот же код, что errNotAPlaceholderCode
+// (pkg/cfapi, identity.go) — предикат cfapi.IsNotAPlaceholder распознаёт
+// ошибку STANDARD-запроса с этим кодом как определённый ответ «не
+// плейсхолдер».
+var errNotAPlaceholderHRESULT = cfapi.HRESULT(-2147024520) // 0x80070178
+
+// failingStatSource — дескриптор с отказом Stat (G8: F.Stat открытого
+// дескриптора не читается — гейт обязан вернуть прежний путь plain → upload
+// с текстом ошибки; живой дескриптор с отказавшим Stat невоспроизводим —
+// openLocalSharedRead его не возвращает, поэтому ядро гейта зовётся прямо).
+type failingStatSource struct{ err error }
+
+func (f failingStatSource) Stat() (os.FileInfo, error) { return nil, f.err }
+
+// gateNotACloudFileErr — включить на фейке istore определённый ответ «не
+// плейсхолдер» для всех STANDARD-запросов (модель фильтра, снявшего файл с
+// виртуализации после выгрузки: CfGetPlaceholderInfo отвечает 0x80070178).
+func gateNotACloudFileErr(store *fakeIngestStore) {
+	store.mu.Lock()
+	store.standardErr = &cfapi.HRESULTError{Call: "CfGetPlaceholderInfo", Code: errNotAPlaceholderHRESULT}
+	store.mu.Unlock()
+}
+
+// gateRealUploadOnce — РЕАЛЬНАЯ последовательность построения индекса
+// (риск 1 design'а: не ручной idx.Put): файл с выровненным по 100 нс mtime →
+// runIngest (plain → upload) → finalize (replace-after-upload: convert,
+// os.Chtimes) → idx.Put по inode backend. Возвращает запись backend из
+// наблюдённого stat локального файла (модель «backend хранит размер/mtime
+// версии на момент выгрузки» — та же форма, что uploadedEntry). Выравнивание
+// mtime обязательно: разрешение NTFS/FILETIME — 100 нс, recreate
+// (os.Chtimes в createEntry) округляет, и несовпадение наносекунд было бы
+// ложным «changed» без вины гейта.
+func gateRealUploadOnce(t *testing.T, p *Provider, backend *fakeIngestBackend, fstore *fakeStore, idx *Index, name string, data []byte) BackendEntry {
+	t.Helper()
+	local := filepath.Join(p.root, name)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	mt := time.Unix(1700000000, 500000000)
+	if err := os.Chtimes(local, mt, mt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	fi, err := os.Stat(local)
+	if err != nil {
+		t.Fatalf("stat local: %v", err)
+	}
+	fsPath := "/" + name
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)}); err != nil {
+		t.Fatalf("выгрузка №1: %v", err)
+	}
+	if backend.creates != 1 {
+		t.Fatalf("creates = %d, ожидается 1 (выгрузка №1)", backend.creates)
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Fatalf("конверсий = %d, ожидается 1 (replace-after-upload №1)", n)
+	}
+	if _, known := idx.LookupPath(fsPath); !known {
+		t.Fatal("индекс не построен реальной последовательностью (upload → finalize → idx.Put)")
+	}
+	return BackendEntry{
+		Name:      name,
+		Inode:     777, // инод логируется, условием не является — намеренно чужой
+		Size:      fi.Size(),
+		MtimeSec:  fi.ModTime().Unix(),
+		MtimeNsec: uint32(fi.ModTime().Nanosecond()),
+		IsDir:     false,
+	}
+}
+
+// gatePrimeLister — положить запись в листер backend (стенд backend.Stat
+// гейта: полный BackendEntry листер отдаёт только листингом каталога).
+func gatePrimeLister(lister *fakeBackend, dir string, entry BackendEntry) {
+	lister.mu.Lock()
+	lister.dirs[dir] = []BackendEntry{entry}
+	lister.mu.Unlock()
+}
+
+// TestRunIngestNotACloudFileKnownSkipsByPath — G1 (skip при known по пути):
+// ответ «не плейсхолдер» для известной записи при совпадении размера и
+// mtime с записью backend — skip: ни выгрузки, ни createEntry, ни записи в
+// индекс (индекс строен реальной последовательностью, см. gateRealUploadOnce),
+// маркер `-> skip (no upload)` в логе. Инод backend намеренно чужой (777) —
+// инод логируется, условием не является (design п. 3).
+func TestRunIngestNotACloudFileKnownSkipsByPath(t *testing.T) {
+	p, backend, store, fstore, idx, log := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "g1.txt"
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+	gatePrimeLister(lister, "/", entry)
+	inoBefore, ok := idx.LookupPath("/" + name)
+	if !ok {
+		t.Fatal("запись индекса потеряна до гейта")
+	}
+	opsBaseline, createsBaseline := len(log.snapshot()), backend.creates
+	gateNotACloudFileErr(store)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: filepath.Join(p.root, name), key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v (skip завершает задачу без ошибки)", err)
+	}
+	if n := len(log.snapshot()) - opsBaseline; n != 0 {
+		t.Errorf("счётчик выгрузок (операций backend) = %d, ожидается 0: %v", n, log.snapshot()[opsBaseline:])
+	}
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (запись backend не создаётся)", backend.creates, createsBaseline)
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1 (плейсхолдер не создаётся)", n)
+	}
+	if n := len(store.setSyncs); n != 0 {
+		t.Errorf("SetInSync = %d, ожидается 0 (финализации нет)", n)
+	}
+	inoAfter, known := idx.LookupPath("/" + name)
+	if !known || inoAfter != inoBefore {
+		t.Errorf("индекс изменён гейтом: (ino=%d known=%v), ожидается неизменным (ino=%d)", inoAfter, known, inoBefore)
+	}
+	if n := hook.count("-> skip (no upload)"); n != 1 {
+		t.Errorf("маркер skip в логе %d раз, ожидается 1", n)
+	}
+	if n := hook.count("-> upload (plain"); n != 0 {
+		t.Errorf("маркер upload гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestNotACloudFileKnownSkipsByInode — G2 (skip при known по
+// иноде): тот же skip при ПОЛНОЙ согласованности идентификаторов — инод
+// записи backend равен иноду индекса (known тем же LookupPath: FileID до
+// задачи воркера не доносится). Сверка — по размеру/mtime; инод — только в
+// строке гейта (backend_ino против FileID задачи).
+func TestRunIngestNotACloudFileKnownSkipsByInode(t *testing.T) {
+	p, backend, store, fstore, idx, log := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "g2.txt"
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+	ino, known := idx.LookupPath("/" + name)
+	if !known {
+		t.Fatal("запись индекса потеряна до гейта")
+	}
+	entry.Inode = ino // полная согласованность: инод backend == инод индекса
+	gatePrimeLister(lister, "/", entry)
+	opsBaseline := len(log.snapshot())
+	gateNotACloudFileErr(store)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: filepath.Join(p.root, name), key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if n := len(log.snapshot()) - opsBaseline; n != 0 {
+		t.Errorf("операций backend = %d, ожидается 0: %v", n, log.snapshot()[opsBaseline:])
+	}
+	if n := hook.count("-> skip (no upload)"); n != 1 {
+		t.Errorf("маркер skip в логе %d раз, ожидается 1", n)
+	}
+	if n := hook.count(fmt.Sprintf("backend_ino=%d", ino)); n != 1 {
+		t.Errorf("строки гейта с backend_ino=%d нет (инод не логирован)", ino)
+	}
+}
+
+// TestRunIngestNotACloudFileGateMismatchUploads — G3/G4/G5/G11: расхождение
+// размера, секунд, наносекунд mtime или backend-каталог — прежний путь
+// plain → upload (сравнение строгое, без допуска; каталог выгрузке не
+// подлежит), маркера skip нет; строка гейта несёт обе стороны и суффикс
+// changed.
+func TestRunIngestNotACloudFileGateMismatchUploads(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tweak func(e *BackendEntry)
+	}{
+		{"size", func(e *BackendEntry) { e.Size++ }},                  // G3
+		{"mtime-sec", func(e *BackendEntry) { e.MtimeSec-- }},         // G4
+		{"mtime-nsec", func(e *BackendEntry) { e.MtimeNsec += 100 }},  // G5
+		{"backend-dir", func(e *BackendEntry) { e.IsDir = true }},     // G11
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, fstore, idx, log := newIngestTestProvider(t)
+			lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+			p.backend = lister
+			hook := &logCapture{}
+			logger.AddHook(hook)
+			const name = "gm.txt"
+			entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+			tc.tweak(&entry)
+			gatePrimeLister(lister, "/", entry)
+			opsBaseline, createsBaseline := len(log.snapshot()), backend.creates
+			gateNotACloudFileErr(store)
+
+			if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: filepath.Join(p.root, name), key: "/" + name}); err != nil {
+				t.Fatalf("runIngest: %v", err)
+			}
+			if n := len(log.snapshot()) - opsBaseline; n == 0 {
+				t.Error("выгрузки не было (операций backend 0), ожидается plain-выгрузка")
+			}
+			if backend.creates != createsBaseline+1 {
+				t.Errorf("creates = %d, ожидается %d (plain-выгрузка)", backend.creates, createsBaseline+1)
+			}
+			if n := hook.count("-> skip (no upload)"); n != 0 {
+				t.Errorf("маркер skip в логе: %d, ожидается 0", n)
+			}
+			if n := hook.count("-> upload (plain; changed)"); n != 1 {
+				t.Errorf("строк гейта с суффиксом changed = %d, ожидается 1", n)
+			}
+		})
+	}
+}
+
+// TestRunIngestNotACloudFileGateBackendMissingUploads — G6: записи backend
+// нет («не найдено» — листинг каталога без записи) — прежний путь
+// plain → upload, текст ошибки в строке гейта.
+func TestRunIngestNotACloudFileGateBackendMissingUploads(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "g6.txt"
+	gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+	createsBaseline := backend.creates
+	gateNotACloudFileErr(store)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: filepath.Join(p.root, name), key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if backend.creates != createsBaseline+1 {
+		t.Errorf("creates = %d, ожидается %d (plain-выгрузка)", backend.creates, createsBaseline+1)
+	}
+	if n := hook.count("-> upload (plain; backend stat failed)"); n != 1 {
+		t.Errorf("строк гейта с суффиксом отказа stat = %d, ожидается 1", n)
+	}
+	if n := hook.count("file does not exist"); n != 1 {
+		t.Errorf("текста «не найдено» в строке гейта нет (%d)", n)
+	}
+	if n := hook.count("-> skip (no upload)"); n != 0 {
+		t.Errorf("маркер skip в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestNotACloudFileGateBackendTransportErrorUploads — G7:
+// транспортная ошибка backend (недоступный hub) — прежний путь
+// plain → upload, текст ошибки в строке гейта.
+func TestRunIngestNotACloudFileGateBackendTransportErrorUploads(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}, failNum: 1} // первый List — отказ
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "g7.txt"
+	gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+	createsBaseline := backend.creates
+	gateNotACloudFileErr(store)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: filepath.Join(p.root, name), key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if backend.creates != createsBaseline+1 {
+		t.Errorf("creates = %d, ожидается %d (plain-выгрузка)", backend.creates, createsBaseline+1)
+	}
+	if n := lister.listCalls(); n != 1 {
+		t.Errorf("backend.List вызывался %d раз, ожидается 1 (одна оценка гейта)", n)
+	}
+	if n := hook.count("-> upload (plain; backend stat failed)"); n != 1 {
+		t.Errorf("строк гейта с суффиксом отказа stat = %d, ожидается 1", n)
+	}
+	if n := hook.count("backend недоступен"); n != 1 {
+		t.Errorf("текста транспортной ошибки в строке гейта нет (%d)", n)
+	}
+	if n := hook.count("-> skip (no upload)"); n != 0 {
+		t.Errorf("маркер skip в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestGateLocalStatFailedUploads — G8: отказ F.Stat открытого дескриптора —
+// гейт не принимает решение (false → прежний путь plain → upload), текст
+// ошибки в строке гейта. Прямой вызов ядра гейта: openLocalSharedRead не
+// возвращает дескриптор с отказавшим Stat (отказ там = отказ открытия),
+// живой дескриптор с отказавшим Stat невоспроизводим.
+func TestGateLocalStatFailedUploads(t *testing.T) {
+	p, _, _, _, _, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {{
+		Name: "g8.txt", Inode: 5, Size: 3, MtimeSec: 1700000000, MtimeNsec: 500000000,
+	}}}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	if p.skipKnownUnchanged(context.Background(), failingStatSource{err: errors.New("handle closed")}, "/g8.txt", 9) {
+		t.Fatal("гейт пропустил выгрузку при отказе локального stat")
+	}
+	if n := hook.count("-> upload (plain; backend stat failed)"); n != 1 {
+		t.Errorf("строк гейта с суффиксом отказа stat = %d, ожидается 1", n)
+	}
+	if n := hook.count("local stat: handle closed"); n != 1 {
+		t.Errorf("текста ошибки локального stat в строке гейта нет (%d)", n)
+	}
+	if n := hook.count("-> skip (no upload)"); n != 0 {
+		t.Errorf("маркер skip в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestNotACloudFileUnknownUploadsWithoutBackendStat — G9: ответ
+// «не плейсхолдер» для НЕизвестной записи — прежняя plain-выгрузка; гейт не
+// начинается, backend (стенд backend.Stat) не вызывается.
+func TestRunIngestNotACloudFileUnknownUploadsWithoutBackendStat(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	local := filepath.Join(p.root, "g9.txt")
+	data := patternBytes(6)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	gateNotACloudFileErr(store)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/g9.txt", local: local, key: "/g9.txt"}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if got := backend.content("/g9.txt"); !bytes.Equal(got, data) {
+		t.Errorf("содержимое backend = %q, ожидается %q (plain-выгрузка)", got, data)
+	}
+	if n := lister.listCalls(); n != 0 {
+		t.Errorf("backend вызывался %d раз, ожидается 0 (unknown — без backend.Stat)", n)
+	}
+	if n := hook.count("not-a-cloud-file gate"); n != 0 {
+		t.Errorf("строк гейта = %d, ожидается 0", n)
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1 (как до change'а)", n)
+	}
+}
+
+// TestRunIngestOtherHRESULTKnownUploadsAsBefore — G10: прочий HRESULT
+// (не 0x80070178 — sharing violation) при известной записи — вердикт как до
+// change'а: plain → upload, гейт не начинается, backend не вызывается.
+func TestRunIngestOtherHRESULTKnownUploadsAsBefore(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	local := filepath.Join(p.root, "g10.txt")
+	data := patternBytes(7)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := idx.Put(12, "/g10.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	store.mu.Lock()
+	// 0x80070020 (HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) — прочий
+	// HRESULT: знаковое представление -2147024544 = 0x80070020 - 2^32.
+	store.standardErr = &cfapi.HRESULTError{Call: "CfGetPlaceholderInfo", Code: cfapi.HRESULT(-2147024544)}
+	store.mu.Unlock()
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/g10.txt", local: local, key: "/g10.txt"}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if got := backend.content("/g10.txt"); !bytes.Equal(got, data) {
+		t.Errorf("содержимое backend = %q, ожидается %q (plain-выгрузка как до change'а)", got, data)
+	}
+	if n := lister.listCalls(); n != 0 {
+		t.Errorf("backend вызывался %d раз, ожидается 0 (гейт не начинается)", n)
+	}
+	if n := hook.count("not-a-cloud-file gate"); n != 0 {
+		t.Errorf("строк гейта = %d, ожидается 0", n)
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1", n)
+	}
+}
+
+// TestClassifyNotACloudFileKnownKeepsTaskNoBackendStat — R1 (роутер без
+// правок кода): classifyNotifyClose при NOT_A_CLOUD_FILE для известной
+// записи ставит задачу выгрузки как раньше и НЕ обращается к backend
+// (решение — на дескрипторе воркера, design п. 1).
+func TestClassifyNotACloudFileKnownKeepsTaskNoBackendStat(t *testing.T) {
+	p, _, store, _, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {{
+		Name: "r1.txt", Inode: 3, Size: 1, MtimeSec: 1700000000, MtimeNsec: 500000000,
+	}}}}
+	p.backend = lister
+
+	local := filepath.Join(p.root, "r1.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := idx.Put(7, "/r1.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	gateNotACloudFileErr(store)
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local}, false)
+	if !ok || task.fsPath != "/r1.txt" {
+		t.Fatalf("роутер не поставил задачу как раньше: ok=%v task=%+v", ok, task)
+	}
+	if n := lister.listCalls(); n != 0 {
+		t.Errorf("классификатор вызвал backend %d раз, ожидается 0", n)
+	}
+}
+
+// TestJournalReplayUploadHitsGateSkip — J1 (журнальный реплей без правок
+// journal.go): executeUploadOp исполняет тот же runIngest — известный
+// неизменённый файл с ответом «не плейсхолдер» завершает операцию без
+// выгрузки (nil — replayer Ack'ает), повтор в журнал не ставится.
+func TestJournalReplayUploadHitsGateSkip(t *testing.T) {
+	p, backend, store, fstore, idx, j, log := notifyJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "j1.txt"
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(12))
+	gatePrimeLister(lister, "/", entry)
+	opsBaseline, createsBaseline := len(log.snapshot()), backend.creates
+	gateNotACloudFileErr(store)
+
+	if err := p.executeUploadOp(context.Background(), &JournalOp{Type: OpUpload, Path: "/" + name}); err != nil {
+		t.Fatalf("executeUploadOp: %v (skip — операция исполнена)", err)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (повторно не ставится)", n)
+	}
+	if n := len(log.snapshot()) - opsBaseline; n != 0 {
+		t.Errorf("операций backend = %d, ожидается 0: %v", n, log.snapshot()[opsBaseline:])
+	}
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d", backend.creates, createsBaseline)
+	}
+	if n := hook.count("-> skip (no upload)"); n != 1 {
+		t.Errorf("маркер skip в логе %d раз, ожидается 1 (реплей дошёл до гейта)", n)
+	}
+}
+
+// TestDeleteOutcomeSuppressed — M1: удаление, распознанное как собственное
+// событие применителя, не передаётся в backend; в логе outcome=suppressed
+// и НЕТ outcome=propagated (лживое «delete propagated» исчезло, таймлайн
+// 11.12).
+func TestDeleteOutcomeSuppressed(t *testing.T) {
+	p, backend, store, _, idx, j, _ := notifyJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	if err := idx.Put(31, "/m1.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	p.markSelfEvent("/m1.txt")
+
+	p.notifyDeletePath(filepath.Join(p.root, "m1.txt"), 31, false, testConn, testTransfer, testRequest)
+
+	if backend.deletes != 0 {
+		t.Errorf("deletes = %d, ожидается 0 (супрессия — backend не трогается)", backend.deletes)
+	}
+	if n := hook.count("outcome=suppressed"); n != 1 {
+		t.Errorf("строк outcome=suppressed = %d, ожидается 1", n)
+	}
+	if n := hook.count("outcome=propagated"); n != 0 {
+		t.Errorf("строк outcome=propagated = %d, ожидается 0", n)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (исход успех — журнал не нужен)", j.Ops())
+	}
+	if n := store.deleteAckCount(); n != 1 {
+		t.Fatalf("ack'ов = %d, ожидается 1", n)
+	}
+	if store.lastDeleteAck().status != cfapi.StatusSuccess {
+		t.Errorf("ack status = 0x%x, ожидается StatusSuccess (подавление не блокирует rm)", store.lastDeleteAck().status)
+	}
+}
+
+// TestDeleteOutcomePropagated — M2: удаление передано в backend — успех и
+// идемпотентный ENOENT (записи уже нет) оба дают outcome=propagated; индекс
+// снят, ровно один ack со статусом успеха.
+func TestDeleteOutcomePropagated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		withEntry bool // true — запись в backend есть; false — уже нет (ENOENT)
+	}{
+		{"deleted", true},
+		{"idempotent-enoent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, _, idx, _, _ := notifyJournalTestProvider(t)
+			hook := &logCapture{}
+			logger.AddHook(hook)
+			if err := idx.Put(32, "/m2.txt"); err != nil {
+				t.Fatalf("idx.Put: %v", err)
+			}
+			if tc.withEntry {
+				backend.mu.Lock()
+				backend.files["/m2.txt"] = []byte("x")
+				backend.inodes["/m2.txt"] = 32
+				backend.mu.Unlock()
+			}
+
+			p.notifyDeletePath(filepath.Join(p.root, "m2.txt"), 32, false, testConn, testTransfer, testRequest)
+
+			if backend.deletes != 1 {
+				t.Errorf("deletes = %d, ожидается 1", backend.deletes)
+			}
+			if n := hook.count("outcome=propagated"); n != 1 {
+				t.Errorf("строк outcome=propagated = %d, ожидается 1", n)
+			}
+			if _, ok := idx.Path(32); ok {
+				t.Error("индекс не почищен")
+			}
+			if n := store.deleteAckCount(); n != 1 {
+				t.Fatalf("ack'ов = %d, ожидается 1", n)
+			}
+			if ack := store.lastDeleteAck(); ack.status != cfapi.StatusSuccess {
+				t.Errorf("ack status = 0x%x, ожидается StatusSuccess", ack.status)
+			}
+		})
+	}
+}
+
+// TestDeleteOutcomeNotApplicable — M3: досрочный выход ядра без подавления и
+// без передачи в backend (этап-1: ibackend недоступен) — строка close-ветки
+// несёт outcome=not-applicable (раньше печаталось безусловное
+// «delete propagated»), журнала нет (исход успех — повтор не нужен).
+func TestDeleteOutcomeNotApplicable(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	p.ibackend = nil // hub недоступен — режим этапа 1
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	if err := idx.Put(45, "/m3.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	if proceed := p.handleCloseCompletionDeleted(closeDeletedJob(p, "m3.txt", 45)); proceed {
+		t.Fatal("ветка Deleted вернула обычную классификацию")
+	}
+	if n := hook.count("outcome=not-applicable"); n != 1 {
+		t.Errorf("строк outcome=not-applicable = %d, ожидается 1", n)
+	}
+	if n := hook.count("outcome=propagated") + hook.count("outcome=suppressed"); n != 0 {
+		t.Errorf("чужих исходов в логе = %d, ожидается 0", n)
+	}
+	if backend.deletes != 0 {
+		t.Errorf("deletes = %d, ожидается 0", backend.deletes)
+	}
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто", j.Ops())
+	}
+}
+
+// TestDeleteOutcomeErrorNoOutcomeLine — M4: отказ backend (перманентный и
+// транзиентный) — строки ошибок ядра остаются, исходов propagated/suppressed
+// для этого удаления нет, ack несёт код отказа.
+func TestDeleteOutcomeErrorNoOutcomeLine(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		errno    syscall.Errno
+		wantNote string
+	}{
+		{"permanent", syscall.EACCES, "delete denied"},
+		{"transient", syscall.EIO, "transient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, _, idx, _, _ := notifyJournalTestProvider(t)
+			hook := &logCapture{}
+			logger.AddHook(hook)
+			if err := idx.Put(46, "/m4.txt"); err != nil {
+				t.Fatalf("idx.Put: %v", err)
+			}
+			backend.mu.Lock()
+			backend.files["/m4.txt"] = []byte("x")
+			backend.inodes["/m4.txt"] = 46
+			backend.deleteErr = tc.errno
+			backend.mu.Unlock()
+
+			p.notifyDeletePath(filepath.Join(p.root, "m4.txt"), 46, false, testConn, testTransfer, testRequest)
+
+			if n := hook.count(tc.wantNote); n == 0 {
+				t.Errorf("строки ошибки ядра (%s) нет в логе", tc.wantNote)
+			}
+			if n := hook.count("outcome=propagated") + hook.count("outcome=suppressed"); n != 0 {
+				t.Errorf("строк исхода при отказе backend = %d, ожидается 0", n)
+			}
+			if _, ok := idx.Path(46); !ok {
+				t.Error("индекс снят при отказе backend (fix-1.5: запись остаётся)")
+			}
+			if n := store.deleteAckCount(); n != 1 {
+				t.Fatalf("ack'ов = %d, ожидается 1", n)
+			}
+			if ack := store.lastDeleteAck(); ack.status == cfapi.StatusSuccess {
+				t.Error("ack status = Success, ожидается код отказа backend")
+			}
+		})
 	}
 }

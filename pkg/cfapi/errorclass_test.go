@@ -57,7 +57,17 @@ func TestClassifyFilterError(t *testing.T) {
 		{"wrapped errno", fmt.Errorf("pread: %w", syscall.ENOENT), FilterErrorNotFound},
 		{"unknown errno", syscall.EINVAL, FilterErrorInternal},
 		{"plain error", errors.New("plain"), FilterErrorInternal},
-		{"HRESULT error", &HRESULTError{Call: "CfGetPlaceholderInfo", Code: hresultFromWin32(0x178)}, FilterErrorInternal},
+		// Прочий HRESULT — по-прежнему internal (change
+		// cfapi-not-a-cloud-file-known-skip: отдельный класс получил только
+		// код ERROR_NOT_A_CLOUD_FILE 0x80070178).
+		{"HRESULT sharing violation", &HRESULTError{Call: "CfGetPlaceholderInfo", Code: hresultFromWin32(0x20)}, FilterErrorInternal},
+		// E1: определённый ответ «не плейсхолдер» (тот же код, что у
+		// IsNotAPlaceholder — errNotAPlaceholderCode) — новый класс вместо
+		// internal.
+		{"HRESULT not a cloud file", &HRESULTError{Call: "CfGetPlaceholderInfo", Code: hresultFromWin32(0x178)}, FilterErrorNotAPlaceholder},
+		// E2: тот же код через %w-обёртку — As-проверка предиката терпит
+		// обёртку.
+		{"wrapped not a cloud file", fmt.Errorf("standard: %w", &HRESULTError{Call: "CfGetPlaceholderInfo", Code: hresultFromWin32(0x178)}), FilterErrorNotAPlaceholder},
 	}
 	for _, tc := range cases {
 		if got := ClassifyFilterError(tc.err); got != tc.want {
@@ -144,6 +154,7 @@ func TestFilterErrorClassString(t *testing.T) {
 		{FilterErrorNoResources, "no_resources"},
 		{FilterErrorIODevice, "io_device"},
 		{FilterErrorInternal, "internal"},
+		{FilterErrorNotAPlaceholder, "not_a_placeholder"},
 		{FilterErrorClass(99), "unknown"},
 	}
 	for _, tc := range cases {

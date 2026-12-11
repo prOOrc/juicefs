@@ -58,6 +58,7 @@ const (
 	FilterErrorNoResources                          // нехватка ресурсов (ENOMEM, StatusInsufficientResources)
 	FilterErrorIODevice                             // ошибка устройства (EIO, StatusIODeviceError)
 	FilterErrorInternal                             // внутренняя ошибка (нераспознанные ошибки/статусы — как fetchStatusOf)
+	FilterErrorNotAPlaceholder                      // запись не плейсхолдер (ERROR_NOT_A_CLOUD_FILE 0x80070178 — определённый ответ STANDARD-запроса, IsNotAPlaceholder)
 )
 
 // String — имя класса для логов.
@@ -85,6 +86,8 @@ func (c FilterErrorClass) String() string {
 		return "io_device"
 	case FilterErrorInternal:
 		return "internal"
+	case FilterErrorNotAPlaceholder:
+		return "not_a_placeholder"
 	default:
 		return "unknown"
 	}
@@ -94,7 +97,9 @@ func (c FilterErrorClass) String() string {
 // STANDARD-запрос, вызов cldapi) → именованный класс. Порядок распознавания:
 // sentinel'ы контекста (DeadlineExceeded — таймаут, Canceled — отмена),
 // io.EOF, errno — через таблицу StatusFromErrno (её же использует
-// fetchStatusOf при ответе TRANSFER_DATA), остальное — internal.
+// fetchStatusOf при ответе TRANSFER_DATA), определённый ответ «не
+// плейсхолдер» (ERROR_NOT_A_CLOUD_FILE — IsNotAPlaceholder), остальное —
+// internal.
 // Провайдерский сентинел errStateQueryTimeout (pkg/cfprovider) классифицируется
 // как timeout обёрткой на стороне провайдера: классы — SoT здесь, а
 // pkg/cfapi не импортирует провайдера.
@@ -112,6 +117,15 @@ func ClassifyFilterError(err error) FilterErrorClass {
 	var eno syscall.Errno
 	if errors.As(err, &eno) {
 		return ClassifyFilterStatus(StatusFromErrno(eno))
+	}
+	// Определённый ответ «не плейсхолдер» (ERROR_NOT_A_CLOUD_FILE, change
+	// cfapi-not-a-cloud-file-known-skip): отдельный класс вместо internal —
+	// воркер выгрузки отличает его от неопределённых отказов запроса
+	// (cfapi.IsNotAPlaceholder — тот же предикат, что у Cleanup; err
+	// доходит до классификаторов не завёрнутым, но As-проверка терпит и
+	// обёртку).
+	if IsNotAPlaceholder(err) {
+		return FilterErrorNotAPlaceholder
 	}
 	return FilterErrorInternal
 }

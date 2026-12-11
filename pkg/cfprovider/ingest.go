@@ -1029,8 +1029,12 @@ func (p *Provider) handleCloseCompletionDeleted(job *cfapi.NotifyFileCloseComple
 		if p.journal == nil {
 			// Журнала нет (нет каталога состояния): повторов не будет —
 			// частичную запись backend снимает ядро сразу (ino может быть 0).
-			p.deletePlaceholderCore(fsPath, ino, false)
-			logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> upload canceled, delete propagated (no journal, ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
+			coreStatus, outcome := p.deletePlaceholderCore(fsPath, ino, false)
+			if coreStatus == cfapi.StatusSuccess {
+				logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> upload canceled, delete outcome=%s (no journal, ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), outcome, ino)
+			} else {
+				logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> upload canceled, delete failed (no journal, ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
+			}
 			break
 		}
 		if active && !pending {
@@ -1041,10 +1045,16 @@ func (p *Provider) handleCloseCompletionDeleted(job *cfapi.NotifyFileCloseComple
 		// Известная запись без выгрузки — та же логика, что NOTIFY_DELETE,
 		// но БЕЗ ACK (ack-операции у CLOSE_COMPLETION нет); отказ backend —
 		// повтор через журнал (rm пользователя здесь ретраить нечем).
-		if status := p.deletePlaceholderCore(fsPath, ino, false); status != cfapi.StatusSuccess {
+		// Исход — фактический (design п. 6): «delete propagated» безусловно
+		// лживо при подавлении (живой таймлайн 11.12); при отказе backend
+		// исхода нет — факт в строке ошибки ядра.
+		coreStatus, outcome := p.deletePlaceholderCore(fsPath, ino, false)
+		if coreStatus != cfapi.StatusSuccess {
 			p.journalAdd(JournalOp{Type: OpDelete, Path: fsPath, Ino: ino})
+			logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> delete failed, journal queued (ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
+		} else {
+			logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> delete outcome=%s (ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), outcome, ino)
 		}
-		logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> delete propagated (ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
 	default:
 		// Неизвестная запись — ничего (спека «Флаг Deleted на
 		// неотслеживаемом отсутствующем пути»), никогда не «plain → upload».
@@ -1073,6 +1083,87 @@ func (p *Provider) knownPlaceholder(fileID uint64, fsPath string) (uint64, bool)
 		}
 	}
 	return p.idx.LookupPath(fsPath)
+}
+
+// statSource — минимальная поверхность открытого дескриптора выгрузки для
+// гейта «не плейсхолдер» (change cfapi-not-a-cloud-file-known-skip): решение
+// принимается на ТОМ ЖЕ дескрипторе, из которого шла бы выгрузка (design п. 1
+// — классификатор роутера смотрит на другой дескриптор, две точки могли бы
+// разойтись); *os.File удовлетворяет, тесты подменяют отказ Stat.
+type statSource interface {
+	Stat() (os.FileInfo, error)
+}
+
+// sameAsBackendEntry — дескриптор открытого файла совпадает с записью backend
+// по размеру и mtime (секунды и наносекунды, строго, без допуска — допуск мог
+// бы дать ложный skip для правки того же размера в пределах допуска).
+// Каталог с обеих сторон — расхождение (выгрузке подлежат только файлы).
+// Инод backend условием НЕ является (равенство инод на всех путях фактурой
+// не подтверждено, design п. 3) — только логируется.
+func sameAsBackendEntry(fi os.FileInfo, be BackendEntry) bool {
+	if be.IsDir || fi.IsDir() {
+		return false
+	}
+	mt := fi.ModTime()
+	return fi.Size() == be.Size &&
+		mt.Unix() == be.MtimeSec &&
+		uint32(mt.Nanosecond()) == be.MtimeNsec
+}
+
+// backendEntryStat — запись backend по пути задачи для гейта: полный
+// BackendEntry (размер, mtime с наносекундами) есть только у листера
+// (BackendFS.List — ReaddirPlus), ibackend.Stat несёт только inode и тип.
+// Записи нет — os.ErrNotExist («не найдено»); прочие ошибки — как есть.
+func (p *Provider) backendEntryStat(ctx context.Context, fsPath string) (BackendEntry, error) {
+	if p.backend == nil {
+		return BackendEntry{}, errors.New("backend lister unavailable")
+	}
+	entries, err := p.backend.List(ctx, path.Dir(fsPath))
+	if err != nil {
+		return BackendEntry{}, err
+	}
+	base := path.Base(fsPath)
+	for _, e := range entries {
+		if e.Name == base {
+			return e, nil
+		}
+	}
+	return BackendEntry{}, os.ErrNotExist
+}
+
+// skipKnownUnchanged — гейт «не плейсхолдер + известен + неизменён» (change
+// cfapi-not-a-cloud-file-known-skip, design п. 4): запрос состояния ответил
+// ERROR_NOT_A_CLOUD_FILE, запись известна, а запись backend хранит размер и
+// mtime, равные дескриптору открытого файла, — содержимое уже выгружено и не
+// менялось; выгрузка вместе с финализацией и окном подавления self-event не
+// нужна (зомби-гонка suppression-удалений 11.12). Любая ошибка stat'а любой
+// стороны (включая «не найдено») — false: прежний путь plain → upload, гейт
+// не имеет права превращать неопределённость в невыгруженные изменения.
+// Одна строка на оценку ДО решения — обе стороны сравнения (ino, path,
+// local_size, local_mtime, backend_size, backend_mtime RFC3339Nano,
+// backend_ino) и один из трёх суффиксов: skip (no upload) / upload (plain;
+// changed) / upload (plain; backend stat failed). ino — запись индекса (для
+// строки гейта; FileID до задачи не доносится).
+func (p *Provider) skipKnownUnchanged(ctx context.Context, f statSource, fsPath string, ino uint64) bool {
+	fi, lerr := f.Stat()
+	if lerr != nil {
+		logger.Warnf("ingest %s: not-a-cloud-file gate: local stat: %v -> upload (plain; backend stat failed)", fsPath, lerr)
+		return false
+	}
+	be, berr := p.backendEntryStat(ctx, fsPath)
+	if berr != nil {
+		logger.Warnf("ingest %s: not-a-cloud-file gate: backend stat: %v -> upload (plain; backend stat failed)", fsPath, berr)
+		return false
+	}
+	skip := sameAsBackendEntry(fi, be)
+	suffix := "-> upload (plain; changed)"
+	if skip {
+		suffix = "-> skip (no upload)"
+	}
+	logger.Infof("ingest %s: not-a-cloud-file gate: ino=%d path=%s local_size=%d local_mtime=%s backend_size=%d backend_mtime=%s backend_ino=%d %s",
+		fsPath, ino, fsPath, fi.Size(), fi.ModTime().Format(time.RFC3339Nano),
+		be.Size, time.Unix(be.MtimeSec, int64(be.MtimeNsec)).Format(time.RFC3339Nano), be.Inode, suffix)
+	return skip
 }
 
 // backendHasEntry — существует ли запись backend по пути (проверка ложного
@@ -1161,8 +1252,27 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 		logger.Debugf("delete %s: not a known placeholder; ignored (local entries are never propagated)", fsPath)
 		return
 	}
-	status = p.deletePlaceholderCore(fsPath, ino, isDir)
+	var outcome deleteOutcome
+	status, outcome = p.deletePlaceholderCore(fsPath, ino, isDir)
+	// Фактический исход (design п. 6): при отказе backend исхода нет —
+	// факт только в строке ошибки ядра.
+	if outcome != "" {
+		logger.Infof("delete %s: outcome=%s", fsPath, outcome)
+	}
 }
+
+// deleteOutcome — фактический исход распространения удаления (design п. 6,
+// change cfapi-not-a-cloud-file-known-skip): значение поля outcome в строке
+// лога завершённого удаления. Пустое — передача в backend завершилась
+// ошибкой: факт — строка ошибки ядра, исход propagated/suppressed не
+// записывается никогда.
+type deleteOutcome string
+
+const (
+	outcomeNotApplicable deleteOutcome = "not-applicable" // досрочный выход без подавления и без передачи (readOnly/этап-1/sync root)
+	outcomeSuppressed    deleteOutcome = "suppressed"     // собственное событие применителя — в backend не передавалось
+	outcomePropagated    deleteOutcome = "propagated"     // передано в backend, включая идемпотентный ENOENT
+)
 
 // deletePlaceholderCore — ядро распространения удаления ИЗВЕСТНОЙ записи в
 // backend, общее для NOTIFY_DELETE / NOTIFY_DIRECTORY_DELETED
@@ -1178,14 +1288,17 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 // inode — на вызывающем (ветка Deleted знает «известность» шире индекса —
 // активная/ожидающая выгрузка); ino == 0 допустим — чистка индекса no-op.
 // Возврат — статус исхода для ACK NOTIFY_DELETE (неуспех — только отказ
-// backend; повтор: у notify-пути rm пользователя, у close-ветки журнал).
-func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) cfapi.NTStatus {
+// backend; повтор: у notify-пути rm пользователя, у close-ветки журнал) и
+// фактический исход для строки лога вызывающего (design п. 6): строка
+// «delete propagated» безусловно — лжива при подавлении (живой таймлайн
+// 11.12), исход печатает вызывающий по фактическому выходу ядра.
+func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) (cfapi.NTStatus, deleteOutcome) {
 	if p.readOnly {
 		p.readOnlyNotice()
-		return cfapi.StatusSuccess
+		return cfapi.StatusSuccess, outcomeNotApplicable
 	}
 	if p.ibackend == nil || p.idx == nil {
-		return cfapi.StatusSuccess // режим этапа 1 (без data path) — распространять нечем
+		return cfapi.StatusSuccess, outcomeNotApplicable // режим этапа 1 (без data path) — распространять нечем
 	}
 	if fsPath == "/" {
 		// Инвариант design.md: удаление sync root никогда не передаётся в
@@ -1193,11 +1306,11 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) 
 		p.syncRootWarnOnce.Do(func() {
 			logger.Warnf("sync root %s deletion is never propagated to the backend", p.root)
 		})
-		return cfapi.StatusSuccess
+		return cfapi.StatusSuccess, outcomeNotApplicable
 	}
 	if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
 		logger.Debugf("delete %s: self event suppressed (applier mutation window)", fsPath)
-		return cfapi.StatusSuccess
+		return cfapi.StatusSuccess, outcomeSuppressed
 	}
 	mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
@@ -1211,12 +1324,12 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) 
 		// консистентно. close-ветка повторит через журнал (replayer снимет
 		// перманентно — повтор невозможен по определению).
 		logger.Warnf("delete %s: %v (delete denied; entry kept in backend and index)", fsPath, eno)
-		return cfapi.StatusFromErrno(eno)
+		return cfapi.StatusFromErrno(eno), ""
 	default:
 		logger.Warnf("delete %s: %v (transient; retry via user rm, journal or next reconcile)", fsPath, eno)
-		return cfapi.StatusFromErrno(eno)
+		return cfapi.StatusFromErrno(eno), ""
 	}
-	return cfapi.StatusSuccess
+	return cfapi.StatusSuccess, outcomePropagated
 }
 
 // notifyDehydrate — NOTIFY_DEHYDRATE (fix-cfapi-followups 29.11, дефект
@@ -1534,6 +1647,16 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	// файл удалён/переименован пользователем) — тот же честный
 	// STANDARD-запрос под потолком времени (см. boundedSyncState, U19).
 	isPlaceholder, inSync, serr := p.boundedSyncState(ctx, task.local)
+	// Гейт «не плейсхолдер + известен + неизменён» (change
+	// cfapi-not-a-cloud-file-known-skip): известность и inode записи для
+	// решения и строки гейта. Известность — тем же способом, что у ветки
+	// таймаута ниже (FileID до задачи не доносится — по пути); НЕизвестная
+	// запись ведёт прежний plain → upload вообще без backend.Stat. Сама
+	// сверка — после открытия дескриптора источника (gateKnown/gateIno):
+	// решение принимается на том же дескрипторе, из которого шла бы
+	// выгрузка.
+	var gateIno uint64
+	var gateKnown bool
 	if serr != nil {
 		if ctx.Err() != nil {
 			// Остановка во время повтора занятой записи — задание снимается
@@ -1561,6 +1684,13 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			// Класс ошибки — в лог (задача 1.1).
 			logger.Debugf("ingest %s: no placeholder record (%v; class=%s) -> uploading as new file", task.fsPath, serr, filterErrorClassOf(serr))
 			isPlaceholder, inSync = false, false
+			// Определённый ответ «не плейсхолдер» (ERROR_NOT_A_CLOUD_FILE) для
+			// известной записи — кандидат на пропуск: фильтр мог отвязать файл
+			// в suppression-гонке удаления при уже выгруженном содержимом.
+			// Прочие definitive-отказы и неизвестные записи — прежний путь.
+			if cfapi.IsNotAPlaceholder(serr) {
+				gateIno, gateKnown = p.idx.LookupPath(task.fsPath)
+			}
 		}
 	}
 	if isPlaceholder && inSync {
@@ -1595,6 +1725,13 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		// Удаление в окне коалисинга/повтора занятости (задача 6.5):
 		// версия не подтверждена — просто снимаем задание.
 		logger.Debugf("ingest %s: canceled (local file removed), version not confirmed", task.fsPath)
+		return nil
+	}
+	if gateKnown && p.skipKnownUnchanged(ctx, src, task.fsPath, gateIno) {
+		// Тот же выход, что у ветки «таймаут + известный файл» (design п. 1):
+		// ни выгрузки, ни записи в индекс, ни createEntry/финализации, ни
+		// окна подавления self-event. Запись остаётся в индексе: дубли-задачи
+		// гейтятся, удаление файла пользователем остаётся известным.
 		return nil
 	}
 
