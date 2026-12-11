@@ -135,6 +135,13 @@ func (p *Provider) fetchWorker(ctx context.Context, d *cfapi.Dispatcher, stop ch
 			if job == nil {
 				continue
 			}
+			// Точка таймлайна FETCH «старт воркера» (задача 1.2): время от
+			// постановки в канал диспетчером до взятия — голодание очереди
+			// (H1: FETCH к самому себе ждёт занятых воркеров) видно в логе.
+			// Задания вне диспетчера (тесты) — QueuedAt нулевой, лог опускается.
+			if !job.QueuedAt.IsZero() {
+				logger.Debugf("FETCH_DATA fileID=%d: worker picked job after queue wait %s", job.FileID, time.Since(job.QueuedAt).Truncate(time.Millisecond))
+			}
 			handleFetchData(ctx, p, job)
 		}
 	}
@@ -184,10 +191,14 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		}
 	}()
 	// Инструментирование пробы U3 (этап 3): FileIdentity передаётся в
-	// параметрах FETCH_DATA — задание логируется целиком (Debug).
-	logger.Debugf("FETCH_DATA: transferKey=%d requestKey=%d fileID=%d off=%d len=%d optional=%d+%d flags=%#x path=%q",
+	// параметрах FETCH_DATA — задание логируется целиком (Debug). Точка
+	// таймлайна FETCH «получение колбэка» (задача 1.2) + идентичность
+	// инициатора (задача 1.3): initiator=self — FETCH к самому себе
+	// (совпадение ConnectionKey; ProcessInfo в заданиях нет — thunk'и не
+	// маршаллят CFProcessInfo), прямой признак H1 самоблокировки.
+	logger.Debugf("FETCH_DATA: transferKey=%d requestKey=%d fileID=%d off=%d len=%d optional=%d+%d flags=%#x initiator=%s conn=%d path=%q",
 		job.TransferKey, job.RequestKey, job.FileID, job.RequiredOffset, job.RequiredLength,
-		job.OptionalOffset, job.OptionalLength, job.Flags, job.Path)
+		job.OptionalOffset, job.OptionalLength, job.Flags, p.initiatorOf(job.ConnectionKey), job.ConnectionKey.Internal, job.Path)
 	started := time.Now()
 	status, buf, length, release := p.readFetch(ctx, job)
 	// Буфер живёт до ответа фильтру (release defer'ом): CfExecute читает
@@ -208,9 +219,13 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	if status != cfapi.StatusSuccess {
 		answerLength = job.RequiredLength
 	}
+	transferStart := time.Now()
 	if err := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf); err != nil {
 		logger.Warnf("FETCH_DATA fileID=%d: transfer status=%#x: %v", job.FileID, uint32(status), err)
 	}
+	// Точка таймлайна FETCH «ответ TRANSFER» (задача 1.2): длительность
+	// CfExecute и переданные байты.
+	logger.Debugf("FETCH_DATA fileID=%d: transfer answered in %s (status=%#x bytes=%d)", job.FileID, time.Since(transferStart).Truncate(time.Millisecond), uint32(status), answerLength)
 	// Счётчики прогресса (change add-progress-markers): успешное задание —
 	// done и прочитанные байты (сумма порций из readFetch); любой неуспешный
 	// статус (отказ backend, отмена, EOF) — одно неудачное задание: каждое
@@ -263,16 +278,23 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
+	// Точка таймлайна FETCH «открытие backend» (задача 1.2): длительность Open
+	// отделяет медленный backend (H4) от медленного провайдера (H1/H3).
+	openStart := time.Now()
 	f, errno := p.fbackend.Open(mctx, path)
+	openDur := time.Since(openStart).Truncate(time.Millisecond)
 	if errno != 0 {
+		logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open failed after %s: errno=%d (class=%s)", job.FileID, path, openDur, errno, filterErrorClassOf(errno))
 		return cfapi.StatusFromErrno(errno), nil, 0, release
 	}
+	logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open in %s", job.FileID, path, openDur)
 	defer func() {
 		if errno := f.Close(mctx); errno != 0 {
 			logger.Warnf("FETCH_DATA %s: close: %v", path, errno)
 		}
 	}()
 	done := int64(0)
+	readStart := time.Now()
 	for done < job.RequiredLength {
 		// Отмена (CANCEL_FETCH_DATA) — между порциями (design.md D7,
 		// задача 3.3): ответ статусом отмены, буфер вернёт release().
@@ -298,7 +320,9 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 		}
 		if err != nil {
 			// Ошибка чтения backend — один CfExecute с кодом отказа
-			// (задача 3.4), процесс жив.
+			// (задача 3.4), процесс жив. Точка таймлайна «чтение backend»:
+			// длительность до ошибки и класс (задача 1.2).
+			logger.Debugf("FETCH_DATA fileID=%d path=%s: read error after %s of %d bytes: %v (class=%s)", job.FileID, path, time.Since(readStart).Truncate(time.Millisecond), done, err, filterErrorClassOf(err))
 			return fetchStatusOf(err), nil, 0, release
 		}
 		if n == 0 {
@@ -308,7 +332,26 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 		}
 		done += int64(n)
 	}
+	// Точка таймлайна FETCH «чтение backend» (задача 1.2): порции и
+	// длительность чтения — медленный backend (H4) виден отдельно от
+	// ожидания очереди и ответа TRANSFER.
+	logger.Debugf("FETCH_DATA fileID=%d path=%s: read %d of %d bytes in %s", job.FileID, path, done, job.RequiredLength, time.Since(readStart).Truncate(time.Millisecond))
 	return cfapi.StatusSuccess, buf, done, release
+}
+
+// initiatorOf — self-детект инициатора задания по совпадению ConnectionKey
+// (задача 1.3, design.md D3): свой процесс = своё подключение. ProcessInfo в
+// заданиях нет (thunk'и не маршаллят CFProcessInfo, ConnectFlags не требует —
+// подключение RequireProcessInfo вне скоупа), поэтому единственный признак
+// «FETCH к самому себе» (H1 самоблокировка через неявную гидрацию) —
+// совпадение с ключом СВОЕГО подключения: он регистрируется в Connect и
+// снимается в Start (ownConnKey) до запуска пулов — запись без гонок
+// (горутины-читатели создаются после записи; Stop поле не трогает).
+func (p *Provider) initiatorOf(key cfapi.ConnectionKey) string {
+	if p.ownConnKey == key {
+		return "self"
+	}
+	return "foreign"
 }
 
 // fetchStatusOf — ошибка Pread → NTSTATUS ответа TRANSFER_DATA (задача 3.4):

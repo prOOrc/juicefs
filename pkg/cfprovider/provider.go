@@ -205,10 +205,11 @@ type Provider struct {
 	walkRunning          bool
 	walkTouchSince       uint64
 
-	mu      sync.Mutex
-	running bool
-	conn    *cfapi.Connection // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
-	mutex   windows.Handle    // именованный mutex единственного экземпляра
+	mu         sync.Mutex
+	running    bool
+	conn       *cfapi.Connection   // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
+	ownConnKey cfapi.ConnectionKey // снимок ключа СВОЕГО подключения (задача 1.3): self-детект FETCH по совпадению; запись в Start до запуска пулов, Stop не трогает — чтение воркерами без гонок
+	mutex      windows.Handle      // именованный mutex единственного экземпляра
 }
 
 // New создаёт провайдера для sync root root. api == nil — реальный
@@ -371,6 +372,10 @@ func (p *Provider) Start(ctx context.Context) error {
 		return fmt.Errorf("cfprovider: CfConnectSyncRoot(%s): %w", p.root, err)
 	}
 	p.conn = conn
+	// Self-детект FETCH (задача 1.3): снимок ключа своего подключения до
+	// запуска пулов — воркеры читают без блокировок (happens-before через
+	// go-запуски; повторный Start начинается после wg.Wait() остановки).
+	p.ownConnKey = conn.Key
 	p.mutex = h
 	p.stopMu.Lock()
 	p.stop = make(chan struct{})

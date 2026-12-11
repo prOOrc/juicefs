@@ -23,6 +23,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -203,6 +204,9 @@ func (d *Dispatcher) OnFetchData(job *FetchDataJob) error {
 	d.mu.Lock()
 	d.activeFetch[key] = job // регистрация до постановки: отмена возможна сразу
 	d.mu.Unlock()
+	// Точка отсчёта ожидания очереди (change cfapi-filter-timeout-diagnostics,
+	// задача 1.2): воркер логирует время от постановки в канал до взятия.
+	job.QueuedAt = time.Now()
 	select {
 	case d.fetchData <- job:
 		d.enqueued.Add(1)
@@ -234,6 +238,11 @@ func (d *Dispatcher) OnFetchData(job *FetchDataJob) error {
 // незнакомым TransferKey (завершено или не было) — не ошибка: фильтр может
 // прислать отмену после завершения.
 func (d *Dispatcher) OnCancelFetchData(job *CancelFetchDataJob) error {
+	// След отмены гидрации с классом (change cfapi-filter-timeout-diagnostics,
+	// задачи 1.1/1.2): единственная точка, где видны cancel-флаги (IOTimeout —
+	// таймаут фильтра, IOAborted — отмена читающего процесса) — воркеру
+	// провайдера доходит только булев флаг job.Cancel. I/O нет — только лог.
+	dispatcherLogger.Debugf("CANCEL_FETCH_DATA: transferKey=%d requestKey=%d flags=%#x class=%s", job.TransferKey, job.RequestKey, job.Flags, ClassifyCancelFlags(job.Flags))
 	d.mu.Lock()
 	key := fetchJobKey{transfer: job.TransferKey, request: job.RequestKey}
 	if active, ok := d.activeFetch[key]; ok {

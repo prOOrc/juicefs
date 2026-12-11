@@ -308,6 +308,12 @@ type uploadHandle struct {
 	cancel atomic.Bool
 }
 
+// uploadLockWaitWarn — порог ожидания per-path mutex для Warn (задача 1.5,
+// design.md D5): ожидание дольше секунды — признак самоблокировки через
+// неявную гидрацию (H1: FETCH к самому себе ждёт per-path mutex) либо
+// затянувшейся выгрузки того же пути; только лог, поведение не меняется.
+const uploadLockWaitWarn = 1 * time.Second
+
 // uploadLocks — сериализация выгрузок одного пути: источников заданий два
 // (watcher/NOTIFY и replayer журнала), параллельный runIngest одного пути
 // писал бы двумя хендлами чересполосно в одну запись backend; второй запуск
@@ -315,7 +321,13 @@ type uploadHandle struct {
 func (p *Provider) uploadPathLock(key string) func() {
 	v, _ := p.uploadLocks.LoadOrStore(key, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
+	waitStart := time.Now()
 	mu.Lock()
+	// Ожидание захвата (задача 1.5): Warn с ключом пути — единый
+	// корреляционный ключ таймлайна.
+	if waited := time.Since(waitStart); waited > uploadLockWaitWarn {
+		logger.Warnf("ingest %s: per-path mutex waited %s (> %s); another upload of this path is running", key, waited.Truncate(time.Millisecond), uploadLockWaitWarn)
+	}
 	return mu.Unlock
 }
 
@@ -672,11 +684,28 @@ func (p *Provider) placeholderSyncState(ctx context.Context, local string) (isPl
 // убивал горутину-роутер — все уведомления и выгрузка стояли навсегда.
 const stateQueryTimeout = 3 * time.Second
 
+// stateQueryLateResultWait — потолок ожидания позднего результата сборщиком
+// (задача 1.4, design.md D4): зависший в CreateFile syscall'а запрос вернётся
+// неизвестно когда; фоновая горутина ждёт до 30 c и логирует, если результат
+// так и не пришёл.
+const stateQueryLateResultWait = 30 * time.Second
+
 // errStateQueryTimeout — STANDARD-запрос не уложился в потолок: состояние
 // недоступно (pending-delete/зависший CreateFile) — классификация трактуется
 // как plain → to-upload; runIngest снимет задание по несчитываемому
 // локальному файлу, ack уйдёт, пользователь увидит результат своего rm.
 var errStateQueryTimeout = errors.New("cfprovider: state query timed out")
+
+// filterErrorClassOf — класс ошибки для таймлайна (задача 1.1): классы —
+// SoT в pkg/cfapi, но пакет не видит провайдерского сентинела, поэтому
+// errStateQueryTimeout маппится в timeout здесь, остальное —
+// cfapi.ClassifyFilterError (sentinel'ы контекста, io.EOF, errno-таблица).
+func filterErrorClassOf(err error) cfapi.FilterErrorClass {
+	if errors.Is(err, errStateQueryTimeout) {
+		return cfapi.FilterErrorTimeout
+	}
+	return cfapi.ClassifyFilterError(err)
+}
 
 // boundedSyncState — placeholderSyncState с потолком времени: запрос идёт в
 // отдельной горутине (таймаут отменяет её retry-цикл; одиночный вызов,
@@ -689,6 +718,7 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 		isPh, inSync bool
 		err          error
 	}
+	started := time.Now()
 	ch := make(chan stateResult, 1)
 	qctx, cancel := context.WithCancel(ctx)
 	go func() {
@@ -704,6 +734,21 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 	case <-timer.C:
 		cancel()
 		logger.Debugf("state query %s: timed out after %s; treating as plain file", local, timeout)
+		// Поздний результат (задача 1.4, design.md D4): горутина запроса
+		// освобождается при ближайшем возврате из syscall'а — до того её
+		// результат в буфере канала (cap 1) терялся. Сборщик — чистая
+		// фоновая горутина (роутер и воркеры пула не блокируются), он
+		// ЕДИНСТВЕННЫЙ читатель канала после таймаута и ждёт не дольше
+		// stateQueryLateResultWait; логирует реальную длительность
+		// (от старта запроса до позднего результата) и сам результат.
+		go func() {
+			select {
+			case r := <-ch:
+				logger.Debugf("state query %s: late result after %s (isPlaceholder=%v, inSync=%v, err=%v)", local, time.Since(started).Truncate(time.Millisecond), r.isPh, r.inSync, r.err)
+			case <-time.After(stateQueryLateResultWait):
+				logger.Debugf("state query %s: no late result within %s (still stuck in syscall)", local, stateQueryLateResultWait)
+			}
+		}()
 		return false, false, errStateQueryTimeout
 	case <-ctx.Done():
 		cancel()
@@ -758,7 +803,9 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// ignore; placeholder без in-sync — изменённый → to-upload.
 	isPlaceholder, inSync, err := p.boundedSyncState(ctx, local)
 	if err != nil {
-		logger.Debugf("close completion %s: no placeholder record (%v) -> plain file -> upload", fsPath, err)
+		// Класс ошибки (задача 1.1): timeout — поздний результат
+		// соберёт сборщик boundedSyncState, прочее — errno/статусы.
+		logger.Debugf("close completion %s: no placeholder record (%v; class=%s) -> plain file -> upload", fsPath, err, filterErrorClassOf(err))
 		return ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)}, true
 	}
 	if isPlaceholder && inSync {
@@ -1298,8 +1345,9 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			return nil
 		}
 		// Отказ запроса — у записи нет плейсхолдерности (plain-файл):
-		// выгружаем как новый (семантика классификации).
-		logger.Debugf("ingest %s: no placeholder record (%v) -> uploading as new file", task.fsPath, serr)
+		// выгружаем как новый (семантика классификации). Класс ошибки —
+		// в лог (задача 1.1).
+		logger.Debugf("ingest %s: no placeholder record (%v; class=%s) -> uploading as new file", task.fsPath, serr, filterErrorClassOf(serr))
 		isPlaceholder, inSync = false, false
 	}
 	if isPlaceholder && inSync {

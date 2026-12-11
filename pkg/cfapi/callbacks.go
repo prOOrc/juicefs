@@ -22,6 +22,7 @@ package cfapi
 import (
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -74,6 +75,11 @@ type FetchDataJob struct {
 	PriorityHint   uint8
 	Path           string      // NormalizedPath (инструментирование пробы U3); пуст — фильтр не прислал
 	Cancel         atomic.Bool // ставится OnCancelFetchData (реестр активных заданий)
+	// QueuedAt — момент постановки задания в очередь FETCH_DATA
+	// (change cfapi-filter-timeout-diagnostics: ожидание воркера в логе
+	// таймлайна; на стеке callback'а — только time.Now, I/O нет). Нулевое
+	// значение у заданий вне диспетчера (тесты) — лог ожидания опускается.
+	QueuedAt time.Time
 }
 
 // CancelFetchDataJob — CANCEL_FETCH_DATA.
