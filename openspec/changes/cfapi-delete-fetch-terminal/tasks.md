@@ -2,7 +2,7 @@
 
 ## 1. Инструментализация и локализация
 
-- [ ] 1.1 Маркеры фаз FETCH (`fetch-phase=read|probe|transfer` + путь) в handleFetchData.
+- [x] 1.1 Маркеры фаз FETCH (`fetch-phase=read|probe|transfer` + путь) в handleFetchData.
 - [ ] 1.2 Стенд-локализация park-point: M1 (rm never-opened populate-плейсхолдера) с
   маркерами + дамп горутин на зависании; M2 (rm после выгрузки) и M3 (экспериментальная
   сборка без Dehydrate в finalizeDeclaredSize) — контроль. Порог: точка P1/P2/P3 названа

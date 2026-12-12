@@ -201,7 +201,16 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		job.TransferKey, job.RequestKey, job.FileID, job.RequiredOffset, job.RequiredLength,
 		job.OptionalOffset, job.OptionalLength, job.Flags, p.initiatorOf(job.ConnectionKey), job.ConnectionKey.Internal, job.Path)
 	started := time.Now()
+	// Маркер фазы «чтение backend» (change cfapi-delete-fetch-terminal,
+	// задача 1.1): границы фаз для локализации park-point (design.md) —
+	// P1 = нет этого маркера после принятого колбэка.
+	logger.Debugf("fetch %s: fetch-phase=read off=%d len=%d", job.Path, job.RequiredOffset, job.RequiredLength)
 	status, buf, length, release := p.readFetch(ctx, job)
+	if status == cfapi.StatusSuccess {
+		logger.Debugf("fetch %s: fetch-phase=read-ok len=%d", job.Path, length)
+	} else {
+		logger.Debugf("fetch %s: fetch-phase=read-err status=%#x len=%d", job.Path, uint32(status), length)
+	}
 	// Буфер живёт до ответа фильтру (release defer'ом): CfExecute читает
 	// его синхронно внутри TransferData — возврат в пул до CfExecute дал бы
 	// VirtualFree/переиспользование под живыми данными.
@@ -215,7 +224,15 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// commitHydrationAfterClose (ingest.go), страховкой остаётся гвард
 	// выгрузки uploadSizeGuard. Проба — только чтение метаданных, состав и
 	// способ передачи данных не меняются (Non-goal).
-	p.probeFetchMismatch(ctx, job)
+	// Маркер фазы «проба» (задача 1.1): P2 = read есть, probe-финала нет —
+	// проба выполняет синхронный I/O по гидрируемому пути в callback-горутине.
+	logger.Debugf("fetch %s: fetch-phase=probe", job.Path)
+	probeErr := p.probeFetchMismatch(ctx, job)
+	if probeErr != nil {
+		logger.Debugf("fetch %s: fetch-phase=probe-fail err=%v", job.Path, probeErr)
+	} else {
+		logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
+	}
 	// Отказ гидрации: в ответе ОБЯЗАН стоять ЗАПРОШЕННЫЙ диапазон — Length=0
 	// фильтр отвергает ERROR_CLOUD_FILE_INVALID_REQUEST (0x8007017c, живой
 	// кейс 27.11 facility-маунта: отказ ответа не завершал гидратацию, файл
@@ -231,8 +248,13 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		answerLength = job.RequiredLength
 	}
 	transferStart := time.Now()
-	if err := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf); err != nil {
-		logger.Warnf("FETCH_DATA fileID=%d: transfer status=%#x: %v", job.FileID, uint32(status), err)
+	// Маркер фазы «передача фильтру» (задача 1.1): перед CfExecute —
+	// P3 = probe есть, transfer-финала нет (CfExecute блокирован фильтром).
+	// len — фактический ответ (отказная передача несёт запрошенный диапазон).
+	logger.Debugf("fetch %s: fetch-phase=transfer len=%d status=%#x", job.Path, answerLength, uint32(status))
+	transferErr := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf)
+	if transferErr != nil {
+		logger.Warnf("FETCH_DATA fileID=%d: transfer status=%#x: %v", job.FileID, uint32(status), transferErr)
 	}
 	// Точка таймлайна FETCH «ответ TRANSFER» (задача 1.2): длительность
 	// CfExecute и переданные байты.
@@ -246,6 +268,14 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		p.progress.hydrateBytes.Add(length)
 	} else {
 		p.progress.hydrateFailed.Add(1)
+	}
+	// Финал фазы передачи (задача 1.1): между transfer и transfer-ok/fail —
+	// park-точка P3; ок/отказ — по ошибке CfExecute, не по статусу гидрации
+	// (отказный ответ фильтру — штатная передача).
+	if transferErr != nil {
+		logger.Debugf("fetch %s: fetch-phase=transfer-fail err=%v", job.Path, transferErr)
+	} else {
+		logger.Debugf("fetch %s: fetch-phase=transfer-ok bytes=%d", job.Path, answerLength)
 	}
 	// Замер M2 (design.md D11, задача 3.5): длительность и байты задания.
 	logger.Debugf("FETCH_DATA done: fileID=%d status=%#x bytes=%d dur=%s",
@@ -379,31 +409,33 @@ func (p *Provider) initiatorOf(key cfapi.ConnectionKey) string {
 // callback, при равных размерах ни записи в регистр, ни логов (D7). Любой
 // отказ пробы — маркер fetch-probe-failed, регистр не трогается, передача
 // данных идёт как раньше (спека «Ошибка чтения состояния на FETCH»).
-func (p *Provider) probeFetchMismatch(ctx context.Context, job *cfapi.FetchDataJob) {
+// Возврат ошибки — только для маркера фазы probe-fail (change
+// cfapi-delete-fetch-terminal, задача 1.1): поведение не меняется.
+func (p *Provider) probeFetchMismatch(ctx context.Context, job *cfapi.FetchDataJob) error {
 	// Без NormalizedPath (фильтр не прислал — поле опционально) пробовать не
 	// по чему; без листера backend сравнение размеров невозможно (без data
 	// path FETCH-заданий не бывает; тесты остаются без вызовов cldapi.dll).
 	if job.Path == "" || p.backend == nil {
-		return
+		return nil
 	}
 	fsPath := p.fsPathOf(job.Path)
 	if fsPath == "" || fsPath == "/" {
-		return
+		return nil
 	}
 	facts, err := p.placeholderFactsOf(job.Path)
 	if err != nil {
 		logger.Warnf("FETCH_DATA fileID=%d path=%s: placeholder probe failed: %v fetch-probe-failed", job.FileID, fsPath, err)
-		return
+		return err
 	}
 	be, berr := p.backendEntryStat(ctx, fsPath)
 	if berr != nil {
 		// Отказ свежего List — вторая половина пробы: тот же маркер, запись
 		// не заводится (сверка размеров не состоялась).
 		logger.Warnf("FETCH_DATA fileID=%d path=%s: backend entry probe failed: %v fetch-probe-failed", job.FileID, fsPath, berr)
-		return
+		return berr
 	}
 	if facts.Declared == be.Size {
-		return // горячий путь: размеры равны — ни записи, ни логов (D7)
+		return nil // горячий путь: размеры равны — ни записи, ни логов (D7)
 	}
 	// Регистр — только на in-sync плейсхолдере (D2): не in-sync несёт правку
 	// пользователя, коммит по записи уничтожил бы её.
@@ -411,6 +443,7 @@ func (p *Provider) probeFetchMismatch(ctx context.Context, job *cfapi.FetchDataJ
 		p.needsResize.Record(strings.ToLower(fsPath), facts.Declared, be.Size)
 	}
 	logger.Infof("FETCH_DATA fileID=%d path=%s: declared=%d backend=%d insync=%v fetch-mismatch", job.FileID, fsPath, facts.Declared, be.Size, facts.InSync)
+	return nil
 }
 
 // fetchStatusOf — ошибка Pread → NTSTATUS ответа TRANSFER_DATA (задача 3.4):
