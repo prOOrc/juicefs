@@ -74,7 +74,7 @@ const (
 	cntUnknown
 	cntInvalid   // невалидные пути событий
 	cntRootMoved // DIR_DELETED пути "/" (design.md D6)
-	cntOutOfSync // skip: запись вне in-sync
+	cntOutOfSync // skip: запись вне in-sync (инкремент — FILE_WRITTEN: отказ конфликтной копии)
 	// Пережившая правка (change cfapi-surviving-edit): серверное удаление/
 	// переименование dirty-записи — правка побеждает, выгрузка поставлена
 	// (наблюдаемость цикла восстановления записи).
@@ -960,11 +960,13 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 // переносится — решение владельца № 1; правленый источник — skip, остаётся
 // на старом пути — решение № 4; правленая цель — конфликтная копия цели,
 // затем перенос — решение № 5, без исключения для pinned: pin уходит с
-// копией — решение № 6; pinned не препятствует чистой цели — решение № 1)
-// и fix-cfapi-events-echo-identity D5–D7: old_path пуст, записи по old_path
-// нет или её inode отличен от ненулевого inode события →
-// как FILE_CREATED(new_path) (identity-first: по старому пути другой файл —
-// перенести нечего); журнал на старом или новом → skip + Warn; источник
+// копией — решение № 6; pinned не препятствует чистой цели — решение № 1).
+// ПОРЯДОК ПРОВЕРОК — identity-first (fix-cfapi-events-echo-identity D5–D7,
+// ниже до гейтов skip): old_path пуст, записи по old_path нет или её inode
+// отличен от ненулевого inode события → как FILE_CREATED(new_path)
+// (identity-first: по старому пути другой файл — перенести нечего); затем
+// skip-гейты и ветки таблицы: журнал на старом или новом → skip + Warn;
+// источник
 // вне in-sync → правка побеждает, сплит по именам: файл остаётся на старом
 // пути, выгрузка ставится по нему + счётчик и маркер surviving_edit_rename
 // (change cfapi-surviving-edit); новое имя занято plain/foreign/журналом →
@@ -1107,10 +1109,18 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 	// закрытие по новому пути классифицируется как правка и уходит в
 	// выгрузку (живой круг 11.1: повторная выгрузка → эхо FILE_WRITTEN).
 	// SetInSync — тот же примитив, которым финализация выгрузки помечает
-	// запись. Каталоги правилом не затронуты — выгрузке не подлежат.
+	// запись, под тем же бюджетом финализации (change
+	// cfapi-ingest-read-deadline): тот же тип риска (CfOpenFileWithOplock).
+	// Гейт реестра зависших вызовов ПЕРЕД вызовом: живая запись пути —
+	// re-assert пропускается без обращения (задача пути в полёте); вердикт
+	// не меняется ни при отказе, ни при пропуске (E3). Каталоги правилом не
+	// затронуты — выгрузке не подлежат.
 	if nst := e.p.localPlaceholderState(newLocal, oldIno); nst.identity == identityOwn && !nst.inSync {
-		if err := e.p.istore.SetInSync(newLocal); err != nil {
-			logger.Warnf("events apply FILE_RENAMED: re-assert in-sync failed: %v", err)
+		newKey := strings.ToLower(newRel)
+		if e.p.ingestStuckGate(newKey) {
+			logger.Warnf("events apply FILE_RENAMED: re-assert in-sync skipped; stuck registry live [ingest_source_stuck] (inode %d)", ev.GetInode())
+		} else if err := e.p.setInSyncBounded(ctx, newKey, newLocal, newRel); err != nil {
+			logger.Warnf("events apply FILE_RENAMED: re-assert in-sync failed (phase finalize): %v", err)
 		}
 	}
 	e.reindexAfterRename(ctx, oldRel, newRel, oldIno, false)

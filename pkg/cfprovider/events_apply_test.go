@@ -2972,3 +2972,57 @@ func TestEventsFileRenamedKeepsInSync(t *testing.T) {
 		t.Errorf("SetInSync = %v, ожидается ровно один вызов по %s", istore.setSyncs, newLocal)
 	}
 }
+
+// TestEventsRenameInSyncStuck — тест 14 (change cfapi-ingest-read-deadline,
+// спека «SetInSync не возвращается после rename»): rename при блокирующем
+// SetInSync — ошибка за бюджет по существующему пути ошибки re-assert
+// (вердикт applied не меняется, E3), запись реестра (newLocal, finalize)
+// существует; поздний возврат снимает запись.
+func TestEventsRenameInSyncStuck(t *testing.T) {
+	p, e, _, istore, fstore, _, _ := newEchoEvents(t, nil)
+	p.ingestFinalizeBudget = 80 * time.Millisecond
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/s-src.txt", 730, 4, base, true, false)
+	newLocal := localJoin(p.root, "/s-dst.txt")
+	// После renameFn запись по новому пути — own вне in-sync (модель сброса
+	// in-sync платформой при переносе — живая находка 11.1).
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		if err := inner(o, n); err != nil {
+			return err
+		}
+		info := fakeStdInfoWithIdentity(730)
+		info.InSyncState = cfapi.InSyncStateNotInSync
+		fstore.mu.Lock()
+		fstore.local[n] = true
+		fstore.standard[n] = info
+		fstore.mu.Unlock()
+		return nil
+	}
+	gate := make(chan struct{})
+	istore.mu.Lock()
+	istore.setSyncGate = gate
+	istore.mu.Unlock()
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/s-dst.txt", 730, 4, base.UnixNano())
+	ev.OldPath = "/s-src.txt"
+	started := time.Now()
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied (ошибка re-assert не меняет вердикт)", v)
+	}
+	if elapsed := time.Since(started); elapsed < p.ingestFinalizeBudget {
+		t.Errorf("re-assert вернулся раньше бюджета: %s < %s", elapsed.Truncate(time.Millisecond), p.ingestFinalizeBudget)
+	}
+	if n := logCount(istore.log, "insync-entered:"+newLocal); n != 1 {
+		t.Errorf("входов в SetInSync = %d, ожидается 1", n)
+	}
+	newKey := strings.ToLower("/s-dst.txt")
+	if !p.ingestStuckGate(newKey) {
+		t.Fatal("запись реестра (newLocal, finalize) не создана")
+	}
+	if live := p.ingestStuckLive(newKey); len(live) != 1 || live[0].phase != ingestPhaseFinalize {
+		t.Fatalf("запись реестра = %+v, ожидается ровно одна с фазой finalize", live)
+	}
+	// Поздний возврат: release → запись снята (путь допускает задачи).
+	close(gate)
+	waitFor(t, func() bool { return !p.ingestStuckGate(newKey) })
+}

@@ -367,11 +367,16 @@ type fakeIngestStore struct {
 	// standardGatePath (пустой — для всех), пока тест не закроет канал.
 	standardGate     chan struct{}
 	standardGatePath string
-	setSyncErr       error
-	setSyncs         []string
-	deleteAcks       []fakeAck
-	renameAcks       []fakeAck
-	dehydrateAcks    []fakeAck
+	// setSyncGate — симуляция блокирующего SetInSync (change
+	// cfapi-ingest-read-deadline: CfOpenFileWithOplock ждёт разрыва чужого
+	// оплока): вызов блокируется, пока тест не закроет канал; вход в вызов
+	// фиксируется строкой insync-entered (выполнение — insync:, без «-»).
+	setSyncGate   chan struct{}
+	setSyncErr    error
+	setSyncs      []string
+	deleteAcks    []fakeAck
+	renameAcks    []fakeAck
+	dehydrateAcks []fakeAck
 }
 
 // fakeAck — фиксация ответа на blocked-уведомление (U19).
@@ -413,6 +418,13 @@ func (s *fakeIngestStore) setStandard(path string, inSync uint32) {
 }
 
 func (s *fakeIngestStore) SetInSync(path string) error {
+	s.mu.Lock()
+	gate := s.setSyncGate
+	s.mu.Unlock()
+	if gate != nil {
+		s.log.add("insync-entered:" + path) // вход в блокирующий вызов
+		<-gate                              // CfOpenFileWithOplock ждёт разрыва чужого оплока
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.log.add("insync:" + path)
@@ -1466,6 +1478,11 @@ func TestIngestBlockedJournalRetainedCooldownDoubles(t *testing.T) {
 	if err != nil {
 		t.Skipf("не удалось взять write-only хендл (окружение): %v", err)
 	}
+	// Хендл обёрнут os.NewFile ниже (владелец — *os.File: закроет задача
+	// или финалайзер); defer-страховка закрывает его при раннем Skip/Fatal —
+	// повторный CloseHandle уже закрытого хендла не проверяется (образец —
+	// TestCloseDeletedStatDeletePendingProbe).
+	defer func() { _ = windows.CloseHandle(h) }()
 	var opens atomic.Int64
 	prev := ingestOpenLocal
 	defer func() { ingestOpenLocal = prev }()
@@ -3840,10 +3857,10 @@ func TestRunIngestNotACloudFileGateMismatchUploads(t *testing.T) {
 		name  string
 		tweak func(e *BackendEntry)
 	}{
-		{"size", func(e *BackendEntry) { e.Size++ }},                  // G3
-		{"mtime-sec", func(e *BackendEntry) { e.MtimeSec-- }},         // G4
-		{"mtime-nsec", func(e *BackendEntry) { e.MtimeNsec += 100 }},  // G5
-		{"backend-dir", func(e *BackendEntry) { e.IsDir = true }},     // G11
+		{"size", func(e *BackendEntry) { e.Size++ }},                 // G3
+		{"mtime-sec", func(e *BackendEntry) { e.MtimeSec-- }},        // G4
+		{"mtime-nsec", func(e *BackendEntry) { e.MtimeNsec += 100 }}, // G5
+		{"backend-dir", func(e *BackendEntry) { e.IsDir = true }},    // G11
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, backend, store, fstore, idx, log := newIngestTestProvider(t)

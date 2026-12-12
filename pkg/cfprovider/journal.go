@@ -782,8 +782,8 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 // identity-гарта op.Ino (переиспользованный путь снимается ДО декомпозиции,
 // change cfapi-delete-dir-defer). Известных потомков нет, а каталог
 // непуст (чужие записи от другого клиента, U17) — декомпозировать нечего:
-// перманентное снятие с первого прохода (≤ ingestRemoveAttempts попыток,
-// маркер delete_dir_foreign_left; fix-ре-чек: иначе errNeedsDecompose без
+// перманентное снятие С ПЕРВОГО ПРОХОДА, без бюджета попыток (маркер
+// delete_dir_foreign_left; fix-ре-чек: иначе errNeedsDecompose без
 // счётчиков ротаций давал горячий цикл без бэкофа — replayer долбил backend
 // каждый цикл, сбрасывая паузу прочих). Чужие записи не удаляются; запись
 // сохраняется — консистентно с fix-1.5; пересечение с U15/U16 помечено.
@@ -803,7 +803,8 @@ func (p *Provider) decomposeDeleteDir(op *JournalOp) error {
 	}
 	if len(children) == 0 {
 		// Чужие записи (change cfapi-delete-dir-defer): терминально с первого
-		// прохода (перманентное снятие ≤ ingestRemoveAttempts попыток), записи
+		// прохода — перманентное снятие без бюджета попыток (повтор не
+		// изменит исход: известные потомки были бы декомпозированы), записи
 		// неизвестные индексу не удаляются; различимый маркер для поиска по
 		// таймлайну.
 		return permanentOpErrorf("directory %s not empty; no known children (foreign entries); delete dropped [delete_dir_foreign_left]", op.Path)

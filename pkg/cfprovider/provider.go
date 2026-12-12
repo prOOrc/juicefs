@@ -101,10 +101,23 @@ type Provider struct {
 	ingestRetryDelay    time.Duration
 	ingestMaxRetryDelay time.Duration
 	stateQueryTimeout   time.Duration // потолок STANDARD-запроса (U19; injectable — тесты)
-	ingestFailed        atomic.Int64
-	clock               ingestClock
-	readOnly            bool
-	readOnlyOnce        sync.Once
+	// Бюджеты зависших вызовов выгрузки (change cfapi-ingest-read-deadline;
+	// injectable — тесты, дефолты — константы ingest.go): открытие источника,
+	// порция чтения и блокирующий вызов финализации исполняются под
+	// бюджетом; исчерпание — исход errSourceStuck (задача-отказ, журнал,
+	// кулдаун). stopWait — жёсткий потолок ожидания воркеров в Stop.
+	ingestOpenBudget     time.Duration
+	ingestReadBudget     time.Duration
+	ingestFinalizeBudget time.Duration
+	stopWait             time.Duration
+	// ingestStuckCnt — задачи, снятые исходом «вызов не вернулся за бюджет»
+	// (диагностика; в строку [progress] не входит — исход редкий, наблюдаем
+	// Warn'ом [ingest_source_stuck] и Warn'ом [ingest_stop_cap]).
+	ingestStuckCnt atomic.Int64
+	ingestFailed   atomic.Int64
+	clock          ingestClock
+	readOnly       bool
+	readOnlyOnce   sync.Once
 
 	// Счётчики прогресса (change add-progress-markers, design.md D3;
 	// progress.go): гидрация — задания FETCH_DATA, выгрузка — runIngest.
@@ -145,6 +158,17 @@ type Provider struct {
 	blockedMu    sync.Mutex
 	blockedUntil map[string]ingestBlockedEntry
 
+	// Реестр зависших вызовов (change cfapi-ingest-read-deadline, design.md
+	// §3): живость ОСТАВЛЕННЫХ вызовов — отдельный от blockedUntil реестр с
+	// композитным ключом (lower(путь), фаза open/read/finalize) и не более
+	// одной записи на ключ. Создание — момент оставления вызова (исчерпание
+	// бюджета либо отмена Stop'ом); снятие — поздний возврат (late), TTL
+	// ingestStuckTTL — ленивый предохранитель. Задача пути с живой записью
+	// любой фазы переносится гейтом runIngest без обращения к файлу
+	// (кулдаун продлевается удвоением до потолка).
+	stuckMu sync.Mutex
+	stuck   map[string]*ingestStuckEntry
+
 	// Супрессия собственных событий watcher'а (U18-α replace-after-upload):
 	// финализация удаляет и пересоздаёт локальную запись — remove/create
 	// события watcher'а на САМОГО себя классифицировались как «plain →
@@ -181,10 +205,16 @@ type Provider struct {
 	// Воркеры этапа 2: жизненный цикл внутренних горутин (наполнение,
 	// готовность, walk) — канал stop, закрывается в Stop; wg ждёт их
 	// завершения. Отдельный mutex: Stop держит p.mu во время wg.Wait —
-	// воркеры читают stop без p.mu, иначе взаимная блокировка.
-	stopMu sync.RWMutex
-	stop   chan struct{}
-	wg     sync.WaitGroup
+	// воркеры читают stop без p.mu, иначе взаимная блокировка. stopCtx —
+	// контекст, отменяемый в фазе B потолка Stop (change
+	// cfapi-ingest-read-deadline): воркеры приходят из serve и их ctx Stop
+	// не отменяет — AfterFunc boundedCtx доносит отмену до вызовов под
+	// бюджетом.
+	stopMu     sync.RWMutex
+	stop       chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	wg         sync.WaitGroup
 
 	// Маркер готовности (спека «Готовность», «Hub недоступен»): выводится
 	// ровно один раз за запуск — после соединения и наполнения верхнего
@@ -251,9 +281,14 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		ingestRetryDelay:     500 * time.Millisecond,
 		ingestMaxRetryDelay:  30 * time.Second,
 		stateQueryTimeout:    stateQueryTimeout,
+		ingestOpenBudget:     ingestOpenBudget,
+		ingestReadBudget:     ingestReadBudget,
+		ingestFinalizeBudget: ingestFinalizeBudget,
+		stopWait:             ingestStopWait,
 		selfEventUntil:       make(map[string]time.Time),
 		selfRenameUntil:      make(map[string]time.Time),
 		blockedUntil:         make(map[string]ingestBlockedEntry),
+		stuck:                make(map[string]*ingestStuckEntry),
 		clock:                wallClock{},
 		journalRetryBase:     journalRetryBase,
 		journalRetryMax:      journalRetryMax,
@@ -391,6 +426,12 @@ func (p *Provider) Start(ctx context.Context) error {
 	p.mutex = h
 	p.stopMu.Lock()
 	p.stop = make(chan struct{})
+	// stopCtx — отменяющий контекст фазы B потолка Stop (change
+	// cfapi-ingest-read-deadline): независим от ctx Start'а (воркеры и так
+	// наследуют его через boundedCtx; фаза B отменяет только вызовы под
+	// бюджетом). На повторный Start создаётся заново — прежний был отменён
+	// в Stop.
+	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
 	p.stopMu.Unlock()
 	p.running = true
 	// Пул буферов закрывается в Stop (задача 3.3: гарантированный возврат);
@@ -443,14 +484,25 @@ func (p *Provider) Stop() error {
 	}
 	p.conn = nil
 	// Остановка воркеров этапа 2 до закрытия mutex: горутины завершаются
-	// по закрытию stop, Stop ждёт их завершения.
+	// по закрытию stop, Stop ждёт их завершения под жёстким потолком stopWait
+	// (change cfapi-ingest-read-deadline, design.md §4): зависший под бюджетом
+	// вызов больше не может задерживать Stop навсегда.
 	p.stopMu.Lock()
 	if p.stop != nil {
 		close(p.stop)
 		p.stop = nil
 	}
 	p.stopMu.Unlock()
-	p.wg.Wait()
+	p.awaitWorkers()
+	// stopCtx не протекает за Stop (ревью P3): на обычном пути он не
+	// отменялся и жил до следующего Start; после awaitWorkers ни один
+	// bounded-контекст не жив — отмена безопасна на обоих путях.
+	p.stopMu.RLock()
+	stopCancel := p.stopCancel
+	p.stopMu.RUnlock()
+	if stopCancel != nil {
+		stopCancel()
+	}
 	// Воркеры завершены (буферы возвращены defer'ами) — пул можно закрыть.
 	if p.bufs != nil {
 		p.bufs.Close()
@@ -480,6 +532,61 @@ func (p *Provider) Stop() error {
 	p.running = false
 	logger.Infof("provider stopped for sync root %s", p.root)
 	return firstErr
+}
+
+// awaitWorkers — ожидание завершения горутин провайдера под жёстким
+// потолком stopWait (change cfapi-ingest-read-deadline, design.md §4;
+// спека «Потолок завершения Stop»). Две фазы: фаза A — чистое ожидание
+// stopWait−drain; воркеры, не завершившиеся за неё, стоят в вызовах под
+// бюджетом (до 30с — Stop навсегда ждать не может). Фаза B — отмена
+// stopCtx (AfterFunc boundedCtx доносит до вызовов под бюджетом) и окно
+// drain: воркеры обрабатывают исход stuck (журнал, кулдаун, запись реестра)
+// поверх остановленного провайдера, чтобы снимок реестра в строке Warn был
+// точным. Срыв потолка — ровно одно Warn с числом записей реестра и
+// снимком (путь, фаза, возраст, причина: stop/budget). Обычный путь —
+// возврат в фазе A без предупреждения. Прод-стоп приложения —
+// TerminateProcess (A6): потолок обслуживает тесты и программные стопы;
+// оставленные горутины после возврата Stop делают только late (закрытие
+// дескриптора + снятие записи реестра).
+func (p *Provider) awaitWorkers() {
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+	drain := p.stopWait / 4 // фаза сброса: воркеры отмечают записи после отмены
+	timer := time.NewTimer(p.stopWait - drain)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return // обычный путь: воркеры закрылись в фазе A — без предупреждения
+	case <-timer.C:
+	}
+	p.stopMu.RLock()
+	cancel := p.stopCancel
+	p.stopMu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+	timer.Reset(drain)
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+	// Срыв потолка: одно Warn со снимком реестра зависших вызовов
+	// (маркер [ingest_stop_cap] — единый корреляционный ключ таймлайна).
+	live := p.ingestStuckSnapshot()
+	var details strings.Builder
+	now := p.clock.Now()
+	for _, e := range live {
+		cause := "budget"
+		if e.byStop {
+			cause = "stop"
+		}
+		fmt.Fprintf(&details, "; %s phase=%s age=%s cause=%s", e.key, e.phase, now.Sub(e.since).Truncate(time.Second), cause)
+	}
+	logger.Warnf("ingest stop cap %s: workers did not finish in %s; budget contexts cancelled; stuck calls: %d%s [ingest_stop_cap]",
+		p.stopWait.Truncate(time.Millisecond), (p.stopWait - drain).Truncate(time.Millisecond), len(live), details.String())
 }
 
 // readyLoop добивается наполнения верхнего уровня и после успеха выводит

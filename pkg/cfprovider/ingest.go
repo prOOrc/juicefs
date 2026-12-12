@@ -144,11 +144,43 @@ const ingestBlockedCooldown = 30 * time.Second
 // повторном исходе «занят» до этого предела).
 const ingestBlockedCooldownMax = 5 * time.Minute
 
+// Бюджеты зависших вызовов выгрузки и реестра (change
+// cfapi-ingest-read-deadline; дефолты инъекционных полей провайдера):
+//   - ingestOpenBudget — бюджет ОДНОГО вызова открытия источника
+//     (ingestOpenLocal); занято обрабатывается прежними ретраями
+//     (различение по факту возврата), зависло — исход errSourceStuck без
+//     ретраев;
+//   - ingestReadBudget — бюджет ОДНОЙ порции чтения источника (io.ReadFull
+//     размером ingestBlockSize); суммарного бюджета на цикл нет — выгрузка
+//     большого файла длится минутами;
+//   - ingestFinalizeBudget — бюджет блокирующего вызова финализации
+//     (SetInSync и цепочки recreateUploaded → createEntry → Convert);
+//     тот же бюджет — у re-assert in-sync применителя после rename;
+//   - ingestStuckTTL — предохранитель реестра зависших вызовов: запись
+//     старше срока считается истёкшей при обращении (основное снятие —
+//     поздний возврат в late);
+//   - ingestStopWait — жёсткий потолок ожидания воркеров в Stop (две фазы:
+//     чистое ожидание 3/4 + отмена контекстов вызовов и окно сброса 1/4).
+const (
+	ingestOpenBudget     = 5 * time.Second
+	ingestReadBudget     = 30 * time.Second
+	ingestFinalizeBudget = 30 * time.Second
+	ingestStuckTTL       = 30 * time.Minute
+	ingestStopWait       = 2 * time.Second
+)
+
 // errSourceBlocked — исход «источник занят»: бюджет попыток открытия
 // исчерпан отказами совместного доступа (isSharingViolation). Транзиентный:
 // запись журнала повторяется replayer'ом; снимается только успешной
 // выгрузкой либо исчезновением файла.
 var errSourceBlocked = errors.New("cfprovider: upload source blocked by another process")
+
+// errSourceStuck — исход «вызов источника не вернулся за бюджет» (change
+// cfapi-ingest-read-deadline): открытие/чтение/финализация зависли. Отдельный
+// от errSourceBlocked сентинел: занято и зависло различаются в логах и
+// счётчиках; последствия одинаковы — OpUpload остаётся в журнале, кулдаун
+// пути активен. Транзиентный: replayer повторяет.
+var errSourceStuck = errors.New("cfprovider: upload source stuck in a hung call")
 
 // ingestFile — открытый на запись файл backend: минимальная поверхность
 // *fs.File, нужная выгрузке. Реальная реализация — *fs.File
@@ -389,6 +421,124 @@ type ingestBlockedEntry struct {
 	ttl   time.Duration
 }
 
+// Фазы зависших вызовов выгрузки (change cfapi-ingest-read-deadline) —
+// часть композитного ключа реестра (образец — selfRenameKey ниже).
+const (
+	ingestPhaseOpen     = "open"
+	ingestPhaseRead     = "read"
+	ingestPhaseFinalize = "finalize"
+)
+
+// ingestPhasesAll — все фазы пути (гейт реестра: жива любая — перенос).
+var ingestPhasesAll = [...]string{ingestPhaseOpen, ingestPhaseRead, ingestPhaseFinalize}
+
+// ingestStuckEntry — запись реестра зависших вызовов (change
+// cfapi-ingest-read-deadline): key — lower fsPath (в строке Warn [ingest_stop_cap]),
+// phase — фаза (open/read/finalize), since — момент оставления вызова
+// (часы провайдера; TTL 30м отсчитывается от него), byStop — причина
+// оставления: true — отмена контекстов в Stop (фаза B), false — исчерпание
+// бюджета.
+type ingestStuckEntry struct {
+	key    string
+	phase  string
+	since  time.Time
+	byStop bool
+}
+
+// ingestStuckKey — композитный ключ реестра зависших вызовов:
+// "lower(путь)\x00фаза".
+func ingestStuckKey(key, phase string) string {
+	return key + "\x00" + phase
+}
+
+// ingestStuckMark — зафиксировать оставленный вызов (change
+// cfapi-ingest-read-deadline). Не более одной записи на ключ (путь, фаза):
+// повторная отметка при живой записи ничего не меняет — «≤1» держится.
+func (p *Provider) ingestStuckMark(key, phase string, byStop bool) {
+	p.stuckMu.Lock()
+	defer p.stuckMu.Unlock()
+	k := ingestStuckKey(key, phase)
+	if _, ok := p.stuck[k]; ok {
+		return
+	}
+	p.stuck[k] = &ingestStuckEntry{key: key, phase: phase, since: p.clock.Now(), byStop: byStop}
+}
+
+// ingestStuckClear — снять запись реестра при позднем возврате вызова
+// (основная очистка, в late); одна строка Info — след возврата syscall'а.
+func (p *Provider) ingestStuckClear(key, phase string) {
+	p.stuckMu.Lock()
+	k := ingestStuckKey(key, phase)
+	_, ok := p.stuck[k]
+	if ok {
+		delete(p.stuck, k)
+	}
+	p.stuckMu.Unlock()
+	if ok {
+		logger.Infof("ingest %s: stuck call returned; registry entry cleared (%s) [ingest_stuck_cleared]", key, phase)
+	}
+}
+
+// ingestStuckLive — живые записи реестра по пути (любая фаза); истёкшие
+// (старше ingestStuckTTL) снимаются лениво при обращении — предохранитель
+// на случай бага очистки (паттерн selfEventSuppressed).
+func (p *Provider) ingestStuckLive(key string) []ingestStuckEntry {
+	p.stuckMu.Lock()
+	defer p.stuckMu.Unlock()
+	now := p.clock.Now()
+	var live []ingestStuckEntry
+	for _, phase := range ingestPhasesAll {
+		k := ingestStuckKey(key, phase)
+		e, ok := p.stuck[k]
+		if !ok {
+			continue
+		}
+		if now.Sub(e.since) >= ingestStuckTTL {
+			delete(p.stuck, k)
+			continue
+		}
+		live = append(live, *e)
+	}
+	return live
+}
+
+// ingestStuckGate — жива ли запись реестра любой фазы пути (гейт переноса
+// задачи/применителя без обращения к файлу).
+func (p *Provider) ingestStuckGate(key string) bool {
+	return len(p.ingestStuckLive(key)) > 0
+}
+
+// ingestStuckSnapshot — снимок всех живых записей реестра (строка Warn
+// [ingest_stop_cap]); истёкшие снимаются лениво, как в ingestStuckLive.
+func (p *Provider) ingestStuckSnapshot() []ingestStuckEntry {
+	p.stuckMu.Lock()
+	defer p.stuckMu.Unlock()
+	now := p.clock.Now()
+	live := make([]ingestStuckEntry, 0, len(p.stuck))
+	for k, e := range p.stuck {
+		if now.Sub(e.since) >= ingestStuckTTL {
+			delete(p.stuck, k)
+			continue
+		}
+		live = append(live, *e)
+	}
+	return live
+}
+
+// stuckRegistryReason — причина переноса задачи по живой записи реестра
+// (reason строки лога): фазы и причина оставления живых записей пути.
+func stuckRegistryReason(live []ingestStuckEntry) error {
+	parts := make([]string, 0, len(live))
+	for _, e := range live {
+		cause := "budget"
+		if e.byStop {
+			cause = "stop"
+		}
+		parts = append(parts, e.phase+" ("+cause+")")
+	}
+	return fmt.Errorf("stuck registry live (phases: %s)", strings.Join(parts, ", "))
+}
+
 // ingestBlockedActive — кулдаун пути не истёк (остаток — до срока).
 // Истекшая запись НЕ удаляется: TTL нужен для удвоения при повторном исходе;
 // снимается запись только успешным открытием источника (ingestBlockedReset).
@@ -467,6 +617,27 @@ func (p *Provider) blockedSourceOutcome(task ingestTask, attempts int, reason er
 	}
 	p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
 	return errSourceBlocked
+}
+
+// stuckSourceOutcome — общий хвост исхода «вызов не вернулся за бюджет»
+// (change cfapi-ingest-read-deadline): морфология blockedSourceOutcome —
+// кулдаун пути (первый исход — базовый TTL, повторный — удвоение до потолка;
+// attempted — исход с реальным вызовом: гейт реестра идёт с attempts=0,
+// срок реальной пробы не переносится), журнальная запись OpUpload (дедуп по
+// Type+lower(пути) заменяет прежнюю) и одна строка лога с различимым
+// маркером [ingest_source_stuck]; reason несёт фазу stuck. Возврат —
+// errSourceStuck: транзиентный исход (replayer повторяет).
+func (p *Provider) stuckSourceOutcome(task ingestTask, attempts int, reason error) error {
+	p.ingestStuckCnt.Add(1)
+	ttl, first, grew := p.ingestBlockedMark(task.key, attempts > 0)
+	msg := fmt.Sprintf("ingest %s: source stuck (attempts=%d, reason=%v); upload queued in journal, cooldown %s [ingest_source_stuck]", task.fsPath, attempts, reason, ttl.Truncate(time.Second))
+	if first || grew {
+		logger.Warn(msg)
+	} else {
+		logger.Debug(msg)
+	}
+	p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
+	return errSourceStuck
 }
 
 // handleLocalRemoved — событие REMOVED watcher'а (задача 6.5):
@@ -1871,8 +2042,29 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	if remain, blocked := p.ingestBlockedActive(task.key); blocked {
 		return p.blockedSourceOutcome(task, 0, fmt.Errorf("cooldown active, %s left", remain.Truncate(time.Second)))
 	}
-	src, fi, err := p.openLocalSharedRead(ctx, task.local)
+	// Гейт реестра зависших вызовов (change cfapi-ingest-read-deadline,
+	// design.md §3, сразу после гейта кулдауна, ДО открытия): живая запись
+	// ЛЮБОЙ фазы пути — перенос задачи без обращения к файлу (ожидание
+	// заняло бы воркер — то самое, что лечим); OpUpload остаётся в журнале,
+	// кулдаун продлевается удвоением до потолка (Q5).
+	if live := p.ingestStuckLive(task.key); len(live) > 0 {
+		return p.stuckSourceOutcome(task, 0, stuckRegistryReason(live))
+	}
+	// cctx — контекст вызовов под бюджетом (change cfapi-ingest-read-deadline):
+	// создаётся ОДИН раз на задачу и переиспользуется всеми фазами (открытие,
+	// каждая порция чтения; не на каждый чанк); отмена — Stop (фаза B, через
+	// stopCtx) либо ctx воркера.
+	cctx, ccancel := p.boundedCtx(ctx)
+	defer ccancel()
+	src, fi, err := p.openLocalSharedRead(cctx, task.local, task.key)
 	if err != nil {
+		if errors.Is(err, errSourceStuck) {
+			// Исход «зависло»: вызов открытия не вернулся за бюджет
+			// (change cfapi-ingest-read-deadline) — журнал и кулдаун без
+			// дальнейших попыток; проверка ДО ветки остановки: исход
+			// stuck-by-stop несёт запись реестра и журнал.
+			return p.stuckSourceOutcome(task, 1, err)
+		}
 		if ctx.Err() != nil {
 			// Остановка во время паузы между попытками (задача 2.3):
 			// задание снимается без исхода «занят» и без записи в журнал
@@ -1900,13 +2092,18 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	if p.ingestBlockedReset(task.key) {
 		logger.Infof("ingest %s: source unblocked by successful open [ingest_source_unblocked]", task.fsPath)
 	}
+	// Владение дескриптором — через ownedFile (change
+	// cfapi-ingest-read-deadline, design.md §2a): после оставления порции
+	// чтения (MarkAbandoned) deferred-страховка молчит — реальный дескриптор
+	// закрывает оставленная горутина ровно один раз.
+	srcOf := newOwnedFile(src)
 	// Закрыть ДО финализации (defer-страховка — для ранних выходов): convert/
 	// update плейсхолдера не должен видеть лишних открытых хендлов процесса
 	// (живая диагностика этапа 5: файл оставался залоченным, пока serve жив).
 	srcClosed := false
 	defer func() {
 		if !srcClosed {
-			_ = src.Close()
+			_ = srcOf.Close()
 		}
 	}()
 	if fi.IsDir() {
@@ -1919,7 +2116,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Debugf("ingest %s: canceled (local file removed), version not confirmed", task.fsPath)
 		return nil
 	}
-	if gateKnown && p.skipKnownUnchanged(ctx, src, task.fsPath, gateIno) {
+	if gateKnown && p.skipKnownUnchanged(ctx, srcOf, task.fsPath, gateIno) {
 		// Тот же выход, что у ветки «таймаут + известный файл» (design п. 1):
 		// ни выгрузки, ни записи в индекс, ни createEntry/финализации, ни
 		// окна подавления self-event. Запись остаётся в индексе: дубли-задачи
@@ -1973,7 +2170,17 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			logger.Infof("ingest %s: canceled (local file removed before flush)", task.fsPath)
 			return nil
 		}
-		n, rerr := io.ReadFull(src, buf)
+		// Порция чтения под бюджетом (change cfapi-ingest-read-deadline,
+		// design.md §2a): зависшая порция — исход errSourceStuck немедленно,
+		// без ожидания следующих порций; порция не доезжает до Pwrite.
+		// Таймаут обрабатывается ПЕРВЫМ (до h.cancel — новая задача пути
+		// откладывается гейтом реестра, даже если старую сняли): порядок
+		// select в callWithBudget это обеспечивает — сработавший timer.C
+		// уже выбран до ctx.Done и до следующей итерации цикла.
+		n, rerr := p.readLocalBounded(cctx, srcOf, task, buf)
+		if errors.Is(rerr, errSourceStuck) {
+			return p.stuckSourceOutcome(task, 1, rerr)
+		}
 		if n > 0 {
 			if _, werrno := f.Pwrite(mctx, buf[:n], off); werrno != 0 {
 				logger.Warnf("ingest %s: write backend: %v; skipped", task.fsPath, werrno)
@@ -2002,7 +2209,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	// mtime снимка — эталон для сверки пути при финализации (os.Open
 	// допускает параллельную запись — FILE_SHARE_WRITE; файл не
 	// переоткрывается, новые режимы ожидания F-08.1 не создаются).
-	snapFi, snapErr := src.Stat()
+	snapFi, snapErr := srcOf.Stat()
 	if snapErr != nil {
 		// Stat по открытому хендлу в штатных сценариях не отказывает; без
 		// снимка гвардии не с чем сверять — финализация ведёт себя как до
@@ -2042,11 +2249,20 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	// сделал бы удаление невозможным (0x80070020); во время convert/update
 	// у записи также не остаётся других открытых хендлов serve (диагноз
 	// «файл залочен, пока serve жив»).
-	if err := src.Close(); err != nil {
+	if err := srcOf.Close(); err != nil {
 		logger.Debugf("ingest %s: close local: %v", task.fsPath, err)
 	}
 	srcClosed = true
-	p.finalizeIngest(ctx, task, isPlaceholder, f, size, fi.ModTime(), snapFi)
+	if err := p.finalizeIngest(ctx, task, isPlaceholder, f, size, fi.ModTime(), snapFi); err != nil {
+		if errors.Is(err, errSourceStuck) {
+			// Исход «зависло» на финализации (change
+			// cfapi-ingest-read-deadline): задача-отказ — хвост (idx.Put,
+			// счётчики, финальный лог) не выполнен внутри finalizeIngest;
+			// журнал и кулдаун — как у прочих stuck-исходов.
+			return p.stuckSourceOutcome(task, 1, err)
+		}
+		return err
+	}
 	logger.Debugf("ingest done: %s bytes=%d dur=%s", task.fsPath, size, time.Since(started).Truncate(time.Microsecond))
 	return nil
 }
@@ -2086,12 +2302,19 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 // чужое окно своего же применителя.
 //
 // os.SameFile здесь надёжен потому, что снимок — Stat ОТКРЫТОГО хендла
-// (src.Stat в runIngest): identity зафиксирована в момент снимка, тогда
+// (srcOf.Stat в runIngest): identity зафиксирована в момент снимка, тогда
 // как os.Stat по пути identity не несёт — она загружается лениво, при
 // SameFile перечитывается ТЕКУЩЕЕ содержимое пути (Go os/stat_windows.go,
 // GetFileAttributesEx-ветка + loadFileId), и парой path-stat'ов замену
 // файла не детектировать вовсе. Снимок от os.Stat недопустим и в тестах.
-func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceholder bool, f ingestFile, size int64, mtime time.Time, snap os.FileInfo) {
+//
+// Возврат ошибки — только исход stuck «зависло» (change
+// cfapi-ingest-read-deadline): блокирующий вызов финализации (SetInSync либо
+// цепочка recreateUploaded → createEntry → Convert) не вернулся за бюджет
+// ingestFinalizeBudget; задача-отказ с повторной выгрузкой (Q1): хвост
+// (idx.Put, счётчик успешных, финальный лог) не выполняется. Прочие отказы —
+// как раньше: Warn и nil (задание снимается, повтор — следующий close).
+func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceholder bool, f ingestFile, size int64, mtime time.Time, snap os.FileInfo) error {
 	ino := uint64(f.Inode())
 	if snap != nil {
 		cur, gerr := os.Stat(task.local)
@@ -2100,13 +2323,13 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			// Не изменился с конца чтения — финализация как раньше.
 		case gerr == nil && os.SameFile(snap, cur):
 			logger.Warnf("ingest %s: local file changed during upload (size %d -> %d, mtime %v -> %v); keeping dirty, finalization skipped (next close re-uploads)", task.fsPath, snap.Size(), cur.Size(), snap.ModTime(), cur.ModTime())
-			return
+			return nil
 		case gerr == nil:
 			// Заменён другим файлом (identity отличается; размер/mtime могут
 			// совпасть) — не in sync, путь не пересоздаётся; преемник идёт
 			// своими событиями.
 			logger.Warnf("ingest %s: local file replaced during upload (identity changed); keeping dirty, finalization skipped", task.fsPath)
-			return
+			return nil
 		case os.IsNotExist(gerr):
 			// Исчез до финализации (delete-pending входит: Windows-probe
 			// change cfapi-close-completion-deleted — os.Stat отвечает
@@ -2118,19 +2341,25 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			// раньше ветки replace-after-upload.
 			logger.Infof("ingest %s: upload confirmed, local file gone before finalization; delete queued by inode %d", task.fsPath, ino)
 			p.journalAdd(JournalOp{Type: OpDelete, Path: task.fsPath, Ino: ino})
-			return
+			return nil
 		default:
 			// Стат-ошибка вне класса not-exist (доступ и т.п.) — состояние
 			// файла неизвестно: ни in sync, ни удаления (файл может быть
 			// жив); повтор — следующий close.
 			logger.Warnf("ingest %s: stat local before finalization: %v; keeping dirty, finalization skipped", task.fsPath, gerr)
-			return
+			return nil
 		}
 	}
 	if isPlaceholder {
-		if err := p.istore.SetInSync(task.local); err != nil {
+		if err := p.setInSyncBounded(ctx, task.key, task.local, task.fsPath); err != nil {
+			if errors.Is(err, errSourceStuck) {
+				// Зависло (change cfapi-ingest-read-deadline): задача-отказ,
+				// хвост не выполняется; Warn с фазой уже записан в
+				// setInSyncBounded.
+				return err
+			}
 			logger.Warnf("ingest %s: mark in sync: %v (content uploaded; state pending)", task.fsPath, err)
-			return
+			return nil
 		}
 	} else {
 		// U18-α replace-after-upload: удалить локальный файл и пересоздать
@@ -2143,9 +2372,15 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 		// истечения — следующий close решит честно.
 		p.markSelfEvent(strings.ToLower(task.fsPath))
 		if !p.removeUploadedLocal(ctx, task, ino) {
-			return
+			return nil
 		}
-		kind, rerr := p.recreateUploaded(task, ino, size, mtime)
+		// Цепочка пересоздания под бюджетом финализации (change
+		// cfapi-ingest-read-deadline, Q4): Convert — syscall той же природы,
+		// но по фазе — финализация; 5с здесь опасны (ложный таймаут середины
+		// цепочки оставил бы пользователя без локального файла до повтора).
+		// Зависло — errSourceStuck: хендл закрывает сама цепочка (E4), late
+		// только снимает запись реестра; idx и журнал цепочка не трогает.
+		kind, rerr := p.recreateUploadedBounded(ctx, task, ino, size, mtime)
 		switch kind {
 		case resultCreated:
 		// Пересоздан — индекс и финальная строка ниже (общий хвост).
@@ -2162,11 +2397,16 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			logger.Warnf("ingest %s: recreated name occupied after upload; reclassifying", task.fsPath)
 			var examples []string
 			classifyOccupied(p, &dirPopulation{dir: path.Dir(task.fsPath)}, uploadedEntry(task, ino, size, mtime), task.fsPath, task.local, false, &examples)
-			return
+			return nil
 		default:
+			if errors.Is(rerr, errSourceStuck) {
+				// Зависло (change cfapi-ingest-read-deadline): задача-отказ,
+				// счётчик отказов пересоздания не трогается (не его класс).
+				return rerr
+			}
 			p.ingestFailed.Add(1)
 			logger.Warnf("ingest %s: recreate placeholder: %v (content uploaded; will retry on next close/restart)", task.fsPath, rerr)
-			return
+			return nil
 		}
 	}
 	if prev, ok := p.idx.Path(ino); !ok || prev != task.fsPath {
@@ -2180,6 +2420,7 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 	p.progress.ingestDone.Add(1)
 	p.progress.ingestBytes.Add(size)
 	logger.Infof("ingest %s: uploaded %d bytes, in sync", task.fsPath, size)
+	return nil
 }
 
 // removeUploadedLocal удаляет локальный файл после подтверждённого Flush
@@ -2229,6 +2470,53 @@ func (p *Provider) recreateUploaded(task ingestTask, ino uint64, size int64, mti
 	return createEntry(p, path.Dir(task.fsPath), uploadedEntry(task, ino, size, mtime))
 }
 
+// recreateUploadedBounded — recreateUploaded под бюджетом финализации
+// (change cfapi-ingest-read-deadline, Q4/design.md §2d): цепочка
+// createEntry сама закрывает свои хендлы при любом исходе (idx и журнал она
+// не трогает вовсе, E4), поэтому late только снимает запись реестра.
+// Зависло — resultFailed с errSourceStuck в цепочке ошибки.
+func (p *Provider) recreateUploadedBounded(ctx context.Context, task ingestTask, ino uint64, size int64, mtime time.Time) (placeholderResultKind, error) {
+	cctx, cancel := p.boundedCtx(ctx)
+	defer cancel()
+	kind, err := callWithBudget(cctx, p.ingestFinalizeBudget, func() (placeholderResultKind, error) {
+		return p.recreateUploaded(task, ino, size, mtime)
+	}, func(kind placeholderResultKind, err error) {
+		p.ingestStuckClear(task.key, ingestPhaseFinalize)
+	})
+	if lost, byStop := budgetLost(cctx, err); lost {
+		p.ingestStuckMark(task.key, ingestPhaseFinalize, byStop)
+		logger.Warnf("ingest %s: finalize budget %s exceeded on recreate; chain abandoned [ingest_source_stuck]", task.fsPath, p.ingestFinalizeBudget)
+		return resultFailed, fmt.Errorf("recreate (phase finalize): %w", errSourceStuck)
+	}
+	return kind, err
+}
+
+// setInSyncBounded — пометка плейсхолдера in-sync под бюджетом финализации
+// (change cfapi-ingest-read-deadline, design.md §2c): вызов
+// CfOpenFileWithOplock внутри SetInSyncStateByPath — тот самый
+// финализационный вес F-08.1; дескриптор открывает и закрывает сама
+// SetInSyncStateByPath (E7), поэтому late только снимает запись реестра.
+// Зависло — errSourceStuck с фазой; у применителя (rename, fix
+// fix-cfapi-events-echo-identity D7) та же морфология: таймаут возвращается
+// как ошибка установки in-sync по существующему пути ошибки applyFileRenamed.
+// key — композитный ключ реестра (lower fsPath), logPath — путь для строки
+// лога.
+func (p *Provider) setInSyncBounded(ctx context.Context, key, local, logPath string) error {
+	cctx, cancel := p.boundedCtx(ctx)
+	defer cancel()
+	_, err := callWithBudget(cctx, p.ingestFinalizeBudget, func() (struct{}, error) {
+		return struct{}{}, p.istore.SetInSync(local)
+	}, func(struct{}, error) {
+		p.ingestStuckClear(key, ingestPhaseFinalize)
+	})
+	if lost, byStop := budgetLost(cctx, err); lost {
+		p.ingestStuckMark(key, ingestPhaseFinalize, byStop)
+		logger.Warnf("ingest %s: finalize budget %s exceeded on SetInSync; call abandoned [ingest_source_stuck]", logPath, p.ingestFinalizeBudget)
+		return fmt.Errorf("set in-sync (phase finalize): %w", errSourceStuck)
+	}
+	return err
+}
+
 // uploadedEntry — полная BackendEntry выгруженной записи (имя, inode,
 // размер и mtime локальной записи): один источник для recreateUploaded и
 // EEXIST-реклассификации — урезанный entry в classifyOccupied дегидратировал
@@ -2264,11 +2552,25 @@ var ingestOpenLocal = os.Open
 // держит воркер пула вечно) — после третьего отказа исход errSourceBlocked,
 // повтор — replayer'ом журнала с бэкоффом. Выход по остановке/отмене ctx —
 // прежний, без исхода «занят» (design.md D8 шаг 3).
-func (p *Provider) openLocalSharedRead(ctx context.Context, path string) (*os.File, os.FileInfo, error) {
+//
+// Каждый вызов открытия — под бюджетом ingestOpenBudget (change
+// cfapi-ingest-read-deadline, design.md §2b): занято различается по факту
+// возврата (ошибка до бюджета — ретраи, как раньше); зависло (нет возврата
+// за бюджет) — errSourceStuck БЕЗ ретраев (ретраи при зависании
+// бессмысленны и каждый дал бы ещё одну оставленную горутину, нарушая
+// «≤1» в реестре). ctx — cctx задачи (boundedCtx), key — ключ реестра.
+func (p *Provider) openLocalSharedRead(ctx context.Context, path, key string) (*os.File, os.FileInfo, error) {
 	delay := p.ingestRetryDelay
 	for attempt := 1; ; attempt++ {
-		f, err := ingestOpenLocal(path)
-		if err == nil {
+		f, err := p.openLocalBounded(ctx, path, key)
+		if errors.Is(err, errSourceStuck) {
+			// Зависло (change cfapi-ingest-read-deadline): выход без
+			// ретраев — ретраи при зависании бессмысленны и каждый дал бы
+			// ещё одну оставленную горутину. Занято (ошибка до бюджета) —
+			// ниже прежний цикл попыток.
+			return nil, nil, err
+		}
+		if err == nil && f != nil {
 			fi, ferr := f.Stat()
 			if ferr == nil {
 				return f, fi, nil
@@ -2297,6 +2599,52 @@ func (p *Provider) openLocalSharedRead(ctx context.Context, path string) (*os.Fi
 			delay = p.ingestMaxRetryDelay
 		}
 	}
+}
+
+// openLocalBounded — один вызов ingestOpenLocal под бюджетом
+// ingestOpenBudget (change cfapi-ingest-read-deadline, design.md §2b).
+// Зависло — запись реестра (path, open) и errSourceStuck в обёртке; поздний
+// возврат: файл закрывается в late (CreateFile уже вернулся — CloseHandle
+// безопасен), запись снимается.
+func (p *Provider) openLocalBounded(ctx context.Context, path, key string) (*os.File, error) {
+	f, err := callWithBudget(ctx, p.ingestOpenBudget, func() (*os.File, error) {
+		return ingestOpenLocal(path)
+	}, func(f *os.File, err error) {
+		if err == nil {
+			_ = f.Close()
+		}
+		p.ingestStuckClear(key, ingestPhaseOpen)
+	})
+	if lost, byStop := budgetLost(ctx, err); lost {
+		p.ingestStuckMark(key, ingestPhaseOpen, byStop)
+		logger.Warnf("ingest %s: open budget %s exceeded; call abandoned [ingest_source_stuck]", path, p.ingestOpenBudget)
+		return nil, fmt.Errorf("open %s (phase open): %w", path, errSourceStuck)
+	}
+	return f, err
+}
+
+// readLocalBounded — одна порция чтения источника (io.ReadFull размером
+// ingestBlockSize) под бюджетом ingestReadBudget (change
+// cfapi-ingest-read-deadline, design.md §2a). Зависло — дескриптор остаётся
+// ЗА задачей (MarkAbandoned гасит deferred-страховку), реальное закрытие —
+// в late оставленной горутины (CloseHandle поверх ждущего чтения сам
+// виснет); запись реестра (path, read); возврат — errSourceStuck, порция не
+// доезжает до Pwrite. Возобновление с места зависания не выполняется
+// (Non-goal).
+func (p *Provider) readLocalBounded(ctx context.Context, srcOf *ownedFile, task ingestTask, buf []byte) (int, error) {
+	n, err := callWithBudget(ctx, p.ingestReadBudget, func() (int, error) {
+		return io.ReadFull(srcOf.f, buf)
+	}, func(n int, rerr error) {
+		_ = srcOf.f.Close()
+		p.ingestStuckClear(task.key, ingestPhaseRead)
+	})
+	if lost, byStop := budgetLost(ctx, err); lost {
+		srcOf.MarkAbandoned()
+		p.ingestStuckMark(task.key, ingestPhaseRead, byStop)
+		logger.Warnf("ingest %s: read budget %s exceeded; source read abandoned [ingest_source_stuck]", task.fsPath, p.ingestReadBudget)
+		return 0, fmt.Errorf("read source (phase read): %w", errSourceStuck)
+	}
+	return n, err
 }
 
 // isSharingViolation — отказ совместного доступа при открытии локального
