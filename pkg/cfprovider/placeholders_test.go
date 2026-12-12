@@ -386,6 +386,29 @@ func (f *fakeStore) SetInSyncState(path string, state uint32) error {
 // AnswerDelete/AnswerRename/AnswerDehydrate — no-op заглушки ACK-ответов
 // (U19 и fix-cfapi-followups 29.11) для ingestStore-интерфейса в walk-тестах;
 // факты ack проверяются fakeIngestStore.
+
+// PlaceholderFacts подменного store — модель для walk/бенч-подмены istore:
+// InSync/Pinned из STANDARD-записи пути, Declared — размер из stats
+// (модель osStore: логический размер из метаданных). Нет STANDARD-записи —
+// ошибка «не плейсхолдер» (как StandardInfoOf для неизвестного пути);
+// нет stats — Declared 0 (модель дегидратированной записи без сверки).
+func (f *fakeStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info, ok := f.standard[path]
+	if !ok {
+		return placeholderFacts{}, errFake("fake: not a cloud file")
+	}
+	var declared int64
+	if st, ok := f.stats[path]; ok {
+		declared = st.size
+	}
+	return placeholderFacts{
+		Declared: declared,
+		InSync:   info.InSyncState == cfapi.InSyncStateInSync,
+		Pinned:   info.PinState == cfapi.PinStatePinned,
+	}, nil
+}
 func (f *fakeStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return nil
 }
@@ -519,6 +542,7 @@ func newTestProvider(t *testing.T, root string, backend backendLister, store pla
 		StandardInfo(string) (*cfapi.CFPlaceholderStandardInfo, error)
 		SetInSync(string) error
 		SetInSyncState(string, uint32) error
+		PlaceholderFacts(string) (placeholderFacts, error)
 		AnswerDelete(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerDehydrate(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerRename(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error

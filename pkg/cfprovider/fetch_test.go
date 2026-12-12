@@ -29,7 +29,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -653,5 +655,169 @@ func TestFetchPoolViaStartStop(t *testing.T) {
 	waitFor(t, func() bool { return len(store.transferCalls()) == 2 })
 	if err := p.Stop(); err != nil {
 		t.Fatalf("повторный Stop: %v", err)
+	}
+}
+
+// --- FETCH-проба и регистр needsResize (change
+// --- cfapi-fetch-hydration-commitment, задачи 3.3).
+
+// newFetchProbeProvider — провайдер FETCH-пробы: istore (fakeIngestStore),
+// листер backend (fakeBackend) и fetchBackend с данными файла; PROBE_PATH —
+// локальный путь плейсхолдера для job.Path.
+func newFetchProbeProvider(t *testing.T, rootEntries []BackendEntry) (*Provider, *fakeFetchBackend, *fakeStore, *fakeIngestStore, *Index) {
+	t.Helper()
+	p, fbackend, store, idx, _ := newFetchTestProvider(t)
+	p.istore = newFakeIngestStore(&opLog{})
+	p.backend = &fakeBackend{dirs: map[string][]BackendEntry{"/": rootEntries}}
+	return p, fbackend, store, p.istore.(*fakeIngestStore), idx
+}
+
+// TestFetchProbeEqualSizesNoRegistry — горячий путь (D7): размеры равны —
+// регистр пуст, маркеров нет, передача данных как раньше.
+func TestFetchProbeEqualSizesNoRegistry(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: int64(len(data)), InSync: true})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан при равных размерах")
+	}
+	if n := hook.count("fetch-mismatch"); n != 0 {
+		t.Errorf("маркер fetch-mismatch на горячем пути: %d", n)
+	}
+	if n := hook.count("fetch-probe-failed"); n != 0 {
+		t.Errorf("маркер fetch-probe-failed на горячем пути: %d", n)
+	}
+}
+
+// TestFetchProbeMismatchInSyncRecords — спека «In-sync плейсхолдер, размеры
+// расходятся»: запись (S_p, S_b) в регистре до передачи данных, маркер
+// fetch-mismatch, данные переданы.
+func TestFetchProbeMismatchInSyncRecords(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: true})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	e, ok := p.needsResize.Pending("/file.bin")
+	if !ok {
+		t.Fatal("записи в регистре нет")
+	}
+	if e.Declared != 4 || e.Backend != int64(len(data)) {
+		t.Errorf("запись = (%d, %d), ожидается (4, %d)", e.Declared, e.Backend, len(data))
+	}
+	if n := hook.count("fetch-mismatch"); n != 1 {
+		t.Errorf("маркер fetch-mismatch: %d, ожидается 1", n)
+	}
+}
+
+// TestFetchProbeMismatchModifiedNoRecord — спека «Плейсхолдер с правкой
+// пользователя»: не in-sync — регистр не изменяется, данные идут как раньше.
+func TestFetchProbeMismatchModifiedNoRecord(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: false})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	if len(store.transferCalls()) != 1 {
+		t.Fatalf("передача не состоялась: %d ответов", len(store.transferCalls()))
+	}
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан на не in-sync плейсхолдере (D2)")
+	}
+	if n := hook.count("fetch-mismatch"); n != 1 {
+		t.Errorf("маркер fetch-mismatch: %d, ожидается 1", n)
+	}
+}
+
+// TestFetchProbeErrorStillTransfers — спека «Ошибка чтения состояния на
+// FETCH»: fetch-probe-failed, регистр пуст, передача идёт.
+func TestFetchProbeErrorStillTransfers(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.mu.Lock()
+	facts.factsErr = errFake("fake: state query failed")
+	facts.mu.Unlock()
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена отказом пробы: %+v", calls)
+	}
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан при отказавшей пробе")
+	}
+	if n := hook.count("fetch-probe-failed"); n != 1 {
+		t.Errorf("маркер fetch-probe-failed: %d, ожидается 1", n)
+	}
+}
+
+// TestFetchProbeKeyMatchesIngestTask — R8: ключ записи регистра совпадает
+// с ключом задачи ingest (та же нормализация lower fsPath) — иначе регистр
+// пуст для гвара/коммита.
+func TestFetchProbeKeyMatchesIngestTask(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, _, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: true})
+
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	// Задача ingest строится от fsPath (стиль индекса) с key = lower fsPath —
+	// ровно то, чем проба адресует регистр.
+	fsPath := p.fsPathOf(job.Path)
+	task := ingestTask{fsPath: fsPath, key: strings.ToLower(fsPath)}
+	if _, ok := p.needsResize.Pending(task.key); !ok {
+		t.Fatalf("регистр пуст для ключа задачи %q (fsPath=%q, local=%q)", task.key, fsPath, job.Path)
 	}
 }

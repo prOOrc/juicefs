@@ -40,6 +40,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -208,6 +209,13 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	if length > 0 && length <= int64(len(buf)) {
 		buf = buf[:length] // буфер начинается на странице-выровненной базе; срез — ровно передаваемые данные
 	}
+	// FETCH-проба (change cfapi-fetch-hydration-commitment, design.md):
+	// гидрация, начавшаяся на in-sync плейсхолдере с S_p != S_b, регистрируется
+	// до передачи данных — по закрытии файла коммит выполняет
+	// commitHydrationAfterClose (ingest.go), страховкой остаётся гвард
+	// выгрузки uploadSizeGuard. Проба — только чтение метаданных, состав и
+	// способ передачи данных не меняются (Non-goal).
+	p.probeFetchMismatch(ctx, job)
 	// Отказ гидрации: в ответе ОБЯЗАН стоять ЗАПРОШЕННЫЙ диапазон — Length=0
 	// фильтр отвергает ERROR_CLOUD_FILE_INVALID_REQUEST (0x8007017c, живой
 	// кейс 27.11 facility-маунта: отказ ответа не завершал гидратацию, файл
@@ -215,6 +223,9 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// Паттерн сэмпла MS CloudMirror (FileCopierWithProgress.cpp:78-84):
 	// Buffer=NULL, Offset=RequiredFileOffset, Length=RequiredLength,
 	// CompletionStatus=код отказа — читающий процесс получает ошибку сразу.
+	// Обработку незакоммиченной гидрации несёт регистр needsResize: запись
+	// снимает commitHydrationAfterClose на close-completion (ingest.go),
+	// гвард runIngest — страховкой.
 	answerLength := length
 	if status != cfapi.StatusSuccess {
 		answerLength = job.RequiredLength
@@ -347,11 +358,59 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 // совпадение с ключом СВОЕГО подключения: он регистрируется в Connect и
 // снимается в Start (ownConnKey) до запуска пулов — запись без гонок
 // (горутины-читатели создаются после записи; Stop поле не трогает).
+// Процессы-читатели не различаются: все чужие подключения — «foreign»
+// (внутри чужого процесса читателей может быть много); механизм коммита
+// FETCH-гидрации (change cfapi-fetch-hydration-commitment) адресуется ПУТЕМ
+// (регистр needsResize, ключ lower fsPath), а не процессом инициатора —
+// незакоммиченная гидрация обрабатывается на close-completion любого
+// читателя.
 func (p *Provider) initiatorOf(key cfapi.ConnectionKey) string {
 	if p.ownConnKey == key {
 		return "self"
 	}
 	return "foreign"
+}
+
+// probeFetchMismatch — FETCH-проба (change cfapi-fetch-hydration-commitment,
+// design.md): гидрация, начавшаяся на in-sync плейсхолдере с объявленным
+// размером S_p, отличным от размера бэкенд-записи S_b, регистрируется в
+// needsResize до передачи данных. Только чтение метаданных (STANDARD-запрос
+// через istore + свежий List каталога backend); горячий путь — одна проба на
+// callback, при равных размерах ни записи в регистр, ни логов (D7). Любой
+// отказ пробы — маркер fetch-probe-failed, регистр не трогается, передача
+// данных идёт как раньше (спека «Ошибка чтения состояния на FETCH»).
+func (p *Provider) probeFetchMismatch(ctx context.Context, job *cfapi.FetchDataJob) {
+	// Без NormalizedPath (фильтр не прислал — поле опционально) пробовать не
+	// по чему; без листера backend сравнение размеров невозможно (без data
+	// path FETCH-заданий не бывает; тесты остаются без вызовов cldapi.dll).
+	if job.Path == "" || p.backend == nil {
+		return
+	}
+	fsPath := p.fsPathOf(job.Path)
+	if fsPath == "" || fsPath == "/" {
+		return
+	}
+	facts, err := p.placeholderFactsOf(job.Path)
+	if err != nil {
+		logger.Warnf("FETCH_DATA fileID=%d path=%s: placeholder probe failed: %v fetch-probe-failed", job.FileID, fsPath, err)
+		return
+	}
+	be, berr := p.backendEntryStat(ctx, fsPath)
+	if berr != nil {
+		// Отказ свежего List — вторая половина пробы: тот же маркер, запись
+		// не заводится (сверка размеров не состоялась).
+		logger.Warnf("FETCH_DATA fileID=%d path=%s: backend entry probe failed: %v fetch-probe-failed", job.FileID, fsPath, berr)
+		return
+	}
+	if facts.Declared == be.Size {
+		return // горячий путь: размеры равны — ни записи, ни логов (D7)
+	}
+	// Регистр — только на in-sync плейсхолдере (D2): не in-sync несёт правку
+	// пользователя, коммит по записи уничтожил бы её.
+	if facts.InSync {
+		p.needsResize.Record(strings.ToLower(fsPath), facts.Declared, be.Size)
+	}
+	logger.Infof("FETCH_DATA fileID=%d path=%s: declared=%d backend=%d insync=%v fetch-mismatch", job.FileID, fsPath, facts.Declared, be.Size, facts.InSync)
 }
 
 // fetchStatusOf — ошибка Pread → NTSTATUS ответа TRANSFER_DATA (задача 3.4):

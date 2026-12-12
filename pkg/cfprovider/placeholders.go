@@ -420,6 +420,29 @@ func (osStore) SetInSyncState(path string, state uint32) error {
 	return cfapi.SetInSyncStateByPath(path, state)
 }
 
+// PlaceholderFacts — факты плейсхолдера для коммита FETCH-гидрации и
+// приведения объявленного размера (change cfapi-fetch-hydration-commitment):
+// STANDARD-запрос (CfGetPlaceholderInfo — InSyncState/PinState) и
+// объявленный размер — os.Lstat: у плейсхолдера это логический размер из
+// метаданных фильтра (см. StatOf), CF_PLACEHOLDER_STANDARD_INFO размера не
+// несёт. Отказ запроса/стата — возвращается вызывающему (ветка
+// fetch-commit-failed), мутаций нет.
+func (osStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	info, err := cfapi.PlaceholderStandardInfoByPath(path, false)
+	if err != nil {
+		return placeholderFacts{}, err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return placeholderFacts{}, err
+	}
+	return placeholderFacts{
+		Declared: fi.Size(),
+		InSync:   info.InSyncState == cfapi.InSyncStateInSync,
+		Pinned:   info.PinState == cfapi.PinStatePinned,
+	}, nil
+}
+
 // AnswerDelete — ACK_DELETE на NOTIFY_DELETE (U19: blocked-style, rm
 // пользователя не завершается без ответа; каталоги — тот же колбэк с флагом
 // IS_DIRECTORY).

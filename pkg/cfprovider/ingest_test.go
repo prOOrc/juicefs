@@ -371,9 +371,9 @@ type fakeIngestStore struct {
 	// cfapi-ingest-read-deadline: CfOpenFileWithOplock ждёт разрыва чужого
 	// оплока): вызов блокируется, пока тест не закроет канал; вход в вызов
 	// фиксируется строкой insync-entered (выполнение — insync:, без «-»).
-	setSyncGate   chan struct{}
-	setSyncErr    error
-	setSyncs      []string
+	setSyncGate chan struct{}
+	setSyncErr  error
+	setSyncs    []string
 	// setSyncStateGate/setSyncStateErr — симуляция блокирующего/отказного
 	// СБРОСА in-sync (change insync-size-mismatch-gate: тот же
 	// CfOpenFileWithOplock под бюджетом финализации); вход фиксируется
@@ -381,9 +381,17 @@ type fakeIngestStore struct {
 	setSyncStateGate chan struct{}
 	setSyncStateErr  error
 	setSyncStates    []fakeSyncState
-	deleteAcks       []fakeAck
-	renameAcks       []fakeAck
-	dehydrateAcks    []fakeAck
+	// facts/factsErr/factsCalls — модель PlaceholderFacts (change
+	// cfapi-fetch-hydration-commitment): факты плейсхолдера для коммита
+	// FETCH-гидрации и приведения объявленного размера; отсутствие записи —
+	// «не плейсхолдер» (модель фильтра), factsErr — явный отказ запроса.
+	// SetInSync/SetInSyncState правят InSync факта (модель фильтра).
+	facts         map[string]placeholderFacts
+	factsErr      error
+	factsCalls    int
+	deleteAcks    []fakeAck
+	renameAcks    []fakeAck
+	dehydrateAcks []fakeAck
 }
 
 // fakeSyncState — фиксация сброса in-sync (change
@@ -447,6 +455,11 @@ func (s *fakeIngestStore) SetInSync(path string) error {
 	}
 	s.setSyncs = append(s.setSyncs, path)
 	s.states[path] |= cfapi.PlaceholderStatePlaceholder | cfapi.PlaceholderStateInSync
+	// Модель фильтра: факт пути тоже становится in-sync (PlaceholderFacts).
+	if f, ok := s.facts[path]; ok {
+		f.InSync = true
+		s.facts[path] = f
+	}
 	return nil
 }
 
@@ -470,6 +483,11 @@ func (s *fakeIngestStore) SetInSyncState(path string, state uint32) error {
 	}
 	s.setSyncStates = append(s.setSyncStates, fakeSyncState{path: path, state: state})
 	s.states[path] &^= cfapi.PlaceholderStateInSync
+	// Модель фильтра: факт пути теряет in-sync (PlaceholderFacts).
+	if f, ok := s.facts[path]; ok {
+		f.InSync = false
+		s.facts[path] = f
+	}
 	return nil
 }
 
@@ -480,6 +498,34 @@ func (s *fakeIngestStore) setSyncStateCalls() []fakeSyncState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]fakeSyncState(nil), s.setSyncStates...)
+}
+
+// setFacts задаёт факты плейсхолдера пути (модель PlaceholderFacts,
+// change cfapi-fetch-hydration-commitment): объявленный размер, in-sync,
+// pinned. Отсутствие записи PlaceholderFacts отвечает «не плейсхолдер».
+func (s *fakeIngestStore) setFacts(path string, f placeholderFacts) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.facts == nil {
+		s.facts = map[string]placeholderFacts{}
+	}
+	s.facts[path] = f
+}
+
+// PlaceholderFacts — факты плейсхолдера (change cfapi-fetch-hydration-
+// commitment): запись из карты; нет записи — «не плейсхолдер» (модель
+// фильтра), factsErr — явный отказ запроса (ветка fetch-commit-failed).
+func (s *fakeIngestStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.factsCalls++
+	if s.factsErr != nil {
+		return placeholderFacts{}, s.factsErr
+	}
+	if f, ok := s.facts[path]; ok {
+		return f, nil
+	}
+	return placeholderFacts{}, errFake("fake: not a cloud file")
 }
 
 func (s *fakeIngestStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
@@ -4880,5 +4926,692 @@ func TestDeleteOutcomeErrorNoOutcomeLine(t *testing.T) {
 				t.Error("ack status = Success, ожидается код отказа backend")
 			}
 		})
+	}
+}
+
+// --- Коммит FETCH-гидрации на close-completion (change
+// --- cfapi-fetch-hydration-commitment, задачи 4.4).
+
+// closeCommitFixture — провайдер close-коммита: локальный файл на диске
+// (onDisk байт), запись регистра (declared, backend), запись backend в
+// листере, факты плейсхолдера в istore. Возвращает провайдер и локальный
+// путь (job.Path close-уведомления).
+func closeCommitFixture(t *testing.T, declared, backendSize, onDisk int64, facts placeholderFacts) (*Provider, *fakeIngestBackend, *fakeIngestStore, *fakeStore, *opLog, string) {
+	t.Helper()
+	p, backend, store, fstore, _, log := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	local := filepath.Join(p.root, "cc.txt")
+	if err := os.WriteFile(local, patternBytes(int(onDisk)), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	gatePrimeLister(lister, "/", BackendEntry{Name: "cc.txt", Inode: 555, Size: backendSize, MtimeSec: 1700000100, MtimeNsec: 0})
+	p.needsResize.Record("/cc.txt", declared, backendSize)
+	store.setFacts(local, facts)
+	return p, backend, store, fstore, log, local
+}
+
+// TestCloseCommitInSyncVerify — спека «Закрытие, плейсхолдер остался in-sync»:
+// Update с метаданными backend и Dehydrate|VerifyInSync, запись снята,
+// fetch-commit-ok point=close mode=verify, задачи выгрузки нет (Q8: правка
+// пользователя между FETCH и close не стирается аттестацией VerifyInSync).
+func TestCloseCommitInSyncVerify(t *testing.T) {
+	p, backend, _, fstore, _, local := closeCommitFixture(t, 4, 18, 4, placeholderFacts{Declared: 4, InSync: true})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false)
+
+	if ok {
+		t.Fatalf("задача выгрузки создана после коммита: %+v", task)
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 {
+		t.Fatalf("Update вызовов = %d, ожидается 1", len(updates))
+	}
+	u := updates[0]
+	if u.path != local {
+		t.Errorf("Update path = %q, ожидается %q", u.path, local)
+	}
+	if u.size != 18 {
+		t.Errorf("Update size = %d, ожидается 18 (метаданные свежей backend-записи)", u.size)
+	}
+	if u.flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagVerifyInSync {
+		t.Errorf("Update flags = 0x%x, ожидается DEHYDRATE|VERIFY_IN_SYNC", u.flags)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); pending {
+		t.Error("запись регистра не снята успешным коммитом")
+	}
+	if n := hook.count("fetch-commit-ok point=close mode=verify"); n != 1 {
+		t.Errorf("маркер fetch-commit-ok point=close mode=verify: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-close"); n != 1 {
+		t.Errorf("диагностический маркер fetch-commit-close: %d, ожидается 1 (M5)", n)
+	}
+	if n := backend.creates; n != 0 {
+		t.Errorf("creates = %d, ожидается 0 (задача не создаётся)", n)
+	}
+}
+
+// TestCloseCommitRollbackSignatureForce — спека «Закрытие, плейсхолдер
+// усечён до устаревшего размера»: не in-sync, на диске S_p — Update с
+// Dehydrate|MarkInSync (сигнатура отката), запись снята, задачи нет.
+func TestCloseCommitRollbackSignatureForce(t *testing.T) {
+	p, _, _, fstore, _, local := closeCommitFixture(t, 4, 18, 4, placeholderFacts{Declared: 4, InSync: false})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false)
+
+	if ok {
+		t.Fatalf("задача выгрузки создана после коммита: %+v", task)
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 {
+		t.Fatalf("Update вызовов = %d, ожидается 1", len(updates))
+	}
+	if u := updates[0]; u.flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync || u.size != 18 {
+		t.Errorf("Update = {size:%d flags:0x%x}, ожидается {18, DEHYDRATE|MARK_IN_SYNC}", u.size, u.flags)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); pending {
+		t.Error("запись регистра не снята принудительным коммитом")
+	}
+	if n := hook.count("fetch-commit-ok point=close mode=force"); n != 1 {
+		t.Errorf("маркер fetch-commit-ok point=close mode=force: %d, ожидается 1", n)
+	}
+}
+
+// TestCloseCommitNoSignatureSkipped — спека «Закрытие без признака отката»:
+// не in-sync и на диске не S_p — Update нет, fetch-commit-skipped, запись
+// остаётся, close обрабатывается как раньше (правка пользователя, R3).
+func TestCloseCommitNoSignatureSkipped(t *testing.T) {
+	p, _, store, fstore, _, local := closeCommitFixture(t, 4, 18, 18, placeholderFacts{Declared: 4, InSync: false})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	store.setStandard(local, cfapi.InSyncStateNotInSync) // классификация после skip
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false)
+
+	if !ok {
+		t.Fatal("задача выгрузки не создана (close обрабатывается как раньше)")
+	}
+	if task.fsPath != "/cc.txt" {
+		t.Errorf("task.fsPath = %q, ожидается /cc.txt", task.fsPath)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (UpdatePlaceholderByPath не вызывается)", n)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); !pending {
+		t.Error("запись регистра снята при skip (должна остаться для гвара)")
+	}
+	if n := hook.count("fetch-commit-skipped point=close reason=no-signature"); n != 1 {
+		t.Errorf("маркер fetch-commit-skipped reason=no-signature: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-ok"); n != 0 {
+		t.Errorf("маркер fetch-commit-ok при skip: %d, ожидается 0", n)
+	}
+}
+
+// TestCloseCommitPinnedSkipped — спека «Pinned плейсхолдер» (Q9): Update нет,
+// fetch-commit-skipped reason=pinned, запись остаётся.
+func TestCloseCommitPinnedSkipped(t *testing.T) {
+	p, _, store, fstore, _, local := closeCommitFixture(t, 4, 18, 4, placeholderFacts{Declared: 4, InSync: true, Pinned: true})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	store.setStandard(local, cfapi.InSyncStateInSync) // классификация после skip: in sync -> ignore
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false)
+
+	if ok {
+		t.Fatalf("задача выгрузки создана для in-sync записи: %+v", task)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (pinned не коммитится)", n)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); !pending {
+		t.Error("запись регистра снята при pinned-пропуске")
+	}
+	if n := hook.count("fetch-commit-skipped point=close reason=pinned"); n != 1 {
+		t.Errorf("маркер fetch-commit-skipped reason=pinned: %d, ожидается 1", n)
+	}
+}
+
+// TestCloseCommitBackendErrorKeepsRecord — спека «Ошибка на закрытии»:
+// свежую backend-запись прочитать не удалось — fetch-commit-failed, запись
+// остаётся, close обрабатывается как раньше (страховка — гвард runIngest).
+func TestCloseCommitBackendErrorKeepsRecord(t *testing.T) {
+	p, _, store, fstore, _, local := closeCommitFixture(t, 4, 18, 4, placeholderFacts{Declared: 4, InSync: true})
+	store.setStandard(local, cfapi.InSyncStateNotInSync)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	// Отказ листера — первая же попытка List в backendEntryStat коммита.
+	lister := p.backend.(*fakeBackend)
+	lister.mu.Lock()
+	lister.failNum = 1 << 30
+	lister.mu.Unlock()
+
+	if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false); !ok {
+		t.Fatal("задача выгрузки не создана при отказе коммита")
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (коммит не состоялся)", n)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); !pending {
+		t.Error("запись регистра снята при отказавшем коммите")
+	}
+	if n := hook.count("fetch-commit-failed point=close reason=backend"); n != 1 {
+		t.Errorf("маркер fetch-commit-failed reason=backend: %d, ожидается 1", n)
+	}
+}
+
+// --- Гвард размера перед выгрузкой (change cfapi-fetch-hydration-commitment,
+// --- задачи 5.1/5.3).
+
+// backendOpsOnly — операции backend из журнала (без insync/insync-state
+// фиксаций istore): инвариант гвара/коммита — backend не трогается.
+func backendOpsOnly(ops []string) []string {
+	var out []string
+	for _, op := range ops {
+		switch strings.SplitN(op, ":", 2)[0] {
+		case "create", "open", "write", "truncate", "flush", "delete", "rmdir", "rename", "mkdir":
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// guardTaskFixture — провайдер и задача выгрузки для сценариев гвара:
+// локальный файл размером localSize с mtime = базовый + mtimeDeltaSec,
+// backend-запись backendSize в листере (backendSize <= 0 — записи нет),
+// факты плейсхолдера и STANDARD-состояние inSync. Регистр — вызывающий.
+func guardTaskFixture(t *testing.T, localSize, backendSize, mtimeDeltaSec int64, inSync bool, facts placeholderFacts) (*Provider, *fakeIngestBackend, *fakeIngestStore, *fakeStore, *opLog, ingestTask) {
+	t.Helper()
+	p, backend, store, fstore, _, log := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	local := filepath.Join(p.root, "g.txt")
+	if err := os.WriteFile(local, patternBytes(int(localSize)), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	mt := time.Unix(1700000100+mtimeDeltaSec, 0)
+	if err := os.Chtimes(local, mt, mt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	if backendSize > 0 {
+		gatePrimeLister(lister, "/", BackendEntry{Name: "g.txt", Inode: 666, Size: backendSize, MtimeSec: 1700000100, MtimeNsec: 0})
+	}
+	store.setFacts(local, facts)
+	if inSync {
+		store.setStandard(local, cfapi.InSyncStateInSync)
+	} else {
+		store.setStandard(local, cfapi.InSyncStateNotInSync)
+	}
+	task := ingestTask{fsPath: "/g.txt", local: local, key: "/g.txt"}
+	return p, backend, store, fstore, log, task
+}
+
+// TestUploadGuardRefusesLocalNewerEcho — сценарий E12 (design.md, поток
+// «Платформа сняла in-sync, откат после закрытия»): запись (4, 18), локаль 4
+// (localNewer — in-sync гейт расходится и сбрасывает), бэкенд 18. Гвард
+// отказывает: тела нет, записей backend нет, ремонт Update с
+// Dehydrate|MarkInSync, запись регистра снята, задача завершена без повтора.
+func TestUploadGuardRefusesLocalNewerEcho(t *testing.T) {
+	p, _, _, fstore, log, task := guardTaskFixture(t, 4, 18, 10, true, placeholderFacts{Declared: 4, InSync: true})
+	p.needsResize.Record("/g.txt", 4, 18)
+	opsBefore := len(log.snapshot())
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v (отказ гвара завершает задачу без ошибки)", err)
+	}
+	if backendOps := backendOpsOnly(log.snapshot()[opsBefore:]); len(backendOps) != 0 {
+		t.Errorf("операций backend = %d, ожидается 0 (бэкенд не трогается): %v", len(backendOps), backendOps)
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 {
+		t.Fatalf("Update вызовов = %d, ожидается 1 (ремонт)", len(updates))
+	}
+	if u := updates[0]; u.path != task.local || u.size != 18 || u.flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync {
+		t.Errorf("ремонт = {path:%q size:%d flags:0x%x}, ожидается {%q 18 DEHYDRATE|MARK_IN_SYNC}", u.path, u.size, u.flags, task.local)
+	}
+	if _, pending := p.needsResize.Pending("/g.txt"); pending {
+		t.Error("запись регистра не снята успешным ремонтом")
+	}
+	if n := hook.count("upload-guard-refused reason=hydration-echo"); n != 1 {
+		t.Errorf("маркер upload-guard-refused: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-ok point=guard mode=force"); n != 1 {
+		t.Errorf("маркер fetch-commit-ok point=guard: %d, ожидается 1", n)
+	}
+}
+
+// TestUploadGuardRefusesBackendNewerEcho — тот же исход при вердикте
+// backendNewer (mtime локали старее бэкенда): гвард опирается на запись
+// регистра, а не на вердикт сверки свежести (D4).
+func TestUploadGuardRefusesBackendNewerEcho(t *testing.T) {
+	p, _, _, fstore, log, task := guardTaskFixture(t, 4, 18, -10, false, placeholderFacts{Declared: 4, InSync: false})
+	p.needsResize.Record("/g.txt", 4, 18)
+	opsBefore := len(log.snapshot())
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if backendOps := backendOpsOnly(log.snapshot()[opsBefore:]); len(backendOps) != 0 {
+		t.Errorf("операций backend = %d, ожидается 0 (бэкенд не трогается): %v", len(backendOps), backendOps)
+	}
+	if n := len(fstore.updateCalls()); n != 1 {
+		t.Fatalf("Update вызовов = %d, ожидается 1 (ремонт)", n)
+	}
+	if n := hook.count("upload-guard-refused reason=hydration-echo"); n != 1 {
+		t.Errorf("маркер upload-guard-refused: %d, ожидается 1", n)
+	}
+}
+
+// TestUploadGuardNoRecordUploadsAsBefore — (4, 18, без записи, localNewer):
+// выгрузка как раньше — запись backend пишется (эхо без регистрации не
+// ловится, Q2 — узкий гвард).
+func TestUploadGuardNoRecordUploadsAsBefore(t *testing.T) {
+	p, backend, _, fstore, log, task := guardTaskFixture(t, 4, 18, 10, true, placeholderFacts{Declared: 4, InSync: true})
+	// backend-фейк: существующая запись 18 байт — перезапись поверх (EEXIST).
+	backend.mu.Lock()
+	backend.files["/g.txt"] = patternBytes(18)
+	backend.mu.Unlock()
+	opsBefore := len(log.snapshot())
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	kinds := log.kinds()[opsBefore:]
+	seen := map[string]bool{}
+	for _, k := range kinds {
+		seen[k] = true
+	}
+	if !seen["create"] && !seen["open"] {
+		t.Errorf("выгрузка не состоялась: операции %v", kinds)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (ремонта нет)", n)
+	}
+	if n := hook.count("upload-guard-refused"); n != 0 {
+		t.Errorf("маркер upload-guard-refused без записи регистра: %d, ожидается 0", n)
+	}
+}
+
+// TestUploadGuardOtherSizesProceed — (18, 18) и (20, 18) с записью (4, 18),
+// запись бэкенда отсутствует и отказ stat бэкенда — выгрузка как раньше
+// (равные размеры не блокируются, Q6).
+func TestUploadGuardOtherSizesProceed(t *testing.T) {
+	cases := []struct {
+		name            string
+		localSize       int64
+		backendListSize int64 // 0 — записи в листере нет
+		failLister      bool
+	}{
+		{name: "equal sizes", localSize: 18, backendListSize: 18},
+		{name: "local bigger", localSize: 20, backendListSize: 18},
+		{name: "backend entry missing", localSize: 4, backendListSize: 0},
+		{name: "backend stat failed", localSize: 4, backendListSize: 18, failLister: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, _, fstore, log, task := guardTaskFixture(t, tc.localSize, tc.backendListSize, 0, false, placeholderFacts{Declared: 4, InSync: false})
+			p.needsResize.Record("/g.txt", 4, 18)
+			backend.mu.Lock()
+			backend.files["/g.txt"] = patternBytes(18)
+			backend.mu.Unlock()
+			if tc.failLister {
+				lister := p.backend.(*fakeBackend)
+				lister.mu.Lock()
+				lister.failNum = 1 << 30
+				lister.mu.Unlock()
+			}
+			opsBefore := len(log.snapshot())
+			hook := &logCapture{}
+			logger.AddHook(hook)
+
+			if err := p.runIngest(context.Background(), task); err != nil {
+				t.Fatalf("runIngest: %v", err)
+			}
+			kinds := log.kinds()[opsBefore:]
+			seen := map[string]bool{}
+			for _, k := range kinds {
+				seen[k] = true
+			}
+			if !seen["create"] && !seen["open"] {
+				t.Errorf("выгрузка не состоялась: операции %v", kinds)
+			}
+			// Ремонта гвара нет: Update с Dehydrate|MarkInSync не выполняется
+			// (Update финализации — Dehydrate|VerifyInSync — допустим: 4a
+			// приводит declared к выгруженной версии).
+			for _, u := range fstore.updateCalls() {
+				if u.flags == cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync {
+					t.Errorf("ремонт гвара выполнен: {path:%q size:%d}", u.path, u.size)
+				}
+			}
+			if n := hook.count("upload-guard-refused"); n != 0 {
+				t.Errorf("маркер upload-guard-refused: %d, ожидается 0", n)
+			}
+		})
+	}
+}
+
+// TestUploadGuardPinnedSkipsRepair — Q9: отказ гвара есть, ремонта нет,
+// запись регистра остаётся.
+func TestUploadGuardPinnedSkipsRepair(t *testing.T) {
+	p, _, _, fstore, log, task := guardTaskFixture(t, 4, 18, 0, false, placeholderFacts{Declared: 4, InSync: false, Pinned: true})
+	p.needsResize.Record("/g.txt", 4, 18)
+	opsBefore := len(log.snapshot())
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if backendOps := backendOpsOnly(log.snapshot()[opsBefore:]); len(backendOps) != 0 {
+		t.Errorf("операций backend = %d, ожидается 0 (бэкенд не трогается): %v", len(backendOps), backendOps)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (pinned не ремонтируется)", n)
+	}
+	if _, pending := p.needsResize.Pending("/g.txt"); !pending {
+		t.Error("запись регистра снята при pinned-пропуске (должна остаться)")
+	}
+	if n := hook.count("upload-guard-refused reason=hydration-echo"); n != 1 {
+		t.Errorf("маркер upload-guard-refused: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-skipped point=guard reason=pinned"); n != 1 {
+		t.Errorf("маркер fetch-commit-skipped reason=pinned: %d, ожидается 1", n)
+	}
+}
+
+// TestUploadSizeGuardTable — таблица решений чистой функции uploadSizeGuard
+// (design.md, тест-контракт).
+func TestUploadSizeGuardTable(t *testing.T) {
+	cases := []struct {
+		name       string
+		local      int64
+		backend    int64
+		pending    needsResizeEntry
+		hasPending bool
+		want       uploadGuardDecision
+	}{
+		{name: "echo signature", local: 4, backend: 18, pending: needsResizeEntry{Declared: 4, Backend: 18}, hasPending: true, want: uploadRefuseHydrationEcho},
+		{name: "no pending record", local: 4, backend: 18, hasPending: false, want: uploadProceed},
+		{name: "local size differs", local: 5, backend: 18, pending: needsResizeEntry{Declared: 4, Backend: 18}, hasPending: true, want: uploadProceed},
+		{name: "backend size differs", local: 4, backend: 20, pending: needsResizeEntry{Declared: 4, Backend: 18}, hasPending: true, want: uploadProceed},
+		{name: "equal sizes", local: 18, backend: 18, pending: needsResizeEntry{Declared: 4, Backend: 18}, hasPending: true, want: uploadProceed},
+		{name: "local bigger", local: 20, backend: 18, pending: needsResizeEntry{Declared: 4, Backend: 18}, hasPending: true, want: uploadProceed},
+		{name: "zero sizes", local: 0, backend: 0, pending: needsResizeEntry{Declared: 0, Backend: 0}, hasPending: true, want: uploadProceed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := uploadSizeGuard(tc.local, tc.backend, tc.pending, tc.hasPending); got != tc.want {
+				t.Errorf("uploadSizeGuard(%d, %d, %+v, %v) = %v, ожидается %v", tc.local, tc.backend, tc.pending, tc.hasPending, got, tc.want)
+			}
+		})
+	}
+}
+
+// --- Приведение объявленного размера после выгрузки (fix origin E12,
+// --- change cfapi-fetch-hydration-commitment, задача 4a.3).
+
+// TestFinalizeDeclaredFixed — спека «Объявленный размер устарел»: полный
+// прогон выгрузки поверх существующей записи (placeholder-ветка финализации)
+// — после SetInSync Update с метаданными выгруженной версии и
+// Dehydrate|VerifyInSync, маркер finalize-declared-fixed.
+func TestFinalizeDeclaredFixed(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	backend.mu.Lock()
+	backend.files["/fd.txt"] = patternBytes(4) // существующая запись — EEXIST -> OpenWrite
+	backend.mu.Unlock()
+	local := filepath.Join(p.root, "fd.txt")
+	if err := os.WriteFile(local, patternBytes(10), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	mt := time.Unix(1700000100, 500000000)
+	if err := os.Chtimes(local, mt, mt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateNotInSync)
+	store.setFacts(local, placeholderFacts{Declared: 4, InSync: false})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	task := ingestTask{fsPath: "/fd.txt", local: local, key: "/fd.txt"}
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 {
+		t.Fatalf("Update вызовов = %d, ожидается 1 (приведение declared)", len(updates))
+	}
+	u := updates[0]
+	if u.path != local || u.size != 10 || u.flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagVerifyInSync {
+		t.Errorf("Update = {path:%q size:%d flags:0x%x}, ожидается {%q 10 DEHYDRATE|VERIFY_IN_SYNC}", u.path, u.size, u.flags, local)
+	}
+	if n := hook.count("finalize-declared-fixed"); n != 1 {
+		t.Errorf("маркер finalize-declared-fixed: %d, ожидается 1", n)
+	}
+	if n := hook.count("finalize-declared-failed"); n != 0 {
+		t.Errorf("маркер finalize-declared-failed на успехе: %d, ожидается 0", n)
+	}
+}
+
+// TestFinalizeDeclaredActualSkips — спека «Объявленный размер актуален»:
+// declared равен размеру выгруженной версии — Update нет, поведение как
+// раньше.
+func TestFinalizeDeclaredActualSkips(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	backend.mu.Lock()
+	backend.files["/fd.txt"] = patternBytes(4)
+	backend.inodes["/fd.txt"] = 42
+	backend.mu.Unlock()
+	local := filepath.Join(p.root, "fd.txt")
+	if err := os.WriteFile(local, patternBytes(10), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	store.setFacts(local, placeholderFacts{Declared: 10, InSync: true})
+	f := &fakeIngestFile{b: backend, path: "/fd.txt", ino: 42}
+	updatesBefore := len(fstore.updateCalls())
+
+	if err := p.finalizeIngest(context.Background(), ingestTask{fsPath: "/fd.txt", local: local, key: "/fd.txt"}, true, f, 10, time.Unix(1700000100, 0), nil); err != nil {
+		t.Fatalf("finalizeIngest: %v", err)
+	}
+	if n := len(fstore.updateCalls()) - updatesBefore; n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (declared актуален)", n)
+	}
+}
+
+// TestFinalizeDeclaredStaleKeeps — спека «Файл изменён после выгрузки»:
+// declared устарел, но размер на диске не равен выгруженной версии —
+// finalize-declared-stale, Update нет (правка донесётся следующим close).
+func TestFinalizeDeclaredStaleKeeps(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	backend.mu.Lock()
+	backend.files["/fd.txt"] = patternBytes(4)
+	backend.inodes["/fd.txt"] = 42
+	backend.mu.Unlock()
+	local := filepath.Join(p.root, "fd.txt")
+	if err := os.WriteFile(local, patternBytes(18), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	store.setFacts(local, placeholderFacts{Declared: 4, InSync: true})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	f := &fakeIngestFile{b: backend, path: "/fd.txt", ino: 42}
+	updatesBefore := len(fstore.updateCalls())
+
+	if err := p.finalizeIngest(context.Background(), ingestTask{fsPath: "/fd.txt", local: local, key: "/fd.txt"}, true, f, 10, time.Unix(1700000100, 0), nil); err != nil {
+		t.Fatalf("finalizeIngest: %v", err)
+	}
+	if n := len(fstore.updateCalls()) - updatesBefore; n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (файл изменён)", n)
+	}
+	if n := hook.count("finalize-declared-stale reason=changed"); n != 1 {
+		t.Errorf("маркер finalize-declared-stale: %d, ожидается 1", n)
+	}
+}
+
+// TestFinalizeDeclaredFailedAsBefore — спека «Ошибка приведения»: отказ
+// чтения фактов плейсхолдера — finalize-declared-failed, финализация
+// завершается как раньше (in-sync установлен, контент выгружен).
+func TestFinalizeDeclaredFailedAsBefore(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	backend.mu.Lock()
+	backend.files["/fd.txt"] = patternBytes(4)
+	backend.inodes["/fd.txt"] = 42
+	backend.mu.Unlock()
+	local := filepath.Join(p.root, "fd.txt")
+	if err := os.WriteFile(local, patternBytes(10), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	store.mu.Lock()
+	store.factsErr = errFake("fake: state query failed")
+	store.mu.Unlock()
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	f := &fakeIngestFile{b: backend, path: "/fd.txt", ino: 42}
+	updatesBefore := len(fstore.updateCalls())
+
+	if err := p.finalizeIngest(context.Background(), ingestTask{fsPath: "/fd.txt", local: local, key: "/fd.txt"}, true, f, 10, time.Unix(1700000100, 0), nil); err != nil {
+		t.Fatalf("finalizeIngest: %v", err)
+	}
+	if n := len(fstore.updateCalls()) - updatesBefore; n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (приведение не состоялось)", n)
+	}
+	if n := hook.count("finalize-declared-failed"); n != 1 {
+		t.Errorf("маркер finalize-declared-failed: %d, ожидается 1", n)
+	}
+	// Поведение как раньше: SetInSync выполнен, задача завершена успешно.
+	if n := len(store.setSyncs); n != 1 {
+		t.Errorf("SetInSync = %d, ожидается 1 (финализация дошла до in-sync)", n)
+	}
+}
+
+// TestFetchHydrationCommitChain — сквозной юнит цепочки (задача 4b.1,
+// design.md потоки): FETCH (объявлен 4, бэкенд 18, in-sync) → регистр →
+// закрытие в обоих состояниях (in-sync — verify-коммит; no-signature —
+// запись переживает close) → задача (L=4, B=18) → бэкенд-фейк без записей,
+// ремонт вызван (гвард).
+func TestFetchHydrationCommitChain(t *testing.T) {
+	p, _, store, fstore, _, log := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {{Name: "chain.bin", Inode: 7, Size: 18, MtimeSec: 1700000100, MtimeNsec: 0}}}}
+	p.backend = lister
+	p.fbackend = &fakeFetchBackend{files: map[string][]byte{"/chain.bin": patternBytes(18)}}
+	if err := p.idx.Put(7, "/chain.bin"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	local := filepath.Join(p.root, "chain.bin")
+	if err := os.WriteFile(local, patternBytes(4), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	store.setFacts(local, placeholderFacts{Declared: 4, InSync: true})
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	task := ingestTask{fsPath: "/chain.bin", local: local, key: "/chain.bin"}
+
+	// --- Фаза 1: FETCH-проба пишет запись; close при оставшемся in-sync —
+	// verify-коммит метаданными backend, задача выгрузки не создаётся.
+	job := fetchJob(7, 0, 18)
+	job.Path = local
+	handleFetchData(context.Background(), p, job)
+	if _, ok := p.needsResize.Pending("/chain.bin"); !ok {
+		t.Fatal("FETCH не записал регистр (S_p=4, S_b=18)")
+	}
+	if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 7}, false); ok {
+		t.Fatal("задача создана после verify-коммита закрытия")
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 || updates[0].flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagVerifyInSync || updates[0].size != 18 {
+		t.Fatalf("коммит закрытия = %+v, ожидается {size:18, DEHYDRATE|VERIFY_IN_SYNC}", updates)
+	}
+	if _, ok := p.needsResize.Pending("/chain.bin"); ok {
+		t.Fatal("запись регистра не снята коммитом закрытия")
+	}
+
+	// Модель платформы после verify-коммита: диск приведён к declared 18 с
+	// метаданными backend. Задача, вставшая в очередь до коммита, завершается
+	// пропуском (in-sync, версии равны) — бэкенд не трогается.
+	if err := os.Truncate(local, 18); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	mtB := time.Unix(1700000100, 0)
+	if err := os.Chtimes(local, mtB, mtB); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	opsBefore := len(log.snapshot())
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest (фаза 1): %v", err)
+	}
+	if backendOps := backendOpsOnly(log.snapshot()[opsBefore:]); len(backendOps) != 0 {
+		t.Errorf("фаза 1: операций backend = %d, ожидается 0: %v", len(backendOps), backendOps)
+	}
+
+	// --- Фаза 2: FETCH снова — при FETCH плейсхолдер ещё in-sync (запись
+	// заводится); к закрытию платформа сняла in-sync; close видит on-disk
+	// 18 != S_p — skip; после закрытия платформа откатывает диск к 4;
+	// задача (L=4, B=18) отказывается гвардом, ремонт вызван, бэкенд не
+	// тронут.
+	store.setFacts(local, placeholderFacts{Declared: 4, InSync: true})
+	job2 := fetchJob(7, 0, 18)
+	job2.Path = local
+	handleFetchData(context.Background(), p, job2)
+	if _, ok := p.needsResize.Pending("/chain.bin"); !ok {
+		t.Fatal("повторный FETCH не перезавёл запись регистра")
+	}
+	if err := os.WriteFile(local, patternBytes(18), 0o644); err != nil {
+		t.Fatalf("write 18: %v", err)
+	}
+	// Платформа сняла in-sync к моменту закрытия (STANDARD-состояние и факт).
+	store.setStandard(local, cfapi.InSyncStateNotInSync)
+	store.setFacts(local, placeholderFacts{Declared: 4, InSync: false})
+	updatesBefore := len(fstore.updateCalls())
+	if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 7}, false); !ok {
+		t.Fatal("задача не создана при no-signature закрытии (обработка как раньше)")
+	}
+	if n := len(fstore.updateCalls()) - updatesBefore; n != 0 {
+		t.Errorf("Update при no-signature закрытии = %d, ожидается 0", n)
+	}
+	if _, ok := p.needsResize.Pending("/chain.bin"); !ok {
+		t.Fatal("запись регистра снята при no-signature закрытии")
+	}
+	if err := os.Truncate(local, 4); err != nil { // откат платформы к S_p
+		t.Fatalf("truncate back: %v", err)
+	}
+	opsBefore = len(log.snapshot())
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest (фаза 2): %v", err)
+	}
+	if backendOps := backendOpsOnly(log.snapshot()[opsBefore:]); len(backendOps) != 0 {
+		t.Errorf("фаза 2: операций backend = %d, ожидается 0 (эхо не выгружено): %v", len(backendOps), backendOps)
+	}
+	repair := fstore.updateCalls()[updatesBefore:]
+	if len(repair) != 1 || repair[0].size != 18 || repair[0].flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync {
+		t.Fatalf("ремонт = %+v, ожидается {size:18, DEHYDRATE|MARK_IN_SYNC}", repair)
+	}
+	if _, ok := p.needsResize.Pending("/chain.bin"); ok {
+		t.Error("запись регистра не снята ремонтом гвара")
+	}
+	// Цепочка маркеров (M1-M2): проба → коммит close (verify) → skip → гвард.
+	if n := hook.count("fetch-mismatch"); n != 2 {
+		t.Errorf("маркер fetch-mismatch: %d, ожидается 2", n)
+	}
+	if n := hook.count("fetch-commit-ok point=close mode=verify"); n != 1 {
+		t.Errorf("fetch-commit-ok point=close mode=verify: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-skipped point=close reason=no-signature"); n != 1 {
+		t.Errorf("fetch-commit-skipped reason=no-signature: %d, ожидается 1", n)
+	}
+	if n := hook.count("upload-guard-refused reason=hydration-echo"); n != 1 {
+		t.Errorf("upload-guard-refused: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-ok point=guard mode=force"); n != 1 {
+		t.Errorf("fetch-commit-ok point=guard mode=force: %d, ожидается 1", n)
 	}
 }

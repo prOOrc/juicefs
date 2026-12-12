@@ -99,6 +99,7 @@ func newBenchWalkProvider(tb testing.TB, root string, backend backendLister, sto
 		StandardInfo(string) (*cfapi.CFPlaceholderStandardInfo, error)
 		SetInSync(string) error
 		SetInSyncState(string, uint32) error
+		PlaceholderFacts(string) (placeholderFacts, error)
 		AnswerDelete(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerDehydrate(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerRename(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error

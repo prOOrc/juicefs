@@ -475,3 +475,78 @@ populate и в walk сравнивать размер/mtime на диске с �
 локальной правкой: снимать in-sync, заводить выгрузку или разрешение конфликта;
 запретить дегидратирующие Update до исхода. В тот же change — приведение объявленного
 размера после выгрузки гейта (E12: лечение оставляет плейсхолдер с объявленным 4).
+
+## Сверка имён и сигнатур (исполнение, 12.12, HEAD 0f317f8f)
+
+Результат сверки по таблице «Имена и сигнатуры для сверки»; расхождения зафиксированы
+до кода, эскизы применены с точными именами репозитория.
+
+| Что | design.md | Репозиторий (проверено) | Решение |
+|---|---|---|---|
+| UpdatePlaceholderByPath | cfapi.go:406-417 | `UpdatePlaceholderByPath(path string, fsMetadata *CFFileMetadata, updateFlags uint32) error` — совпадает | флаги — голые `uint32` (`cfapi.UpdateFlag*`: VerifyInSync 0x1, MarkInSync 0x2, Dehydrate 0x4) |
+| Поля PlaceholderStandardInfoByPath | «объявленный размер, in-sync, pin» | `CF_PLACEHOLDER_STANDARD_INFO` (structs.go:540-551) ОБЪЯВЛЕННОГО РАЗМЕРА НЕ НЕСЁТ (OnDiskDataSize/ValidatedDataSize/…/PinState/InSyncState) | **расхождение**: `Declared` читается `os.Lstat` — логический размер из метаданных фильтра (прецедент `StatOf`, placeholders.go:511 «у плейсхолдера — из метаданных фильтра»; TS-подпись «FileSize из status» — тот же os.Stat); InSync/Pinned — из STANDARD-ответа |
+| Константы флагов | events_apply.go:732-760, placeholders.go:927-936 | те же константы; в эскизах `<UpdateFlag>`-плейсхолдеры заменены `cfapi.UpdateFlagVerifyInSync`/`MarkInSync`/`Dehydrate` | без расхождения |
+| makeFsMetadata, backendEntryStat | по телу revalidatePlaceholder | `makeFsMetadata(e BackendEntry) CFFileMetadata` (placeholders.go:553); `backendEntryStat(ctx, fsPath) (BackendEntry, error)` — поле `Size`; **требует ctx** | эскиз дополнен ctx-параметром; BackendEntry.IsDir-запись гвардом не считается |
+| compareVersion и вердикты | freshness.go:72-92 | `freshEqual/freshLocalNewer/freshBackendNewer/freshAmbiguous` | гвард их не использует (D4) — только сверка наличия |
+| markSelfEvent | events_apply.go:732-760 | `markSelfEvent(key string)` — key = lower fsPath | вызов — `task.key`/`strings.ToLower(fsPath)` |
+| Тело close-completion | ingest.go:1040-1100 | `classifyNotifyClose` фактически :1071-1138; ветка «in sync → ignore» :1128-1131; гейт-отказ («завершение без повтора», ingest.go:2072) — голый `return nil` (:2072-2090) | коммит-ветка вставлена после os.Stat-каталога, до `boundedSyncState` |
+| Точки подмены | fetch_test.go | probe/коммит/ремонт идут через `p.istore` (ingestStore — fakeIngestStore) и `p.store.Update` (fakeStore.updateCalls — как adoption placeholders.go:935); прямой вызов cfapi.UpdatePlaceholderByPath в тестах недостижим | без расхождения |
+| Пакет | github.com/juicedata/juicefs/pkg/cfprovider (E0) | совпадает | — |
+
+Отступления от эскизов (без изменения поведения спек):
+
+1. **Declared из os.Lstat** (см. строку 2) — StandardInfo размера не имеет; альтернатива
+   OnDiskDataSize отвергнута: у дегидратированного плейсхолдера она 0, а сигнатура
+   отката (S_p) с ней не выражается.
+   **НЕОПРЕДЕЛЁННОСТЬ (ревью P2, арбитр — живой маркер M1):** значение `os.Lstat`
+   в момент FETCH-колбэка при транзиентной гидрации (до TransferData) из кода не
+   выводится и юнит-тестами не покрывается (фейк управляет фактами). Если фильтр
+   возвращает уже гидратированный размер (18), проба записывает (18, 18) → горячий
+   путь, mismatch не регистрируется — механизм молча мёртв для кейса probe 1
+   (backend 18, метаданные 4), причём обе ноги: сигнатура отката коммита
+   (`localFi.Size() == entry.Declared`) и гвард (`localSize == pending.Declared`).
+   Если 4 — покрытие полное и цепочка согласована. Арбитр: маркер M1
+   (`fetch-mismatch declared=M` при G0-prime-TS) на живом прогоне; при 18 — пересмотр
+   механизма (кандидат: проба через OnDiskDataSize/ValidatedDataSize или трассировка
+   transferKey).
+2. **commitHydrationAfterClose(ctx, fsPath, key, entry)** — принимает fsPath (стиль
+   индекса, как ingestTask.fsPath) и ctx (для backendEntryStat); локальный путь выводит
+   `localJoin(p.root, fsPath)` — эскизовый `os.Lstat(path)` выполняется по локальному
+   пути, `backendEntryStat` по fsPath.
+3. **Update через `p.store.Update`** (точка подмены — та же, где SetInSyncState;
+   osStore.Update биндит cfapi.UpdatePlaceholderByPath) — эскизовый прямой вызов в
+   тесты не доносится (инвариант «Движок проверяется без CfAPI»).
+4. **Гвард: `Pending` до `backendEntryStat`** — эскиз звал List на КАЖДУЮ выгрузку;
+   узкий гвард (Q2/Q6) без записи в регистре не нуждается в размере бэкенда:
+   `hasPending=false` в чистой функции не возникает в проде (таблица решений тестирует
+   её напрямую), исходы спеки идентичны, листинг каталога на горячем пути выгрузки
+   не добавляется.
+5. **Проба пропускается при пустом `job.Path`** (фильтр не прислал NormalizedPath —
+   поле опционально) и при `p.backend == nil` (без листера сравнение невозможно;
+   FETCH-пул без data path в проде не существует — тесты остаются без вызовов DLL).
+6. **backendEntryStat-ошибка пробы — тот же маркер fetch-probe-failed** (эскиз оговаривал
+   только отказ facts): обе части пробы — чтение состояния, отказ любой — проба не
+   состоялась, регистр пуст, передача идёт.
+7. **finalizeDeclaredSize(task, uploadedEntry(...))** — без ctx: вызовы
+   (`istore.PlaceholderFacts`, `os.Lstat`, `store.Update`) бюджетов не имеют, строго
+   добавочный шаг после успешного SetInSync (как и сам SetInSync под бюджетом — ошибка
+   шага только в лог).
+8. Гвард/ремонт: явное закрытие локального хендла (`srcOf.Close()`, srcClosed=true) до
+   Update — R5; эскиз оговаривал «закрыть локальный хендл» без механизма (ownedFile).
+
+Примечание: хвостовые строки-инструкции design.md («исправьте опечатку registr»,
+tasks 0.1 «базовая линия») уже выполнены в ревизии 0f317f8f — опечаток в D2 и tasks 0.1
+нет.
+
+Дополнение 4a.2 (прочие SetInSyncState-вызовы после выгрузки): grep по
+`setInSyncBounded`/`SetInSync` даёт два места — finalizeIngest placeholder-ветка
+(ingest.go, пост-выгрузочная финализация — правило применено: finalizeDeclaredSize
+после успешного SetInSync) и applyFileRenamed re-assert in-sync после переноса
+(events_apply.go:1122). Rename не выгружает содержимое — выгруженной версии и
+uploadedEntry нет, declared соответствует записи; правило «приведения после выгрузки»
+к нему не применяется (обоснование отказа).
+
+Дополнение 5.4 (grep путей перезаписи): `ibackend.Create/OpenWrite` — единственное
+место runIngest; вызовы runIngest — воркер пула (ingest.go) и replayer журнала
+(journal.go:690) — оба проходят через тело runIngest, гвард в точке :2185 покрывает
+каждый путь к перезаписи существующей записи; обходов нет.

@@ -158,6 +158,15 @@ type Provider struct {
 	blockedMu    sync.Mutex
 	blockedUntil map[string]ingestBlockedEntry
 
+	// Регистр незакоммиченных FETCH-гидраций с расхождением размеров (change
+	// cfapi-fetch-hydration-commitment, design.md D8; needsresize.go):
+	// FETCH-проба (fetch.go) пишет запись до передачи данных, коммит на
+	// close-completion (commitHydrationAfterClose) и гвард выгрузки
+	// (uploadSizeGuard) читают/снимают её. Ключ — lower fsPath, TTL —
+	// needsResizeTTL; в памяти процесса — рестарт сбрасывает (следующий
+	// FETCH перевзводит).
+	needsResize *needsResizeRegistry
+
 	// Реестр зависших вызовов (change cfapi-ingest-read-deadline, design.md
 	// §3): живость ОСТАВЛЕННЫХ вызовов — отдельный от blockedUntil реестр с
 	// композитным ключом (lower(путь), фаза open/read/finalize) и не более
@@ -288,6 +297,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		selfEventUntil:       make(map[string]time.Time),
 		selfRenameUntil:      make(map[string]time.Time),
 		blockedUntil:         make(map[string]ingestBlockedEntry),
+		needsResize:          newNeedsResizeRegistry(needsResizeTTL),
 		stuck:                make(map[string]*ingestStuckEntry),
 		clock:                wallClock{},
 		journalRetryBase:     journalRetryBase,

@@ -291,6 +291,14 @@ type ingestStore interface {
 	// CfOpenFileWithOplock, состояние параметром (SetInSync — частный случай
 	// с InSyncStateInSync; биндинг cfapi.SetInSyncStateByPath).
 	SetInSyncState(path string, state uint32) error
+	// PlaceholderFacts — факты плейсхолдера для коммита FETCH-гидрации и
+	// приведения объявленного размера (change cfapi-fetch-hydration-
+	// commitment): STANDARD-запрос (InSyncState/PinState) + объявленный
+	// размер (логический размер из метаданных фильтра — os.Lstat, как в
+	// StatOf). Ошибка — у записи нет плейсхолдерности либо запрос/стат не
+	// удался: коммит/приведение остаются в ветке отказа (fetch-commit-failed),
+	// передача/финализация не меняются.
+	PlaceholderFacts(path string) (placeholderFacts, error)
 	// AnswerDelete — ACK_DELETE на уведомление NOTIFY_DELETE (U19; каталоги
 	// — тот же колбэк с флагом IS_DIRECTORY): ровно один ответ на уведомление,
 	// любой исход обработки.
@@ -305,11 +313,30 @@ type ingestStore interface {
 
 // localRemover — удаление локального пути на финализации выгрузки
 // (U18-α replace-after-upload: имя освобождается для пересоздания
-// createEntry-примитивом). Реальная реализация — osRemover (os.Remove);
+// createEntry-примитива). Реальная реализация — osRemover (os.Remove);
 // подменная — в тестах (симуляция занятости и «пользователь пересоздал
 // файл» между удалением и пересозданием).
 type localRemover interface {
 	Remove(path string) error
+}
+
+// placeholderFacts — что коммиту FETCH-гидрации нужно знать о плейсхолдере
+// (change cfapi-fetch-hydration-commitment, design.md): Declared —
+// объявленный размер S_p (логический размер плейсхолдера из метаданных
+// фильтра; CF_PLACEHOLDER_STANDARD_INFO размера не несёт — чтение os.Lstat,
+// как в StatOf), InSync — состояние CfSetInSyncState, Pinned — PinState
+// (коммит/ремонт на pinned пропускаются — решение владельца Q9).
+type placeholderFacts struct {
+	Declared int64
+	InSync   bool
+	Pinned   bool
+}
+
+// placeholderFactsOf — факты плейсхолдера через точку подмены istore (та же,
+// где объявлен SetInSyncState; реализация osStore — placeholders.go, тесты
+// подменяют fakeIngestStore).
+func (p *Provider) placeholderFactsOf(path string) (placeholderFacts, error) {
+	return p.istore.PlaceholderFacts(path)
 }
 
 // osRemover — localRemover на os.Remove.
@@ -1068,6 +1095,17 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 // настоящая правка пользователя: супрессия здесь съедала бы реальные правки
 // в 10-секундном окне после выгрузки (живой кейс 27.11, AgioDrive8: правка
 // через 4с после replace не выгружалась до следующего события/рестарта).
+//
+// Исключение — СОБСТВЕННАЯ FETCH-гидрация (change
+// cfapi-fetch-hydration-commitment): незакоммиченная запись регистра
+// needsResize означает, что закрытие — конец чтения, гидрировавшего файл с
+// расхождением размеров (S_p != S_b), и платформа могла откатить данные на
+// диске к устаревшему размеру. Такой close классифицировался бы «правка
+// пользователя → upload» и рождал эхо-выгрузку усечённого контента
+// (R9: уничтожение обеих версий). До классификации коммит выполняет
+// commitHydrationAfterClose: приведение плейсхолдера к версии backend без
+// задачи выгрузки; отказ коммита (skip/fail) — обычная классификация,
+// запись остаётся, страховкой работает гвард runIngest.
 func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFileCloseCompletionJob, fromWatcher bool) (ingestTask, bool) {
 	if p.readOnly {
 		p.readOnlyNotice()
@@ -1093,6 +1131,18 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 		// Каталоги — этап 6 (создание/переименование/удаление каталогов,
 		// design.md D5): close-completion каталогов выгрузке не подлежит.
 		return ingestTask{}, false
+	}
+	// Коммит собственной FETCH-гидрации (change
+	// cfapi-fetch-hydration-commitment) — до классификации «правка
+	// пользователя»: успех — плейсхолдер приведён к версии backend, тот же
+	// исход, что ветка «in sync → ignore» ниже; отказ — запись регистра
+	// остаётся, страховкой работает гвард runIngest.
+	key := strings.ToLower(fsPath)
+	if entry, pending := p.needsResize.Pending(key); pending {
+		if p.commitHydrationAfterClose(ctx, fsPath, key, entry) {
+			logger.Debugf("close completion %s: own hydration committed -> ignore", fsPath)
+			return ingestTask{}, false
+		}
 	}
 	// Классификация по честному STANDARD-состоянию (см. boundedSyncState:
 	// потолок времени — запрос по pending-delete блокируется навсегда, U19):
@@ -1135,6 +1185,170 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 		logger.Debugf("close completion %s: plain file -> upload", fsPath)
 	}
 	return ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)}, true
+}
+
+// commitHydrationAfterClose — коммит собственной FETCH-гидрации на
+// close-completion (change cfapi-fetch-hydration-commitment, design.md D1/D3):
+// файл гидрировался на in-sync плейсхолдере с S_p != S_b; изменение
+// объявленного размера до передачи данных невозможно (CfSetFileSizes
+// отсутствует в SDK), а Update с Dehydrate нельзя выполнять при открытом
+// хендле читателя — поэтому приведение выполняется здесь, после закрытия
+// последнего хендла: UpdatePlaceholderByPath с метаданными СВЕЖЕЙ
+// бэкенд-записи, задача выгрузки не создаётся.
+//
+// Флаги Update (D3): плейсхолдер остался in-sync — Dehydrate|VerifyInSync
+// (как revalidatePlaceholder, events_apply.go: атомарная аттестация
+// состояния — правку пользователя между FETCH и close не стирает, Q8);
+// сигнатура отката (состояние не in-sync, размер на диске равен S_p из
+// записи) — Dehydrate|MarkInSync (как adoption, placeholders.go:927-936).
+// Pinned — пропуск коммита и ремонта, отказ остаётся (Q9): Update с
+// DEHYDRATE на pinned платформа отклоняет. Возврат true — плейсхолдер
+// приведён, запись регистра снята, close классифицируется «in sync →
+// ignore»; false — запись остаётся, обычная классификация (страховка —
+// гвард uploadSizeGuard в runIngest).
+func (p *Provider) commitHydrationAfterClose(ctx context.Context, fsPath, key string, entry needsResizeEntry) bool {
+	local := localJoin(p.root, fsPath)
+	facts, err := p.placeholderFactsOf(local)
+	if err != nil {
+		logger.Warnf("close commit %s: placeholder facts: %v fetch-commit-failed point=close reason=placeholder", fsPath, err)
+		return false
+	}
+	be, err := p.backendEntryStat(ctx, fsPath)
+	if err != nil {
+		logger.Warnf("close commit %s: backend entry: %v fetch-commit-failed point=close reason=backend", fsPath, err)
+		return false
+	}
+	localFi, err := os.Lstat(local)
+	if err != nil {
+		logger.Warnf("close commit %s: lstat: %v fetch-commit-failed point=close reason=lstat", fsPath, err)
+		return false
+	}
+	// Диагностика стенда (M5): состояние плейсхолдера и обеих версий в момент
+	// решения — различает in-sync-ветку, откат до/после закрытия.
+	logger.Infof("close commit %s: declared=%d insync=%v pinned=%v local=%d/%s backend=%d/%s fetch-commit-close",
+		fsPath, facts.Declared, facts.InSync, facts.Pinned,
+		localFi.Size(), localFi.ModTime().Format(time.RFC3339Nano),
+		be.Size, time.Unix(be.MtimeSec, int64(be.MtimeNsec)).Format(time.RFC3339Nano))
+	if facts.Pinned {
+		logger.Infof("close commit %s: commit skipped (pinned) fetch-commit-skipped point=close reason=pinned", fsPath)
+		return false
+	}
+	var updateFlags uint32
+	mode := "force"
+	switch {
+	case facts.InSync:
+		updateFlags = cfapi.UpdateFlagVerifyInSync
+		mode = "verify"
+	case localFi.Size() == entry.Declared:
+		// Сигнатура отката: платформа вернула данные на диске к устаревшему
+		// объявленному размеру — принудительный коммит версии backend
+		// (правки пользователя нет: её размер был бы иным, R3).
+		updateFlags = cfapi.UpdateFlagMarkInSync
+	default:
+		logger.Infof("close commit %s: commit skipped (no rollback signature: declared=%d on-disk=%d) fetch-commit-skipped point=close reason=no-signature", fsPath, entry.Declared, localFi.Size())
+		return false
+	}
+	// Супрессия собственного события ДО Update (R7, как revalidatePlaceholder):
+	// дегидратация/метаданные порождают события watcher'а на самого себя.
+	p.markSelfEvent(key)
+	if err := p.store.Update(local, makeFsMetadata(be), cfapi.UpdateFlagDehydrate|updateFlags); err != nil {
+		logger.Warnf("close commit %s: update placeholder: %v fetch-commit-failed point=close reason=update", fsPath, err)
+		return false
+	}
+	p.needsResize.Commit(key)
+	logger.Infof("close commit %s: placeholder committed to backend version %d fetch-commit-ok point=close mode=%s", fsPath, be.Size, mode)
+	return true
+}
+
+// uploadGuardDecision — решение гвара размера перед выгрузкой
+// (change cfapi-fetch-hydration-commitment).
+type uploadGuardDecision int
+
+const (
+	uploadProceed             uploadGuardDecision = iota // выгрузка как раньше
+	uploadRefuseHydrationEcho                            // эхо откатанной FETCH-гидрации
+)
+
+// uploadSizeGuard — чистая функция решения гвара: отказ ТОЛЬКО по сигнатуре
+// отката собственной гидрации — локальный файл меньше бэкенд-записи и
+// совпадает с незакоммиченной записью регистра (L == S_p, B == S_b). Равные
+// размеры и легитимные усечения без записи не блокируются (Q2/Q6); вердикт
+// compareVersion сознательно не участвует (D4 — откат может обновить mtime).
+func uploadSizeGuard(localSize, backendSize int64, pending needsResizeEntry, hasPending bool) uploadGuardDecision {
+	if hasPending && localSize < backendSize && localSize == pending.Declared && backendSize == pending.Backend {
+		return uploadRefuseHydrationEcho
+	}
+	return uploadProceed
+}
+
+// repairAfterGuardRefusal — ремонт плейсхолдера после отказа гвара
+// (design.md D5): без него усечённый плейсхолдер остаётся на диске, и правка
+// поверх него уйдёт на выгрузку после TTL. Флаги — Dehydrate|MarkInSync
+// (сигнатура отката доказана гвардом, как в adoption placeholders.go:927-936);
+// pinned — пропуск ремонта (Q9), запись остаётся, отказ гвара в силе. При
+// успехе запись регистра снимается (fetch-commit-ok point=guard mode=force),
+// при отказе — остаётся для повторной попытки (следующий close/задача).
+func (p *Provider) repairAfterGuardRefusal(task ingestTask, be BackendEntry) {
+	facts, err := p.placeholderFactsOf(task.local)
+	switch {
+	case err != nil:
+		logger.Warnf("ingest %s: guard repair: placeholder facts: %v fetch-commit-failed point=guard reason=placeholder", task.fsPath, err)
+		return
+	case facts.Pinned:
+		logger.Infof("ingest %s: guard repair skipped (pinned) fetch-commit-skipped point=guard reason=pinned", task.fsPath)
+		return
+	}
+	// Супрессия собственного события ДО Update (R7, как в коммите на close):
+	// дегидратация порождает события watcher'а на самого себя.
+	p.markSelfEvent(task.key)
+	if err := p.store.Update(task.local, makeFsMetadata(be), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync); err != nil {
+		logger.Warnf("ingest %s: guard repair: update placeholder: %v fetch-commit-failed point=guard reason=update", task.fsPath, err)
+		return
+	}
+	p.needsResize.Commit(task.key)
+	logger.Infof("ingest %s: placeholder repaired to backend version %d fetch-commit-ok point=guard mode=force", task.fsPath, be.Size)
+}
+
+// finalizeDeclaredSize — приведение объявленного размера плейсхолдера к
+// размеру выгруженной версии (fix origin E12, change
+// cfapi-fetch-hydration-commitment D9, спека «Приведение объявленного размера
+// после выгрузки»): выгрузка, завершённая SetInSync БЕЗ пересоздания
+// (placeholder-ветка finalizeIngest), оставляла declared устаревшим —
+// плейсхолдер in-sync с declared != размеру backend при каждом чтении
+// hydrate-ился с расхождением (FETCH-проба → регистр) и откатывался
+// фильтром. Update с метаданными выгруженной версии и Dehydrate|VerifyInSync
+// (VerifyInSync защищает правку пользователя — аттестация состояния
+// фильтром, как в revalidatePlaceholder; MarkInSync здесь запрещён —
+// в момент вызова in-sync только что установлен легитимно).
+// Только добавочные шаги: declined declared актуален — как раньше; файл
+// изменён после выгрузки / не in-sync — finalize-declared-stale (правка
+// донесётся следующим close); отказ запроса/стата/Update —
+// finalize-declared-failed, поведение как раньше.
+func (p *Provider) finalizeDeclaredSize(task ingestTask, uploaded BackendEntry) {
+	facts, err := p.placeholderFactsOf(task.local)
+	if err != nil {
+		logger.Warnf("ingest %s: finalize declared: placeholder facts: %v finalize-declared-failed", task.fsPath, err)
+		return
+	}
+	if facts.Declared == uploaded.Size {
+		return // объявленный размер актуален — поведение как раньше, Update нет
+	}
+	fi, err := os.Lstat(task.local)
+	if err != nil {
+		logger.Warnf("ingest %s: finalize declared: lstat: %v finalize-declared-failed", task.fsPath, err)
+		return
+	}
+	if !facts.InSync || fi.Size() != uploaded.Size {
+		// Файл изменён после выгрузки (либо платформа сняла in-sync):
+		// приводить declared нельзя — правка донесётся следующим close.
+		logger.Infof("ingest %s: declared=%d uploaded=%d on-disk=%d insync=%v finalize-declared-stale reason=changed", task.fsPath, facts.Declared, uploaded.Size, fi.Size(), facts.InSync)
+		return
+	}
+	if err := p.store.Update(task.local, makeFsMetadata(uploaded), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagVerifyInSync); err != nil {
+		logger.Warnf("ingest %s: finalize declared: update placeholder: %v finalize-declared-failed", task.fsPath, err)
+		return
+	}
+	logger.Infof("ingest %s: declared %d -> %d finalize-declared-fixed", task.fsPath, facts.Declared, uploaded.Size)
 }
 
 // ingestRouter — маршрутизатор NOTIFY-очередей диспетчера (design.md D5/D8):
@@ -2189,6 +2403,34 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Debugf("ingest %s: canceled (local file removed), version not confirmed", task.fsPath)
 		return nil
 	}
+	// Гвард размера перед выгрузкой (change cfapi-fetch-hydration-commitment,
+	// design.md): эхо откатанной FETCH-гидрации — локальный файл усечён до
+	// объявленного размера S_p, бэкенд несёт гидрированную версию S_b. Отказ
+	// ТОЛЬКО по сигнатуре записи регистра needsResize (Q2/Q6 — узкий гвард,
+	// D4: вердикт compareVersion не участвует — откат может обновить mtime);
+	// без записи в регистре, при равных/больших размерах и при недоступной
+	// backend-записи выгрузка идёт как раньше. До чтения тела и до
+	// Create/OpenWrite ниже — бэкенд не трогается, усечённое тело не
+	// выгружается. Запись регистра возможна только для путей FETCH-гидрации,
+	// поэтому сверка List'ом делается лишь при живой записи (без записи —
+	// ни одного обращения к backend).
+	if pending, hasPending := p.needsResize.Pending(task.key); hasPending {
+		be, beErr := p.backendEntryStat(ctx, task.fsPath)
+		if beErr == nil && !be.IsDir && uploadSizeGuard(size, be.Size, pending, hasPending) == uploadRefuseHydrationEcho {
+			// Свой хендл закрывается ДО ремонта (R5): Update с Dehydrate не
+			// должен видеть открытых хендлов процесса.
+			if err := srcOf.Close(); err != nil {
+				logger.Debugf("ingest %s: close local before guard repair: %v", task.fsPath, err)
+			}
+			srcClosed = true
+			logger.Infof("ingest %s: hydration echo refused: local=%d backend=%d declared=%d upload-guard-refused reason=hydration-echo", task.fsPath, size, be.Size, pending.Declared)
+			p.repairAfterGuardRefusal(task, be)
+			// Завершение задачи без повтора — по образцу отказа гейта in-sync
+			// выше (голый return nil): задание в журнал не пишется (выгрузки
+			// не было, бэкенд не тронут), повтор — следующий close/рестарт.
+			return nil
+		}
+	}
 	if gateKnown && p.skipKnownUnchanged(ctx, srcOf, task.fsPath, gateIno) {
 		// Тот же выход, что у ветки «таймаут + известный файл» (design п. 1):
 		// ни выгрузки, ни записи в индекс, ни createEntry/финализации, ни
@@ -2434,6 +2676,14 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			logger.Warnf("ingest %s: mark in sync: %v (content uploaded; state pending)", task.fsPath, err)
 			return nil
 		}
+		// Приведение объявленного размера (fix origin E12, change
+		// cfapi-fetch-hydration-commitment D9): ветка без пересоздания
+		// оставляла declared устаревшим — любое чтение клиента рождало
+		// FETCH-гидрацию с расхождением (проба → регистр) и эхо-откат,
+		// уничтожающий вылеченную версию. Шаг строго добавочный: отказ любого
+		// пункта — только в лог (finalize-declared-*), исход финализации не
+		// меняется.
+		p.finalizeDeclaredSize(task, uploadedEntry(task, ino, size, mtime))
 	} else {
 		// U18-α replace-after-upload: удалить локальный файл и пересоздать
 		// его createEntry-примитивом (тот же, что walk) — дегидратированный
