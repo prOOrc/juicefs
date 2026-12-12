@@ -41,6 +41,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,6 +56,21 @@ import (
 // 4 MiB»; проверка отмены — между порциями; проба U4 — выравнивание и
 // размер буфера TRANSFER_DATA).
 const fetchBlock = 4 << 20
+
+// fetchProbeTimeout — верхняя граница асинхронной FETCH-пробы (change
+// cfapi-delete-fetch-terminal, задача 2.1): ограничивает backendEntryStat
+// (List backend) в горутине пробы. cfapi/Lstat-вызовы ctx не принимают —
+// на патологическом пути горутина может зависнуть в syscall до его
+// разблокировки; это принятый компромисс: проба вне воркер-пула, слоты
+// воркеров не исчерпывает, ответ фильтру уже передан.
+const fetchProbeTimeout = 30 * time.Second
+
+// fetchWatchdogTimeout — сторожевой интервал сессии FETCH (задача 2.3):
+// принятая сессия, не достигшая терминального ответа за это время,
+// фиксируется в журнале Warn с фазой, на которой остановлена, и путём
+// (спека «Диагностика незавершённой сессии»). Таймер не блокирует горячий
+// путь и не вмешивается в обслуживание очереди остальными воркерами.
+const fetchWatchdogTimeout = 60 * time.Second
 
 // fetchFile — открытый для чтения файл: минимальная поверхность *fs.File,
 // нужная гидрации. Реальная реализация — *fs.File (fs.FileSystem.Open
@@ -180,17 +196,50 @@ func (p *Provider) fetchOverflowDrain(ctx context.Context, d *cfapi.Dispatcher, 
 
 // handleFetchData обслуживает одно задание гидрации: разрешение inode →
 // путь, чтение backend порциями, ровно один CfExecute(TRANSFER_DATA) —
-// с данными или с кодом отказа (инвариант design.md).
+// с данными или с кодом отказа (инвариант design.md). Терминальность
+// (change cfapi-delete-fetch-terminal, задача 2.1, ремонт P2): ответ
+// фильтру передаётся СРАЗУ после чтения; FETCH-проба перенесена ПОСЛЕ
+// ответа — fire-and-forget горутина с bounded ctx. Стенд-локализация
+// 12.12 (раунды 1–2: read → read-ok → probe без probe-ok ~60 с): проба
+// в пути ответа выполняла синхронный I/O по гидрируемому пути
+// (PlaceholderStandardInfoByPath + Lstat) и блокировалась на локе
+// фильтра, который сам ждал ответ FETCH (circular wait), — сессии
+// терминались только по таймаутам фильтра с протухшими ключами
+// (transfer-fail err=CfExecute) и перезапускались по кругу.
 func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) {
-	// Датчик активной гидрации (change add-progress-markers): инкремент/
-	// декремент вокруг задания — активен весь срок, включая ответ фильтру.
+	// Датчик активной гидрации (change add-progress-markers): инкремент на
+	// срок ответа фильтру; декремент — в finish, вместе с Complete (до
+	// старта асинхронной пробы — проба активностью сессии не считается).
 	p.progress.hydrateActive.Add(1)
-	defer p.progress.hydrateActive.Add(-1)
-	defer func() {
-		if d, ok := p.dispatch.(*cfapi.Dispatcher); ok {
-			d.Complete(job)
+	// Фаза сессии для сторожа (задача 2.3): атомарная строка, обновляется
+	// перед каждым маркером фазы; сторож читает её без блокировок.
+	var phase atomic.Value // string
+	phase.Store("accepted")
+	// Терминал сессии (задачи 2.1/2.3): ровно один раз — при завершении
+	// ОТВЕТА (после TransferData), до старта асинхронной пробы; defer —
+	// страховка от паники: задание снято с учёта, датчик активности не течёт.
+	var finished atomic.Bool
+	finish := func() {
+		if finished.CompareAndSwap(false, true) {
+			p.progress.hydrateActive.Add(-1)
+			if d, ok := p.dispatch.(*cfapi.Dispatcher); ok {
+				d.Complete(job)
+			}
 		}
-	}()
+	}
+	defer finish()
+	// Сторожевой таймер сессии (задача 2.3): time.AfterFunc не блокирует
+	// горячий путь и не держит воркер; при срабатывании — Warn с фазой,
+	// на которой сессия остановлена, и путём. Останавливается в момент
+	// терминала; finished-проверка гасит гонку срабатывания с терминалом.
+	watchdog := time.AfterFunc(fetchWatchdogTimeout, func() {
+		if finished.Load() {
+			return // терминал достигнут в гонке со срабатыванием таймера
+		}
+		ph, _ := phase.Load().(string)
+		logger.Warnf("fetch-watchdog path=%s fileID=%d: no terminal answer within %s (last phase=%s)", job.Path, job.FileID, fetchWatchdogTimeout, ph)
+	})
+	defer watchdog.Stop()
 	// Инструментирование пробы U3 (этап 3): FileIdentity передаётся в
 	// параметрах FETCH_DATA — задание логируется целиком (Debug). Точка
 	// таймлайна FETCH «получение колбэка» (задача 1.2) + идентичность
@@ -204,11 +253,14 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// Маркер фазы «чтение backend» (change cfapi-delete-fetch-terminal,
 	// задача 1.1): границы фаз для локализации park-point (design.md) —
 	// P1 = нет этого маркера после принятого колбэка.
+	phase.Store("read")
 	logger.Debugf("fetch %s: fetch-phase=read off=%d len=%d", job.Path, job.RequiredOffset, job.RequiredLength)
 	status, buf, length, release := p.readFetch(ctx, job)
 	if status == cfapi.StatusSuccess {
+		phase.Store("read-ok")
 		logger.Debugf("fetch %s: fetch-phase=read-ok len=%d", job.Path, length)
 	} else {
+		phase.Store("read-err")
 		logger.Debugf("fetch %s: fetch-phase=read-err status=%#x len=%d", job.Path, uint32(status), length)
 	}
 	// Буфер живёт до ответа фильтру (release defer'ом): CfExecute читает
@@ -217,21 +269,6 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	defer release()
 	if length > 0 && length <= int64(len(buf)) {
 		buf = buf[:length] // буфер начинается на странице-выровненной базе; срез — ровно передаваемые данные
-	}
-	// FETCH-проба (change cfapi-fetch-hydration-commitment, design.md):
-	// гидрация, начавшаяся на in-sync плейсхолдере с S_p != S_b, регистрируется
-	// до передачи данных — по закрытии файла коммит выполняет
-	// commitHydrationAfterClose (ingest.go), страховкой остаётся гвард
-	// выгрузки uploadSizeGuard. Проба — только чтение метаданных, состав и
-	// способ передачи данных не меняются (Non-goal).
-	// Маркер фазы «проба» (задача 1.1): P2 = read есть, probe-финала нет —
-	// проба выполняет синхронный I/O по гидрируемому пути в callback-горутине.
-	logger.Debugf("fetch %s: fetch-phase=probe", job.Path)
-	probeErr := p.probeFetchMismatch(ctx, job)
-	if probeErr != nil {
-		logger.Debugf("fetch %s: fetch-phase=probe-fail err=%v", job.Path, probeErr)
-	} else {
-		logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
 	}
 	// Отказ гидрации: в ответе ОБЯЗАН стоять ЗАПРОШЕННЫЙ диапазон — Length=0
 	// фильтр отвергает ERROR_CLOUD_FILE_INVALID_REQUEST (0x8007017c, живой
@@ -248,9 +285,9 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		answerLength = job.RequiredLength
 	}
 	transferStart := time.Now()
-	// Маркер фазы «передача фильтру» (задача 1.1): перед CfExecute —
-	// P3 = probe есть, transfer-финала нет (CfExecute блокирован фильтром).
-	// len — фактический ответ (отказная передача несёт запрошенный диапазон).
+	// Маркер фазы «передача фильтру» (задача 1.1). len — фактический ответ
+	// (отказная передача несёт запрошенный диапазон).
+	phase.Store("transfer")
 	logger.Debugf("fetch %s: fetch-phase=transfer len=%d status=%#x", job.Path, answerLength, uint32(status))
 	transferErr := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf)
 	if transferErr != nil {
@@ -269,17 +306,47 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	} else {
 		p.progress.hydrateFailed.Add(1)
 	}
-	// Финал фазы передачи (задача 1.1): между transfer и transfer-ok/fail —
-	// park-точка P3; ок/отказ — по ошибке CfExecute, не по статусу гидрации
-	// (отказный ответ фильтру — штатная передача).
+	// Финал фазы передачи (задача 1.1); ок/отказ — по ошибке CfExecute, не
+	// по статусу гидрации (отказный ответ фильтру — штатная передача).
 	if transferErr != nil {
+		phase.Store("transfer-fail")
 		logger.Debugf("fetch %s: fetch-phase=transfer-fail err=%v", job.Path, transferErr)
 	} else {
+		phase.Store("transfer-ok")
 		logger.Debugf("fetch %s: fetch-phase=transfer-ok bytes=%d", job.Path, answerLength)
 	}
-	// Замер M2 (design.md D11, задача 3.5): длительность и байты задания.
+	// Замер M2 (design.md D11, задача 3.5): длительность и байты задания
+	// (срок ответа фильтру — проба в замер не входит).
 	logger.Debugf("FETCH_DATA done: fileID=%d status=%#x bytes=%d dur=%s",
 		job.FileID, uint32(status), length, time.Since(started).Truncate(time.Microsecond))
+	// Терминал: ответ фильтру завершён — Complete и датчик активности
+	// снимаются ДО старта асинхронной пробы (задачи 2.1/2.3): воркер пула
+	// освобождён, сессия достигла терминала независимо от пробы и от
+	// последующих close-уведомлений.
+	finish()
+	// FETCH-проба ПОСЛЕ ответа (задача 2.1, ремонт P2 «Не-блокирующая
+	// проба FETCH»; change cfapi-fetch-hydration-commitment — семантика
+	// регистрации): гидрация, начавшаяся на in-sync плейсхолдере с S_p != S_b,
+	// регистрируется в needsResize — по закрытии файла коммит выполняет
+	// commitHydrationAfterClose (ingest.go), страховкой остаётся гвард
+	// выгрузки uploadSizeGuard. Fire-and-forget горутина вне воркер-пула:
+	// зависший syscall пробы (cfapi/Lstat ctx не принимают) не удерживает
+	// воркер и не исчерпывает слоты пула — принятый компромисс, горутина
+	// может дожить до конца такого syscall'а. Ошибка пробы только
+	// логируется (поведение регистрации не меняется); bounded ctx
+	// ограничивает List backend в backendEntryStat.
+	go func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), fetchProbeTimeout)
+		defer cancel()
+		phase.Store("probe")
+		logger.Debugf("fetch %s: fetch-phase=probe", job.Path)
+		probeErr := p.probeFetchMismatch(probeCtx, job)
+		if probeErr != nil {
+			logger.Debugf("fetch %s: fetch-phase=probe-fail err=%v", job.Path, probeErr)
+			return
+		}
+		logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
+	}()
 }
 
 // readFetch читает данные задания: путь по inode (индекс, промах —
@@ -404,12 +471,15 @@ func (p *Provider) initiatorOf(key cfapi.ConnectionKey) string {
 // probeFetchMismatch — FETCH-проба (change cfapi-fetch-hydration-commitment,
 // design.md): гидрация, начавшаяся на in-sync плейсхолдере с объявленным
 // размером S_p, отличным от размера бэкенд-записи S_b, регистрируется в
-// needsResize до передачи данных. Только чтение метаданных (STANDARD-запрос
-// через istore + свежий List каталога backend); горячий путь — одна проба на
-// callback, при равных размерах ни записи в регистр, ни логов (D7). Любой
-// отказ пробы — маркер fetch-probe-failed, регистр не трогается, передача
-// данных идёт как раньше (спека «Ошибка чтения состояния на FETCH»).
-// Возврат ошибки — только для маркера фазы probe-fail (change
+// needsResize. Смена cfapi-delete-fetch-terminal (задача 2.1, ремонт P2):
+// вызывается ПОСЛЕ ответа фильтру — в fire-and-forget горутине; раньше проба
+// стояла в пути ответа до TransferData и её синхронный I/O по гидрируемому
+// пути (STANDARD-запрос + Lstat) блокировался на локе фильтра (стенд 12.12:
+// circular wait с FETCH). Только чтение метаданных (STANDARD-запрос через
+// istore + свежий List каталога backend); при равных размерах ни записи в
+// регистр, ни логов (D7). Любой отказ пробы — маркер fetch-probe-failed,
+// регистр не трогается (спека «Ошибка чтения состояния на FETCH»). Возврат
+// ошибки — только для маркера фазы probe-fail (change
 // cfapi-delete-fetch-terminal, задача 1.1): поведение не меняется.
 func (p *Provider) probeFetchMismatch(ctx context.Context, job *cfapi.FetchDataJob) error {
 	// Без NormalizedPath (фильтр не прислал — поле опционально) пробовать не

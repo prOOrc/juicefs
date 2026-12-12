@@ -5517,12 +5517,15 @@ func TestFetchHydrationCommitChain(t *testing.T) {
 
 	// --- Фаза 1: FETCH-проба пишет запись; close при оставшемся in-sync —
 	// verify-коммит метаданными backend, задача выгрузки не создаётся.
+	// Проба асинхронна (change cfapi-delete-fetch-terminal, задача 2.1):
+	// запись появляется после передачи ответа — тест дожидается её.
 	job := fetchJob(7, 0, 18)
 	job.Path = local
 	handleFetchData(context.Background(), p, job)
-	if _, ok := p.needsResize.Pending("/chain.bin"); !ok {
-		t.Fatal("FETCH не записал регистр (S_p=4, S_b=18)")
-	}
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/chain.bin")
+		return ok
+	})
 	if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 7}, false); ok {
 		t.Fatal("задача создана после verify-коммита закрытия")
 	}
@@ -5562,9 +5565,10 @@ func TestFetchHydrationCommitChain(t *testing.T) {
 	job2 := fetchJob(7, 0, 18)
 	job2.Path = local
 	handleFetchData(context.Background(), p, job2)
-	if _, ok := p.needsResize.Pending("/chain.bin"); !ok {
-		t.Fatal("повторный FETCH не перезавёл запись регистра")
-	}
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/chain.bin")
+		return ok
+	}) // повторный FETCH перезавёл запись (проба асинхронна)
 	if err := os.WriteFile(local, patternBytes(18), 0o644); err != nil {
 		t.Fatalf("write 18: %v", err)
 	}
@@ -5599,9 +5603,8 @@ func TestFetchHydrationCommitChain(t *testing.T) {
 		t.Error("запись регистра не снята ремонтом гвара")
 	}
 	// Цепочка маркеров (M1-M2): проба → коммит close (verify) → skip → гвард.
-	if n := hook.count("fetch-mismatch"); n != 2 {
-		t.Errorf("маркер fetch-mismatch: %d, ожидается 2", n)
-	}
+	// Маркеры пробы асинхронны — дожидаемся обоих.
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 2 })
 	if n := hook.count("fetch-commit-ok point=close mode=verify"); n != 1 {
 		t.Errorf("fetch-commit-ok point=close mode=verify: %d, ожидается 1", n)
 	}

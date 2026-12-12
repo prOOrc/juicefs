@@ -673,7 +673,9 @@ func newFetchProbeProvider(t *testing.T, rootEntries []BackendEntry) (*Provider,
 }
 
 // TestFetchProbeEqualSizesNoRegistry — горячий путь (D7): размеры равны —
-// регистр пуст, маркеров нет, передача данных как раньше.
+// регистр пуст, маркеров нет, передача данных как раньше. Проба асинхронна
+// (change cfapi-delete-fetch-terminal, задача 2.1) — тест дожидается её
+// финального маркера, прежде чем судить об отсутствии записи.
 func TestFetchProbeEqualSizesNoRegistry(t *testing.T) {
 	data := patternBytes(18)
 	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
@@ -693,6 +695,11 @@ func TestFetchProbeEqualSizesNoRegistry(t *testing.T) {
 	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
 		t.Fatalf("передача нарушена пробой: %+v", calls)
 	}
+	// Проба асинхронна — дожидаемся её листинга backend (после него вердикт
+	// «равные размеры» вынесен, состояние регистра финально); Debug-маркеры
+	// фаз на уровне Info-логгера не выдаются.
+	lister := p.backend.(*fakeBackend)
+	waitFor(t, func() bool { return lister.listCalls() >= 1 })
 	if _, ok := p.needsResize.Pending("/file.bin"); ok {
 		t.Error("регистр записан при равных размерах")
 	}
@@ -705,7 +712,8 @@ func TestFetchProbeEqualSizesNoRegistry(t *testing.T) {
 }
 
 // TestFetchProbeMismatchInSyncRecords — спека «In-sync плейсхолдер, размеры
-// расходятся»: запись (S_p, S_b) в регистре до передачи данных, маркер
+// расходятся»: запись (S_p, S_b) в регистре появляется асинхронно после
+// передачи данных (change cfapi-delete-fetch-terminal, задача 2.1), маркер
 // fetch-mismatch, данные переданы.
 func TestFetchProbeMismatchInSyncRecords(t *testing.T) {
 	data := patternBytes(18)
@@ -726,16 +734,15 @@ func TestFetchProbeMismatchInSyncRecords(t *testing.T) {
 	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
 		t.Fatalf("передача нарушена пробой: %+v", calls)
 	}
-	e, ok := p.needsResize.Pending("/file.bin")
-	if !ok {
-		t.Fatal("записи в регистре нет")
-	}
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/file.bin")
+		return ok
+	})
+	e, _ := p.needsResize.Pending("/file.bin")
 	if e.Declared != 4 || e.Backend != int64(len(data)) {
 		t.Errorf("запись = (%d, %d), ожидается (4, %d)", e.Declared, e.Backend, len(data))
 	}
-	if n := hook.count("fetch-mismatch"); n != 1 {
-		t.Errorf("маркер fetch-mismatch: %d, ожидается 1", n)
-	}
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 })
 }
 
 // TestFetchProbeMismatchModifiedNoRecord — спека «Плейсхолдер с правкой
@@ -758,16 +765,15 @@ func TestFetchProbeMismatchModifiedNoRecord(t *testing.T) {
 	if len(store.transferCalls()) != 1 {
 		t.Fatalf("передача не состоялась: %d ответов", len(store.transferCalls()))
 	}
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 }) // проба добежала
 	if _, ok := p.needsResize.Pending("/file.bin"); ok {
 		t.Error("регистр записан на не in-sync плейсхолдере (D2)")
-	}
-	if n := hook.count("fetch-mismatch"); n != 1 {
-		t.Errorf("маркер fetch-mismatch: %d, ожидается 1", n)
 	}
 }
 
 // TestFetchProbeErrorStillTransfers — спека «Ошибка чтения состояния на
-// FETCH»: fetch-probe-failed, регистр пуст, передача идёт.
+// FETCH» и F2 (задача 3.3): асинхронная проба при ошибке не кладёт запись
+// в регистр; fetch-probe-failed, передача идёт.
 func TestFetchProbeErrorStillTransfers(t *testing.T) {
 	data := patternBytes(18)
 	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
@@ -789,17 +795,15 @@ func TestFetchProbeErrorStillTransfers(t *testing.T) {
 	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
 		t.Fatalf("передача нарушена отказом пробы: %+v", calls)
 	}
+	waitFor(t, func() bool { return hook.count("fetch-probe-failed") == 1 }) // проба добежала до отказа
 	if _, ok := p.needsResize.Pending("/file.bin"); ok {
-		t.Error("регистр записан при отказавшей пробе")
-	}
-	if n := hook.count("fetch-probe-failed"); n != 1 {
-		t.Errorf("маркер fetch-probe-failed: %d, ожидается 1", n)
+		t.Error("регистр записан при отказавшей пробе (F2)")
 	}
 }
 
 // TestFetchProbeKeyMatchesIngestTask — R8: ключ записи регистра совпадает
 // с ключом задачи ingest (та же нормализация lower fsPath) — иначе регистр
-// пуст для гвара/коммита.
+// пуст для гвара/коммита. Запись появляется асинхронно — тест дожидается.
 func TestFetchProbeKeyMatchesIngestTask(t *testing.T) {
 	data := patternBytes(18)
 	p, fbackend, _, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
@@ -817,7 +821,348 @@ func TestFetchProbeKeyMatchesIngestTask(t *testing.T) {
 	// ровно то, чем проба адресует регистр.
 	fsPath := p.fsPathOf(job.Path)
 	task := ingestTask{fsPath: fsPath, key: strings.ToLower(fsPath)}
-	if _, ok := p.needsResize.Pending(task.key); !ok {
-		t.Fatalf("регистр пуст для ключа задачи %q (fsPath=%q, local=%q)", task.key, fsPath, job.Path)
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending(task.key)
+		return ok
+	})
+}
+
+// --- T-серия (change cfapi-delete-fetch-terminal, задачи 3.1–3.2): ---
+// --- инвариант порядка «TransferData раньше пробы».                ---
+
+// callOrder — упорядоченный журнал вызовов store/istore/lister для
+// инварианта порядка T-серии: ответ фильтру (TransferData) обязан
+// состояться раньше первого обращения пробы к фактам плейсхолдера
+// (PlaceholderFacts/StandardInfo) и к листеру backend (спека «Проба на
+// гидрируемом пути»: запрос состояния не выполняется синхронно в
+// callback-горутине до передачи ответа фильтру).
+type callOrder struct {
+	mu    sync.Mutex
+	items []string
+}
+
+func (o *callOrder) add(item string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.items = append(o.items, item)
+}
+
+// firstIndex — индекс первого вызова метки (-1 — не было).
+func (o *callOrder) firstIndex(item string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i, v := range o.items {
+		if v == item {
+			return i
+		}
+	}
+	return -1
+}
+
+// count — число вызовов метки.
+func (o *callOrder) count(item string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	n := 0
+	for _, v := range o.items {
+		if v == item {
+			n++
+		}
+	}
+	return n
+}
+
+// snapshot — копия журнала (диагностика отказов).
+func (o *callOrder) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.items...)
+}
+
+// orderStore — обёртка fakeStore: TransferData журналируется в callOrder
+// (точка отсчёта инварианта — терминальный ответ фильтру).
+type orderStore struct {
+	*fakeStore
+	order *callOrder
+}
+
+func (s *orderStore) TransferData(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, status cfapi.NTStatus, offset, length int64, buf []byte) error {
+	s.order.add("transfer")
+	return s.fakeStore.TransferData(conn, transferKey, requestKey, status, offset, length, buf)
+}
+
+// orderIngestStore — обёртка fakeIngestStore: запросы фактов/STANDARD
+// журналируются в callOrder; gate (если задан) блокирует PlaceholderFacts —
+// симуляция блокирующего I/O по гидрируемому пути (F1: ответ фильтру
+// не ждёт пробу).
+type orderIngestStore struct {
+	*fakeIngestStore
+	order *callOrder
+	gate  chan struct{}
+}
+
+func (s *orderIngestStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	s.order.add("facts")
+	if s.gate != nil {
+		<-s.gate // проба «зависла» на I/O гидрируемого пути
+	}
+	return s.fakeIngestStore.PlaceholderFacts(path)
+}
+
+func (s *orderIngestStore) StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, error) {
+	s.order.add("standard-info")
+	return s.fakeIngestStore.StandardInfo(path)
+}
+
+// orderBackend — обёртка fakeBackend: List журналируется (вторая половина
+// пробы — свежий листинг каталога backend).
+type orderBackend struct {
+	*fakeBackend
+	order *callOrder
+}
+
+func (b *orderBackend) List(ctx context.Context, dir string) ([]BackendEntry, error) {
+	b.order.add("backend-list")
+	return b.fakeBackend.List(ctx, dir)
+}
+
+// newFetchOrderProvider — провайдер T-серии: как newFetchProbeProvider, но
+// store/istore/lister обёрнуты журналом порядка callOrder (обёртки
+// прозрачны — setFacts/transferCalls работают как у оригиналов).
+func newFetchOrderProvider(t *testing.T, rootEntries []BackendEntry) (*Provider, *fakeFetchBackend, *orderStore, *orderIngestStore, *callOrder, *Index) {
+	t.Helper()
+	p, fbackend, store, idx, _ := newFetchTestProvider(t)
+	order := &callOrder{}
+	fstore := newFakeIngestStore(&opLog{})
+	ostore := &orderStore{fakeStore: store, order: order}
+	istore := &orderIngestStore{fakeIngestStore: fstore, order: order}
+	lister := &orderBackend{fakeBackend: &fakeBackend{dirs: map[string][]BackendEntry{"/": rootEntries}}, order: order}
+	p.store = ostore
+	p.istore = istore
+	p.backend = lister
+	return p, fbackend, ostore, istore, order, idx
+}
+
+// fetchOrderMismatchScenario — общий сценарий T-серии: in-sync плейсхолдер
+// с объявленным размером 4 против backend-записи 18 байт, данные в
+// fetchBackend, путь в индексе.
+func fetchOrderMismatchScenario(t *testing.T) (*Provider, *fakeFetchBackend, *orderStore, *orderIngestStore, *callOrder, string) {
+	t.Helper()
+	data := patternBytes(18)
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: true})
+	return p, fbackend, store, facts, order, filepath.Join(p.root, "file.bin")
+}
+
+// assertTransferBeforeProbe — инвариант порядка: в журнале TransferData
+// стоит раньше первого обращения пробы к фактам и к листеру backend.
+// Дожидается, пока проба добежит до фактов и листинга (иначе сравнение
+// позиций бессмысленно).
+func assertTransferBeforeProbe(t *testing.T, order *callOrder) {
+	t.Helper()
+	waitFor(t, func() bool { return order.firstIndex("facts") >= 0 })
+	waitFor(t, func() bool { return order.firstIndex("backend-list") >= 0 })
+	if ti, fi := order.firstIndex("transfer"), order.firstIndex("facts"); ti >= fi {
+		t.Errorf("проба в пути ответа: facts@%d не позже transfer@%d (журнал: %v)", fi, ti, order.snapshot())
+	}
+	if ti, bi := order.firstIndex("transfer"), order.firstIndex("backend-list"); ti >= bi {
+		t.Errorf("листинг в пути ответа: backend-list@%d не позже transfer@%d", bi, ti)
+	}
+}
+
+// TestFetchOrderTransferBeforeProbeMismatch — T-A (инвариант порядка,
+// задача 3.2; in-sync с расхождением): ответ фильтру (TransferData)
+// фиксируется раньше первого обращения пробы к фактам плейсхолдера и
+// листеру backend; Complete снял задание с учёта к моменту возврата
+// обработчика (не ждёт пробу); запись регистра (4, 18) появляется
+// асинхронно, маркер fetch-mismatch — один.
+func TestFetchOrderTransferBeforeProbeMismatch(t *testing.T) {
+	data := patternBytes(18)
+	p, _, store, _, order, local := fetchOrderMismatchScenario(t)
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = local
+	handleFetchData(context.Background(), p, job)
+
+	// Ответ фильтру терминален: ровно один TransferData с данными байт-в-байт,
+	// задание снято с учёта (Complete до пробы).
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	if d := p.dispatch.(*cfapi.Dispatcher); d.ActiveFetch() != 0 {
+		t.Errorf("задание не снято с учёта к моменту возврата обработчика: ActiveFetch = %d", d.ActiveFetch())
+	}
+	if order.firstIndex("transfer") != 0 {
+		t.Fatalf("первым вызовом обязан быть TransferData, журнал: %v", order.snapshot())
+	}
+	assertTransferBeforeProbe(t, order)
+
+	// Регистр: запись появляется асинхронно после передачи (спека
+	// «In-sync плейсхолдер, размеры расходятся», поверх ремонта 2.1).
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/file.bin")
+		return ok
+	})
+	if e, _ := p.needsResize.Pending("/file.bin"); e.Declared != 4 || e.Backend != int64(len(data)) {
+		t.Errorf("запись = (%d, %d), ожидается (4, %d)", e.Declared, e.Backend, len(data))
+	}
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 })
+}
+
+// TestFetchOrderEqualSizesNoRegistry — T-B (спека «Размеры совпадают —
+// горячий путь без изменений»): ответ как раньше; проба добегает и не
+// трогает регистр.
+func TestFetchOrderEqualSizesNoRegistry(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: int64(len(data)), InSync: true})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	assertTransferBeforeProbe(t, order) // дожидается и листинга пробы
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан при равных размерах")
+	}
+	if n := hook.count("fetch-mismatch"); n != 0 {
+		t.Errorf("маркер fetch-mismatch на горячем пути: %d", n)
+	}
+}
+
+// TestFetchOrderNotInSyncNoRegistry — T-C (спека «Плейсхолдер с правкой
+// пользователя»): не in-sync — ответ как раньше, регистр не изменяется.
+func TestFetchOrderNotInSyncNoRegistry(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: false})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	if len(store.transferCalls()) != 1 {
+		t.Fatalf("передача не состоялась: %d ответов", len(store.transferCalls()))
+	}
+	assertTransferBeforeProbe(t, order)
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 }) // проба добежала до вердикта
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан на не in-sync плейсхолдере (D2)")
+	}
+}
+
+// TestFetchProbeAsyncTerminalWithoutClose — F1 (задача 3.3; delete-переход
+// без close): проба блокирована на I/O гидрируемого пути (gate в фактах),
+// но обработчик терминален без неё — ответ фильтру передан, задание снято
+// с учёта; после выпуска gate проба добегает и пишет регистр.
+func TestFetchProbeAsyncTerminalWithoutClose(t *testing.T) {
+	data := patternBytes(18)
+	p, _, store, facts, order, local := fetchOrderMismatchScenario(t)
+	gate := make(chan struct{})
+	facts.gate = gate
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = local
+	handleFetchData(context.Background(), p, job)
+
+	// Терминал при заблокированной пробе: ответ передан, Complete снял.
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача не состоялась при блокированной пробе: %+v", calls)
+	}
+	if d := p.dispatch.(*cfapi.Dispatcher); d.ActiveFetch() != 0 {
+		t.Errorf("Complete ждёт пробу: ActiveFetch = %d при блокированном facts", d.ActiveFetch())
+	}
+	// Проба вошла в блокирующий I/O — записи в регистре ещё нет и быть
+	// не может (gate держит её до выпуска).
+	waitFor(t, func() bool { return order.firstIndex("facts") >= 0 })
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Fatal("регистр записан до завершения блокированной пробы (ответ ждал пробу)")
+	}
+	// Выпуск gate: проба добегает — регистр и маркер появляются.
+	close(gate)
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/file.bin")
+		return ok
+	})
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 })
+}
+
+// TestFetchPoolTearDownNoActiveSessions — F3 (инвариант TearDown, задача
+// 3.3): очередь FETCH, разобранная пулом при включённой асинхронной пробе,
+// после остановки не оставляет открытых FETCH-сессий (ActiveFetch == 0) и
+// утечек горутин (тест дожидается завершения пробных горутин по числу
+// обращений к фактам).
+func TestFetchPoolTearDownNoActiveSessions(t *testing.T) {
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "t.bin", Inode: 7, Size: 18}})
+	data := patternBytes(18)
+	fbackend.files["/t.bin"] = data
+	if err := idx.Put(7, "/t.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "t.bin"), placeholderFacts{Declared: 4, InSync: true})
+	d := p.dispatch.(*cfapi.Dispatcher)
+
+	baseline := runtime.NumGoroutine()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	const workers = 2
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			p.fetchWorker(context.Background(), d, stop)
+		}()
+	}
+	const jobs = 4
+	for i := 0; i < jobs; i++ {
+		job := fetchJob(7, 0, int64(len(data)))
+		job.Path = filepath.Join(p.root, "t.bin")
+		job.RequestKey = cfapi.RequestKey(2000 + i) // уникальные пары ключей
+		if err := d.OnFetchData(job); err != nil {
+			t.Fatalf("OnFetchData(%d): %v", i, err)
+		}
+	}
+	waitFor(t, func() bool { return len(store.transferCalls()) == jobs })
+	close(stop)
+	wg.Wait()
+
+	// Инвариант TearDown: нет открытых FETCH-сессий.
+	if d.ActiveFetch() != 0 {
+		t.Errorf("ActiveFetch = %d, ожидается 0 (нет открытых сессий)", d.ActiveFetch())
+	}
+	// Пробные горутины добегают (по одной на задание) — утечки нет.
+	waitFor(t, func() bool { return order.count("facts") == jobs })
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > baseline {
+		t.Errorf("утечка горутин: было %d, стало %d", baseline, n)
 	}
 }
