@@ -58,7 +58,7 @@
       не про декомпозицию — переписать
 - [x] 8.b Комментарий cntOutOfSync (events_apply.go:77): привязка к reconcile.go
       в тиках устарела — исправить привязку
-- [ ] 8.в Док applyFileRenamed (events_apply.go:958-963): дополнить identity-first
+- [x] 8.в Док applyFileRenamed (events_apply.go:958-963): дополнить identity-first
       (:966-979, echo-identity D5-D7)
 - [x] 8.г TestIngestBlockedJournalRetainedCooldownDoubles (ingest_test.go:1465-1480):
       defer windows.CloseHandle(h) по образцу соседей (:1197-1200, :1237, :3126)

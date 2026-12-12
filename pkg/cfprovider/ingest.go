@@ -285,6 +285,12 @@ type ingestStore interface {
 	StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, error)
 	// SetInSync — CfSetInSyncState(InSyncStateInSync) по пути.
 	SetInSync(path string) error
+	// SetInSyncState — CfSetInSyncState с явным состоянием (change
+	// insync-size-mismatch-gate, E2): сброс залипшего in-sync гейтом
+	// расхождения воркера (InSyncStateNotInSync) — тот же примитив
+	// CfOpenFileWithOplock, состояние параметром (SetInSync — частный случай
+	// с InSyncStateInSync; биндинг cfapi.SetInSyncStateByPath).
+	SetInSyncState(path string, state uint32) error
 	// AnswerDelete — ACK_DELETE на уведомление NOTIFY_DELETE (U19; каталоги
 	// — тот же колбэк с флагом IS_DIRECTORY): ровно один ответ на уведомление,
 	// любой исход обработки.
@@ -1458,6 +1464,39 @@ func (p *Provider) skipKnownUnchanged(ctx context.Context, f statSource, fsPath 
 	return skip
 }
 
+// verifyInsyncDivergence — верификация расхождения in-sync плейсхолдера
+// перед пропуском задачи (change insync-size-mismatch-gate, design.md §3):
+// локальные размер/mtime (StatOf — os.Lstat, логический размер плейсхолдера)
+// против записи backend родительского каталога (backendEntryStat — свежий
+// List БЕЗ кэша; частота редка по построению — вызов только на in-sync
+// skip задач, поставленных walk-ом, memo намеренно не делается, риск R7)
+// через готовый compareVersion (freshness.go). diverged — только
+// freshLocalNewer: гейт повторяет решение walk на свежем List, строго
+// консервативнее walk. Не-файл, ошибки stat/листа, запись отсутствует,
+// запись-каталог, вердикт не freshLocalNewer — не diverged (err — причина
+// для строки лога; nil при «верного вердикта нет»): гейт не имеет права
+// превращать неопределённость в сброс состояния (spec «Нет доказательства»).
+func (p *Provider) verifyInsyncDivergence(ctx context.Context, task ingestTask) (diverged bool, localSize, backendSize int64, err error) {
+	size, mtime, isDir, serr := osStore{}.StatOf(task.local)
+	if serr != nil {
+		return false, 0, 0, serr
+	}
+	if isDir {
+		return false, 0, 0, fmt.Errorf("%s is a directory", task.local)
+	}
+	be, berr := p.backendEntryStat(ctx, task.fsPath)
+	if berr != nil {
+		return false, 0, 0, berr
+	}
+	if be.IsDir {
+		return false, 0, 0, fmt.Errorf("%s: backend entry is a directory", task.fsPath)
+	}
+	if compareVersion(size, mtime, be) != freshLocalNewer {
+		return false, 0, 0, nil
+	}
+	return true, size, be.Size, nil
+}
+
 // backendHasEntry — существует ли запись backend по пути (проверка ложного
 // ENOENT при rename: цель есть — запись валидна).
 func (p *Provider) backendHasEntry(mctx meta.Context, fsPath string) bool {
@@ -2031,8 +2070,42 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		}
 	}
 	if isPlaceholder && inSync {
-		logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
-		return nil
+		// Гейт расхождения (change insync-size-mismatch-gate, design.md §3):
+		// in-sync по STANDARD-запросу не гарантирует совпадения с backend —
+		// правка при живом оплока-держателе или при выключенном serve
+		// оставляет флаг, а поставленная walk-ом выгрузка такого плейсхолдера
+		// прежде гасла здесь (broken promise). Верификация свежим List:
+		// не freshLocalNewer (в т.ч. устаревший листинг walk-а — бэкенд уже
+		// равен локальной записи) — пропуск как прежде, состояние не тронуто.
+		diverged, localSize, backendSize, verr := p.verifyInsyncDivergence(ctx, task)
+		if verr != nil || !diverged {
+			// «no evidence» и ошибка сверки различимы в диагностике, но в
+			// штатном пропуске причина не печатается (ревью P3: шум «<nil>»).
+			if verr != nil {
+				logger.Debugf("ingest %s: already in sync, skipped (gate error: %v)", task.fsPath, verr)
+			} else {
+				logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
+			}
+			return nil
+		}
+		logger.Infof("ingest %s: in-sync placeholder diverged from backend; local=%d backend=%d [insync_size_mismatch_gate]", task.fsPath, localSize, backendSize)
+		// Сброс залипшего in-sync под бюджетом (мы под uploadPathLock).
+		// Гард реестра зависших вызовов ПЕРЕД сбросом (R4, паттерн
+		// applyFileRenamed): поздний брошенный SetInSync поверх нашего
+		// NotInSync законсервировал бы расхождение (эффект применён фильтром,
+		// хотя late снял запись). Ошибка/таймаут сброса (живой держатель) —
+		// задача НЕ прерывается: продолжается по бюджетам выгрузки; запись
+		// stuck сбросом не ставится (реестр — для фаз выгрузки, занял бы путь
+		// против последующих задач).
+		if p.ingestStuckGate(task.key) {
+			logger.Warnf("ingest %s: in-sync reset skipped: stuck registry live [insync_reset_failed]", task.fsPath)
+		} else if rerr := p.setInSyncStateBounded(ctx, task.local); rerr != nil {
+			logger.Warnf("ingest %s: in-sync reset failed: %v [insync_reset_failed]", task.fsPath, rerr)
+		}
+		// Дальше задача идёт как not-in-sync: кулдаун → реестр stuck →
+		// открытие → skipKnownUnchanged (бэкенд 6 vs локально 23 → mismatch →
+		// выгрузка) → finalize → честный MarkInSync.
+		inSync = false
 	}
 	// Кулдаун заблокированного источника (change cfapi-ingest-open-budget,
 	// после skip-гейта до mctx): недавний исход «занят» по пути — задача
@@ -2513,6 +2586,29 @@ func (p *Provider) setInSyncBounded(ctx context.Context, key, local, logPath str
 		p.ingestStuckMark(key, ingestPhaseFinalize, byStop)
 		logger.Warnf("ingest %s: finalize budget %s exceeded on SetInSync; call abandoned [ingest_source_stuck]", logPath, p.ingestFinalizeBudget)
 		return fmt.Errorf("set in-sync (phase finalize): %w", errSourceStuck)
+	}
+	return err
+}
+
+// setInSyncStateBounded — сброс залипшего in-sync гейтом расхождения
+// (change insync-size-mismatch-gate, design.md §3): SetInSyncState по пути
+// с InSyncStateNotInSync под бюджетом финализации — та же морфология
+// callWithBudget, что setInSyncBounded (внутри CfOpenFileWithOplock;
+// дескриптор открывает и закрывает сама SetInSyncStateByPath, E7).
+// Отличия от setInSyncBounded: stuck-реестр для сброса НЕ ведётся — сброс
+// вспомогательное действие, а не фаза выгрузки; запись реестра заняла бы
+// путь против последующих задач (гейт реестра переносил бы их без
+// обращения). Поэтому таймаут — просто ошибка вызывающему (Warn
+// insync_reset_failed, задача продолжается), а late ничего не чистит
+// (нечего — mark нет; вызов оставленной горутины закрыт ею самой).
+func (p *Provider) setInSyncStateBounded(ctx context.Context, local string) error {
+	cctx, cancel := p.boundedCtx(ctx)
+	defer cancel()
+	_, err := callWithBudget(cctx, p.ingestFinalizeBudget, func() (struct{}, error) {
+		return struct{}{}, p.istore.SetInSyncState(local, cfapi.InSyncStateNotInSync)
+	}, func(struct{}, error) {})
+	if lost, _ := budgetLost(cctx, err); lost {
+		return fmt.Errorf("reset in-sync (phase finalize): %w", err)
 	}
 	return err
 }

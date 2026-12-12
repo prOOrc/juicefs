@@ -374,9 +374,23 @@ type fakeIngestStore struct {
 	setSyncGate   chan struct{}
 	setSyncErr    error
 	setSyncs      []string
-	deleteAcks    []fakeAck
-	renameAcks    []fakeAck
-	dehydrateAcks []fakeAck
+	// setSyncStateGate/setSyncStateErr — симуляция блокирующего/отказного
+	// СБРОСА in-sync (change insync-size-mismatch-gate: тот же
+	// CfOpenFileWithOplock под бюджетом финализации); вход фиксируется
+	// строкой insync-state-entered (выполнение — insync-state:).
+	setSyncStateGate chan struct{}
+	setSyncStateErr  error
+	setSyncStates    []fakeSyncState
+	deleteAcks       []fakeAck
+	renameAcks       []fakeAck
+	dehydrateAcks    []fakeAck
+}
+
+// fakeSyncState — фиксация сброса in-sync (change
+// insync-size-mismatch-gate): путь и выставленное состояние.
+type fakeSyncState struct {
+	path  string
+	state uint32
 }
 
 // fakeAck — фиксация ответа на blocked-уведомление (U19).
@@ -434,6 +448,38 @@ func (s *fakeIngestStore) SetInSync(path string) error {
 	s.setSyncs = append(s.setSyncs, path)
 	s.states[path] |= cfapi.PlaceholderStatePlaceholder | cfapi.PlaceholderStateInSync
 	return nil
+}
+
+// SetInSyncState — CfSetInSyncState с явным состоянием (change
+// insync-size-mismatch-gate): успех фиксируется (NotInSync чистит
+// in-sync-бит — модель фильтра), блокировка/отказ — только лог входа
+// (модель CfOpenFileWithOplock под чужим оплока-держателем).
+func (s *fakeIngestStore) SetInSyncState(path string, state uint32) error {
+	s.mu.Lock()
+	gate := s.setSyncStateGate
+	s.mu.Unlock()
+	if gate != nil {
+		s.log.add("insync-state-entered:" + path)
+		<-gate // CfOpenFileWithOplock ждёт разрыва чужого оплока
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.log.add(fmt.Sprintf("insync-state:%s:%d", path, state))
+	if s.setSyncStateErr != nil {
+		return s.setSyncStateErr
+	}
+	s.setSyncStates = append(s.setSyncStates, fakeSyncState{path: path, state: state})
+	s.states[path] &^= cfapi.PlaceholderStateInSync
+	return nil
+}
+
+// setSyncStateCalls — снимок фиксаций сброса in-sync (change
+// insync-size-mismatch-gate: ровно один сброс с InSyncStateNotInSync на
+// доказанное расхождение).
+func (s *fakeIngestStore) setSyncStateCalls() []fakeSyncState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]fakeSyncState(nil), s.setSyncStates...)
 }
 
 func (s *fakeIngestStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
@@ -4062,6 +4108,558 @@ func TestRunIngestOtherHRESULTKnownUploadsAsBefore(t *testing.T) {
 	}
 	if n := len(fstore.convertCalls()); n != 1 {
 		t.Errorf("конверсий = %d, ожидается 1", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Гейт расхождения in-sync плейсхолдера (change insync-size-mismatch-gate,
+// design.md §3/§6): верификация перед in-sync skip, сброс, выгрузка.
+// ---------------------------------------------------------------------------
+
+// gateDivergeLocal — «правка мимо классификации»: реальное содержимое
+// размером size и mtime, выставленный тестом (модель дефекта: append при
+// живом оплок-держателе / правка при выключенном serve — флаг in-sync
+// плейсхолдера не снят).
+func gateDivergeLocal(t *testing.T, p *Provider, name string, size int, mtime time.Time) {
+	t.Helper()
+	local := filepath.Join(p.root, name)
+	if err := os.WriteFile(local, patternBytes(size), 0o644); err != nil {
+		t.Fatalf("write local %s: %v", name, err)
+	}
+	if err := os.Chtimes(local, mtime, mtime); err != nil {
+		t.Fatalf("chtimes %s: %v", name, err)
+	}
+}
+
+// gateDivergedInSyncSetup — сценарий «проглоченная правка» (G1-стиль):
+// файл реально выгружен (gateRealUploadOnce — индекс построен реальной
+// последовательностью), локальная запись дописана (edited против uploaded)
+// с mtime на минуту свежее версии выгрузки, классификация отвечает
+// placeholder in-sync. Листер тест праймит сам (записью entry или своей —
+// варианты вердиктов G2-G8).
+func gateDivergedInSyncSetup(t *testing.T, p *Provider, backend *fakeIngestBackend, fstore *fakeStore, idx *Index, istore *fakeIngestStore, name string, uploaded, edited int) (BackendEntry, string) {
+	t.Helper()
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(uploaded))
+	mtime := time.Unix(entry.MtimeSec, int64(entry.MtimeNsec)).Add(time.Minute)
+	gateDivergeLocal(t, p, name, edited, mtime)
+	local := filepath.Join(p.root, name)
+	istore.setStandard(local, cfapi.InSyncStateInSync)
+	return entry, local
+}
+
+// assertNoInsyncReset — сбросы in-sync не выполнялись (спека «Нет
+// доказательства»: пропуск без изменения состояния плейсхолдера).
+func assertNoInsyncReset(t *testing.T, store *fakeIngestStore) {
+	t.Helper()
+	if resets := store.setSyncStateCalls(); len(resets) != 0 {
+		t.Errorf("сбросы in-sync = %+v, ожидается 0 (состояние не тронуто)", resets)
+	}
+}
+
+// TestRunIngestInSyncLocalNewerResetsAndUploads — G1 (design.md §6, spec
+// «Расхождение подтверждено»): in-sync плейсхолдер с локальной правкой
+// (23 против 10, mtime свежее допуска) не пропускается — верификация
+// свежим List доказывает freshLocalNewer, сброс in-sync (NotInSync),
+// выгрузка донесла контент, финализация вернула in-sync; маркер
+// insync_size_mismatch_gate с обоими размерами в логе. На базовой линии
+// задача гасла в in-sync skip — выгрузки не было никогда.
+func TestRunIngestInSyncLocalNewerResetsAndUploads(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate1.txt"
+	const uploaded, edited = 10, 23
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v (расхождение не прерывает задачу)", err)
+	}
+	resets := store.setSyncStateCalls()
+	if len(resets) != 1 || resets[0].path != local || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Fatalf("сбросы in-sync = %+v, ожидается один NotInSync по %s", resets, local)
+	}
+	if backend.creates != createsBaseline+1 {
+		t.Errorf("creates = %d, ожидается %d (выгрузка после сброса)", backend.creates, createsBaseline+1)
+	}
+	if got := backend.content("/" + name); len(got) != edited {
+		t.Errorf("размер контента backend = %d, ожидается %d (правка донесена)", len(got), edited)
+	}
+	if n := len(store.setSyncs); n != 1 {
+		t.Errorf("SetInSync (финализация) = %d, ожидается 1 (итог in-sync)", n)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 1 {
+		t.Errorf("маркеров insync_size_mismatch_gate = %d, ожидается 1", n)
+	}
+	if n := hook.count(fmt.Sprintf("local=%d backend=%d", edited, uploaded)); n != 1 {
+		t.Errorf("строки гейта с размерами local=%d backend=%d нет (%d)", edited, uploaded, n)
+	}
+	if n := hook.count("[insync_reset_failed]"); n != 0 {
+		t.Errorf("маркер insync_reset_failed в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncSameSizeSkips — G2 (документированное ограничение):
+// правка того же размера с тем же mtime — вердикт freshEqual, пропуск без
+// сброса и без выгрузки (гейт строго повторяет решение walk).
+func TestRunIngestInSyncSameSizeSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate2.txt"
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(23))
+	local := filepath.Join(p.root, name)
+	gateDivergeLocal(t, p, name, 23, time.Unix(entry.MtimeSec, int64(entry.MtimeNsec)))
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v (skip завершает задачу без ошибки)", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncRemoteNewerSkips — G3 (spec «Нет доказательства»,
+// «версия бэкенда новее»): размер разошёлся, запись backend свежее
+// локальной записи за пределами допуска — freshBackendNewer, пропуск без
+// сброса (правка с другой машины ещё не применена локально).
+func TestRunIngestInSyncRemoteNewerSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate3.txt"
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(23))
+	local := filepath.Join(p.root, name)
+	// локальная запись СТАРШЕ версии backend больше допуска (модель «правка
+	// с другой машины записана в backend, локально ещё старая версия»)
+	gateDivergeLocal(t, p, name, 10, time.Unix(entry.MtimeSec-300, int64(entry.MtimeNsec)))
+	entry.Size = 23 // backend хранит более новую версию
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncAmbiguousSkips — G4 (документированное ограничение):
+// размер разошёлся при |Δmtime| ≤ freshMtimeSlack — freshAmbiguous, пропуск
+// без сброса (гейт не решает за конфликт обеих сторон).
+func TestRunIngestInSyncAmbiguousSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate4.txt"
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+	local := filepath.Join(p.root, name)
+	gateDivergeLocal(t, p, name, 23, time.Unix(entry.MtimeSec, int64(entry.MtimeNsec)).Add(time.Second))
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncBackendMissingSkips — G5 (spec «Нет доказательства»):
+// записи backend нет (листинг каталога без записи) — сброса нет, задача
+// пропущена (выгрузка чужой удалённой записи не resurrect-ится гейтом).
+func TestRunIngestInSyncBackendMissingSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate5.txt"
+	_, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, 10, 23)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncListErrorSkips — G6 (spec «Нет доказательства»):
+// транспортная ошибка List (недоступный hub) — сброса нет, задача
+// пропущена (повтор — следующий walk/событие).
+func TestRunIngestInSyncListErrorSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}, failNum: 1} // первый List — отказ
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate6.txt"
+	_, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, 10, 23)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := lister.listCalls(); n != 1 {
+		t.Errorf("backend.List вызывался %d раз, ожидается 1 (одна оценка гейта)", n)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncLocalStatErrorSkips — G7 (spec «Нет доказательства»):
+// локальная запись не статится (удалена пользователем до задачи) — сброса
+// нет и List не начинается: гейт не трогает состояние записи, которую не
+// может доказать; задача снимается без выгрузки (выгружать нечего).
+func TestRunIngestInSyncLocalStatErrorSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate7.txt"
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, 10, 23)
+	gatePrimeLister(lister, "/", entry)
+	// файл удалён: классификация отвечает по STANDARD-модели (карта), а
+	// StatOf гейта честно падает (os.Lstat мимо диска)
+	if err := os.Remove(local); err != nil {
+		t.Fatalf("remove local: %v", err)
+	}
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := lister.listCalls(); n != 0 {
+		t.Errorf("backend.List вызывался %d раз, ожидается 0 (StatOf раньше List)", n)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncStaleListingFreshListEqualSkips — G8 (спека «Листинг
+// walk-а устарел», безопасность D-relax): листинг walk-а показывал старую
+// версию, но свежий List гейта уже возвращает запись, равную локальной
+// записи (сервер выровнялся) — freshEqual, пропуск без сброса и без
+// выгрузки: сценарий D15 «откат сервера его же контентом» не мутирует
+// состояние.
+func TestRunIngestInSyncStaleListingFreshListEqualSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate8.txt"
+	const uploaded, edited = 10, 23
+	_, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	// «свежий» List уже видит версию, равную локальной записи (правка
+	// донесена другим путём; листинг walk-а был устаревшим)
+	mtime := time.Unix(1700000000, 500000000).Add(time.Minute)
+	gatePrimeLister(lister, "/", BackendEntry{
+		Name: name, Inode: 777, Size: int64(edited),
+		MtimeSec: mtime.Unix(), MtimeNsec: uint32(mtime.Nanosecond()),
+	})
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер гейта в логе: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestInSyncMismatchIgnoresJobFileSize — G11 (design.md §6):
+// размер события в задаче воркера не участвует — ingestTask не несёт
+// размера (watcher-путь строит job с FileSize=0), детекция только по
+// StatOf/List; задача, построенная как watcher-ом (fsPathOf/localJoin),
+// доходит до сброса и выгрузки.
+func TestRunIngestInSyncMismatchIgnoresJobFileSize(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate11.txt"
+	const uploaded, edited = 10, 23
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	// задача строится тем же способом, что watcher (ingest.go
+	// handleLocalClose/routeWatcherEvent): без размера — путь и ключ
+	fsPath := p.fsPathOf(local)
+	if fsPath != "/"+name {
+		t.Fatalf("fsPathOf = %q, ожидается /%s", fsPath, name)
+	}
+	task := ingestTask{fsPath: fsPath, local: localJoin(p.root, fsPath), key: strings.ToLower(fsPath)}
+
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	if resets := store.setSyncStateCalls(); len(resets) != 1 || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Errorf("сбросы in-sync = %+v, ожидается один NotInSync", resets)
+	}
+	if backend.creates != createsBaseline+1 {
+		t.Errorf("creates = %d, ожидается %d (выгрузка без участия FileSize)", backend.creates, createsBaseline+1)
+	}
+	if got := backend.content("/" + name); len(got) != edited {
+		t.Errorf("размер контента backend = %d, ожидается %d", len(got), edited)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 1 {
+		t.Errorf("маркеров гейта = %d, ожидается 1", n)
+	}
+}
+
+// TestRunIngestInSyncDuplicateAfterUploadSkips — G12 (design.md §6):
+// повторная задача после успешной выгрузки — запись backend уже равна
+// локальной записи, freshEqual — nil без второго сброса и второй выгрузки
+// (гейт не зацикливает выгрузку того же контента).
+func TestRunIngestInSyncDuplicateAfterUploadSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate12.txt"
+	const uploaded, edited = 10, 23
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	gatePrimeLister(lister, "/", entry)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("первый runIngest: %v", err)
+	}
+	createsAfterFirst := backend.creates
+	if createsAfterFirst != 2 {
+		t.Fatalf("creates после первой выгрузки = %d, ожидается 2", createsAfterFirst)
+	}
+	// листинг «догнал» выгрузку: запись = фактический локальный stat
+	fi, err := os.Stat(local)
+	if err != nil {
+		t.Fatalf("stat local: %v", err)
+	}
+	gatePrimeLister(lister, "/", BackendEntry{
+		Name:      name,
+		Inode:     777,
+		Size:      fi.Size(),
+		MtimeSec:  fi.ModTime().Unix(),
+		MtimeNsec: uint32(fi.ModTime().Nanosecond()),
+	})
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("повторный runIngest: %v (skip завершает задачу без ошибки)", err)
+	}
+	if backend.creates != createsAfterFirst {
+		t.Errorf("creates = %d, ожидается %d (второй выгрузки нет)", backend.creates, createsAfterFirst)
+	}
+	if resets := store.setSyncStateCalls(); len(resets) != 1 {
+		t.Errorf("сбросов in-sync = %d, ожидается 1 (только первая задача)", len(resets))
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 1 {
+		t.Errorf("маркеров гейта = %d, ожидается 1 (только первая задача)", n)
+	}
+	if n := len(store.setSyncs); n != 1 {
+		t.Errorf("SetInSync = %d, ожидается 1 (финализация первой задачи)", n)
+	}
+}
+
+// TestJournalReplayUploadInSyncLocalNewerReachesUpload — R1 (design.md §6,
+// spec «Реплей доезжает до выгрузки»): журнальная запись OpUpload
+// in-sync плейсхолдера с расхождением (локально 23, бэкенд 6) реплеится
+// replayer'ом — выгрузка выполнена, Ack выставлен (журнал пуст ровно
+// один раз). На базовой линии тест был бы красным: реплей гас в in-sync
+// skip и Ack'ал запись без выгрузки.
+func TestJournalReplayUploadInSyncLocalNewerReachesUpload(t *testing.T) {
+	p, backend, store, fstore, idx, j, log := notifyJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "r1.txt"
+	const uploaded, edited = 6, 23
+	entry, _ := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	gatePrimeLister(lister, "/", entry)
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/" + name}); err != nil {
+		t.Fatalf("journal add: %v", err)
+	}
+	// baseline: одна выгрузка фикстуры = один create в opLog (opLog под
+	// мьютексом — счётчик creates небезопасно читать из горутины replayer'а)
+	if n := logCount(log, "create:/"+name); n != 1 {
+		t.Fatalf("creates фикстуры = %d, ожидается 1", n)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	go p.runJournalReplay(ctx, stop)
+	// повторная выгрузка записи идёт веткой OpenWrite (Create отвечает
+	// EEXIST — запись уже в backend) — ждём open
+	waitFor(t, func() bool { return len(j.Ops()) == 0 && logHas(log, "open:/"+name) })
+	cancel()
+	close(stop)
+
+	if !logHas(log, "open:/"+name) {
+		t.Error("выгрузки реплеем нет (open в opLog не зафиксирован)")
+	}
+	if got := backend.content("/" + name); len(got) != edited {
+		t.Errorf("размер контента backend = %d, ожидается %d", len(got), edited)
+	}
+	if resets := store.setSyncStateCalls(); len(resets) != 1 || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Errorf("сбросы in-sync = %+v, ожидается один NotInSync", resets)
+	}
+	if n := len(log.snapshot()); n < 2 {
+		t.Errorf("операций backend = %d, ожидается >= 2 (первая выгрузка + реплей)", n)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 1 {
+		t.Errorf("маркеров гейта = %d, ожидается 1", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (Ack после выгрузки)", journalOpPaths(ops))
+	}
+}
+
+// TestWalkLocalNewerInSyncReachesUploadThroughWorker — W1 (design.md §6,
+// воркер-путь e2e): checkFreshness (events == nil — режим без подписки)
+// ставит local-newer in-sync плейсхолдер в очередь выгрузки, коалисер
+// выдаёт задание в db.reqs, runIngest доводит до выгрузки через гейт
+// расхождения (сброс NotInSync + выгрузка). На базовой линии постановка
+// была, но выгрузка гасла в in-sync skip воркера.
+func TestWalkLocalNewerInSyncReachesUploadThroughWorker(t *testing.T) {
+	p, backend, store, fstore, _, _ := newIngestTestProvider(t)
+	const rel = "/w1.bin"
+	local := localJoin(p.root, rel)
+	// divergedStore-стиль: реальный файл (7 байт, mtime 13с) + модель
+	// фильтра (STANDARD in-sync, identity = inode backend) + stat-версия
+	// для сверки свежести
+	const ino = uint64(410)
+	mtime := time.Unix(13, 0)
+	if err := os.WriteFile(local, patternBytes(7), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := os.Chtimes(local, mtime, mtime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	entry := BackendEntry{Name: "w1.bin", Inode: ino, Size: 7, MtimeSec: 10}
+	fstore.mu.Lock()
+	fstore.local[local] = true
+	fstore.standard[local] = fakeStdInfoWithIdentity(ino)
+	fstore.standard[local].InSyncState = cfapi.InSyncStateInSync
+	fstore.stats = map[string]fakeStat{local: {size: 7, mtime: mtime}}
+	fstore.mu.Unlock()
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	p.backend = &fakeBackend{dirs: map[string][]BackendEntry{"/": {entry}}}
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db // коалисер: queueUpload кладёт в reqs (воркер не запущен)
+
+	fc := p.checkFreshness(entry, rel, local)
+
+	if fc.counts.queuedUpload != 1 || fc.counts.total() != 1 {
+		t.Fatalf("счётчики: %+v, ожидается queued-upload=1", fc.counts)
+	}
+	task := recvTask(t, db.reqs)
+	if task.fsPath != rel || task.local != local {
+		t.Fatalf("задание выгрузки: %+v, ожидается %s", task, rel)
+	}
+	if err := p.runIngest(context.Background(), task); err != nil {
+		t.Fatalf("runIngest: %v (воркер доводит до выгрузки)", err)
+	}
+	if backend.creates != 1 {
+		t.Errorf("creates = %d, ожидается 1 (выгрузка через воркер-путь)", backend.creates)
+	}
+	if got := backend.content(rel); len(got) != 7 {
+		t.Errorf("размер контента backend = %d, ожидается 7", len(got))
+	}
+	if resets := store.setSyncStateCalls(); len(resets) != 1 || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Errorf("сбросы in-sync = %+v, ожидается один NotInSync", resets)
+	}
+	if n := len(store.setSyncs); n != 1 {
+		t.Errorf("SetInSync (финализация) = %d, ожидается 1", n)
+	}
+}
+
+// TestClassifyNotifyCloseInSyncIgnoresFileSize — C1 (spec «In-sync close с
+// ненулевым размером»): классификация close-completion in-sync плейсхолдера
+// не создаёт задачу при ЛЮБОМ FileSize события; сравнения с backend на
+// classify-пути нет (0 List — верификация только в воркере). Укрепляет
+// ветку «placeholder in sync -> ignore» (design.md D8 шаг 1).
+func TestClassifyNotifyCloseInSyncIgnoresFileSize(t *testing.T) {
+	for _, fileSize := range []int64{0, 23} {
+		t.Run(fmt.Sprintf("file-size-%d", fileSize), func(t *testing.T) {
+			p, _, store, _, _, _ := newIngestTestProvider(t)
+			lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+			p.backend = lister
+			local := filepath.Join(p.root, "c1.txt")
+			if err := os.WriteFile(local, patternBytes(23), 0o644); err != nil {
+				t.Fatalf("write local: %v", err)
+			}
+			store.setStandard(local, cfapi.InSyncStateInSync)
+
+			if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileSize: fileSize}, false); ok {
+				t.Errorf("FileSize=%d: in-sync плейсхолдер поставлен в очередь", fileSize)
+			}
+			if n := lister.listCalls(); n != 0 {
+				t.Errorf("FileSize=%d: классификация обратилась к backend %d раз, ожидается 0", fileSize, n)
+			}
+		})
 	}
 }
 

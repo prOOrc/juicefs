@@ -614,10 +614,13 @@ func TestWalkTouchLogOverflowRestartsWalk(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestWalkLocalNewerInSyncNoJournalSkipsUpload — спека «Устаревший листинг
-// не вызывает выгрузку»: при включённой подписке walk видит own-плейсхолдер
-// in-sync без операций журнала с mtime новее записи листинга — очередь
-// выгрузки не изменилась, счётчик stale_listing увеличен; с операцией
-// журнала на пути предохранитель неактивен — выгрузка ставится.
+// не вызывает выгрузку» (D-relax, change insync-size-mismatch-gate §4):
+// при включённой подписке walk видит own-плейсхолдер in-sync без операций
+// журнала с mtime новее записи листинга — состояние направляется на
+// воркер-верификацию (задача выгрузки поставлена, счётчик stale_listing
+// увеличен как диагностика; выгрузку отсечёт гейт in-sync-skip воркера на
+// свежем List — имя теста сохранено по ссылке SoT Verified-by); с операцией
+// журнала на пути предохранитель неактивен — выгрузка ставится как прежде.
 func TestWalkLocalNewerInSyncNoJournalSkipsUpload(t *testing.T) {
 	newCase := func(t *testing.T) (*Provider, *fakeStore, *walkRecordingBackend, *Journal, *Events) {
 		t.Helper()
@@ -631,14 +634,15 @@ func TestWalkLocalNewerInSyncNoJournalSkipsUpload(t *testing.T) {
 		e := withEvents(t, p)
 		return p, store, backend, j, e
 	}
-	// (а) без операций журнала: выгрузка не ставится, stale_listing++.
+	// (а) без операций журнала: D-relax — постановка на воркер-верификацию,
+	// stale_listing++ (диагностика; безопасность — гейт воркера).
 	p, store, _, j, e := newCase(t)
 	seedPlaceholder(t, p, store, "/a.bin", 501, 5, baseTime(), true, false)
 	if err := p.RunWalk(context.Background()); err != nil {
 		t.Fatalf("RunWalk: %v", err)
 	}
-	if j.HasPending(OpUpload, "/a.bin") {
-		t.Error("устаревший листинг вызвал выгрузку in-sync плейсхолдера без операций журнала")
+	if !j.HasPending(OpUpload, "/a.bin") {
+		t.Error("устаревший листинг не направлен на воркер-верификацию (задача выгрузки не поставлена)")
 	}
 	if c := e.counter(cntStaleListing); c != 1 {
 		t.Errorf("счётчик stale_listing = %d, ожидается 1", c)

@@ -368,6 +368,21 @@ func (f *fakeStore) SetInSync(path string) error {
 	return nil
 }
 
+// SetInSyncState — CfSetInSyncState с явным состоянием (change
+// insync-size-mismatch-gate; интерфейс ingestStore): модель фильтра правит
+// in-sync в STANDARD-записи пути (сброс гейта воркера — InSyncStateNotInSync).
+func (f *fakeStore) SetInSyncState(path string, state uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info, ok := f.standard[path]
+	if !ok {
+		info = &cfapi.CFPlaceholderStandardInfo{}
+		f.standard[path] = info
+	}
+	info.InSyncState = state
+	return nil
+}
+
 // AnswerDelete/AnswerRename/AnswerDehydrate — no-op заглушки ACK-ответов
 // (U19 и fix-cfapi-followups 29.11) для ingestStore-интерфейса в walk-тестах;
 // факты ack проверяются fakeIngestStore.
@@ -503,6 +518,7 @@ func newTestProvider(t *testing.T, root string, backend backendLister, store pla
 	if s, ok := store.(interface {
 		StandardInfo(string) (*cfapi.CFPlaceholderStandardInfo, error)
 		SetInSync(string) error
+		SetInSyncState(string, uint32) error
 		AnswerDelete(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerDehydrate(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerRename(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error

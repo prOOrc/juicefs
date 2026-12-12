@@ -173,18 +173,19 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 			logger.Warnf("walk fresh: %s: local newer; read-only mode, upload not queued", rel)
 			return fc
 		}
-		// Предохранитель устаревшего листинга (design.md D15, задача 7.1;
-		// спека «Устаревший листинг не вызывает выгрузку», только при
-		// включённой подписке — события применяются параллельно с обходом):
-		// own-плейсхолдер in-sync без операций журнала не выгружается — его
-		// «новизна» против листинга могла возникнуть из отставания листинга
-		// от применённых событий (обход откатил бы метаданные/контент на
-		// версию устаревшего листинга). При events == nil ветка неактивна.
+		// Предохранитель устаревшего листинга — D-relax (change
+		// insync-size-mismatch-gate, §4, решение владельца; прежде — skip
+		// без постановки, design.md D15, задача 7.1): ветка больше не
+		// skip-ает — состояние направляется на воркер-верификацию (падение в
+		// queueUpload ниже), счётчики сохранены как диагностика.
+		// Безопасность обеспечивает гейт in-sync-skip в runIngest: свежий
+		// List на устаревшем листинге даёт равные размеры — skip без сброса
+		// и без выгрузки (сценарий D15 «откат сервера его же контентом»
+		// нейтрализуется свежей сверкой). При events == nil ветка неактивна.
 		if p.events != nil && assess.identity == identityOwn && (p.journal == nil || !p.journal.HasOpsFor(rel)) {
 			p.events.incCounter(cntStaleListing)
 			eventsStaleListing.Inc() // cfapi_events_stale_listing_skipped_total (задача 9.1)
-			logger.Debugf("walk fresh: %s: local newer on in-sync placeholder without journal ops; stale listing, upload skipped", rel)
-			return fc
+			logger.Debugf("walk fresh: %s: local newer on in-sync placeholder without journal ops; stale listing, directed to worker verification", rel)
 		}
 		logger.Debugf("walk fresh: %s: local newer; upload queued", rel)
 		fc.counts.queuedUpload++

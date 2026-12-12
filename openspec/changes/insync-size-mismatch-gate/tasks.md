@@ -7,23 +7,23 @@
       cntStaleListing — вердикт GO
 
 ## 1. Воркер-гейт (обязательно)
-- [ ] 1.1 ingest.go: verifyInsyncDivergence (osStore.StatOf + backendEntryStat +
+- [x] 1.1 ingest.go: verifyInsyncDivergence (osStore.StatOf + backendEntryStat +
       compareVersion); без List-мемо (зафиксировать в комментарии)
-- [ ] 1.2 Ветка :2033: проверка перед return nil; не freshLocalNewer — как раньше
-- [ ] 1.3 Сброс InSyncStateNotInSync под uploadPathLock и бюджетом; гард
+- [x] 1.2 Ветка :2033: проверка перед return nil; не freshLocalNewer — как раньше
+- [x] 1.3 Сброс InSyncStateNotInSync под uploadPathLock и бюджетом; гард
       ingestStuckGate перед сбросом (R4); ошибка не прерывает задачу
-- [ ] 1.4 Теги insync_size_mismatch_gate, insync_reset_failed; расширение
+- [x] 1.4 Теги insync_size_mismatch_gate, insync_reset_failed; расширение
       ingestStore/osStore до SetInSyncState(path, state) → cfapi.SetInSyncStateByPath
       (решение по минимальности зафиксировать в tasks-комментарии)
 
 ## 2. D-relax (подписной режим — решение владельца)
-- [ ] 2.1 freshness.go:183-188: не skip, cntStaleListing сохранить, падение в :189-191
-- [ ] 2.2 Адаптировать events_walk_test.go:621-663 (D1)
+- [x] 2.1 freshness.go:183-188: не skip, cntStaleListing сохранить, падение в :189-191
+- [x] 2.2 Адаптировать events_walk_test.go:621-663 (D1)
 
 ## 3. Фейк и тесты
-- [ ] 3.1 Расширения fakeIngestStore (сброс с состоянием; бюджет-ошибка; поля
+- [x] 3.1 Расширения fakeIngestStore (сброс с состоянием; бюджет-ошибка; поля
       StandardInfo — образцы :617-630, :1839)
-- [ ] 3.2 G1-G12, R1, W1, C1 (design.md §6)
+- [x] 3.2 G1-G12, R1, W1, C1 (design.md §6)
 
 ## 4. Верификация
 - [ ] 4.1 go vet + go test с тегами cfapionly,nosqlite,nogspt,nogateway,nowebdav

@@ -410,6 +410,16 @@ func (osStore) SetInSync(path string) error {
 	return cfapi.SetInSyncStateByPath(path, cfapi.InSyncStateInSync)
 }
 
+// SetInSyncState — CfSetInSyncState с явным состоянием (change
+// insync-size-mismatch-gate, design.md §3/E2): сброс залипшего in-sync
+// гейтом расхождения воркера (InSyncStateNotInSync; биндинг существует,
+// пользователей прежде не было). Не UpdateFlagClearInSync — тот же
+// CfOpenFileWithOplock с лишними полями, не Revert — теряется identity
+// (design.md §3 «Механизм сброса»).
+func (osStore) SetInSyncState(path string, state uint32) error {
+	return cfapi.SetInSyncStateByPath(path, state)
+}
+
 // AnswerDelete — ACK_DELETE на NOTIFY_DELETE (U19: blocked-style, rm
 // пользователя не завершается без ответа; каталоги — тот же колбэк с флагом
 // IS_DIRECTORY).

@@ -480,6 +480,101 @@ func TestIngestStuckRegistryLazyTTLClear(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Гейт расхождения in-sync плейсхолдера: бюджет сброса и гард реестра
+// (change insync-size-mismatch-gate, design.md §3/§6 G9-G10).
+// ---------------------------------------------------------------------------
+
+// TestRunIngestInSyncResetBudgetTimeoutStillUploads — G9 (спека «Сброс не
+// уложился в бюджет», в том числе под живым чужим оплоком): блокирующий
+// сброс — Warn insync_reset_failed, задача НЕ прерывается: выгрузка
+// доносит контент, финализация возвращает in-sync; запись stuck-реестра
+// сбросом НЕ ставится (реестр — для фаз выгрузки), гейт реестра после
+// задачи путь не держит.
+func TestRunIngestInSyncResetBudgetTimeoutStillUploads(t *testing.T) {
+	p, backend, store, fstore, idx, log := newIngestTestProvider(t)
+	p.ingestFinalizeBudget = 80 * time.Millisecond
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate9.txt"
+	const uploaded, edited = 10, 23
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	gatePrimeLister(lister, "/", entry)
+	task := ingestTask{fsPath: "/" + name, local: local, key: "/" + name}
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.setSyncStateGate = gate
+	store.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(context.Background(), task)
+	}()
+	waitFor(t, func() bool { return logHas(log, "insync-state-entered:"+local) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runIngest = %v, ожидается nil (неуспех сброса не прерывает задачу)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("задача не завершилась после бюджета сброса")
+	}
+	if n := hook.count("[insync_reset_failed]"); n != 1 {
+		t.Errorf("маркеров insync_reset_failed = %d, ожидается 1", n)
+	}
+	// выгрузка после неудачного сброса: запись уже в backend — ветка
+	// OpenWrite (Create отвечает EEXIST)
+	if !logHas(log, "open:/"+name) {
+		t.Error("выгрузки после неудачного сброса нет (open в opLog не зафиксирован)")
+	}
+	if n := len(store.setSyncs); n != 1 {
+		t.Errorf("SetInSync (финализация) = %d, ожидается 1", n)
+	}
+	if p.ingestStuckGate(task.key) {
+		t.Error("сброс поставил запись stuck-реестра (реестр — только для фаз выгрузки)")
+	}
+	close(gate) // отпустить оставленную горутину сброса
+}
+
+// TestRunIngestInSyncPathInStuckRegistryNoResetAttempt — G10 (design.md §6,
+// R4): путь жив в реестре зависших вызовов (любая фаза) — попытки сброса
+// нет (поздний брошенный SetInSync поверх нашего NotInSync законсервировал
+// бы расхождение: late снял бы запись, а эффект применён фильтром); маркер
+// insync_reset_failed с причиной в логе; задача переносится гейтом реестра
+// как прежде (errSourceStuck).
+func TestRunIngestInSyncPathInStuckRegistryNoResetAttempt(t *testing.T) {
+	p, backend, store, fstore, idx, log := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate10.txt"
+	const uploaded, edited = 10, 23
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	gatePrimeLister(lister, "/", entry)
+	task := ingestTask{fsPath: "/" + name, local: local, key: "/" + name}
+	p.ingestStuckMark(task.key, ingestPhaseOpen, false) // живая запись реестра — вручную
+
+	if err := p.runIngest(context.Background(), task); !errors.Is(err, errSourceStuck) {
+		t.Fatalf("runIngest = %v, ожидается errSourceStuck (гейт реестра переносит задачу)", err)
+	}
+	if resets := store.setSyncStateCalls(); len(resets) != 0 {
+		t.Errorf("сбросы in-sync = %+v, ожидается 0 (гард реестра)", resets)
+	}
+	if n := logCount(log, "create:/"+name); n != 1 {
+		t.Errorf("creates = %d, ожидается 1 (только выгрузка фикстуры)", n)
+	}
+	if n := hook.count("[insync_reset_failed]"); n != 1 {
+		t.Errorf("маркеров insync_reset_failed = %d, ожидается 1", n)
+	}
+	if n := hook.count("in-sync reset skipped: stuck registry live"); n != 1 {
+		t.Errorf("строки гейта с причиной «stuck registry live» в логе нет (%d)", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Потолок Stop (тесты 12, 12b, 13).
 // ---------------------------------------------------------------------------
 
