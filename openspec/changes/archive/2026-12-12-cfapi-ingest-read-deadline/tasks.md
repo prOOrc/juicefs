@@ -65,7 +65,7 @@
 
 ## 9. Верификация после apply
 - [x] 9.1 go build ./... ; go vet ./... ; go test ./... -race — VERDICT: vet+test с тегами cfapionly,nosqlite,nogspt,nogateway,nowebdav зелёные (cfprovider 6.7s, 356→371 тестов, новые -count=2/3); plain build ./... и full -race падают пребазово (FUSE-депы / checkptr в vfs init — оба на чистом HEAD, не регрессии); компенсирующий -race -gcflags checkptr=0: весь пакет ok, 15 новых тестов под race-детектором зелёные; reviewer APPROVED (P3×2: tasks-тики — здесь; stopCtx-гигиена — исправлено и перепроверено)
-- [ ] 9.2 Стенд: V-FINALIZE, V-STARVE, V-LATE, V-RECOVER, V-SHORT-HOLD, V-BUSY
+- [x] 9.2 Стенд: V-FINALIZE, V-STARVE, V-LATE, V-RECOVER, V-SHORT-HOLD, V-BUSY — VERDICT (probeB, движок 1.5.0+20261212.be72ebd5): живых hang-субъектов нет (базовая линия G2: фильтр рвёт оплок при write-open — V-FINALIZE/STARVE/LATE/RECOVER живьём не исполнимы, юнит-покрытие по 0.1-0.2/Q3); исполнимое подмножество ЗЕЛЁНОЕ: смок нормального пути (v1/v2 выгрузки, stuck-маркеров 0), V-BUSY-эквиваленс (busy-ветка идентична сборке A: busy-ретраи + state-query перехват → known-skip, stuck=0 — занято и зависло разведены), довыгрузка после освобождения хелпера ✓, смок удаления outcome=propagated ✓; jfs-tmp/pa4-baseline-20261212/probeB-run.log
 
 ## Definition of Done
 Сборка, vet и тесты зелёные; тесты 1-14 проходят под -race. На стенде
