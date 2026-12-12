@@ -21,6 +21,8 @@ FetchData нет. Единственный механизм — CfUpdatePlacehol
 UpdatePlaceholderByPath (pkg/cfapi/cfapi.go:406-417); он требует закрытого файла,
 поэтому коммит выполняется на close-completion.
 
+Дополнительный производитель ловушки (E12, G0-эскалация): лечение гейтом insync-change ставит in-sync БЕЗ обновления метаданных плейсхолдера — declared остаётся устаревшим (probe 1: backend 18 при declared 4), любое чтение клиента рождает откат фильтра и эхо-выгрузку, уничтожающую вылеченную версию. Второй производитель — удалённая правка, прочитанная до ревалидации. Фикс origin (приведение declared после выгрузки) включён в этот change до apply.
+
 Решения владельца (12.12, по рекомендациям): Q8 — VerifyInSync в in-sync ветке коммита
 (правка пользователя между FETCH и close не стирается); Q9 — pinned: пропуск коммита и
 ремонта (запись остаётся, отказ гварда остаётся); Q2+Q6 — гвард узкий по регистру
@@ -48,7 +50,8 @@ freshEqual).
    собственной гидрации); плейсхолдер ремонтируется (Update, MarkInSync), задача
    завершается без повтора.
 4. Маркеры: fetch-mismatch, fetch-probe-failed, fetch-commit-close, fetch-commit-ok,
-   fetch-commit-failed, fetch-commit-skipped, upload-guard-refused.
+   fetch-commit-failed, fetch-commit-skipped, upload-guard-refused,
+   finalize-declared-fixed, finalize-declared-stale, finalize-declared-failed.
 5. Комментарии: fetch.go:215-217, fetch.go:342-349, ingest.go:1063-1072.
 
 ## Non-goals
@@ -60,8 +63,8 @@ freshEqual).
 - Не менять политику конфликтов локаль/бэкенд при L >= B и не блокировать выгрузку
   при равных размерах.
 - Не разворачивать pin (unpin / re-pin / Hydrate) для pinned-плейсхолдеров.
-- Не устранять происхождение состояния «in-sync, объявленный размер устарел»
-  (нетрекнутые офлайн-правки) — отдельный change L2 (вопрос Q7).
+- Origin-часть (declared после выгрузки гейтом) — в скоупе (What Changes п.6);
+  остаются вне скоупа: swallow-происхождение и удалённые правки до ревалидации;
 - Не устранять TOCTOU adoption/revalidate (placeholders.go:893-936,
   events_apply.go:739) — отдельный change (Q4).
 - Не персистировать регистр needsResize.

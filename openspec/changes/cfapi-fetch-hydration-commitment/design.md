@@ -301,40 +301,55 @@ notifyJournalTestProvider :1928):
 
 ### Стенд
 
-Снимок: `clouddrive status <PATH>` (cmd/clouddrive.go:605-673) — объявленный размер и
-in-sync; NTFS-размер и mtime; размер и хэш бэкенда (`clouddrive ls`/`hash`).
+Снимок: `clouddrive status <PATH>` (cmd/clouddrive.go:605-673) — State/StandardInfo
+(объявленный FileSize, in-sync); NTFS-размер и mtime; размер и хэш бэкенда
+(`clouddrive ls`/`hash`).
 
-| Шаг | Действие | Снимок |
-|---|---|---|
-| 0 | Синхронный файл, 4 байта | — |
-| 1 | serve стоп, офлайн-правка до 18 байт | S0 |
-| 2 | serve старт, walk завершён | S1 |
-| 3 | `cmd /c type <PATH>` | S3 сразу после |
-| 4 | ожидание >= 5 с | S4 |
+**Подпись ловушки TS** (проверяется ДО шага читателя):
+- `clouddrive status <PATH>`: FileSize (объявленный) = M, in-sync = true;
+- размер бэкенд-записи N, причём N != M;
+- рядом фиксируются FileAvailable, NTFS EOF, mtime и хэш бэкенда H0.
 
-Базовая линия (v3.0.16 / be72ebd5), до apply, на одноразовой копии:
+| № | Конструктор TS | Детерминизм | Условие |
+|---|---|---|---|
+| K3 | Естественная ловушка в копии реальных данных: аудит status + размер бэкенда по дереву | полный, состояние уже есть | на стенде копия, где гейт уже лечил дивергенции |
+| K2 | Клиент A отдаёт F (M байт, дегидратирован, in-sync); второй клиент пишет N; читатель на A до walk | полный, если A узнаёт об удалённых правках периодическим walk | X3 |
+| K1 | Истинный origin: swallow → рестарт → лечение гейтом | флэйк на этапе swallow, дальше детерминированно | только на движке без фикса origin; цикл до TS |
 
-- B1: FETCH len=18 из бэкенд-чунка 18-байтной версии.
-- B2: close и «modified → upload».
-- B3: бэкенд стал 4.
+Порядок: K3, затем K2, затем K1 в цикле. Если ни один не дал TS — «не воспроизведено»,
+и это протоколируется.
 
-Гейт G0: S0 и S1 показывают объявленный размер 4 при бэкенде 18. Если нет — гипотеза
-механизма неверна, стоп и повторный dispatch.
+| Шаг | Действие |
+|---|---|
+| P0 | Проверка TS. Провал — конструктор не сработал или ревалидация успела; повторить |
+| P1 | `cmd /c type <PATH>` |
+| P2 | Сразу после: `status` (FileSize, FileAvailable, in-sync), NTFS EOF, mtime |
+| P3 | Через >= 5 с: размер и хэш бэкенда, grep лога |
 
-Гейт G1: проба не блокирует FETCH — fetch-mismatch появляется, читатель завершается.
+**Маркеры базовой линии (движок без фикса):**
+- B1: FETCH прочитал N из нового бэкенд-чанка.
+- B2: после читателя есть «modified → upload».
+- B3: бэкенд — размер != N или хэш != H0. Транзиентная потеря тоже считается: окно
+  фиксируется по логу.
+- B4: FileSize в P0/P2 — различает R-1 (объявленный 16, устаревший VFS-чанк) и R-2
+  (объявленный 4, ловушка).
 
-После apply, PASS:
+**Маркеры фикса:**
+- M1: fetch-mismatch declared=M backend=N insync=true.
+- M2: либо fetch-commit-ok point=close, либо fetch-commit-skipped, затем
+  upload-guard-refused reason=hydration-echo и fetch-commit-ok point=guard.
+- M3: бэкенд N, хэш равен H0.
+- M4: status — FileSize=N, in-sync; повторное чтение даёт N байт без fetch-mismatch.
+- M5: fetch-commit-close записал insync и mtime.
+- M6 (фикс origin): после лечения — finalize-declared-fixed и FileSize равен размеру
+  бэкенда.
 
-- M1: fetch-mismatch declared=4 backend=18 insync=true.
-- M2: либо fetch-commit-ok point=close и задачи нет; либо fetch-commit-skipped,
-  затем upload-guard-refused reason=hydration-echo и fetch-commit-ok point=guard.
-- M3: бэкенд 18, хэш равен S0.
-- M4: `clouddrive status` — объявленный 18, in-sync; повторное чтение даёт 18 байт без
-  fetch-mismatch.
-- M5: fetch-commit-close записал mtime до и после (решает R4).
+**Гейты:** G0' — TS наблюдается до читателя, именно FileSize из StandardInfo.
+G1 — проба не блокирует FETCH.
 
-Дополнительно: обрыв читателя на большом файле — размер объявленный равен бэкенду,
-задачи нет.
+**Приёмка:** юнит-контракт основной (прецедент №4), стенд — по возможности. Если
+единственный конструктор — K1, TS строится на движке без фикса, затем движок с фиксом
+стартует на том же корне.
 
 ### Альтернативы
 
