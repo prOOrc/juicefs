@@ -109,7 +109,8 @@ closeCommitFixture :5386). C1 не расширять (якорь негатив
   — новых под-сценариев в T1 не заводилось.
 - **Приёмка (5.1)**: build OK; vet — `./pkg/cfprovider/...` и `./pkg/cfapi/...`
   чисто; vet `./...` с тегами на Windows спотыкается о внешний модуль
-  go-fuse (пре-существующее, вне change). Полный прогон: 425 top-level
-  PASS (было 425) + 1 SKIP, новые T1 (с двумя сабтестами FileSize) и T3-T6
+  go-fuse (пре-существующее, вне change). Полный прогон: 430 top-level
+  PASS (было 426 = 425 PASS + 1 SKIP; +5 новых top-level: T1, T3-T6) +
+  1 SKIP, новые T1 (с двумя сабтестами FileSize) и T3-T6
   зелёные; пре-флейков не наблюдалось. `openspec validate --strict` —
   valid (5.3 не тикается — стенд владельца).
