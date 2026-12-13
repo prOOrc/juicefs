@@ -272,14 +272,23 @@ func (p *Provider) removeGhost(ctx context.Context, rel, local string) {
 	parentIno := p.events.parentInoOf(ctx, parentRel) // до мутации (design.md D6)
 	logger.Infof("walk ghost: %s: own placeholder absent from hub listing; removed", rel)
 	p.markSelfEvent(strings.ToLower(rel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.2): removedID — идентичность призрака, одно эхо REMOVED;
+	// walk вне применителя — завершает запись сам, фактическим исходом.
+	p.markSelfMutation(rel, ino, 1)
+	removedByUs := false
 	if err := p.remover.Remove(local); err != nil && !os.IsNotExist(err) {
 		logger.Debugf("walk ghost %s: remove: %v; left for the next walk", rel, err)
+		p.settleSelfMutation(rel, false, 0, false)
 		return
+	} else if err == nil {
+		removedByUs = true
 	}
 	if err := p.idx.Delete(ino); err != nil {
 		logger.Warnf("walk ghost %s: index delete: %v", rel, err)
 	}
 	p.events.invalidateEntry(parentIno, name)
+	p.settleSelfMutation(rel, removedByUs, 0, false)
 }
 
 // ---------------------------------------------------------------------------

@@ -216,8 +216,35 @@ func (e *Events) applyItem(ctx context.Context, it eventsBufferItem) {
 // Вне обхода add — no-op (журнал пуст). Здесь же окно супрессии
 // самособытий переводставляется от ЗАВЕРШЕНИЯ мутации (rearmSelfEvents).
 // Сама таблица мутаций — dispatchWatchEvent (без изменений).
+// selfMutationFacts — фактический исход мутации применителя для завершения
+// записи реестра собственных мутаций (change fix-cfapi-self-event-identity
+// 4.1): обработчики собирают их ПОСЛЕ syscall'ов, rearmSelfEvents завершает
+// записи при verdictApplied (в той же точке, где перевставляется окно
+// супрессии). removed — мутация удалила объект по пути; placedID/placed —
+// размещённый объект и его идентичность (identity события/записи).
+type selfMutationFacts struct {
+	removed  bool
+	placedID uint64
+	placed   bool
+}
+
+// setMutFacts — записать факты исхода по пути (lower ключ; вызывается
+// обработчиком после syscall'ов успешной ветки).
+func (e *Events) setMutFacts(rel string, facts selfMutationFacts) {
+	e.mutFacts[strings.ToLower(rel)] = facts
+}
+
+// clearMutFacts — сбросить факты предыдущего события (verdictSkipped/
+// deferred не завершают записи — факты не должны протекать в следующее).
+func (e *Events) clearMutFacts() {
+	for k := range e.mutFacts {
+		delete(e.mutFacts, k)
+	}
+}
+
 func (e *Events) applyWatchEvent(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	start := e.nowFn()
+	e.clearMutFacts() // факты отказной ветки прошлого события не протекают
 	e.touchRecord(ev) // касание ДО мутации (fix-cfapi-events-echo-identity D3)
 	verdict := e.dispatchWatchEvent(ctx, ev)
 	// Метрики применителя (design.md D19, задача 9.1): длительность и исход
@@ -235,16 +262,35 @@ func (e *Events) applyWatchEvent(ctx context.Context, ev *pb.WatchEvent) applyVe
 // затронутые мутацией пути (fix-cfapi-events-echo-identity D3): окно
 // отсчитывается от завершения мутации применителя, а не только от её
 // начала — эхо watcher'а приходит ПОСЛЕ мутации и должно попасть в окно
-// при любой длительности мутации.
+// при любой длительности мутации. Здесь же (change
+// fix-cfapi-self-event-identity 4.1) завершаются записи реестра собственных
+// мутаций фактическим исходом, собранным обработчиками (selfMutationFacts):
+// та же точка, где перевставляется окно (спека «Инварианты применителя»);
+// фактов нет (сигнальные ветки verdictApplied без мутаций — suspect,
+// постановка выгрузки) — записи нет, завершать нечего.
 func (e *Events) rearmSelfEvents(ev *pb.WatchEvent) {
 	if rel, ok := eventPathOf(ev.GetPath()); ok {
 		e.p.markSelfEvent(strings.ToLower(rel))
+		e.settleMutFact(rel)
 	}
 	if old := ev.GetOldPath(); old != "" {
 		if oldRel, ok := eventPathOf(old); ok {
 			e.p.markSelfEvent(strings.ToLower(oldRel))
+			e.settleMutFact(oldRel)
 		}
 	}
+}
+
+// settleMutFact — завершить запись реестра по пути собранными фактами
+// (change fix-cfapi-self-event-identity 4.1); фактов нет — записей нет.
+func (e *Events) settleMutFact(rel string) {
+	key := strings.ToLower(rel)
+	facts, ok := e.mutFacts[key]
+	if !ok {
+		return
+	}
+	delete(e.mutFacts, key)
+	e.p.settleSelfMutation(rel, facts.removed, facts.placedID, facts.placed)
 }
 
 // touchRecord — записать мутированные пути события в журнал касаний.
@@ -755,8 +801,14 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 // версии локально).
 func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, pinned bool) error {
 	p.markSelfEvent(strings.ToLower(rel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.2/4.3 — общий хелпер применителя и сверки свежести):
+	// in-place ревалидация — размещающая мутация с НЕИЗМЕННОЙ идентичностью
+	// (placedID = inode записи hub); завершается фактическим исходом Update.
+	p.markSelfMutation(rel, 0, 0)
 	if pinned {
 		if err := p.store.SetPinState(local, cfapi.PinStateUnpinned, cfapi.SetPinFlagNone); err != nil {
+			p.settleSelfMutation(rel, false, 0, false)
 			return fmt.Errorf("unpin: %w", err)
 		}
 	}
@@ -768,8 +820,10 @@ func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, 
 				logger.Warnf("revalidate: re-pin after failed update: %v", rerr)
 			}
 		}
+		p.settleSelfMutation(rel, false, 0, false)
 		return fmt.Errorf("update: %w", uerr)
 	}
+	p.settleSelfMutation(rel, false, entry.Inode, true)
 	if pinned {
 		if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
 			logger.Warnf("revalidate: re-pin failed (update kept): %v", rerr)
@@ -851,8 +905,12 @@ func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyV
 			return e.createRecord(ctx, parentRel, rel, local, entry)
 		}
 		// identity-first замена чистого старого (pinned не защищает —
-		// решение владельца № 1): удалить старый (файл → индекс), создать новый
+		// решение владельца № 1): удалить старый (файл → индекс), создать новый.
+		// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+		// tasks 4.1/4.2): removedID — идентичность удаляемого старого, одно
+		// эхо REMOVED; завершение — по фактам после createRecord (rearm).
 		e.p.markSelfEvent(strings.ToLower(rel))
+		e.p.markSelfMutation(rel, ino, 1)
 		if err := e.p.remover.Remove(local); err != nil && !os.IsNotExist(err) {
 			if isSharingViolation(err) {
 				return e.deferEvent(ev, deferReasonBusy)
@@ -863,7 +921,13 @@ func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyV
 		if err := e.p.idx.Delete(ino); err != nil {
 			logger.Warnf("events apply FILE_CREATED: index delete failed: %v", err)
 		}
-		return e.createRecord(ctx, parentRel, rel, local, entry)
+		v := e.createRecord(ctx, parentRel, rel, local, entry)
+		if v == verdictApplied {
+			// Старый удалён (нашим Remove — не not-exist), новый размещён
+			// createEntry'ем с идентичностью события.
+			e.setMutFacts(rel, selfMutationFacts{removed: true, placedID: ev.GetInode(), placed: true})
+		}
+		return v
 	}
 }
 
@@ -960,21 +1024,30 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_DELETED: journal operation pending; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
 	}
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2): removedID — идентичность удаляемой записи, одно эхо
+	// REMOVED (watcher); NOTIFY_DELETE-эхо опознаётся по identity.
 	e.p.markSelfEvent(strings.ToLower(rel))
+	e.p.markSelfMutation(rel, ino, 1)
+	removedByUs := false
 	if err := e.p.remover.Remove(local); err != nil {
 		if os.IsNotExist(err) {
-			// файла уже нет (пользователь удалил) — доводим индекс до диска
+			// файла уже нет (пользователь удалил) — доводим индекс до диска;
+			// удаление не наше — счётчик эхо завершением обнуляется
 		} else if isSharingViolation(err) {
 			return e.deferEvent(ev, deferReasonBusy)
 		} else {
 			logger.Warnf("events apply FILE_DELETED: remove failed; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
+	} else {
+		removedByUs = true
 	}
 	if err := e.p.idx.Delete(ino); err != nil {
 		logger.Warnf("events apply FILE_DELETED: index delete failed: %v", err)
 	}
 	e.invalidateEntry(parentIno, name)
+	e.setMutFacts(rel, selfMutationFacts{removed: removedByUs})
 	e.incCounter(cntApplied)
 	return verdictApplied
 }
@@ -1068,7 +1141,9 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 	// нет — удаляется (файл → индекс; busy — отложить) и перенос
 	// выполняется. Прочая занятая цель (plain, foreign, журнал) — skip +
 	// Warn + счётчик конфликтов (отказ копии правленой цели — тоже конфликт
-	// без мутаций).
+	// без мутаций). removedTarget — факт удаления цели нашими руками (для
+	// фактов реестра собственных мутаций после переноса).
+	removedTarget := false
 	if tIno, occupied := e.p.idx.LookupPath(newRel); occupied {
 		tst := e.p.localPlaceholderState(newLocal, tIno)
 		if tst.identity != identityOwn || e.journalHolds(newRel) {
@@ -1096,14 +1171,22 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 				logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
 			}
 		} else {
-			// чистая цель (pinned или нет): удалить (файл → индекс)
+			// чистая цель (pinned или нет): удалить (файл → индекс).
+			// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+			// tasks 4.1/4.2): removedID — идентичность удаляемой цели, одно
+			// эхо REMOVED; завершение записи нового пути — по фактам после
+			// переноса (rearm: removedID цели + placedID источника).
+			removedTarget = false
 			e.p.markSelfEvent(strings.ToLower(newRel))
+			e.p.markSelfMutation(newRel, tIno, 1)
 			if err := e.p.remover.Remove(newLocal); err != nil && !os.IsNotExist(err) {
 				if isSharingViolation(err) {
 					return e.deferEvent(ev, deferReasonBusy)
 				}
 				logger.Warnf("events apply FILE_RENAMED: target removal failed; skipped (inode %d)", ev.GetInode())
 				return verdictSkipped
+			} else if err == nil {
+				removedTarget = true
 			}
 			if err := e.p.idx.Delete(tIno); err != nil {
 				logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
@@ -1117,6 +1200,12 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 	}
 	e.p.markSelfEvent(strings.ToLower(oldRel))
 	e.p.markSelfEvent(strings.ToLower(newRel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2, rename — обе части пары): старый путь — removedID
+	// переносимого (после переноса путь пуст); новый — слияние с записью
+	// снятия цели (removedID цели сохраняется, счётчик эхо берётся максимумом).
+	e.p.markSelfMutation(oldRel, oldIno, 0)
+	e.p.markSelfMutation(newRel, 0, 0)
 	// Пара путей записывается ДО os.Rename (fix-cfapi-events-echo-identity
 	// D2/D3): notifyRenamePaths опознаёт эхо по совпадению пары; запись до
 	// мутации закрывает гонку «эхо раньше переноса индекса».
@@ -1128,6 +1217,11 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_RENAMED: rename failed; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
 	}
+	// Факты исхода для завершения записей реестра (rearm при verdictApplied):
+	// старый путь опустел (перенос — removed), новый хранит источник
+	// (placedID = inode источника); удаление цели — факт removedTarget.
+	e.setMutFacts(oldRel, selfMutationFacts{removed: true})
+	e.setMutFacts(newRel, selfMutationFacts{removed: removedTarget, placedID: oldIno, placed: true})
 	// In-sync сохраняется после переноса (fix-cfapi-events-echo-identity
 	// D7): содержимое записи байт-в-байт совпадает с backend — иначе
 	// закрытие по новому пути классифицируется как правка и уходит в
@@ -1380,21 +1474,30 @@ func (e *Events) removeDirRecord(ctx context.Context, rel, local string, ino, pa
 		logger.Warnf("events apply DIR_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2): removedID — идентичность удаляемого каталога, одно эхо
+	// REMOVED (watcher); NOTIFY_DIRECTORY_DELETED-эхо в гонке до чистки
+	// индекса опознаётся счётчиком (X=0).
 	e.p.markSelfEvent(strings.ToLower(rel))
+	e.p.markSelfMutation(rel, ino, 1)
+	removedByUs := false
 	if err := e.p.remover.Remove(local); err != nil {
 		if os.IsNotExist(err) {
-			// каталога уже нет — доводим индекс до диска
+			// каталога уже нет — доводим индекс до диска; удаление не наше
 		} else if isSharingViolation(err) {
 			return e.deferEvent(ev, deferReasonBusy)
 		} else {
 			logger.Warnf("events apply DIR_DELETED: remove failed; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
+	} else {
+		removedByUs = true
 	}
 	if err := e.p.idx.Delete(ino); err != nil {
 		logger.Warnf("events apply DIR_DELETED: index delete failed: %v", err)
 	}
 	e.invalidateEntry(parentIno, name)
+	e.setMutFacts(rel, selfMutationFacts{removed: removedByUs})
 	e.incCounter(cntApplied)
 	return verdictApplied
 }
@@ -1467,6 +1570,12 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 			return verdictSkipped
 		}
 		e.p.markSelfEvent(strings.ToLower(oldRel))
+		// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+		// tasks 4.1/4.2): removedID — идентичность удаляемого поддерева,
+		// одно эхо REMOVED на корень старого пути (дети — вне скоупа гейта,
+		// прежнее поведение).
+		e.p.markSelfMutation(oldRel, oldIno, 1)
+		removedOld := false
 		if err := e.removeAllFn(oldLocal); err != nil {
 			if isSharingViolation(err) {
 				return e.deferEvent(ev, deferReasonBusy)
@@ -1474,6 +1583,7 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 			logger.Warnf("events apply DIR_MOVED: old subtree removal failed; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
+		removedOld = true
 		// Запись индекса самого каталога снимается, только если она всё ещё
 		// указывает под старый префикс (Put нового пути мог её перезаписать).
 		if knownOld {
@@ -1487,6 +1597,7 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 			logger.Warnf("events apply DIR_MOVED: index prefix delete: %v", err)
 		}
 		e.invalidateEntry(oldParentIno, oldName)
+		e.setMutFacts(oldRel, selfMutationFacts{removed: removedOld})
 		e.incCounter(cntApplied)
 		return verdictApplied
 	}
@@ -1501,6 +1612,11 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	}
 	e.p.markSelfEvent(strings.ToLower(oldRel))
 	e.p.markSelfEvent(strings.ToLower(newRel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2, rename — обе части пары): старый путь — removedID
+	// переносимого каталога; новый — размещающий (placedID = inode).
+	e.p.markSelfMutation(oldRel, oldIno, 0)
+	e.p.markSelfMutation(newRel, 0, 0)
 	// Пара путей записывается ДО os.Rename (fix-cfapi-events-echo-identity
 	// D2/D3): эхо переноса каталога опознаётся по совпадению пары.
 	e.p.markSelfRename(strings.ToLower(oldRel), strings.ToLower(newRel))
@@ -1517,6 +1633,10 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	e.invalidateEntry(oldParentIno, oldName)
 	e.invalidateEntry(newParentIno, newName)
 	e.invalidateAttr(ev.GetInode())
+	// Факты исхода для завершения записей реестра (rearm): старый путь
+	// опустел, новый хранит перенесённый каталог (inode сохраняется).
+	e.setMutFacts(oldRel, selfMutationFacts{removed: true})
+	e.setMutFacts(newRel, selfMutationFacts{placedID: oldIno, placed: true})
 	e.incCounter(cntApplied)
 	return verdictApplied
 }

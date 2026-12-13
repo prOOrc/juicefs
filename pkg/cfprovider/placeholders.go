@@ -236,7 +236,7 @@ func failedAfterCreate(p *Provider, local, rel, step string, cause error) (place
 // любом шаге (созданная реальная запись удалена; неудавшееся удаление —
 // *quarantineError в цепочке err). FileIdentity — inode LE 8 байт, та же
 // сериализация, что в makeCreateInfo.
-func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind, error) {
+func createEntry(p *Provider, dir string, e BackendEntry) (kind placeholderResultKind, err error) {
 	rel := fsJoin(dir, e.Name)
 	local := localJoin(p.root, rel)
 	mtime := time.Unix(e.MtimeSec, int64(e.MtimeNsec))
@@ -249,6 +249,20 @@ func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind
 	// гонка только по времени: событие в 10-секундном окне супрессии
 	// (watcher-путь) игнорируется, callback-путь фильтра не затрагивается.
 	p.markSelfEvent(strings.ToLower(rel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.3): размещающая мутация — запись объявлена ДО Mkdir/OpenFile
+	// и завершается ПОСЛЕ фактическим исходом (placedID = e.Inode при
+	// созданном плейсхолдере; занятое имя/откат — ничего не размещено).
+	// defer — единая точка завершения на всех исходах примитива.
+	p.markSelfMutation(rel, 0, 0)
+	placed := false
+	defer func() {
+		if placed {
+			p.settleSelfMutation(rel, false, e.Inode, true)
+		} else {
+			p.settleSelfMutation(rel, false, 0, false)
+		}
+	}()
 	if e.IsDir {
 		// Каталог (design.md D6.4): CreateDirectory → SetFileTime →
 		// convert(MARK_IN_SYNC); fallback для каталогов не предусмотрен.
@@ -264,6 +278,7 @@ func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind
 		if err := p.store.Convert(local, true, identity, cfapi.ConvertFlagMarkInSync); err != nil {
 			return failedAfterCreate(p, local, rel, "convert dir", err)
 		}
+		placed = true
 		return resultCreated, nil
 	}
 	f, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
@@ -299,6 +314,7 @@ func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind
 			return failedAfterCreate(p, local, rel, "dehydrate", uerr)
 		}
 	}
+	placed = true
 	return resultCreated, nil
 }
 

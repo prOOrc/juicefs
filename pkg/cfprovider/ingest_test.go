@@ -362,6 +362,10 @@ type fakeIngestStore struct {
 	states      map[string]uint32
 	standard    map[string]*cfapi.CFPlaceholderStandardInfo
 	standardErr error
+	// standardCalls — счётчик STANDARD-запросов (change
+	// fix-cfapi-self-event-identity 1.3: на сигнал close ровно один —
+	// identity сигнала извлекается из уже выполняемого ответа).
+	standardCalls int
 	// standardGate/standardGatePath — симуляция блокирующего STANDARD-запроса
 	// (pending-delete, U19): StandardInfo блокируется на gate для пути
 	// standardGatePath (пустой — для всех), пока тест не закроет канал.
@@ -422,6 +426,7 @@ func (s *fakeIngestStore) StandardInfo(path string) (*cfapi.CFPlaceholderStandar
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.standardCalls++
 	if s.standardErr != nil {
 		return nil, s.standardErr
 	}
@@ -2889,6 +2894,328 @@ func TestRemovedOwnEventSuppressed(t *testing.T) {
 
 	if n := len(j.Ops()); n != 0 {
 		t.Errorf("журнал = %+v, ожидается пусто (собственное событие)", j.Ops())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Реестр собственных мутаций (change fix-cfapi-self-event-identity):
+// юниты гейта на fakeClock (tasks 2.3) и R1-тест (tasks 3.5) — вердиктные
+// таблицы design.md.
+// ---------------------------------------------------------------------------
+
+// newGateTestProvider — провайдер с fakeClock для юнитов гейта реестра.
+func newGateTestProvider(t *testing.T) (*Provider, *fakeClock) {
+	t.Helper()
+	p, _, _, _, _, _ := newIngestTestProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+	return p, clock
+}
+
+// TestSelfMutationGate_EchoSuppressedByIdentity — removal-таблица: запись
+// завершена, не placed, идентичность сигнала совпала с removedID — echo
+// (супрессия по identity; NOTIFY_DELETE несёт FileID удалённого).
+func TestSelfMutationGate_EchoSuppressedByIdentity(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/a.txt", 7, 1)
+	p.settleSelfMutation("/a.txt", true, 0, false)
+
+	verdict, reason := p.selfMutationGate("/a.txt", selfMutationRemoval, 7, aliveUnknown)
+	if verdict != gateEcho || reason != "identity" {
+		t.Fatalf("verdict=%v reason=%q, ожидается echo/identity", verdict, reason)
+	}
+}
+
+// TestSelfMutationGate_RealDeletionOfPlacedProcessed — removal-таблица:
+// запись завершена с placed, пути нет (os.Lstat живости — selfMutationAlive)
+// — real: настоящее удаление размещённого объекта в окне обрабатывается
+// (класс R1), окно не применяется.
+func TestSelfMutationGate_RealDeletionOfPlacedProcessed(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/b.txt", 0, 1)
+	p.settleSelfMutation("/b.txt", true, 9, true)
+	p.markSelfEvent("/b.txt") // окно активно — гейт обязан его обойти
+	if suppressed, _ := p.selfEventSuppressed("/b.txt"); !suppressed {
+		t.Fatal("окно супрессии не активно (препарируемый сценарий)")
+	}
+	if alive := p.selfMutationAlive("/b.txt"); alive != aliveNo {
+		t.Fatalf("alive = %d, ожидается aliveNo (файла нет на диске)", alive)
+	}
+
+	verdict, reason := p.selfMutationGate("/b.txt", selfMutationRemoval, 0, p.selfMutationAlive("/b.txt"))
+	if verdict != gateReal || reason != "" {
+		t.Fatalf("verdict=%v reason=%q, ожидается real", verdict, reason)
+	}
+}
+
+// TestSelfMutationGate_ForeignDeleteNotSuppressed — removal-таблица:
+// запись завершена, не placed, идентичность сигнала чужая — real даже при
+// активном окне (спека «Delete signal with foreign identity is not
+// suppressed»).
+func TestSelfMutationGate_ForeignDeleteNotSuppressed(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/c.txt", 7, 1)
+	p.settleSelfMutation("/c.txt", true, 0, false)
+	p.markSelfEvent("/c.txt")
+
+	verdict, _ := p.selfMutationGate("/c.txt", selfMutationRemoval, 99, aliveUnknown)
+	if verdict != gateReal {
+		t.Fatalf("verdict=%v, ожидается real (чужой FileID)", verdict)
+	}
+}
+
+// TestSelfMutationGate_ZombieDeleteSuppressedWhileAlive — removal-таблица:
+// запись завершена с placed, объект жив (zombie-сигнал 11.12) — echo по
+// liveness.
+func TestSelfMutationGate_ZombieDeleteSuppressedWhileAlive(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	local := filepath.Join(p.root, "z.txt")
+	if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	p.markSelfMutation("/z.txt", 0, 1)
+	p.settleSelfMutation("/z.txt", true, 9, true)
+	if alive := p.selfMutationAlive("/z.txt"); alive != aliveYes {
+		t.Fatalf("alive = %d, ожидается aliveYes (файл жив)", alive)
+	}
+
+	verdict, reason := p.selfMutationGate("/z.txt", selfMutationRemoval, 0, p.selfMutationAlive("/z.txt"))
+	if verdict != gateEcho || reason != "liveness" {
+		t.Fatalf("verdict=%v reason=%q, ожидается echo/liveness", verdict, reason)
+	}
+}
+
+// TestSelfMutationGate_RemovedEchoConsumedOnce — счётчик эхо REMOVED
+// consume-once (design.md D6, спека «Watcher REMOVED echo is consumed
+// once»): первый X=0-сигнал после собственного удаления подавляется
+// счётчиком, второй — real.
+func TestSelfMutationGate_RemovedEchoConsumedOnce(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/e.txt", 5, 1)
+	p.settleSelfMutation("/e.txt", true, 0, false)
+
+	verdict, reason := p.selfMutationGate("/e.txt", selfMutationRemoval, 0, aliveUnknown)
+	if verdict != gateEcho || reason != "counter" {
+		t.Fatalf("verdict=%v reason=%q, ожидается echo/counter (первое эхо)", verdict, reason)
+	}
+	verdict, _ = p.selfMutationGate("/e.txt", selfMutationRemoval, 0, aliveUnknown)
+	if verdict != gateReal {
+		t.Fatalf("verdict=%v, ожидается real (счётчик исчерпан consume-once)", verdict)
+	}
+}
+
+// TestSelfMutationGate_NoRecordFallsBackToWindow — записи нет (окно ставится
+// markSelfEvent'ом прежними тестами/потоками) — undecided: решение уходит
+// окну по пути, поведение байт-в-байт прежнее (спека «No record falls back
+// to path window»).
+func TestSelfMutationGate_NoRecordFallsBackToWindow(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfEvent("/d.txt")
+	if suppressed, _ := p.selfEventSuppressed("/d.txt"); !suppressed {
+		t.Fatal("окно супрессии не активно (препарируемый сценарий)")
+	}
+
+	verdict, reason := p.selfMutationGate("/d.txt", selfMutationRemoval, 0, aliveUnknown)
+	if verdict != gateUndecided || reason != "" {
+		t.Fatalf("verdict=%v reason=%q, ожидается undecided (без записи)", verdict, reason)
+	}
+	verdict, _ = p.selfMutationGate("/d.txt", selfMutationClose, 0, aliveUnknown)
+	if verdict != gateUndecided {
+		t.Fatalf("close: verdict=%v, ожидается undecided (без записи)", verdict)
+	}
+}
+
+// TestSelfMutationGate_UnknownIdentityFallsBackToWindow — removal-таблица:
+// запись завершена, не placed, removedID неизвестен (0), сигнал несёт
+// идентичность — undecided: сверить нечем, решение уходит окну (спека
+// «Unknown identity falls back to path window»).
+func TestSelfMutationGate_UnknownIdentityFallsBackToWindow(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/u.txt", 0, 1) // удаляли plain-файл — идентичность неизвестна
+	p.settleSelfMutation("/u.txt", true, 0, false)
+	p.markSelfEvent("/u.txt")
+
+	verdict, _ := p.selfMutationGate("/u.txt", selfMutationRemoval, 42, aliveUnknown)
+	if verdict != gateUndecided {
+		t.Fatalf("verdict=%v, ожидается undecided (removedID неизвестен)", verdict)
+	}
+}
+
+// TestSelfMutationGate_RecordExpiresWithWindow — TTL записи равен окну
+// самособытий (спека «Record expires with window»): после окна записи нет и
+// сигнал по пути обрабатывается (undecided, окна тоже нет).
+func TestSelfMutationGate_RecordExpiresWithWindow(t *testing.T) {
+	p, clock := newGateTestProvider(t)
+	p.markSelfMutation("/r.txt", 7, 1)
+	p.settleSelfMutation("/r.txt", true, 0, false)
+	p.markSelfEvent("/r.txt")
+
+	clock.advance(selfEventSuppressWindow + time.Second)
+	if _, ok := p.selfMutationRecordOf("/r.txt"); ok {
+		t.Fatal("запись реестра пережила окно")
+	}
+	if suppressed, _ := p.selfEventSuppressed("/r.txt"); suppressed {
+		t.Fatal("окно супрессии пережило свой срок")
+	}
+	verdict, _ := p.selfMutationGate("/r.txt", selfMutationRemoval, 0, aliveUnknown)
+	if verdict != gateUndecided {
+		t.Fatalf("verdict=%v, ожидается undecided после истечения", verdict)
+	}
+}
+
+// TestSelfMutationGate_InFlightSuppressesDeletes — removal-таблица: запись
+// объявлена, не завершена — echo (reason=pending), эхо REMOVED consume-once
+// уменьшает счётчик (спека «Mutation in flight suppresses delete signals»).
+func TestSelfMutationGate_InFlightSuppressesDeletes(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/f.txt", 7, 1)
+
+	verdict, reason := p.selfMutationGate("/f.txt", selfMutationRemoval, 0, aliveUnknown)
+	if verdict != gateEcho || reason != "pending" {
+		t.Fatalf("verdict=%v reason=%q, ожидается echo/pending (в полёте)", verdict, reason)
+	}
+	rec, ok := p.selfMutationRecordOf("/f.txt")
+	if !ok || rec.settled {
+		t.Fatalf("запись = (%+v, %v), ожидается живая в полёте", rec, ok)
+	}
+	if rec.removalPending != 0 {
+		t.Errorf("removalPending = %d, ожидается 0 (эхо израсходовано)", rec.removalPending)
+	}
+	// Идентичный эхо-сигнал с FileID тоже подавляется в полёте (гонка
+	// доставки NOTIFY_DELETE mid-mutation).
+	if verdict, _ := p.selfMutationGate("/f.txt", selfMutationRemoval, 7, aliveUnknown); verdict != gateEcho {
+		t.Fatalf("verdict=%v, ожидается echo для идентичного эха в полёте", verdict)
+	}
+}
+
+// TestSelfMutationGate_CloseForeignIdentityBypassesWindow — close-таблица:
+// запись завершена, сигнал close с чужой идентичностью — real до запроса,
+// окно не применяется (спека «Close signal with foreign identity bypasses
+// window»); совпавшая — undecided (окно до запроса, ноль I/O).
+func TestSelfMutationGate_CloseForeignIdentityBypassesWindow(t *testing.T) {
+	p, _ := newGateTestProvider(t)
+	p.markSelfMutation("/h.txt", 7, 1)
+	p.settleSelfMutation("/h.txt", true, 11, true)
+	p.markSelfEvent("/h.txt")
+	if suppressed, _ := p.selfEventSuppressed("/h.txt"); !suppressed {
+		t.Fatal("окно супрессии не активно (препарируемый сценарий)")
+	}
+
+	verdict, _ := p.selfMutationGate("/h.txt", selfMutationClose, 99, aliveUnknown)
+	if verdict != gateReal {
+		t.Fatalf("close: verdict=%v, ожидается real (чужая идентичность)", verdict)
+	}
+	verdict, _ = p.selfMutationGate("/h.txt", selfMutationClose, 11, aliveUnknown)
+	if verdict != gateUndecided {
+		t.Fatalf("close: verdict=%v, ожидается undecided (совпадение — окно до запроса)", verdict)
+	}
+	// В полёте — окно как сейчас, до запроса.
+	p.markSelfMutation("/h2.txt", 0, 0)
+	if verdict, _ := p.selfMutationGate("/h2.txt", selfMutationClose, 99, aliveUnknown); verdict != gateUndecided {
+		t.Fatalf("close: verdict=%v, ожидается undecided (в полёте)", verdict)
+	}
+}
+
+// TestSelfMutationGate_SingleStandardRequest — Identity Source (tasks 1.3,
+// спека «Identity uses the single STANDARD request»): на сигнал close при
+// живой завершённой записи — ровно один STANDARD-запрос, ноль обращений к
+// backend; отложенное решение гейта: identity совпала — подавить,
+// сентинел «не плейсхолдер» и чужая identity — real.
+func TestSelfMutationGate_SingleStandardRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity uint64 // identity STANDARD-ответа (0 — без хвоста)
+		notPh    bool   // сентинел «не плейсхолдер»
+		wantTask bool   // true — real (правка пользователя), false — подавлено
+	}{
+		{"identity-match-suppressed", 11, false, false},
+		{"sentinel-plain-real", 0, true, true},
+		{"foreign-identity-real", 55, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, _, _, _ := newIngestTestProvider(t)
+			clock := newFakeClock(time.Unix(0, 0))
+			p.clock = clock
+			local := filepath.Join(p.root, "s.txt")
+			if err := os.WriteFile(local, []byte("x"), 0o644); err != nil {
+				t.Fatalf("write local: %v", err)
+			}
+			store.mu.Lock()
+			if tc.notPh {
+				// Модель фильтра: CfGetPlaceholderInfo отвечает
+				// ERROR_NOT_A_CLOUD_FILE (определённый ответ «не плейсхолдер»).
+				store.standardErr = &cfapi.HRESULTError{Call: "CfGetPlaceholderInfo", Code: errNotAPlaceholderHRESULT}
+			} else {
+				store.standard[local] = fakeStdInfoWithIdentity(tc.identity)
+			}
+			store.mu.Unlock()
+			// Завершённая запись replace-after-upload: размещён объект с
+			// идентичностью 11 (placedID), окно активно.
+			p.markSelfMutation("/s.txt", 0, 1)
+			p.settleSelfMutation("/s.txt", true, 11, true)
+			p.markSelfEvent("/s.txt")
+			backend.mu.Lock()
+			before := backend.creates + backend.opens + backend.deletes + backend.rmdirs + backend.mkdirs + backend.renames
+			backend.mu.Unlock()
+
+			job := &cfapi.NotifyFileCloseCompletionJob{Path: local} // watcher: FileID=0
+			_, ok := p.classifyNotifyClose(context.Background(), job, true)
+
+			if ok != tc.wantTask {
+				t.Fatalf("задача = %v, ожидается %v (real — правка пользователя)", ok, tc.wantTask)
+			}
+			if n := store.standardCalls; n != 1 {
+				t.Fatalf("STANDARD-запросов = %d, ожидается ровно 1", n)
+			}
+			backend.mu.Lock()
+			after := backend.creates + backend.opens + backend.deletes + backend.rmdirs + backend.mkdirs + backend.renames
+			backend.mu.Unlock()
+			if after != before {
+				t.Errorf("обращений к backend = %d, ожидается 0", after-before)
+			}
+		})
+	}
+}
+
+// TestUserDeleteOfPlacedObjectWithinWindowPropagates — R1 (change
+// fix-cfapi-self-event-identity 3.5, спека «Real deletion of placed object
+// inside window is processed»): replace-after-upload разместил объект
+// (реальная финализация runIngest: remove+recreate), окно активно,
+// пользователь удаляет файл в окне — NOTIFY_DELETE доходит до backend
+// (deletes=1), индекс почищен (раньше окно глотало сигнал, удаление
+// доезжало только через reconciliation-walk ≤24 ч — зомби-гонка 11.12).
+func TestUserDeleteOfPlacedObjectWithinWindowPropagates(t *testing.T) {
+	p, backend, _, fstore, idx, _, _ := notifyJournalTestProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+
+	const name = "u1.txt"
+	gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(10))
+	placedIno, ok := idx.LookupPath("/" + name)
+	if !ok {
+		t.Fatal("запись индекса потеряна после replace-after-upload")
+	}
+	rec, ok := p.selfMutationRecordOf("/" + name)
+	if !ok || !rec.settled || !rec.placed || rec.placedID != placedIno {
+		t.Fatalf("запись реестра = (%+v, %v), ожидается завершённая placed с placedID=%d", rec, ok, placedIno)
+	}
+	// Окно активно (заряжено финализацией) — сигнал приходит В окне.
+	if suppressed, _ := p.selfEventSuppressed("/" + name); !suppressed {
+		t.Fatal("окна супрессии нет после replace-after-upload (препарируемый сценарий)")
+	}
+
+	// Пользователь удаляет размещённый объект в окне; фильтр доставляет
+	// NOTIFY_DELETE с FileID размещённого.
+	if err := os.Remove(filepath.Join(p.root, name)); err != nil {
+		t.Fatalf("rm: %v", err)
+	}
+	p.notifyDeletePath(filepath.Join(p.root, name), placedIno, false, testConn, testTransfer, testRequest)
+
+	if backend.deletes != 1 {
+		t.Fatalf("deletes = %d, ожидается 1 (настоящее удаление доезжает в окне)", backend.deletes)
+	}
+	if _, ok := idx.Path(placedIno); ok {
+		t.Error("индекс не почищен удалением пользователя")
 	}
 }
 

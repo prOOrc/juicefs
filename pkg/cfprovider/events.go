@@ -238,6 +238,15 @@ type Events struct {
 	renameFn    func(oldpath, newpath string) error // os.Rename (FILE_RENAMED/DIR_MOVED)
 	removeAllFn func(path string) error             // os.RemoveAll (DIR_MOVED «новое построено»)
 
+	// Факты мутаций применителя для реестра собственных мутаций (change
+	// fix-cfapi-self-event-identity 4.1): обработчики пишут фактический
+	// исход ПОСЛЕ syscall'ов (selfMutationFacts по lower пути), rearmSelfEvents
+	// завершает записи реестра при verdictApplied. Применитель однопоточен
+	// (единственный цикл applyItem); карта очищается в начале каждого события —
+	// факты отказных веток (verdictSkipped/deferred — завершения нет, запись
+	// остаётся в полёте до TTL) не протекают в следующее событие.
+	mutFacts map[string]selfMutationFacts
+
 	// Планировщик обходов (design.md D16; точка расширения задачи 8.1):
 	// момент окончания последнего полного обхода и окно ожидания первого
 	// кадра старта (design.md D13: 30с). now — часы подписчика (задача 8.1):
@@ -315,6 +324,7 @@ func newEvents(p *Provider, meta EventsMeta, cfg EventsConfig, hooks EventsHooks
 		touch:       newEventsTouchLog(cfg.TouchJournalMax),
 		renameFn:    os.Rename,
 		removeAllFn: os.RemoveAll,
+		mutFacts:    make(map[string]selfMutationFacts),
 		startupWait: eventsStartupWait,
 		now:         time.Now,
 		runDone:     make(chan struct{}),

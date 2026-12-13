@@ -696,9 +696,25 @@ func (p *Provider) handleLocalRemoved(localPath string) {
 		return
 	}
 	key := strings.ToLower(fsPath)
-	if suppressed, _ := p.selfEventSuppressed(key); suppressed {
-		logger.Debugf("watcher %s: removed during recreate window (self event), ignored", fsPath)
+	// Гейт реестра собственных мутаций ДО окна (change
+	// fix-cfapi-self-event-identity 3.2, removal-таблица design.md): echo —
+	// собственное эхо (в полёте / живой размещённый / счётчик / identity),
+	// real — настоящее удаление пользователя в окне (окно не применяется,
+	// класс R1), undecided — прежнее окно. REMOVED watcher'а идентичность
+	// не несёт (X=0); живость — selfMutationAlive (Lstat только при живой
+	// завершённой placed-записи, design.md D5).
+	verdict, reason := p.selfMutationGate(fsPath, selfMutationRemoval, 0, p.selfMutationAlive(fsPath))
+	switch verdict {
+	case gateEcho:
+		logger.Debugf("watcher %s: removed suppressed by self-mutation registry (reason=%s)", fsPath, reason)
 		return
+	case gateReal:
+		// Настоящее удаление пользователя — обработка ниже без окна.
+	default: // gateUndecided — фолбэк: окно по пути как раньше
+		if suppressed, _ := p.selfEventSuppressed(key); suppressed {
+			logger.Debugf("watcher %s: removed during recreate window (self event), ignored", fsPath)
+			return
+		}
 	}
 	p.activeMu.Lock()
 	h, active := p.activeUploads[key]
@@ -939,6 +955,279 @@ func (p *Provider) markSelfEvent(key string) {
 	p.selfEventUntil[key] = p.clock.Now().Add(selfEventSuppressWindow)
 }
 
+// selfMutationRecord — запись реестра собственных мутаций (change
+// fix-cfapi-self-event-identity, design.md): что мы сами сделали с путём
+// в пределах окна самособытий. removedID — inode удалённого нашей мутацией
+// объекта (0 — неизвестна: удаляли plain-файл пользователя, идентичность
+// провайдера — inode backend); placedID — inode размещённого (0 —
+// неизвестна); settled — мутация завершена (false — объявлена и в полёте);
+// placed — после мутации по пути жив размещённый нами объект;
+// removalPending — сколько эхо REMOVED ожидается (consume-once); until —
+// срок жизни записи (TTL = selfEventSuppressWindow от объявления и
+// повторно от завершения — сценарий «Окно после мутации»: запись обязана
+// пережить перевставленное окно).
+type selfMutationRecord struct {
+	removedID      uint64
+	placedID       uint64
+	settled        bool
+	placed         bool
+	removalPending int
+	until          time.Time
+}
+
+// selfMutationKind — вид сигнала для гейта реестра (вердиктные таблицы
+// design.md: removal — сигналы удаления, close — классификация close).
+type selfMutationKind int
+
+const (
+	selfMutationRemoval selfMutationKind = iota // REMOVED watcher / NOTIFY-delete / close-deleted
+	selfMutationClose                           // close-completion (classifyNotifyClose, watcher-путь)
+)
+
+// selfMutationVerdict — вердикт гейта реестра собственных мутаций
+// (design.md): echo — собственное эхо (причина супрессии в reason),
+// real — чужой сигнал (обрабатывается как пользовательский, окно не
+// применяется), undecided — решения нет (фолбэк — окно по пути как раньше),
+// deferred — только close при завершённой записи и неизвестной
+// идентичности: решение отложено до единственного STANDARD-запроса
+// классификатора (selfMutationDeferredCloseSuppressed).
+type selfMutationVerdict int
+
+const (
+	gateUndecided selfMutationVerdict = iota
+	gateEcho
+	gateReal
+	gateDeferred
+)
+
+// Живость пути для removal-гейта (design.md D5): единственное исключение
+// бюджета I/O — один os.Lstat, и только для removal-сигнала при живой
+// завершённой записи с placed (selfMutationAlive).
+const (
+	aliveNo      int8 = 0  // путь отсутствует (not-exist)
+	aliveYes     int8 = 1  // путь существует
+	aliveUnknown int8 = -1 // живость недоказана (Lstat не требовался либо ошибка вне not-exist)
+)
+
+// markSelfMutation — объявить запись реестра собственных мутаций ДО
+// syscall мутации (по образцу markSelfRename; change
+// fix-cfapi-self-event-identity 2.2): removedID — идентичность удаляемого
+// (0 — неизвестна), expectRemoved — сколько эхо REMOVED ожидается
+// (watcher-REMOVED удаляемой записи). Повторное объявление живой записи
+// (retry отложенной мутации, вложенные примитивы на том же пути —
+// createEntry под replace) сливается: известный removedID не затирается
+// нулём, счётчик ожидаемых эхо берётся максимумом (каждый remove в цепочке
+// даёт своё эхо), мутация снова считается в полёте. Срок —
+// selfEventSuppressWindow от объявления (те же часы, что markSelfEvent).
+func (p *Provider) markSelfMutation(fsPath string, removedID uint64, expectRemoved int) {
+	key := strings.ToLower(fsPath)
+	p.selfEventMu.Lock()
+	defer p.selfEventMu.Unlock()
+	rec, ok := p.selfMutations[key]
+	if ok && !p.clock.Now().Before(rec.until) {
+		delete(p.selfMutations, key) // ленивое истечение
+		ok = false
+	}
+	if !ok {
+		rec = &selfMutationRecord{}
+		p.selfMutations[key] = rec
+	}
+	if removedID != 0 {
+		rec.removedID = removedID
+	}
+	if expectRemoved > rec.removalPending {
+		rec.removalPending = expectRemoved
+	}
+	rec.settled = false
+	rec.placed = false
+	rec.until = p.clock.Now().Add(selfEventSuppressWindow)
+}
+
+// settleSelfMutation — завершить запись реестра ПОСЛЕ syscall мутации
+// фактическим исходом (change fix-cfapi-self-event-identity 2.2): removed —
+// мутация действительно удалила объект (false — не удаляла/отказ: счётчик
+// эхо обнуляется — эхо не прийдёт); placedID — идентичность размещённого
+// (0 — не размещён/неизвестна), placed — по пути жив размещённый нами
+// объект. Записи без объявления (истекла/не было) — no-op: окно супрессии
+// ведёт markSelfEvent, реестру завершать нечего. Срок перевставляется от
+// завершения — запись обязана пережить окно, перевставленное rearm'ом
+// применителя (сценарий спеки «Окно после мутации»).
+func (p *Provider) settleSelfMutation(fsPath string, removed bool, placedID uint64, placed bool) {
+	key := strings.ToLower(fsPath)
+	p.selfEventMu.Lock()
+	defer p.selfEventMu.Unlock()
+	rec, ok := p.selfMutations[key]
+	if !ok {
+		return
+	}
+	if !p.clock.Now().Before(rec.until) {
+		delete(p.selfMutations, key) // ленивое истечение
+		return
+	}
+	rec.settled = true
+	rec.placedID = placedID
+	rec.placed = placed
+	if !removed {
+		rec.removalPending = 0
+	}
+	rec.until = p.clock.Now().Add(selfEventSuppressWindow)
+}
+
+// selfMutationGate — вердикт реестра собственных мутаций по сигналу
+// (вердиктные таблицы design.md). removal — сигналы удаления (watcher
+// REMOVED, NOTIFY-delete, close-deleted): в полёте — echo (для REMOVED
+// счётчик −1); завершённая placed-запись — по живости пути (жив — echo,
+// отсутствует — real, недоказана — undecided); завершённая без placed — по
+// идентичности (X=0 — счётчик consume-once, иначе real; X=removedID — echo;
+// X≠0 чужая — real; removedID неизвестна — undecided). close —
+// классификация close watcher-пути: в полёте или совпадение X — undecided
+// (окно до запроса, ноль I/O), чужая X — real (окно не применяется), X=0
+// при завершённой записи — deferred (решение после единственного
+// STANDARD-запроса). Записи нет/истекла — undecided: фолбэк — окно по
+// пути как раньше (поведение при отсутствии записи байт-в-байт прежнее).
+// reason — причина echo-супрессии для строки лога (identity/liveness/
+// pending/counter); при undecided/real/deferred пуст.
+func (p *Provider) selfMutationGate(fsPath string, kind selfMutationKind, fileID uint64, alive int8) (selfMutationVerdict, string) {
+	key := strings.ToLower(fsPath)
+	p.selfEventMu.Lock()
+	defer p.selfEventMu.Unlock()
+	rec, ok := p.selfMutations[key]
+	if !ok {
+		return gateUndecided, ""
+	}
+	if !p.clock.Now().Before(rec.until) {
+		delete(p.selfMutations, key) // ленивое истечение
+		return gateUndecided, ""
+	}
+	if kind == selfMutationClose {
+		// Close-таблица: подавление сегодня только при fromWatcher; echo
+		// таблица close не возвращает — совпадение X уходит окну (до запроса,
+		// ноль I/O), чужая X — real.
+		if !rec.settled {
+			return gateUndecided, ""
+		}
+		if fileID != 0 {
+			if fileID == rec.placedID || fileID == rec.removedID {
+				return gateUndecided, ""
+			}
+			return gateReal, ""
+		}
+		return gateDeferred, ""
+	}
+	// Removal-таблица.
+	if !rec.settled {
+		if fileID == 0 && rec.removalPending > 0 {
+			rec.removalPending--
+		}
+		return gateEcho, "pending"
+	}
+	if rec.placed {
+		switch alive {
+		case aliveYes:
+			return gateEcho, "liveness" // размещённый нами объект жив — зомби/эхо
+		case aliveNo:
+			return gateReal, "" // R1: настоящее удаление размещённого в окне
+		default:
+			return gateUndecided, "" // живость недоказана (design D5) — окно
+		}
+	}
+	if fileID == 0 {
+		if rec.removalPending > 0 {
+			rec.removalPending--
+			return gateEcho, "counter"
+		}
+		return gateReal, ""
+	}
+	if rec.removedID == 0 {
+		return gateUndecided, "" // нашу идентичность удалить нечем сверить — окно
+	}
+	if fileID == rec.removedID {
+		return gateEcho, "identity"
+	}
+	return gateReal, ""
+}
+
+// selfMutationAlive — живость пути для removal-гейта (задача 3.2/3.3):
+// os.Lstat выполняется ТОЛЬКО при живой завершённой записи с placed
+// (единственное исключение бюджета I/O, design.md D5); во всех прочих
+// случаях — aliveUnknown без обращения к диску. delete-pending —
+// неоднозначность (имя снято, хендлы держат): aliveUnknown, решение уходит
+// окну, удаление доедет по NOTIFY (design.md D5).
+func (p *Provider) selfMutationAlive(fsPath string) int8 {
+	key := strings.ToLower(fsPath)
+	p.selfEventMu.Lock()
+	rec, ok := p.selfMutations[key]
+	if ok && !p.clock.Now().Before(rec.until) {
+		delete(p.selfMutations, key)
+		ok = false
+	}
+	need := ok && rec.settled && rec.placed
+	p.selfEventMu.Unlock()
+	if !need {
+		return aliveUnknown
+	}
+	_, err := os.Lstat(localJoin(p.root, fsPath))
+	if err == nil {
+		return aliveYes
+	}
+	if errors.Is(err, windows.ERROR_DELETE_PENDING) {
+		return aliveUnknown
+	}
+	if os.IsNotExist(err) {
+		return aliveNo
+	}
+	return aliveUnknown
+}
+
+// selfMutationDeferredCloseSuppressed — отложенное решение close-гейта
+// (close-таблица design.md: запись завершена, X=0) по факту единственного
+// STANDARD-запроса классификатора: сентинел «не плейсхолдер» — real (plain-
+// файл пользователя); identity известна и чужая — real; identity совпала
+// или неизвестна — подавить (reason window/identity). Запись истекла к
+// моменту решения — real: окно, перевставленное той же мутацией, истекло
+// вместе с ней, подавлять нечем.
+func (p *Provider) selfMutationDeferredCloseSuppressed(fsPath string, identity uint64, known bool) (bool, string) {
+	key := strings.ToLower(fsPath)
+	p.selfEventMu.Lock()
+	rec, ok := p.selfMutations[key]
+	if ok && !p.clock.Now().Before(rec.until) {
+		delete(p.selfMutations, key)
+		ok = false
+	}
+	p.selfEventMu.Unlock()
+	if !ok || !rec.settled {
+		return false, ""
+	}
+	if known {
+		return false, ""
+	}
+	if identity != 0 {
+		if identity == rec.placedID || identity == rec.removedID {
+			return true, "identity"
+		}
+		return false, ""
+	}
+	return true, "window"
+}
+
+// selfMutationRecordOf — снимок записи реестра по пути (диагностика и
+// тесты: факт объявления до syscall и завершения с фактическим исходом);
+// истёкшая запись удаляется лениво, как в selfEventSuppressed.
+func (p *Provider) selfMutationRecordOf(fsPath string) (selfMutationRecord, bool) {
+	key := strings.ToLower(fsPath)
+	p.selfEventMu.Lock()
+	defer p.selfEventMu.Unlock()
+	rec, ok := p.selfMutations[key]
+	if !ok {
+		return selfMutationRecord{}, false
+	}
+	if !p.clock.Now().Before(rec.until) {
+		delete(p.selfMutations, key)
+		return selfMutationRecord{}, false
+	}
+	return *rec, true
+}
+
 // selfRenameKey — ключ пары путей переноса в реестре применителя
 // (fix-cfapi-events-echo-identity D2): "lower(old)\x00lower(new)".
 func selfRenameKey(oldFsPath, newFsPath string) string {
@@ -988,22 +1277,33 @@ func (p *Provider) selfRenameSuppressed(oldFsPath, newFsPath string) bool {
 // у записи нет плейсхолдерности (plain-файл, new file). Отказ из-за
 // занятости (sharing violation — писатель держит запись) — повтор с
 // нарастающей паузой до ingestMaxRetryDelay: писатель закроет запись.
-func (p *Provider) placeholderSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, modified int64, err error) {
+// Дополнительно (change fix-cfapi-self-event-identity 1.2) прокидываются
+// identity — InodeIdentity() того же ответа (0 — ответа нет/хвост короче
+// 8 байт) и known — сентинел «не плейсхолдер» (определённый ответ
+// ERROR_NOT_A_CLOUD_FILE): потребители арбитража собственных мутаций
+// получают идентичность БЕЗ второго запроса istore.StandardInfo.
+func (p *Provider) placeholderSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, modified int64, identity uint64, known bool, err error) {
 	delay := p.ingestRetryDelay
 	for attempt := 1; ; attempt++ {
 		info, qerr := p.istore.StandardInfo(local)
 		if qerr == nil {
-			return true, info.InSyncState == cfapi.InSyncStateInSync, info.ModifiedDataSize, nil
+			return true, info.InSyncState == cfapi.InSyncStateInSync, info.ModifiedDataSize, info.InodeIdentity(), false, nil
+		}
+		if cfapi.IsNotAPlaceholder(qerr) {
+			// Определённый ответ «не плейсхолдер» — известный исход; поведение
+			// прежнее (вызывающий трактовал отказ как plain и раньше), носитель
+			// для арбитража — known.
+			return false, false, 0, 0, true, qerr
 		}
 		if !isSharingViolation(qerr) {
-			return false, false, 0, qerr
+			return false, false, 0, 0, false, qerr
 		}
 		if ctx.Err() != nil {
-			return false, false, 0, qerr
+			return false, false, 0, 0, false, qerr
 		}
 		logger.Debugf("ingest %s: local record busy (attempt %d): %v; retrying in %s", local, attempt, qerr, delay)
 		if !sleepCtx(ctx, p.stopChan(), delay) {
-			return false, false, 0, qerr
+			return false, false, 0, 0, false, qerr
 		}
 		delay *= 2
 		if delay > p.ingestMaxRetryDelay {
@@ -1045,27 +1345,30 @@ func filterErrorClassOf(err error) cfapi.FilterErrorClass {
 // отдельной горутине (таймаут отменяет её retry-цикл; одиночный вызов,
 // зависший в CreateFile syscall'а, вернуть нельзя — горутина освобождается
 // при ближайшем возврате/отмене ctx, прототип это принимает). Таймаут —
-// errStateQueryTimeout.
-func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, modified int64, err error) {
+// errStateQueryTimeout. identity/known — прокидка того же ответа (change
+// fix-cfapi-self-event-identity 1.2, см. placeholderSyncState).
+func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, modified int64, identity uint64, known bool, err error) {
 	timeout := p.stateQueryTimeout
 	type stateResult struct {
 		isPh, inSync bool
 		modified     int64
+		identity     uint64
+		known        bool
 		err          error
 	}
 	started := time.Now()
 	ch := make(chan stateResult, 1)
 	qctx, cancel := context.WithCancel(ctx)
 	go func() {
-		isPh, inSync, modified, qerr := p.placeholderSyncState(qctx, local)
-		ch <- stateResult{isPh: isPh, inSync: inSync, modified: modified, err: qerr}
+		isPh, inSync, modified, identity, known, qerr := p.placeholderSyncState(qctx, local)
+		ch <- stateResult{isPh: isPh, inSync: inSync, modified: modified, identity: identity, known: known, err: qerr}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case r := <-ch:
 		cancel()
-		return r.isPh, r.inSync, r.modified, r.err
+		return r.isPh, r.inSync, r.modified, r.identity, r.known, r.err
 	case <-timer.C:
 		cancel()
 		logger.Debugf("state query %s: timed out after %s; treating as plain file", local, timeout)
@@ -1084,10 +1387,10 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 				logger.Debugf("state query %s: no late result within %s (still stuck in syscall)", local, stateQueryLateResultWait)
 			}
 		}()
-		return false, false, 0, errStateQueryTimeout
+		return false, false, 0, 0, false, errStateQueryTimeout
 	case <-ctx.Done():
 		cancel()
-		return false, false, 0, ctx.Err()
+		return false, false, 0, 0, false, ctx.Err()
 	}
 }
 
@@ -1135,10 +1438,30 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// create записи финализацией — события watcher'а на САМОГО себя; в окне
 	// отсутствия/пересоздания STANDARD-запрос отвечал «plain → upload» →
 	// самоподдерживающаяся петля повторных выгрузок (живой ретест 27.11).
+	// Решение первым принимает реестр собственных мутаций (change
+	// fix-cfapi-self-event-identity 3.1, close-таблица design.md): чужая
+	// идентичность при живой записи — настоящая правка пользователя, окно
+	// не применяется; завершённая запись при неизвестной идентичности
+	// (watcher-задания FileID не несут) — решение отложено до единственного
+	// STANDARD-запроса ниже; записи нет или она в полёте — прежнее окно
+	// (поведение без записи байт-в-байт прежнее).
+	deferredClose := false
 	if fromWatcher {
-		if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
-			logger.Debugf("watcher close %s: self event suppressed (recreate window)", fsPath)
+		verdict, reason := p.selfMutationGate(fsPath, selfMutationClose, job.FileID, aliveUnknown)
+		switch verdict {
+		case gateEcho:
+			// Close-таблица echo не возвращает — защитный исход.
+			logger.Debugf("watcher close %s: self event suppressed (registry reason=%s)", fsPath, reason)
 			return ingestTask{}, false
+		case gateReal:
+			// Чужая идентичность — правка пользователя: окно не применяется.
+		case gateDeferred:
+			deferredClose = true // решение после STANDARD-запроса ниже
+		default: // gateUndecided — фолбэк: окно по пути как раньше
+			if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
+				logger.Debugf("watcher close %s: self event suppressed (recreate window)", fsPath)
+				return ingestTask{}, false
+			}
 		}
 	}
 	local := localJoin(p.root, fsPath)
@@ -1160,7 +1483,7 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// классификации ниже, где правило одно.
 	key := strings.ToLower(fsPath)
 	if entry, pending := p.needsResize.Pending(key); pending {
-		_, preInSync, preModified, preErr := p.boundedSyncState(ctx, local)
+		_, preInSync, preModified, _, _, preErr := p.boundedSyncState(ctx, local)
 		preSuspect := preErr == nil && isUntrackedLocalEdit(preInSync, preModified)
 		if p.commitHydrationAfterClose(ctx, fsPath, key, entry) && !preSuspect {
 			logger.Debugf("close completion %s: own hydration committed -> ignore", fsPath)
@@ -1177,7 +1500,19 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// in-sync. Мутирующие исходы (Update/SetInSyncState, сравнение с
 	// backend) здесь не выполняются — арбитраж только в воркере
 	// (гейт расхождения + suspect-ветки runIngest, L2).
-	isPlaceholder, inSync, modified, err := p.boundedSyncState(ctx, local)
+	isPlaceholder, inSync, modified, sigIdentity, sigKnown, err := p.boundedSyncState(ctx, local)
+	if deferredClose {
+		// Отложенное решение close-гейта (close-таблица design.md, change
+		// fix-cfapi-self-event-identity 3.1): сентинел «не плейсхолдер» — real
+		// (plain-файл пользователя); identity известна и чужая — real;
+		// identity совпала или неизвестна — прежнее окно. Второго запроса нет:
+		// identity/known — носители уже выполненного STANDARD-ответа.
+		if suppressed, reason := p.selfMutationDeferredCloseSuppressed(fsPath, sigIdentity, sigKnown); suppressed {
+			logger.Debugf("watcher close %s: self event suppressed (registry reason=%s)", fsPath, reason)
+			return ingestTask{}, false
+		}
+		// real — правка пользователя: обычная классификация ниже.
+	}
 	if err != nil {
 		// Таймаут запроса — состояние НЕдоступно (unknown), а не «не
 		// плейсхолдер» (design B-(ii), change cfapi-ingest-sync-guard;
@@ -1279,11 +1614,23 @@ func (p *Provider) commitHydrationAfterClose(ctx context.Context, fsPath, key st
 	// Супрессия собственного события ДО Update (R7, как revalidatePlaceholder):
 	// дегидратация/метаданные порождают события watcher'а на самого себя.
 	p.markSelfEvent(key)
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.3): коммит гидрации — размещающая мутация (in-place Update,
+	// identity не меняется — placedID = inode записи индекса).
+	p.markSelfMutation(fsPath, 0, 0)
 	if err := p.store.Update(local, makeFsMetadata(be), cfapi.UpdateFlagDehydrate|updateFlags); err != nil {
+		p.settleSelfMutation(fsPath, false, 0, false)
 		logger.Warnf("close commit %s: update placeholder: %v fetch-commit-failed point=close reason=update", fsPath, err)
 		return false
 	}
 	p.needsResize.Commit(key)
+	placedID := uint64(0)
+	if p.idx != nil {
+		if ino, ok := p.idx.LookupPath(fsPath); ok {
+			placedID = ino
+		}
+	}
+	p.settleSelfMutation(fsPath, false, placedID, true)
 	logger.Infof("close commit %s: placeholder committed to backend version %d fetch-commit-ok point=close mode=%s", fsPath, be.Size, mode)
 	return true
 }
@@ -1329,11 +1676,22 @@ func (p *Provider) repairAfterGuardRefusal(task ingestTask, be BackendEntry) {
 	// Супрессия собственного события ДО Update (R7, как в коммите на close):
 	// дегидратация порождает события watcher'а на самого себя.
 	p.markSelfEvent(task.key)
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.3): ремонт гварда — размещающая мутация (in-place Update).
+	p.markSelfMutation(task.fsPath, 0, 0)
 	if err := p.store.Update(task.local, makeFsMetadata(be), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync); err != nil {
+		p.settleSelfMutation(task.fsPath, false, 0, false)
 		logger.Warnf("ingest %s: guard repair: update placeholder: %v fetch-commit-failed point=guard reason=update", task.fsPath, err)
 		return
 	}
 	p.needsResize.Commit(task.key)
+	placedID := uint64(0)
+	if p.idx != nil {
+		if ino, ok := p.idx.LookupPath(task.fsPath); ok {
+			placedID = ino
+		}
+	}
+	p.settleSelfMutation(task.fsPath, false, placedID, true)
 	logger.Infof("ingest %s: placeholder repaired to backend version %d fetch-commit-ok point=guard mode=force", task.fsPath, be.Size)
 }
 
@@ -1569,7 +1927,7 @@ func (p *Provider) handleCloseCompletionDeleted(job *cfapi.NotifyFileCloseComple
 		if p.journal == nil {
 			// Журнала нет (нет каталога состояния): повторов не будет —
 			// частичную запись backend снимает ядро сразу (ino может быть 0).
-			coreStatus, outcome := p.deletePlaceholderCore(fsPath, ino, false)
+			coreStatus, outcome := p.deletePlaceholderCore(fsPath, ino, false, job.FileID)
 			if coreStatus == cfapi.StatusSuccess {
 				logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> upload canceled, delete outcome=%s (no journal, ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), outcome, ino)
 			} else {
@@ -1588,7 +1946,7 @@ func (p *Provider) handleCloseCompletionDeleted(job *cfapi.NotifyFileCloseComple
 		// Исход — фактический (design п. 6): «delete propagated» безусловно
 		// лживо при подавлении (живой таймлайн 11.12); при отказе backend
 		// исхода нет — факт в строке ошибки ядра.
-		coreStatus, outcome := p.deletePlaceholderCore(fsPath, ino, false)
+		coreStatus, outcome := p.deletePlaceholderCore(fsPath, ino, false, job.FileID)
 		if coreStatus != cfapi.StatusSuccess {
 			p.journalAdd(JournalOp{Type: OpDelete, Path: fsPath, Ino: ino})
 			logger.Infof("close deleted %s: fileID=%d stat=%s known=%s -> delete failed, journal queued (ino=%d)", fsPath, job.FileID, statNote, strings.Join(known, "+"), ino)
@@ -1855,7 +2213,7 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 		return
 	}
 	var outcome deleteOutcome
-	status, outcome = p.deletePlaceholderCore(fsPath, ino, isDir)
+	status, outcome = p.deletePlaceholderCore(fsPath, ino, isDir, fileID)
 	// Фактический исход (design п. 6): при отказе backend исхода нет —
 	// факт только в строке ошибки ядра.
 	if outcome != "" {
@@ -1884,12 +2242,18 @@ const (
 // ack-операции у колбэка НЕТ, статус игнорируется; отказ backend повторит
 // журнал, см. ветку). Гейты: read-only (спека «Режим без записи»), режим
 // этапа 1 (без data path), sync root (никогда не удаляется, однократный
-// Warn), эхо мутации применителя (fix-cfapi-events-echo-identity D1: в окне
-// супрессии пути удаление — собственное событие применителя — записи в
+// Warn), эхо мутации применителя — первым решает реестр собственных
+// мутаций (change fix-cfapi-self-event-identity 3.3, removal-таблица
+// design.md: в полёте / живой размещённый / счётчик / identity — echo;
+// чужая идентичность или отсутствие живого размещённого — real, окно не
+// применяется; undecided — прежнее окно supress-фолбэком пути — записи в
 // backend уже нет, индекс убран — или убирается — самой мутацией; без
-// обращения к backend и без изменения индекса). Гейт известности и резолв
-// inode — на вызывающем (ветка Deleted знает «известность» шире индекса —
-// активная/ожидающая выгрузка); ino == 0 допустим — чистка индекса no-op.
+// обращения к backend и без изменения индекса). sigFileID — идентичность
+// сигнала удаления (FileID задания; 0 — неизвестна, каталоги и watcher-
+// REMOVED её не несут) — НЕ резолв inode вызывающего. Гейт известности и
+// резолв inode — на вызывающем (ветка Deleted знает «известность» шире
+// индекса — активная/ожидающая выгрузка); ino == 0 допустим — чистка
+// индекса no-op.
 // Возврат — статус исхода для ACK NOTIFY_DELETE (неуспех — только отказ
 // backend; повтор: у notify-пути rm пользователя, у close-ветки журнал; ENOTEMPTY
 // каталога — исключение (change cfapi-delete-dir-defer): ACK StatusSuccess с
@@ -1897,7 +2261,7 @@ const (
 // фактический исход для строки лога вызывающего (design п. 6): строка
 // «delete propagated» безусловно — лжива при подавлении (живой таймлайн
 // 11.12), исход печатает вызывающий по фактическому выходу ядра.
-func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) (cfapi.NTStatus, deleteOutcome) {
+func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool, sigFileID uint64) (cfapi.NTStatus, deleteOutcome) {
 	if p.readOnly {
 		p.readOnlyNotice()
 		return cfapi.StatusSuccess, outcomeNotApplicable
@@ -1913,9 +2277,19 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool) 
 		})
 		return cfapi.StatusSuccess, outcomeNotApplicable
 	}
-	if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
-		logger.Debugf("delete %s: self event suppressed (applier mutation window)", fsPath)
+	verdict, reason := p.selfMutationGate(fsPath, selfMutationRemoval, sigFileID, p.selfMutationAlive(fsPath))
+	switch verdict {
+	case gateEcho:
+		logger.Debugf("delete %s: self event suppressed by registry (reason=%s)", fsPath, reason)
 		return cfapi.StatusSuccess, outcomeSuppressed
+	case gateReal:
+		// Чужой сигнал при живой записи — настоящее удаление пользователя:
+		// окно не применяется (removal-таблица design.md).
+	default: // gateUndecided — фолбэк: окно по пути как раньше
+		if suppressed, _ := p.selfEventSuppressed(strings.ToLower(fsPath)); suppressed {
+			logger.Debugf("delete %s: self event suppressed (applier mutation window, reason=window)", fsPath)
+			return cfapi.StatusSuccess, outcomeSuppressed
+		}
 	}
 	mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
@@ -2294,7 +2668,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	// modified — носитель подозрения из ТОГО ЖЕ ответа (change
 	// cfapi-offline-edit-startup-reconcile: признак перечитывается на
 	// исполнении, детекторы только ставят задачу).
-	isPlaceholder, inSync, modified, serr := p.boundedSyncState(ctx, task.local)
+	isPlaceholder, inSync, modified, _, _, serr := p.boundedSyncState(ctx, task.local)
 	// Гейт «не плейсхолдер + известен + неизменён» (change
 	// cfapi-not-a-cloud-file-known-skip): известность и inode записи для
 	// решения и строки гейта. Известность — тем же способом, что у ветки
@@ -2809,7 +3183,15 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 		// Окно истекает естественно; при отказе пересоздания остаётся до
 		// истечения — следующий close решит честно.
 		p.markSelfEvent(strings.ToLower(task.fsPath))
+		// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+		// tasks 4.3): replace-after-upload — удаляющая+размещающая мутация;
+		// удаляли plain-файл пользователя (removedID неизвестна), одно эхо
+		// REMOVED; завершение — фактическим исходом цепочки
+		// remove+recreate (placedID = inode backend выгруженного).
+		p.markSelfMutation(task.fsPath, 0, 1)
 		if !p.removeUploadedLocal(ctx, task, ino) {
+			// удаления не было (файл исчез/занят/остановка) — эхо не прийдёт
+			p.settleSelfMutation(task.fsPath, false, 0, false)
 			return nil
 		}
 		// Цепочка пересоздания под бюджетом финализации (change
@@ -2821,7 +3203,10 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 		kind, rerr := p.recreateUploadedBounded(ctx, task, ino, size, mtime)
 		switch kind {
 		case resultCreated:
-		// Пересоздан — индекс и финальная строка ниже (общий хвост).
+			// Пересоздан — индекс и финальная строка ниже (общий хвост);
+			// запись реестра: удаление состоялось, по пути жив размещённый
+			// нами плейсхолдер с идентичностью ino.
+			p.settleSelfMutation(task.fsPath, true, ino, true)
 		case resultExists:
 			// Имя снова занято (пользователь пересоздал файл между
 			// удалением и созданием): переклассификация как в walk
@@ -2835,8 +3220,13 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			logger.Warnf("ingest %s: recreated name occupied after upload; reclassifying", task.fsPath)
 			var examples []string
 			classifyOccupied(p, &dirPopulation{dir: path.Dir(task.fsPath)}, uploadedEntry(task, ino, size, mtime), task.fsPath, task.local, false, &examples)
+			// Удаление состоялось, размещение — нет (имя занято: наш
+			// плейсхолдер усыновляется либо чужой файл остаётся).
+			p.settleSelfMutation(task.fsPath, true, 0, false)
 			return nil
 		default:
+			// Удаление состоялось, размещение не завершилось (зависло/отказ).
+			p.settleSelfMutation(task.fsPath, true, 0, false)
 			if errors.Is(rerr, errSourceStuck) {
 				// Зависло (change cfapi-ingest-read-deadline): задача-отказ,
 				// счётчик отказов пересоздания не трогается (не его класс).

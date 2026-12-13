@@ -96,6 +96,17 @@ func (e *Events) makeConflictCopy(parentRel, rel, local string, mtime time.Time)
 	relLow := strings.ToLower(rel)
 	conflictLow := strings.ToLower(conflictRel)
 	e.p.markSelfEvent(relLow)
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.2): removedID — идентичность переносимой правленой записи;
+	// счётчик эхо REMOVED — на резерв copyAsPlainFile (его Remove источника
+	// даёт watcher-REMOVED). Сам перенос опознаётся парой (markSelfRename),
+	// завершение записи исходного пути — за вызывающим (применитель — rearm
+	// по фактам после createRecord, walk — createEntry под копией).
+	if removedID, known := e.p.idx.LookupPath(rel); known {
+		e.p.markSelfMutation(rel, removedID, 1)
+	} else {
+		e.p.markSelfMutation(rel, 0, 1)
+	}
 	// Пара путей записывается ДО rename (fix-cfapi-events-echo-identity
 	// D2/D3): эхо опознаётся по совпадению пары, запись закрывает гонку.
 	e.p.markSelfRename(relLow, conflictLow)

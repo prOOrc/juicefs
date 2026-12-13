@@ -160,7 +160,7 @@ func TestStateQueryLateResultLogged(t *testing.T) {
 	store.mu.Unlock()
 
 	buf := captureProviderLog(t)
-	_, _, _, err := p.boundedSyncState(context.Background(), stuck)
+	_, _, _, _, _, err := p.boundedSyncState(context.Background(), stuck)
 	if !errors.Is(err, errStateQueryTimeout) {
 		t.Fatalf("err = %v, ожидается errStateQueryTimeout", err)
 	}

@@ -189,6 +189,17 @@ type Provider struct {
 	selfEventMu    sync.Mutex
 	selfEventUntil map[string]time.Time
 
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// design.md): надстройка над окном selfEventUntil — знает, ЧТО мы
+	// мутировали (идентичности удалённого/размещённого, признак завершения,
+	// живой размещённый объект, счётчик ожидаемых эхо REMOVED) и решает
+	// эхо/пользовательский сигнал по совпадению идентичности/живости/счётчика
+	// (selfMutationGate); окно остаётся фолбэком для сигналов без записи.
+	// Ключ — lower fsPath, срок жизни записи — selfEventSuppressWindow,
+	// ленивое истечение по часам провайдера; тот же домен блокировки
+	// (selfEventMu, короткие критические секции — Lstat гейта вне мьютекса).
+	selfMutations map[string]*selfMutationRecord
+
 	// Реестр переносов, выполненных применителем событий
 	// (fix-cfapi-events-echo-identity D2): эхо переноса опознаётся по ПАРЕ
 	// путей (lower(old)\x00lower(new)) — окно супрессии по пути глотало бы и
@@ -295,6 +306,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		ingestFinalizeBudget: ingestFinalizeBudget,
 		stopWait:             ingestStopWait,
 		selfEventUntil:       make(map[string]time.Time),
+		selfMutations:        make(map[string]*selfMutationRecord),
 		selfRenameUntil:      make(map[string]time.Time),
 		blockedUntil:         make(map[string]ingestBlockedEntry),
 		needsResize:          newNeedsResizeRegistry(needsResizeTTL),

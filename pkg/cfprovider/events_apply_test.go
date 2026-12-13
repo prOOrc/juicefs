@@ -2508,6 +2508,126 @@ func TestEventsFileDeletedEchoSuppressedInIngest(t *testing.T) {
 	}
 }
 
+// TestForeignFileIdDeleteWithinWindowPropagates — R1 (change
+// fix-cfapi-self-event-identity 3.5, спека «Delete signal with foreign
+// identity is not suppressed»): применитель удалил запись (запись реестра
+// завершена с removedID, окно активно от rearm), затем по пути появилась
+// ДРУГАЯ известная запись (пользователь пересоздал и выгрузил) —
+// NOTIFY_DELETE с её FileID не совпадает с removedID и доходит до backend,
+// хотя окно супрессии активно.
+func TestForeignFileIdDeleteWithinWindowPropagates(t *testing.T) {
+	p, e, backend, fstore, idx, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	seedPlaceholder(t, p, fstore, "/f.txt", 7, 3, base, true, false)
+
+	// Мутация применителя (реальный обработчик FILE_DELETED): запись
+	// реестра объявляется до os.Remove, завершается rearm'ом при
+	// verdictApplied; окно перевставляется от завершения мутации.
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/f.txt", 7, 0, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	rec, ok := p.selfMutationRecordOf("/f.txt")
+	if !ok || !rec.settled || rec.placed || rec.removedID != 7 {
+		t.Fatalf("запись реестра = (%+v, %v), ожидается завершённая не-placed с removedID=7", rec, ok)
+	}
+	if suppressed, _ := p.selfEventSuppressed("/f.txt"); !suppressed {
+		t.Fatal("окна супрессии нет после мутации (препарируемый сценарий)")
+	}
+
+	// Пользователь пересоздал файл по пути, он выгружен и известен
+	// провайдеру под ДРУГИМ inode; фильтр доставляет NOTIFY_DELETE этого
+	// файла с его FileID.
+	const foreignIno = uint64(99)
+	if err := idx.Put(foreignIno, "/f.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/f.txt"] = []byte("recreated")
+	backend.inodes["/f.txt"] = foreignIno
+	backend.mu.Unlock()
+
+	p.notifyDeletePath(localJoin(p.root, "/f.txt"), foreignIno, false, testConn, testTransfer, testRequest)
+
+	if backend.deletes != 1 {
+		t.Fatalf("deletes = %d, ожидается 1 (чужой FileID не подавляется окном)", backend.deletes)
+	}
+	if _, still := idx.Path(foreignIno); still {
+		t.Error("индекс не почищен удалением чужой записи")
+	}
+}
+
+// TestEventsMutationSettlesRegistryRecord — задачи 4.1/4.5 (спека
+// «Mutation declares registry record before syscall»): FILE_DELETED
+// объявляет запись реестра до os.Remove (эхо в середине мутации подавляется
+// гейтом по pending) и завершает её ПОСЛЕ фактическим исходом
+// (removed=true, placed=false, removedID=запись); FILE_RENAMED объявляет
+// записи ОБЕИХ частей пары до os.Rename и завершает их фактическим исходом
+// (старый путь removed, новый placed с inode источника).
+func TestEventsMutationSettlesRegistryRecord(t *testing.T) {
+	p, e, backend, fstore, _, _ := newApplyEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/settle.txt", 590, 3, base, true, false)
+
+	// Эхо NOTIFY_DELETE в середине мутации: запись объявлена (в полёте) —
+	// гейт обязан подавить раньше окна (removal-таблица, in-flight → echo).
+	echoed := 0
+	p.remover = echoRemover{inner: osRemover{}, after: func() {
+		echoed++
+		verdict, reason := p.selfMutationGate("/settle.txt", selfMutationRemoval, 590, p.selfMutationAlive("/settle.txt"))
+		if verdict != gateEcho || reason != "pending" {
+			t.Errorf("в середине мутации verdict=%v reason=%q, ожидается echo/pending (запись объявлена до syscall)", verdict, reason)
+		}
+		p.notifyDeletePath(local, 590, false, testConn, testTransfer, testRequest)
+	}}
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/settle.txt", 590, 0, 0)
+	if v := applyOne(e, ev); v != verdictApplied {
+		t.Fatalf("verdict = %v, ожидается applied", v)
+	}
+	if echoed != 1 {
+		t.Fatalf("инъекций эха = %d, ожидается 1", echoed)
+	}
+	if backend.deletes != 0 {
+		t.Errorf("deletes = %d, ожидается 0 (эхо в полёте подавлено реестром)", backend.deletes)
+	}
+	rec, ok := p.selfMutationRecordOf("/settle.txt")
+	if !ok || !rec.settled {
+		t.Fatalf("запись реестра = (%+v, %v), ожидается завершённая после мутации", rec, ok)
+	}
+	if rec.removedID != 590 || rec.placed || rec.placedID != 0 {
+		t.Errorf("исход записи = %+v, ожидается removedID=590, не placed (удаление)", rec)
+	}
+
+	// FILE_RENAMED: обе части пары объявлены до os.Rename и завершены
+	// фактическим исходом (старый removed, новый placed с inode источника).
+	oldLocal := seedPlaceholder(t, p, fstore, "/settle-old.txt", 591, 4, base, true, false)
+	_ = oldLocal
+	inner := e.renameFn
+	e.renameFn = func(o, n string) error {
+		if _, declared := p.selfMutationRecordOf("/settle-old.txt"); !declared {
+			t.Error("запись старого пути не объявлена до os.Rename")
+		}
+		if _, declared := p.selfMutationRecordOf("/settle-new.txt"); !declared {
+			t.Error("запись нового пути не объявлена до os.Rename")
+		}
+		return inner(o, n)
+	}
+	ren := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_RENAMED, "/settle-new.txt", 591, 4, base.UnixNano())
+	ren.OldPath = "/settle-old.txt"
+	if v := applyOne(e, ren); v != verdictApplied {
+		t.Fatalf("renamed: verdict = %v, ожидается applied", v)
+	}
+	oldRec, okOld := p.selfMutationRecordOf("/settle-old.txt")
+	if !okOld || !oldRec.settled || oldRec.removedID != 591 || oldRec.placed {
+		t.Fatalf("запись старого пути = (%+v, %v), ожидается завершённая removed с removedID=591", oldRec, okOld)
+	}
+	newRec, okNew := p.selfMutationRecordOf("/settle-new.txt")
+	if !okNew || !newRec.settled || !newRec.placed || newRec.placedID != 591 {
+		t.Fatalf("запись нового пути = (%+v, %v), ожидается завершённая placed с placedID=591", newRec, okNew)
+	}
+}
+
 // TestEventsDirDeletedEchoSuppressedInIngest — задача 1.4: то же для
 // DIR_DELETED: эхо notifyDeletePath(isDir=true) в remover и после мутации —
 // backend (Unlink/Rmdir) не тронут, журнал пуст, индекс и потомки сняты

@@ -57,8 +57,9 @@ type localPlaceholderState struct {
 // версиях — сравнение версии идёт до этого метода).
 func (p *Provider) localPlaceholderState(localPath string, inode uint64) localPlaceholderState {
 	info, isPh, err := p.store.StandardInfoOf(localPath)
+	kind, _, _ := classifyIdentityInfo(info, isPh, err, inode)
 	st := localPlaceholderState{
-		identity: classifyIdentityInfo(info, isPh, err, inode),
+		identity: kind,
 		err:      err,
 	}
 	if err != nil || !isPh || info == nil {
