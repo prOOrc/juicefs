@@ -501,7 +501,7 @@ func TestEventsApplyFileWrittenSuspectQueuesUpload(t *testing.T) {
 	p, e, _, fstore, _, j := newApplyEvents(t, nil)
 	base := baseTime()
 	local := seedPlaceholder(t, p, fstore, "/doc.txt", 400, 10, base, true, false)
-	fstore.setModified(local, 11)
+	fstore.setModified(t, local, 11)
 	inv := &fakeInvalidator{}
 	e.inv = inv
 

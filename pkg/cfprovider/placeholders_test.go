@@ -414,13 +414,17 @@ func (f *fakeStore) PlaceholderFacts(path string) (placeholderFacts, error) {
 
 // setModified — носитель подозрения «нетрекнутая локальная правка» (change
 // cfapi-offline-edit-startup-reconcile, задача 4.1): ModifiedDataSize
-// STANDARD-записи пути. Запись должна существовать (local/standard/identities).
-func (f *fakeStore) setModified(path string, n int64) {
+// STANDARD-записи пути. Отсутствие записи — Fatal (тихий no-op давал бы
+// «подозрение без носителя» и немые падения дальних проверок).
+func (f *fakeStore) setModified(t *testing.T, path string, n int64) {
+	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if info, ok := f.standard[path]; ok {
-		info.ModifiedDataSize = n
+	info, ok := f.standard[path]
+	if !ok {
+		t.Fatalf("setModified %s: STANDARD-записи нет (создай фикстуру раньше)", path)
 	}
+	info.ModifiedDataSize = n
 }
 func (f *fakeStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return nil

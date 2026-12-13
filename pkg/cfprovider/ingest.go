@@ -2344,11 +2344,12 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		case g.err != nil:
 			// «no evidence» и ошибка сверки различимы в диагностике, но в
 			// штатном пропуске причина не печатается (ревью P3: шум «<nil>»).
-			// Подозрение при недоказанной сверке: исход арбитража требует
-			// вердикта (конфликтная копия строится от записи, сброс+выгрузка —
-			// от равных версий); выгрузка без вердикта могла бы затереть
-			// чужую версию — консервативный skip с Warn-маркером (повтор —
-			// следующее событие/рестарт).
+			// Подозрение при недоказанной сверке (stat/List/каталог,
+			// ОТСУТСТВИЕ записи backend — backendEntryStat отвечает ошибкой):
+			// исход арбитража требует вердикта (конфликтная копия строится от
+			// записи, сброс+выгрузка — от равных версий); выгрузка без
+			// вердикта могла бы затереть чужую версию — консервативный skip
+			// с Warn-маркером (повтор — следующее событие/рестарт).
 			if suspect {
 				logger.Warnf("ingest %s: suspect state; gate error: %v; skipped [suspect_arbitrated] verdict=unknown outcome=skipped-no-evidence", task.fsPath, g.err)
 				return nil
@@ -2411,12 +2412,6 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			}
 			p.events.incCounter(cntSuspectConflict)
 			logger.Infof("ingest %s: untracked local edit preserved as conflict copy [suspect_arbitrated] verdict=%s outcome=conflict-copy", task.fsPath, g.verdict)
-			return nil
-		case suspect:
-			// признак при отсутствии записи backend: конфликтной копии не из
-			// чего строить, выгрузка без вердикта небезопасна — skip с
-			// Warn-маркером (повтор — следующее событие/рестарт)
-			logger.Warnf("ingest %s: suspect state; no backend entry; skipped [suspect_arbitrated] verdict=none outcome=skipped-no-evidence", task.fsPath)
 			return nil
 		default:
 			// не подозрение (modified=0) при равных/чужих/неопределённых

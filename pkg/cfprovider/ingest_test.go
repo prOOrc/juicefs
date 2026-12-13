@@ -443,13 +443,17 @@ func (s *fakeIngestStore) setStandard(path string, inSync uint32) {
 // cfapi-offline-edit-startup-reconcile, задача 4.1): ModifiedDataSize
 // STANDARD-записи пути (грязные байты с последней синхронизации). Запись
 // должна существовать (setStandard) — гейт-фикстура подозрения:
-// setStandard(InSync) + setModified(>0).
-func (s *fakeIngestStore) setModified(path string, n int64) {
+// setStandard(InSync) + setModified(>0). Отсутствие записи — Fatal (тихий
+// no-op давал бы «подозрение без носителя» и немые падения дальних проверок).
+func (s *fakeIngestStore) setModified(t *testing.T, path string, n int64) {
+	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if info, ok := s.standard[path]; ok {
-		info.ModifiedDataSize = n
+	info, ok := s.standard[path]
+	if !ok {
+		t.Fatalf("setModified %s: STANDARD-записи нет (сначала setStandard)", path)
 	}
+	info.ModifiedDataSize = n
 }
 
 func (s *fakeIngestStore) SetInSync(path string) error {
@@ -4604,7 +4608,7 @@ func gateSuspectSetup(t *testing.T, p *Provider, backend *fakeIngestBackend, fst
 	local := filepath.Join(p.root, name)
 	istore.setStandard(local, cfapi.InSyncStateInSync)
 	if modified > 0 {
-		istore.setModified(local, modified)
+		istore.setModified(t, local, modified)
 	}
 	remote := entry
 	remote.Size = remoteSize
@@ -4761,7 +4765,7 @@ func TestRunIngestSuspectLocalNewerResetsAndUploads(t *testing.T) {
 	const name = "gate16.txt"
 	const uploaded, edited = 10, 23
 	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
-	store.setModified(local, 13) // признак есть, но вердикт localNewer — прежний путь
+	store.setModified(t, local, 13) // признак есть, но вердикт localNewer — прежний путь
 	gatePrimeLister(lister, "/", entry)
 	createsBaseline := backend.creates
 
@@ -4889,7 +4893,7 @@ func TestRunIngestSuspectRepeatNoSecondConflictCopy(t *testing.T) {
 	}
 	// Завершившаяся синхронизация (createEntry MARK_IN_SYNC) обнуляет
 	// признак (модель фильтра; верификация probe'ом 12.12).
-	store.setModified(local, 0)
+	store.setModified(t, local, 0)
 
 	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
 		t.Fatalf("повторный runIngest: %v (skip завершает задачу без ошибки)", err)
@@ -4900,6 +4904,113 @@ func TestRunIngestSuspectRepeatNoSecondConflictCopy(t *testing.T) {
 	assertNoInsyncReset(t, store)
 	if n := hook.count("outcome=conflict-copy"); n != 1 {
 		t.Errorf("маркеров исхода conflict-copy = %d, ожидается 1", n)
+	}
+}
+
+// TestRunIngestSuspectEqualResetsAndUploads — G20 (спека «Равные метаданные
+// при локальной записи», change cfapi-offline-edit-startup-reconcile):
+// freshEqual при признаке (same-size правка, mtime в допуске — прежде
+// невидимый для гейта класс) — мутирующий исход reset-upload: ровно один
+// сброс NotInSync, выгрузка донесла контент, маркер
+// [suspect_arbitrated] verdict=equal outcome=reset-upload; конфликтной
+// копии и Update(Dehydrate) нет.
+func TestRunIngestSuspectEqualResetsAndUploads(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate20.txt"
+	const uploaded = 10
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(uploaded))
+	// same-size правка: содержимое переписано (тот же размер), mtime
+	// оставлен равным версии выгрузки (в допуске) — freshEqual
+	gateDivergeLocal(t, p, name, uploaded, time.Unix(entry.MtimeSec, int64(entry.MtimeNsec)))
+	local := filepath.Join(p.root, name)
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setModified(t, local, int64(uploaded))
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v (reset-upload не прерывает задачу ошибкой)", err)
+	}
+	resets := store.setSyncStateCalls()
+	if len(resets) != 1 || resets[0].path != local || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Fatalf("сбросы in-sync = %+v, ожидается один NotInSync по %s", resets, local)
+	}
+	if backend.creates != createsBaseline+1 {
+		t.Errorf("creates = %d, ожидается %d (выгрузка после сброса)", backend.creates, createsBaseline+1)
+	}
+	if got := backend.content("/" + name); len(got) != uploaded {
+		t.Errorf("размер контента backend = %d, ожидается %d (правка донесена)", len(got), uploaded)
+	}
+	if n := len(store.setSyncs); n != 1 {
+		t.Errorf("SetInSync (финализация) = %d, ожидается 1 (итог in-sync)", n)
+	}
+	if n := hook.count("[suspect_arbitrated] verdict=equal outcome=reset-upload"); n != 1 {
+		t.Errorf("маркер исхода reset-upload: %d, ожидается 1", n)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 0 {
+		t.Errorf("маркер diverged-ветки при equal: %d, ожидается 0", n)
+	}
+	// Конфликтной копии нет, дегидрации нет.
+	if n := len(fstore.revertCalls()); n != 0 {
+		t.Errorf("конфликтных копий = %d, ожидается 0", n)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0", n)
+	}
+}
+
+// TestJournalReplaySuspectEqualReachesUpload — G21 (спека MODIFIED
+// «Подозрение с равными метаданными доезжает до выгрузки»): журнальная
+// запись OpUpload задачи подозрения при равных метаданных реплеится
+// replayer'ом — исход reset-upload доезжает до выгрузки (сброс NotInSync,
+// контент донесён), Ack выставлен после неё (журнал пуст).
+func TestJournalReplaySuspectEqualReachesUpload(t *testing.T) {
+	p, backend, store, fstore, idx, j, log := notifyJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate21.txt"
+	const uploaded = 10
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(uploaded))
+	gateDivergeLocal(t, p, name, uploaded, time.Unix(entry.MtimeSec, int64(entry.MtimeNsec)))
+	local := filepath.Join(p.root, name)
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setModified(t, local, int64(uploaded))
+	gatePrimeLister(lister, "/", entry)
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/" + name}); err != nil {
+		t.Fatalf("journal add: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	go p.runJournalReplay(ctx, stop)
+	waitFor(t, func() bool { return len(j.Ops()) == 0 && logHas(log, "open:/"+name) })
+	cancel()
+	close(stop)
+
+	if !logHas(log, "open:/"+name) {
+		t.Error("выгрузки реплеем нет (open в opLog не зафиксирован)")
+	}
+	if got := backend.content("/" + name); len(got) != uploaded {
+		t.Errorf("размер контента backend = %d, ожидается %d (правка донесена)", len(got), uploaded)
+	}
+	resets := store.setSyncStateCalls()
+	if len(resets) != 1 || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Errorf("сбросы in-sync = %+v, ожидается один NotInSync", resets)
+	}
+	if n := hook.count("[suspect_arbitrated] verdict=equal outcome=reset-upload"); n != 1 {
+		t.Errorf("маркер исхода reset-upload: %d, ожидается 1", n)
+	}
+	if ops := j.Ops(); len(ops) != 0 {
+		t.Errorf("журнал = %+v, ожидается пусто (Ack после выгрузки)", journalOpPaths(ops))
 	}
 }
 

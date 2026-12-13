@@ -361,7 +361,7 @@ func TestRunLocalScanSuspectQueuesUpload(t *testing.T) {
 
 	// known in-sync с признаком — задача выгрузки.
 	suspectLocal := seedPlaceholder(t, p, store, "/suspect.bin", 203, 5, baseTime(), true, false)
-	store.setModified(suspectLocal, 7)
+	store.setModified(t, suspectLocal, 7)
 	// known in-sync без признака — пропуск.
 	seedPlaceholder(t, p, store, "/clean.bin", 204, 6, baseTime(), true, false)
 

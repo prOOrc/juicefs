@@ -1147,7 +1147,7 @@ func suspectAdoptionCase(t *testing.T) (*Provider, *Index, *fakeStore, *Journal,
 	j := withJournal(t, p)
 	e := withEvents(t, p)
 	local := filepath.Join(root, "adopt", "lost.bin")
-	store.setModified(local, 3)
+	store.setModified(t, local, 3)
 	return p, idx, store, j, e, local, root
 }
 

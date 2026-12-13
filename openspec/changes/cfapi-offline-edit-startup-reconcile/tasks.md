@@ -25,7 +25,7 @@
   freshness.go:203-228: makeConflictCopy + createEntry + idx.Delete-гвард) без выгрузки;
   equal+признак → сброс in-sync (setInSyncStateBounded) + выгрузка; modified=0 →
   существующий skip. Порядок относительно uploadSizeGuard (:2417) не меняется.
-  Тесты G13-G19.
+  Тесты G13-G21 (G20 — equal+признак → reset-upload, G21 — реплей из журнала).
 - [x] 3.2 Счётчики диагностики (suspect-detected/suspect-conflict/suspect-upload) в
   [events]/walk-fresh-статистике.
 
