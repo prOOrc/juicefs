@@ -747,11 +747,14 @@ Verified-by: TestEventsDeferredBackoffAndDeadline [НОВЫЙ ТЕСТ, fix-cfap
 индекса, `markSelfEvent`, `markSelfRename`, чтение и запись обычного файла для конфликтной
 копии, инвалидаторы `fs.FileSystem`); в журнал выгрузки не пишется ни одна операция; каждая
 мутация предваряется `markSelfEvent`, а после её завершения окно супрессии SHALL
-переводставляться; путь мутации SHALL записываться в журнал касаний до начала мутации;
-перенос SHALL запоминать пару путей для опознания эха; после применения вызываются
-`InvalidateEntry` и `InvalidateAttr`; при удалении файл удаляется раньше записи индекса;
-путь события с компонентом `..` или выходящий за root игнорируется со счётчиком; поле
-`xattrs` не применяется.
+переводставляться; каждая разрушающая или замещающая локальный объект мутация применителя
+SHALL объявлять запись реестра собственных мутаций до системного вызова (требование
+«Self-Mutation Identity Registry» capability `domain-cfapi-provider`) и завершать её после
+мутации в той же точке, где перевставляется окно супрессии; путь мутации SHALL записываться
+в журнал касаний до начала мутации; перенос SHALL запоминать пару путей для опознания эха;
+после применения вызываются `InvalidateEntry` и `InvalidateAttr`; при удалении файл удаляется
+раньше записи индекса; путь события с компонентом `..` или выходящий за root игнорируется
+со счётчиком; поле `xattrs` не применяется.
 
 #### Scenario: Журнал выгрузки не затронут
 
@@ -761,7 +764,7 @@ Verified-by: TestEventsDeferredBackoffAndDeadline [НОВЫЙ ТЕСТ, fix-cfap
 #### Scenario: Супрессия самособытий
 
 - **WHEN** применена любая мутация по пути P
-- **THEN** `markSelfEvent` вызван для P до мутации
+- **THEN** `markSelfEvent` вызван для P до мутации; при живой записи реестра решение принимает реестр, окно — фолбэк
 
 #### Scenario: Инвалидация кэшей
 
@@ -781,7 +784,7 @@ Verified-by: TestEventsDeferredBackoffAndDeadline [НОВЫЙ ТЕСТ, fix-cfap
 #### Scenario: Окно после мутации
 
 - **WHEN** мутация применителя завершилась через 9 секунд после `markSelfEvent`
-- **THEN** через 6 секунд после завершения мутации путь всё ещё подавлен
+- **THEN** через 6 секунд после завершения мутации путь всё ещё подавлен, запись реестра завершена с фактическим исходом мутации
 
 #### Scenario: Эхо собственных мутаций
 
@@ -798,10 +801,16 @@ Verified-by: TestEventsDeferredBackoffAndDeadline [НОВЫЙ ТЕСТ, fix-cfap
 - **WHEN** применитель создал конфликтную копию правленной записи
 - **THEN** применитель не ставил её в очередь выгрузки и не писал операций журнала; копия — обычный файл, подлежащий выгрузке существующим механизмом
 
+#### Scenario: Mutation declares registry record before syscall
+
+- **WHEN** применитель выполняет мутацию, удаляющую или замещающую локальный объект по пути P
+- **THEN** запись реестра объявлена до системного вызова и завершена после него с фактическим исходом (идентичности удалённого и размещённого объекта)
+
 Verified-by: TestEventsApplierNeverWritesUploadJournal [НОВЫЙ ТЕСТ], TestEventsMutationsSuppressSelfEvents [НОВЫЙ ТЕСТ], TestEventsCacheInvalidationAfterApply [НОВЫЙ ТЕСТ], TestEventsPathOutsideRootIgnored [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsIdentityMismatchSkips [fix-cfapi-events-echo-identity]
 Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsSuppressionRearmedAfterMutation [fix-cfapi-events-echo-identity]
 Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsApplyFileDeletedPinnedRemoves [fix-cfapi-events-v02-semantics]
+Verified-by: pkg/cfprovider/events_apply_test.go::TestEventsMutationSettlesRegistryRecord [НОВЫЙ ТЕСТ]
 
 ### Requirement: Повторная синхронизация
 
