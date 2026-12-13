@@ -360,6 +360,102 @@ func TestBackendPathCaseDeleteKnownCanonicalizes(t *testing.T) {
 	}
 }
 
+// TestBackendPathCaseDeleteDirCanonicalizes — T8 для каталога (сценарий
+// «Delete uses index path and identity guard»: файл ИЛИ каталог): удаление
+// КАТАЛОГА при чужом регистре задания — Rmdir по каноническому пути byIno
+// (deletePlaceholderCore/propagateDelete), индекс чистится с потомками
+// (DeletePrefix); H1-dir: ENOENT каталога при ровно одном регистровом
+// кандидате в родителе с совпавшим inode — Rmdir по нему (Rmdir-ветка
+// resolveDeleteENOENT), WARN + маркер backend=deleted-case.
+func TestBackendPathCaseDeleteDirCanonicalizes(t *testing.T) {
+	t.Run("canonical-dir-byino", func(t *testing.T) {
+		p, backend, store, _, idx, j, log := notifyJournalTestProvider(t)
+		if err := idx.Put(8, "/Data/SubDir"); err != nil {
+			t.Fatalf("idx.Put dir: %v", err)
+		}
+		// Потомок только в индексе (в backend его нет — каталог пуст, Rmdir
+		// проходит): чистка удаления каталога обязана снять и его
+		// (DeletePrefix).
+		if err := idx.Put(10, "/Data/SubDir/Child.bin"); err != nil {
+			t.Fatalf("idx.Put child: %v", err)
+		}
+		backend.mu.Lock()
+		backend.dirs["/Data/SubDir"] = true
+		backend.inodes["/Data/SubDir"] = 8
+		backend.mu.Unlock()
+
+		p.notifyDeletePath(filepath.Join(p.root, "dAtA", "sUBDIR"), 8, true, testConn, testTransfer, testRequest)
+
+		if backend.rmdirs != 1 || backend.deletes != 0 {
+			t.Fatalf("rmdirs/deletes = %d/%d, ожидается 1/0 (каталог — Rmdir)", backend.rmdirs, backend.deletes)
+		}
+		found := false
+		for _, op := range log.snapshot() {
+			if op == "rmdir:/Data/SubDir" {
+				found = true
+			}
+			if strings.Contains(op, "rmdir:/data/subdir") {
+				t.Errorf("удаление прошло по lower-пути задания: %q", op)
+			}
+		}
+		if !found {
+			t.Error("удаление каталога не по каноническому пути /Data/SubDir")
+		}
+		if _, ok := idx.Path(8); ok {
+			t.Error("индекс каталога не почищен")
+		}
+		if _, ok := idx.Path(10); ok {
+			t.Error("потомок каталога в индексе не почищен (DeletePrefix)")
+		}
+		if n := len(j.Ops()); n != 0 {
+			t.Errorf("журнал = %+v, ожидается пусто", j.Ops())
+		}
+		if n := store.deleteAckCount(); n != 1 || store.lastDeleteAck().status != cfapi.StatusSuccess {
+			t.Errorf("ack = %d шт, статус %v", store.deleteAckCount(), store.lastDeleteAck().status)
+		}
+	})
+
+	t.Run("h1-dir-rmdir-repair", func(t *testing.T) {
+		p, backend, store, _, idx, _, _ := notifyJournalTestProvider(t)
+		if err := idx.Put(9, "/Data/StubDir"); err != nil {
+			t.Fatalf("idx.Put: %v", err)
+		}
+		backend.mu.Lock()
+		backend.dirs["/Data/STUBDIR"] = true // регистровый сдвиг: каталог жив под другим регистром
+		backend.inodes["/Data/STUBDIR"] = 9
+		backend.mu.Unlock()
+		p.backend = &fakeBackend{dirs: map[string][]BackendEntry{
+			"/Data": {{Name: "STUBDIR", Inode: 9, IsDir: true}},
+		}}
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		p.notifyDeletePath(filepath.Join(p.root, "data", "stubdir"), 9, true, testConn, testTransfer, testRequest)
+
+		backend.mu.Lock()
+		rmdirs, deletes, stillThere := backend.rmdirs, backend.deletes, backend.dirs["/Data/STUBDIR"]
+		backend.mu.Unlock()
+		if stillThere {
+			t.Error("регистровый кандидат-каталог не удалён (H1-dir не сработал)")
+		}
+		if rmdirs != 2 || deletes != 0 {
+			t.Errorf("rmdirs/deletes = %d/%d, ожидается 2/0 (промах + кандидат — оба Rmdir, не Delete)", rmdirs, deletes)
+		}
+		if n := hook.count("outcome=propagated backend=deleted-case"); n != 1 {
+			t.Errorf("строк исхода с маркером deleted-case = %d, ожидается 1", n)
+		}
+		if n := hook.count("deleted-case removal FAILED"); n != 0 {
+			t.Errorf("маркер отказа ремонта на успешном H1-dir: %d, ожидается 0", n)
+		}
+		if _, ok := idx.Path(9); ok {
+			t.Error("индекс не почищен")
+		}
+		if n := store.deleteAckCount(); n != 1 || store.lastDeleteAck().status != cfapi.StatusSuccess {
+			t.Errorf("ack = %d шт, статус %v", store.deleteAckCount(), store.lastDeleteAck().status)
+		}
+	})
+}
+
 // TestBackendPathCaseJournalByIno — T9: исполнение журнала по Ino —
 // legacy-записи с lower-путями бьют в канонический регистр byIno; replay
 // rename: old по Ino, new как записано (включая регистр).

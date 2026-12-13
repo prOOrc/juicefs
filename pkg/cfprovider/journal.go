@@ -811,6 +811,14 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 		if err := p.idx.Delete(op.Ino); err != nil {
 			logger.Warnf("journal delete %s: index: %v", delPath, err)
 		}
+	} else if delIno != 0 {
+		// Legacy-операция без inode: delIno резолвился из индекса для
+		// классификации ENOENT/H1 — по тому же ключу запись и чистится
+		// (change fix-cfapi-backend-path-case, ревью P3: иначе byIno остался
+		// бы до reconcile при уже удалённой записи backend).
+		if err := p.idx.Delete(delIno); err != nil {
+			logger.Warnf("journal delete %s: index: %v", delPath, err)
+		}
 	}
 	if op.IsDir {
 		if _, err := p.idx.DeletePrefix(delPath); err != nil {

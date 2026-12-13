@@ -2229,7 +2229,10 @@ func (p *Provider) resolveDeleteENOENT(mctx meta.Context, fsPath string, ino uin
 			eno = p.ibackend.Delete(mctx, cand)
 		}
 		if eno != 0 {
-			logger.Warnf("delete %s: backend=deleted-case; removal via %s failed: %v (ino=%d)", fsPath, cand, eno, ino)
+			// Отказ БЕЗ точного маркера успеха (grep-стабильность): мониторинг
+			// фантомов ищет «backend=deleted-case» — неудачный ремонт не имеет
+			// права матчить его (не исполнено — не deleted-case).
+			logger.Warnf("delete %s: deleted-case removal FAILED via %s: errno=%d (ino=%d)", fsPath, cand, eno, ino)
 			return enoentQuiet, eno
 		}
 		logger.Warnf("delete %s: backend=deleted-case; removed via %s (ino=%d)", fsPath, cand, ino)

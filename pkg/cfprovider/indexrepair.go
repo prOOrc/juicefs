@@ -104,11 +104,13 @@ func repairIndexCaseDir(ctx context.Context, backend backendLister, idx *Index, 
 			}
 			rewritten++
 		}
-		if e.IsDir && known {
+		if e.IsDir {
 			// Спуск только в каталоги, известные индексу (задача 4.1):
-			// у каталога вне индекса известных потомков не бывает — лишний
-			// листинг чужого поддерева не делается (один листинг на ИЗВЕСТНЫЙ
-			// каталог, design.md Invariants).
+			// известность гарантирована ранним continue (неизвестная либо
+			// разошедшаяся запись не доходит до сюда); у каталога вне индекса
+			// известных потомков не бывает — лишний листинг чужого поддерева
+			// не делается (один листинг на ИЗВЕСТНЫЙ каталог, design.md
+			// Invariants).
 			n, err := repairIndexCaseDir(ctx, backend, idx, rel)
 			rewritten += n
 			if err != nil {
