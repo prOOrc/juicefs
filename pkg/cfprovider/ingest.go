@@ -1094,7 +1094,9 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 // classifyNotifyClose — классификация NOTIFY_FILE_CLOSE_COMPLETION и
 // watcher-событий (единая точка; задача 5.2, design.md D8 шаг 1): файл без
 // плейсхолдера и плейсхолдер вне in-sync ставятся в очередь выгрузки;
-// плейсхолдер in-sync, каталоги и пути вне sync root игнорируются.
+// плейсхолдер in-sync БЕЗ признака нетрекнутой правки, каталоги и пути вне
+// sync root игнорируются (сужение in-sync-skip — change
+// cfapi-close-sign-post: признак ставит задачу и при in-sync).
 // --read-only (спека «Режим без записи») игнорирует всё с однократным логом.
 //
 // fromWatcher различает источник: окно супрессии собственных событий
@@ -1115,7 +1117,10 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 // (R9: уничтожение обеих версий). До классификации коммит выполняет
 // commitHydrationAfterClose: приведение плейсхолдера к версии backend без
 // задачи выгрузки; отказ коммита (skip/fail) — обычная классификация,
-// запись остаётся, страховкой работает гвард runIngest.
+// запись остаётся, страховкой работает гвард runIngest. Успех коммита
+// классификацию не гасит при признаке нетрекнутой правки, прочитанном ДО
+// коммита: same-size правка в ходе сессии гидрации доносится задачей
+// (change cfapi-close-sign-post).
 func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFileCloseCompletionJob, fromWatcher bool) (ingestTask, bool) {
 	if p.readOnly {
 		p.readOnlyNotice()
@@ -1146,10 +1151,18 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// cfapi-fetch-hydration-commitment) — до классификации «правка
 	// пользователя»: успех — плейсхолдер приведён к версии backend, тот же
 	// исход, что ветка «in sync → ignore» ниже; отказ — запись регистра
-	// остаётся, страховкой работает гвард runIngest.
+	// остаётся, страховкой работает гвард runIngest. Признак нетрекнутой
+	// правки читается ДО коммита (change cfapi-close-sign-post): Update
+	// коммита может изменить состояние плейсхолдера, а same-size правка
+	// в ходе сессии гидрации не должна теряться независимо от того, что
+	// Update делает с modified (P-c). Цена — один STANDARD-запрос на
+	// редком Pending-пути. При commit=false ИЛИ признаке — провал к
+	// классификации ниже, где правило одно.
 	key := strings.ToLower(fsPath)
 	if entry, pending := p.needsResize.Pending(key); pending {
-		if p.commitHydrationAfterClose(ctx, fsPath, key, entry) {
+		_, preInSync, preModified, preErr := p.boundedSyncState(ctx, local)
+		preSuspect := preErr == nil && isUntrackedLocalEdit(preInSync, preModified)
+		if p.commitHydrationAfterClose(ctx, fsPath, key, entry) && !preSuspect {
 			logger.Debugf("close completion %s: own hydration committed -> ignore", fsPath)
 			return ingestTask{}, false
 		}
@@ -1157,11 +1170,14 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// Классификация по честному STANDARD-состоянию (см. boundedSyncState:
 	// потолок времени — запрос по pending-delete блокируется навсегда, U19):
 	// отказ запроса — plain-файл, новый файл пользователя → to-upload;
-	// placeholder+in-sync — выгружать нечего (создан walk-ом/уже выгружен) →
-	// ignore; placeholder без in-sync — изменённый → to-upload. Признак
-	// нетрекнутой правки (modified) здесь НЕ детектируется: close-путь вне
-	// этого change (non-goals, TOCTOU — отдельный change поверх).
-	isPlaceholder, inSync, _, err := p.boundedSyncState(ctx, local)
+	// placeholder без in-sync — изменённый → to-upload. In-sync при
+	// отсутствии признака нетрекнутой правки — выгружать нечего (создан
+	// walk-ом/уже выгружен) → ignore; признак (modified того же
+	// STANDARD-ответа, change cfapi-close-sign-post) ставит задачу и при
+	// in-sync. Мутирующие исходы (Update/SetInSyncState, сравнение с
+	// backend) здесь не выполняются — арбитраж только в воркере
+	// (гейт расхождения + suspect-ветки runIngest, L2).
+	isPlaceholder, inSync, modified, err := p.boundedSyncState(ctx, local)
 	if err != nil {
 		// Таймаут запроса — состояние НЕдоступно (unknown), а не «не
 		// плейсхолдер» (design B-(ii), change cfapi-ingest-sync-guard;
@@ -1187,7 +1203,7 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 		logger.Debugf("close completion %s: no placeholder record (%v; class=%s) -> plain file -> upload", fsPath, err, filterErrorClassOf(err))
 		return ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)}, true
 	}
-	if isPlaceholder && inSync {
+	if isPlaceholder && inSync && !isUntrackedLocalEdit(inSync, modified) {
 		logger.Debugf("close completion %s: placeholder in sync -> ignore", fsPath)
 		return ingestTask{}, false
 	}

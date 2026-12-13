@@ -2,36 +2,41 @@
 
 ## 1. Классификация
 
-- [ ] 1.1 `ingest.go:1164`: связать modified (убрать `_`); `:1190`: skip сузить
+- [x] 1.1 `ingest.go:1164`: связать modified (убрать `_`); `:1190`: skip сузить
   условием `!isUntrackedLocalEdit(inSync, modified)` — in-sync с признаком проваливает
   к `:1194` (постановка без мутаций). Тесты T1 (признак → одна задача, 0 Update,
   0 SetInSyncState, listCalls=0 + регресс-строки таймаута/отказа чтения) и T2
   (= C1: modified=0 → 0 задач; C1 не расширять — в его фикстуре modified=0 явно).
+  Регресс-строки таймаута/отказа чтения — прежними тестами
+  (TestClassifyStateQueryTimeoutKeepsRouterAlive, plain→upload-ветки) — не правились.
 
 ## 2. Pending-путь
 
-- [ ] 2.1 `ingest.go:1150-1156`: признак читается ДО коммита гидрации
+- [x] 2.1 `ingest.go:1150-1156`: признак читается ДО коммита гидрации
   (boundedSyncState до commitHydrationAfterClose); commit=true не прерывает
   постановку при признаке; commit=false — провал к классификации. Тесты T3
   (Pending, commit=true, признак → задача после коммита, listCalls=0), T4
   (Pending, commit=false, in-sync+признак → задача, не ignore), T5 (Pending,
   commit=true, без признака → ignore).
+  Примечание apply: listCalls в T3/T4 = 1 — ровно stat коммита
+  (backendEntryStat); pre-check и классификация backend не читают (нулевая
+  прибавка) — см. design.md «Apply-заметки (13.12)».
 
 ## 3. Идемпотентность
 
-- [ ] 3.1 T6: серия close одного пути с признаком → одна задача (дедуп журнала);
+- [x] 3.1 T6: серия close одного пути с признаком → одна задача (дедуп журнала);
   после исхода (modified=0 в fake) новых задач нет.
 
 ## 4. Тестовая модель
 
-- [ ] 4.1 ModifiedDataSize в StandardInfo харнесса close-пути (fakeStore/
+- [x] 4.1 ModifiedDataSize в StandardInfo харнесса close-пути (fakeStore/
   fakeIngestStore — переиспользование setModified с *testing.T); управление
   Pending и результатом commitHydrationAfterClose (реюз closeCommitFixture :5386
   и F-фикстур hotfix-серии). T1 — рядом с C1 (C1 — якорь негатива, не расширять).
 
 ## 5. Приёмка
 
-- [ ] 5.1 `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .`;
+- [x] 5.1 `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .`;
   vet с тегами; полный `go test -tags … ./pkg/cfprovider/...` зелёный (весь контракт
   v3.0.19 — 426 тестов — не правится).
 - [ ] 5.2 Стенд (полный цикл, движок после фикса): онлайн-правка (онлайн-аппенд) →

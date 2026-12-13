@@ -5133,7 +5133,9 @@ func TestWalkLocalNewerInSyncReachesUploadThroughWorker(t *testing.T) {
 // ненулевым размером»): классификация close-completion in-sync плейсхолдера
 // не создаёт задачу при ЛЮБОМ FileSize события; сравнения с backend на
 // classify-пути нет (0 List — верификация только в воркере). Укрепляет
-// ветку «placeholder in sync -> ignore» (design.md D8 шаг 1).
+// ветку «placeholder in sync -> ignore» (design.md D8 шаг 1). Якорь негатива
+// суженного skip (change cfapi-close-sign-post): modified=0 задан явно
+// (T2) — ignore держится именно на отсутствии признака.
 func TestClassifyNotifyCloseInSyncIgnoresFileSize(t *testing.T) {
 	for _, fileSize := range []int64{0, 23} {
 		t.Run(fmt.Sprintf("file-size-%d", fileSize), func(t *testing.T) {
@@ -5145,9 +5147,60 @@ func TestClassifyNotifyCloseInSyncIgnoresFileSize(t *testing.T) {
 				t.Fatalf("write local: %v", err)
 			}
 			store.setStandard(local, cfapi.InSyncStateInSync)
+			store.setModified(t, local, 0) // T2: признака нет — явный якорь негатива
 
 			if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileSize: fileSize}, false); ok {
 				t.Errorf("FileSize=%d: in-sync плейсхолдер поставлен в очередь", fileSize)
+			}
+			if n := lister.listCalls(); n != 0 {
+				t.Errorf("FileSize=%d: классификация обратилась к backend %d раз, ожидается 0", fileSize, n)
+			}
+		})
+	}
+}
+
+// TestCloseUntrackedEditQueuesUpload — T1 (spec «In-sync close при
+// нетрекнутой локальной правке», change cfapi-close-sign-post): close
+// in-sync плейсхолдера с ModifiedDataSize больше нуля ставит РОВНО одну
+// задачу выгрузки через существующий путь роутера (classify → db.submit),
+// при любом FileSize события. Мутаций на classify-пути нет (Update и
+// SetInSyncState — запрет дельты); сравнения с backend нет (0 List —
+// верификация только в воркере, R2-прецедент цел).
+func TestCloseUntrackedEditQueuesUpload(t *testing.T) {
+	for _, fileSize := range []int64{0, 23} {
+		t.Run(fmt.Sprintf("file-size-%d", fileSize), func(t *testing.T) {
+			p, _, store, fstore, _, _ := newIngestTestProvider(t)
+			lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+			p.backend = lister
+			local := filepath.Join(p.root, "t1.txt")
+			if err := os.WriteFile(local, patternBytes(23), 0o644); err != nil {
+				t.Fatalf("write local: %v", err)
+			}
+			store.setStandard(local, cfapi.InSyncStateInSync)
+			store.setModified(t, local, 15)
+			db := newIngestDebouncer(time.Millisecond, wallClock{})
+			p.ingestDb = db // путь роутера: classify → db.submit (воркер не запущен)
+
+			job := &cfapi.NotifyFileCloseCompletionJob{Path: local, FileSize: fileSize}
+			if task, ok := p.classifyNotifyClose(context.Background(), job, false); !ok {
+				t.Fatalf("FileSize=%d: признак нетрекнутой правки проглочен in-sync-skip'ом", fileSize)
+			} else if task.fsPath != "/t1.txt" {
+				t.Fatalf("FileSize=%d: задача = %+v, ожидается /t1.txt", fileSize, task)
+			}
+			// Роутер (ingest.go, CloseCompletion): единственная постановка — db.submit.
+			db.submit(ingestTask{fsPath: "/t1.txt", local: local, key: "/t1.txt"})
+			got := recvTask(t, db.reqs)
+			if got.fsPath != "/t1.txt" || got.key != "/t1.txt" {
+				t.Fatalf("FileSize=%d: задание = %+v, ожидается /t1.txt", fileSize, got)
+			}
+			if n := len(fstore.updateCalls()); n != 0 {
+				t.Errorf("FileSize=%d: Update вызовов = %d, ожидается 0 (мутации — запрет дельты)", fileSize, n)
+			}
+			if n := len(store.setSyncs); n != 0 {
+				t.Errorf("FileSize=%d: SetInSync вызовов = %d, ожидается 0", fileSize, n)
+			}
+			if n := len(store.setSyncStateCalls()); n != 0 {
+				t.Errorf("FileSize=%d: SetInSyncState вызовов = %d, ожидается 0", fileSize, n)
 			}
 			if n := lister.listCalls(); n != 0 {
 				t.Errorf("FileSize=%d: классификация обратилась к backend %d раз, ожидается 0", fileSize, n)
@@ -5548,6 +5601,173 @@ func TestCloseCommitBackendErrorKeepsRecord(t *testing.T) {
 	}
 	if n := hook.count("fetch-commit-failed point=close reason=backend"); n != 1 {
 		t.Errorf("маркер fetch-commit-failed reason=backend: %d, ожидается 1", n)
+	}
+}
+
+// TestCloseCommitSuspectQueuesUpload — T3 (spec «Успешный коммит гидрации
+// при признаке», change cfapi-close-sign-post): путь в регистре, признак
+// нетрекнутой правки (modified=15, same-size правка в ходе сессии
+// гидрации) читается ДО коммита, успешный коммит (verify) задачу НЕ гасит —
+// провал к классификации, где правило одно. Мутации — ровно Update коммита;
+// единственный List — stat коммита (классификация и постановка backend не
+// читают).
+func TestCloseCommitSuspectQueuesUpload(t *testing.T) {
+	p, _, store, fstore, _, local := closeCommitFixture(t, 4, 18, 4, placeholderFacts{Declared: 4, InSync: true})
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setModified(t, local, 15)
+	lister := p.backend.(*fakeBackend)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false)
+
+	if !ok {
+		t.Fatal("задача выгрузки не создана: успешный коммит проглотил признак")
+	}
+	if task.fsPath != "/cc.txt" {
+		t.Errorf("task.fsPath = %q, ожидается /cc.txt", task.fsPath)
+	}
+	updates := fstore.updateCalls()
+	if len(updates) != 1 {
+		t.Fatalf("Update вызовов = %d, ожидается 1 (ровно коммит; классификация мутаций не вводит)", len(updates))
+	}
+	if u := updates[0]; u.flags != cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagVerifyInSync {
+		t.Errorf("Update flags = 0x%x, ожидается DEHYDRATE|VERIFY_IN_SYNC (verify-коммит)", u.flags)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); pending {
+		t.Error("запись регистра не снята успешным коммитом")
+	}
+	if n := hook.count("fetch-commit-ok point=close mode=verify"); n != 1 {
+		t.Errorf("маркер fetch-commit-ok point=close mode=verify: %d, ожидается 1 (коммит был до постановки)", n)
+	}
+	// Единственный List — backendEntryStat коммита: pre-check и классификация
+	// после провала ходят только в istore (R2-прецедент цел).
+	if n := lister.listCalls(); n != 1 {
+		t.Errorf("List вызовов = %d, ожидается 1 (только stat коммита)", n)
+	}
+}
+
+// TestCloseCommitNoSignatureSuspectQueuesUpload — T4 (spec «Незавершённый
+// коммит гидрации при признаке», change cfapi-close-sign-post): коммит не
+// выполнен (нет сигнатуры отката), состояние плейсхолдера in sync с
+// ModifiedDataSize больше нуля — задача выгрузки поставлена, ignore не
+// применялся (preSuspect сработал бы и при commit=true — правило одно).
+func TestCloseCommitNoSignatureSuspectQueuesUpload(t *testing.T) {
+	p, _, store, fstore, _, local := closeCommitFixture(t, 4, 18, 18, placeholderFacts{Declared: 4, InSync: false})
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setModified(t, local, 15)
+	lister := p.backend.(*fakeBackend)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false)
+
+	if !ok {
+		t.Fatal("задача выгрузки не создана: ignore применился вопреки признаку")
+	}
+	if task.fsPath != "/cc.txt" {
+		t.Errorf("task.fsPath = %q, ожидается /cc.txt", task.fsPath)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызовов = %d, ожидается 0 (коммит не состоялся)", n)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); !pending {
+		t.Error("запись регистра снята при skip (должна остаться для гвара)")
+	}
+	if n := hook.count("fetch-commit-skipped point=close reason=no-signature"); n != 1 {
+		t.Errorf("маркер fetch-commit-skipped reason=no-signature: %d, ожидается 1", n)
+	}
+	if n := hook.count("fetch-commit-ok"); n != 0 {
+		t.Errorf("маркер fetch-commit-ok при skip: %d, ожидается 0", n)
+	}
+	// Постановка без обращения к backend: единственный List — stat коммита.
+	if n := lister.listCalls(); n != 1 {
+		t.Errorf("List вызовов = %d, ожидается 1 (только stat коммита)", n)
+	}
+}
+
+// TestCloseCommitCleanReaderIgnored — T5 (spec «Закрытие, плейсхолдер
+// остался in-sync», оговорка дельты, change cfapi-close-sign-post):
+// коммит успешен и признака нет (modified=0 явно — чистая гидрация
+// читателя) — прежний исход «in sync -> ignore», задача не создаётся
+// (якорь негатива Pending-пути).
+func TestCloseCommitCleanReaderIgnored(t *testing.T) {
+	p, _, store, fstore, _, local := closeCommitFixture(t, 4, 18, 4, placeholderFacts{Declared: 4, InSync: true})
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setModified(t, local, 0)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	if task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local, FileID: 555}, false); ok {
+		t.Fatalf("задача выгрузки создана без признака: %+v", task)
+	}
+	if n := len(fstore.updateCalls()); n != 1 {
+		t.Errorf("Update вызовов = %d, ожидается 1 (коммит состоял)", n)
+	}
+	if _, pending := p.needsResize.Pending("/cc.txt"); pending {
+		t.Error("запись регистра не снята успешным коммитом")
+	}
+	if n := hook.count("fetch-commit-ok point=close mode=verify"); n != 1 {
+		t.Errorf("маркер fetch-commit-ok point=close mode=verify: %d, ожидается 1", n)
+	}
+}
+
+// TestCloseSeriesSuspectCoalescesToOneTask — T6 (идемпотентность, change
+// cfapi-close-sign-post): серия close одного пути с признаком сливается
+// коалисером в ОДНУ задачу; после исхода (признак снят — modified=0,
+// как после доводки воркером) новые close задач не создают.
+func TestCloseSeriesSuspectCoalescesToOneTask(t *testing.T) {
+	p, _, store, _, _, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	local := filepath.Join(p.root, "t6.txt")
+	if err := os.WriteFile(local, patternBytes(23), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setModified(t, local, 15)
+	clock := newFakeClock(time.Unix(0, 0))
+	db := newIngestDebouncer(2*time.Second, clock)
+	p.ingestDb = db
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		db.run(ctx, stop)
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	router := func() {
+		// Путь роутера CloseCompletion (ingest.go): классификация → db.submit.
+		if task, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local}, false); ok {
+			db.submit(task)
+		}
+	}
+
+	router()
+	router()
+	router()
+	waitFor(t, func() bool { return db.Received() == 3 })
+	clock.advance(2 * time.Second)
+	waitFor(t, func() bool { return db.FiredConsumed() == 1 })
+	if got := recvTask(t, db.out); got.fsPath != "/t6.txt" {
+		t.Fatalf("задание = %+v, ожидается /t6.txt", got)
+	}
+	assertNoTask(t, db.out) // серия из трёх close слилась в одну задачу
+
+	// Исход (воркер довёл до выгрузки/сброса): признак снят — дальнейшие
+	// close задач не создают (in-sync без признака — прежний ignore).
+	store.setModified(t, local, 0)
+	if _, ok := p.classifyNotifyClose(context.Background(), &cfapi.NotifyFileCloseCompletionJob{Path: local}, false); ok {
+		t.Fatal("после исхода создана новая задача (признак должен быть снят)")
+	}
+	assertNoTask(t, db.out)
+	if n := lister.listCalls(); n != 0 {
+		t.Errorf("классификация обратилась к backend %d раз, ожидается 0", n)
 	}
 }
 
