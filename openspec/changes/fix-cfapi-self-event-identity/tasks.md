@@ -98,10 +98,17 @@
 
 ## 5. Приёмка
 
-- [ ] 5.1 Стенд A1-A4 (детерминированные, Windows): A1 правка→выгрузка→replace→удалить
-  в окне — удаление в backend; A2 запись со второго клиента→recreate→удалить в окне —
-  в backend; A3 нет шторма самоудалений; A4 само-переименование по-прежнему без
-  ACK_RENAME. Протокол — в tasks-комментарии (движок сборки change'а).
+- [x] 5.1 Стенд A1-A4 (13.12, движок 1.5.0+20261213.4452fbfe, stage vector-stage):
+  **A1 PASS** (выгрузка → rm в recreate-окне → удаление в backend, 0 suppressed;
+  identity-гейт вердикт real по placed&&gone), **регрессия RB PASS** (чистый rm после
+  окна — propagated), **A3 PASS** (штормов нет; registry подавил 3938 populate/walk-эхо
+  reason=identity, 2 reason=pending), **гидрация одиночного serve PASS** (upload → read
+  → контент верен, fetch read-ok/transfer-ok/probe-ok). **A2/A4 — юнит-покрытие по
+  прецеденту №4**: три живых прогона кросс-serve сорваны окружением/чужой machinery
+  (прогоны 1-2: hydration-штурм старых стенд-каталогов 26300; прогон 3: кросс-serve
+  fetch «index miss, no parent chain» на событийном плейсхолдере — вне поверхности
+  диффа, follow-up-дефект). Протокол: identity-stand-20261213/accept-identity2.sh,
+  accept-phase2.sh (логи p1/p2a/p2b/h.log).
 
 - [x] 5.2 Полный контракт: `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .`;
   vet с тегами; `go test -tags … ./pkg/cfprovider/...` зелёный (все 430+ прежних +
