@@ -170,3 +170,11 @@ index.go byPath-схема, ключи задач walk/reconcile/freshness/place
 TestEventsWakeFromSleepReconnects/TestEventsWatchdogThreeMissedHeartbeats —
 2 из ~10 полных прогонов, файл не менялся (тайминговая чувствительность под
 нагрузкой, не дифф).
+
+**Итерация 2 (13.12): APPROVED.** P2 — Verified-by выровнены по фактическим
+именам (16/16 резолвятся; якорь _IndexPutOverwriteSameIno снят — поведение
+ассертится в UploadKnownFile/RewritesLegacyLower). P3×4 — dir-тест
+канонизации (TestBackendPathCaseDeleteDirCanonicalizes: canonical-dir-byino +
+h1-dir-rmdir-repair), WARN отказа H1 разведён с маркером успеха, мёртвое
+`&& known` убрано, чистка delIno при op.Ino==0. Прогон: 464 PASS + 1 SKIP +
+104 субтеста, 0 FAIL.
