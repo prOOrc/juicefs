@@ -747,6 +747,18 @@ func cloudDriveServe(c *cli.Context) error {
 			logger.Warnf("close index journal: %v", err)
 		}
 	}()
+
+	// One-shot приведение регистра индекса к регистру backend (change
+	// fix-cfapi-backend-path-case, задача 4.1): полевые state-dir'ы несут
+	// byIno с lower-путями (окно дефекта fsPathOf) — до journal replay,
+	// сверки и наблюдателей (design.md D5, слот строго после NewIndex).
+	// Один листинг на известный каталог, однократно (маркер
+	// index-case-repair.done в state-dir). Сбой/офлайн — ERROR без маркера,
+	// повтор при следующем старте; serve не блокируется.
+	if repaired, err := cfprovider.RepairIndexCase(ctx, cfprovider.NewBackendFS(stack.fsys), idx, stateDir); err != nil {
+		logger.Errorf("index case repair: %v (repaired=%d; will retry on next start)", repaired, err)
+	}
+
 	journal, err := cfprovider.NewJournal(stateDir)
 	if err != nil {
 		return err

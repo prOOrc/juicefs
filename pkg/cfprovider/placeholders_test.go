@@ -1289,7 +1289,12 @@ func TestHandleFetchPlaceholdersDerivesViaFileIdentity(t *testing.T) {
 // TestFSPathOf — перевод локального пути в fs-путь: полный путь с томом и
 // БЕЗ тома (формат NormalizedPath на живом фильтре, проба U2), другой
 // регистр, относительный путь, пустой и мусор (вне корня, побег, чужой
-// префикс-каталог — "").
+// префикс-каталог — ""). КОНТРАКТ ХВОСТА — verbatim (change
+// fix-cfapi-backend-path-case, задача 5.2, тест T1): корень матчится
+// регистронезависимо (регистр NormalizedPath фильтр не гарантирует), но
+// хвост ПОСЛЕ корня сохраняет регистр входа — backend регистрозависим
+// (понижение хвоста было дефектом фантом-инцидента 13.12; прежний тест
+// фиксировал lower-ЗНАЧЕНИЕ и переписан намеренно).
 func TestFSPathOf(t *testing.T) {
 	p := New(`C:\Users\u\AgioDrive`, "v", nil, nil)
 	cases := []struct{ in, want string }{
@@ -1305,12 +1310,15 @@ func TestFSPathOf(t *testing.T) {
 		{`\Users\u\AgioDrive\companies\deep`, "/companies/deep"},
 		// Удвоенные ведущие разделители и прямой слэш — после Clean.
 		{`//Users/u/AgioDrive/companies`, "/companies"},
-		// Другой регистр: Windows FS регистронезависим.
-		{`c:\users\u\agiodrive\COMPANIES`, "/companies"},
+		// Другой регистр: корень матчится независимо, ХВОСТ — verbatim.
+		{`c:\users\u\agiodrive\COMPANIES`, "/COMPANIES"},
 		{`\USERS\U\AGIODRIVE\companies`, "/companies"},
-		// Относительный путь — относительно корня.
+		{`\USERS\U\AgioDrive\companies\SUB\FiLe.TxT`, "/companies/SUB/FiLe.TxT"},
+		{`C:\Users\u\AgioDrive\Companies\Deep`, "/Companies/Deep"},
+		// Относительный путь — относительно корня, регистр входа verbatim.
 		{"companies", "/companies"},
 		{"companies/deep", "/companies/deep"},
+		{"Companies/DEEP/FILE", "/Companies/DEEP/FILE"},
 		// Не парсится — "" (воркер падает в резолв через FileIdentity).
 		{"", ""},
 		{`C:\elsewhere`, ""},

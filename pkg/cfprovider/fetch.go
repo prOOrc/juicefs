@@ -488,7 +488,10 @@ func (p *Provider) probeFetchMismatch(ctx context.Context, job *cfapi.FetchDataJ
 	if job.Path == "" || p.backend == nil {
 		return nil
 	}
-	fsPath := p.fsPathOf(job.Path)
+	// Проба адресует СУЩЕСТВУЮЩУЮ запись backend — путь канонизируется по
+	// индексу (change fix-cfapi-backend-path-case), иначе List родителя по
+	// регистру задания не находит запись и гидрация падает NoSuchKey-классом.
+	fsPath := p.backendPathOf(p.fsPathOf(job.Path))
 	if fsPath == "" || fsPath == "/" {
 		return nil
 	}

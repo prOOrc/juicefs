@@ -680,14 +680,20 @@ func (p *Provider) executeJournalOp(ctx context.Context, op *JournalOp) error {
 // перманентное снятие (защиту подтверждённой версии делает
 // ReplaceUploadWithDelete на событии REMOVED, задача 6.5).
 func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
-	local := localJoin(p.root, op.Path)
+	// Путь backend — канонизация по индексу (change
+	// fix-cfapi-backend-path-case, таблица Execution Flow «Upload известного
+	// → backendPathOf»): legacy-запись журнала с lower-путём известной
+	// записи создала бы lower-двойника в backend; новая (неизвестная
+	// индексу) — регистр записи в журнале verbatim. Ключ задачи — lower.
+	fsPath := p.backendPathOf(op.Path)
+	local := localJoin(p.root, fsPath)
 	if _, err := os.Stat(local); err != nil {
 		if os.IsNotExist(err) {
-			return permanentOpErrorf("local file %s is gone; upload dropped", op.Path)
+			return permanentOpErrorf("local file %s is gone; upload dropped", fsPath)
 		}
 		return err
 	}
-	return p.runIngest(ctx, ingestTask{fsPath: op.Path, local: local, key: strings.ToLower(op.Path)})
+	return p.runIngest(ctx, ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)})
 }
 
 // permanentJournalErrno — errno перманентных отказов backend-операций:
@@ -720,6 +726,13 @@ func permanentJournalErrno(eno syscall.Errno) bool {
 // записи нет (ENOENT) — исполнено. Удаление sync root недопустимо по
 // построению (гард notifyDelete); здесь повторный гард — защита от
 // испорченного журнала.
+//
+// Путь backend берётся по Ino записи из индекса (change
+// fix-cfapi-backend-path-case, задача 2.1): legacy-записи журнала несут
+// lower-пути (окно дефекта); backendPathOf канонизирует по lower-ключу
+// (LookupPath) → byIno verbatim — удаление после one-shot приведения индекса
+// бьёт в фактический регистр backend. Ino для классификации ENOENT (задача
+// 3.1) резолвится тем же способом, если операция его не несёт.
 func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 	if op.Path == "/" || op.Path == "" {
 		return permanentOpErrorf("sync root deletion is never propagated")
@@ -729,6 +742,13 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
+	delPath := p.backendPathOf(op.Path)
+	delIno := op.Ino
+	if delIno == 0 && p.idx != nil {
+		if ino, ok := p.idx.LookupPath(delPath); ok {
+			delIno = ino
+		}
+	}
 	// Identity при повторе удаления (fix-cfapi-events-echo-identity D8):
 	// операция несёт ненулевой inode — запись backend по пути с ИНЫМ
 	// inode не удаляется: по пути уже другой файл (создан другим клиентом
@@ -738,39 +758,63 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 	// change cfapi-delete-dir-defer — Stat возвращает inode каталога) и
 	// стоит ДО Delete/Rmdir и декомпозиции: decomposeDeleteDir не разбирает
 	// чужой каталог. Ino == 0 или недоступный Stat — прежнее поведение по
-	// пути.
+	// пути. Гарт — по канонизированному пути (change
+	// fix-cfapi-backend-path-case: Stat и Delete адресуют одну запись).
 	if op.Ino != 0 {
-		if bino, _, serr := p.ibackend.Stat(mctx, op.Path); serr == 0 && bino != 0 && bino != op.Ino {
-			logger.Warnf("journal delete %s: backend entry is inode %d, not %d; dropped", op.Path, bino, op.Ino)
+		if bino, _, serr := p.ibackend.Stat(mctx, delPath); serr == 0 && bino != 0 && bino != op.Ino {
+			logger.Warnf("journal delete %s: backend entry is inode %d, not %d; dropped", delPath, bino, op.Ino)
 			if err := p.idx.Delete(op.Ino); err != nil {
-				logger.Warnf("journal delete %s: index: %v", op.Path, err)
+				logger.Warnf("journal delete %s: index: %v", delPath, err)
 			}
-			return permanentOpErrorf("backend entry %s holds another identity", op.Path)
+			return permanentOpErrorf("backend entry %s holds another identity", delPath)
 		}
 	}
-	eno := p.ibackend.Delete(mctx, op.Path)
+	eno := p.ibackend.Delete(mctx, delPath)
 	if eno == syscall.EISDIR {
 		// Каталог — тип по отказу Unlink (fallback Rmdir).
-		eno = p.ibackend.Rmdir(mctx, op.Path)
+		eno = p.ibackend.Rmdir(mctx, delPath)
 	}
 	switch {
-	case eno == 0, eno == syscall.ENOENT:
-		// Исполнено (ENOENT — записи уже нет: удалена другим клиентом/ранее).
+	case eno == 0:
+		// Исполнено.
+	case eno == syscall.ENOENT && delIno != 0 && !op.IsDir:
+		// ENOENT известной файловой записи — классификация + H1 (change
+		// fix-cfapi-backend-path-case, задачи 3.1–3.2): регистровый кандидат
+		// с совпавшим inode удаляется, absent/ambiguous — WARN-наблюдаемость.
+		_, eno = p.resolveDeleteENOENT(mctx, delPath, delIno, false)
+		if eno != 0 && eno != syscall.ENOENT {
+			// Отказ удаления регистрового кандидата — классификация ниже
+			// (транзиентный повтор replayer'ом).
+			switch {
+			case eno == syscall.ENOTEMPTY:
+				return p.decomposeDeleteDir(op)
+			case permanentJournalErrno(eno):
+				return permanentOpErrorf("backend delete %s: %v", delPath, eno)
+			default:
+				return eno
+			}
+		}
+	case eno == syscall.ENOENT:
+		// Штатные ENOENT без WARN (задача 3.1, решение по месту): запись не
+		// резолвится в индекс (ino неизвестен) и каталоговые исходы replay
+		// (IsDir — хвост отложенного удаления: дети уже донесены, каталог
+		// снят событиями/ранее) — исполнено, наблюдаемость не нужна.
+		logger.Debugf("journal delete %s: backend entry absent (ino=%d)", delPath, delIno)
 	case eno == syscall.ENOTEMPTY:
 		return p.decomposeDeleteDir(op)
 	case permanentJournalErrno(eno):
-		return permanentOpErrorf("backend delete %s: %v", op.Path, eno)
+		return permanentOpErrorf("backend delete %s: %v", delPath, eno)
 	default:
 		return eno
 	}
 	if op.Ino != 0 {
 		if err := p.idx.Delete(op.Ino); err != nil {
-			logger.Warnf("journal delete %s: index: %v", op.Path, err)
+			logger.Warnf("journal delete %s: index: %v", delPath, err)
 		}
 	}
 	if op.IsDir {
-		if _, err := p.idx.DeletePrefix(op.Path); err != nil {
-			logger.Warnf("journal delete %s: index prefix: %v", op.Path, err)
+		if _, err := p.idx.DeletePrefix(delPath); err != nil {
+			logger.Warnf("journal delete %s: index prefix: %v", delPath, err)
 		}
 	}
 	return nil
@@ -828,7 +872,12 @@ func (p *Provider) executeRenameOp(ctx context.Context, op *JournalOp) error {
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
-	eno := p.ibackend.Rename(mctx, op.Path, op.NewPath)
+	// Old — существующая запись: путь по Ino из индекса (change
+	// fix-cfapi-backend-path-case, задача 2.1: legacy lower-пути бьёт в
+	// канонический регистр backend). New — НОВОЕ имя: как записано,
+	// канонизация запрещена (design.md D2 — case-only rename иначе no-op).
+	oldPath := p.backendPathOf(op.Path)
+	eno := p.ibackend.Rename(mctx, oldPath, op.NewPath)
 	if eno != 0 {
 		if eno == syscall.ENOENT {
 			// Ложный ENOENT (гонка: переименование успел исполнить другой
@@ -836,30 +885,30 @@ func (p *Provider) executeRenameOp(ctx context.Context, op *JournalOp) error {
 			// индекс переносится, операция исполнена (fix-1.8: не сносить
 			// валидную запись).
 			if _, _, serr := p.ibackend.Stat(mctx, op.NewPath); serr == 0 {
-				logger.Debugf("journal rename %s -> %s: ENOENT raced, target exists; keeping entry", op.Path, op.NewPath)
-				if err := p.indexAfterBackendRename(mctx, op.Path, op.NewPath, op.Ino, op.IsDir); err != nil {
+				logger.Debugf("journal rename %s -> %s: ENOENT raced, target exists; keeping entry", oldPath, op.NewPath)
+				if err := p.indexAfterBackendRename(mctx, oldPath, op.NewPath, op.Ino, op.IsDir); err != nil {
 					return err
 				}
 				return nil
 			}
 			if op.Ino != 0 {
 				if err := p.idx.Delete(op.Ino); err != nil {
-					logger.Warnf("journal rename %s: index: %v", op.Path, err)
+					logger.Warnf("journal rename %s: index: %v", oldPath, err)
 				}
 			}
 			if op.IsDir {
-				if _, err := p.idx.DeletePrefix(op.Path); err != nil {
-					logger.Warnf("journal rename %s: index prefix: %v", op.Path, err)
+				if _, err := p.idx.DeletePrefix(oldPath); err != nil {
+					logger.Warnf("journal rename %s: index prefix: %v", oldPath, err)
 				}
 			}
-			return permanentOpErrorf("backend entry %s is gone; rename dropped", op.Path)
+			return permanentOpErrorf("backend entry %s is gone; rename dropped", oldPath)
 		}
 		if permanentJournalErrno(eno) || eno == syscall.ENOTEMPTY || eno == syscall.EEXIST {
-			return permanentOpErrorf("backend rename %s -> %s: %v", op.Path, op.NewPath, eno)
+			return permanentOpErrorf("backend rename %s -> %s: %v", oldPath, op.NewPath, eno)
 		}
 		return eno
 	}
-	if err := p.indexAfterBackendRename(mctx, op.Path, op.NewPath, op.Ino, op.IsDir); err != nil {
+	if err := p.indexAfterBackendRename(mctx, oldPath, op.NewPath, op.Ino, op.IsDir); err != nil {
 		return err
 	}
 	return nil

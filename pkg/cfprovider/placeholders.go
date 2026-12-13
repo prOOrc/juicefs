@@ -1098,7 +1098,12 @@ func handleFetchPlaceholders(ctx context.Context, p *Provider, job *cfapi.FetchP
 	// дефект деривации, лог warns (ответ корневыми записями в чужом каталоге
 	// создал вложенный дубль на живой пробе 2026-11-27 — потому ветки 1-2
 	// обязательны перед этим fallback'ом).
-	dir := p.fsPathOf(job.Path)
+	// Каталог FETCH — существующая запись: канонизация по индексу (change
+	// fix-cfapi-backend-path-case), иначе List по регистру NormalizedPath
+	// промахивается мимо каталога с регистром backend (листинг каталога
+	// backend регистрозависим). Ветки FileIdentity/fallback-root ниже несут
+	// verbatim-регистр без изменений.
+	dir := p.backendPathOf(p.fsPathOf(job.Path))
 	via := "NormalizedPath"
 	switch {
 	case dir != "":

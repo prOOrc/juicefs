@@ -731,15 +731,27 @@ func sleepCtx(ctx context.Context, stop chan struct{}, d time.Duration) bool {
 // относительный имени тома DOS: `\Users\<user>\AgioDrive\companies`):
 // с томом (`C:\Users\<user>\AgioDrive`) и без (`\Users\<user>\AgioDrive`).
 // Вариант без тома сравнивается по «хвосту» — ведущие разделители (в т.ч.
-// удвоенные после Clean) отрезаются. Сравнение без учёта регистра:
-// файловая система Windows регистронезависима, регистр NormalizedPath
-// фильтр не гарантирует.
+// удвоенные после Clean) отрезаются. Сравнение без учёта регистра
+// (файловая система Windows регистронезависима, регистр NormalizedPath
+// фильтр не гарантирует), но ХВОСТ ПУТИ строится из исходного cleaned:
+// backend — регистрозависимый том (change fix-cfapi-backend-path-case),
+// понижение регистра хвоста писало бы в backend lower-пути и в индекс
+// (дефект фантом-инцидента 13.12; git-археология: вербатим-версия 0af291fc
+// была понижена 1493ed39).
 func (p *Provider) fsPathOf(localPath string) string {
 	if localPath == "" {
 		return ""
 	}
 	cleaned := filepath.Clean(localPath) // "/" и "\\" → "\", ".." схлопываются
 	low := strings.ToLower(cleaned)
+	// Срез хвоста из cleaned по длине префикса, совпавшего в low, корректен,
+	// пока ToLower сохраняет длину в байтах (единственное исключение —
+	// U+0130 и подобные); при расхождении длин — прежнее поведение (хвост
+	// из low): консервативно и не портит путь мусорным срезом.
+	relFrom := cleaned
+	if len(low) != len(cleaned) {
+		relFrom = low
+	}
 
 	// Относительный вход (без тома и без ведущего разделителя) — уже
 	// относительно sync root.
@@ -763,7 +775,7 @@ func (p *Provider) fsPathOf(localPath string) string {
 		matched = true // корень
 	case strings.HasPrefix(low, rootFull+`\`):
 		matched = true
-		rel = filepath.ToSlash(strings.TrimPrefix(low, rootFull+`\`))
+		rel = filepath.ToSlash(relFrom[len(rootFull)+1:])
 	default:
 		// Вариант без тома: сравнение по «хвосту» — ведущие разделители
 		// отрезаются с обеих сторон ( `\Users\...`, `\\Users\...`).
@@ -775,7 +787,10 @@ func (p *Provider) fsPathOf(localPath string) string {
 				matched = true // корень
 			case strings.HasPrefix(tail, rootTail+`\`):
 				matched = true
-				rel = filepath.ToSlash(strings.TrimPrefix(tail, rootTail+`\`))
+				// Хвост cleaned в координатах low: len(tail) байтов от конца
+				// (ведущие разделители отрезаны поровну), минус совпавший
+				// префикс rootTail+разделитель.
+				rel = filepath.ToSlash(relFrom[len(relFrom)-len(tail)+len(rootTail)+1:])
 			}
 		}
 	}
@@ -789,6 +804,30 @@ func (p *Provider) fsPathOf(localPath string) string {
 		return "" // ".."-побег за пределы корня
 	}
 	return "/" + rel
+}
+
+// backendPathOf — канонизация пути «существующей записи» через индекс
+// (change fix-cfapi-backend-path-case, задача 1.2): claimed сравнивается
+// по lower-ключу (LookupPath — Windows-семантика lookup'ов), найденная
+// запись возвращается verbatim (Path из byIno, как записано при создании
+// плейсхолдера — регистр backend); записи нет — claimed как есть.
+// Применяется ТОЛЬКО в роли существующей записи (удаления, old-rename,
+// проба, FETCH-каталог, выгрузка известного): в роли нового имени
+// канонизация запрещена — case-only rename схлопнулся бы в no-op
+// (design.md D2). Канонизация — lookup в локальном индексе, backend не
+// трогается (инвариант R2: классификация без backend-вызовов).
+func (p *Provider) backendPathOf(claimed string) string {
+	if claimed == "" || claimed == "/" || p.idx == nil {
+		return claimed
+	}
+	ino, ok := p.idx.LookupPath(claimed)
+	if !ok {
+		return claimed
+	}
+	if real, ok := p.idx.Path(ino); ok && real != "" {
+		return real
+	}
+	return claimed
 }
 
 // acquireInstanceMutex захватывает именованный mutex единственного экземпляра

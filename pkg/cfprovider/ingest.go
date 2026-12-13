@@ -1429,7 +1429,11 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 		p.readOnlyNotice()
 		return ingestTask{}, false
 	}
-	fsPath := p.fsPathOf(job.Path)
+	// Путь backend канонизируется по индексу (change
+	// fix-cfapi-backend-path-case): известная запись — verbatim byIno
+	// (выгрузка изменённого плейсхолдера идёт в существующую запись backend),
+	// новая — регистр локального имени как есть. Ключ задачи — явный lower.
+	fsPath := p.backendPathOf(p.fsPathOf(job.Path))
 	if fsPath == "" || fsPath == "/" {
 		logger.Debugf("close completion %q: outside sync root, ignored", job.Path)
 		return ingestTask{}, false
@@ -1854,7 +1858,10 @@ func (p *Provider) handleCloseCompletionDeleted(job *cfapi.NotifyFileCloseComple
 		p.readOnlyNotice()
 		return false
 	}
-	fsPath := p.fsPathOf(job.Path)
+	// Путь backend канонизируется по индексу (change
+	// fix-cfapi-backend-path-case): удаление известной записи идёт по
+	// verbatim-пути из byIno, а не по регистру задания фильтра.
+	fsPath := p.backendPathOf(p.fsPathOf(job.Path))
 	if fsPath == "" || fsPath == "/" {
 		logger.Debugf("close deleted %q: outside sync root, ignored", job.Path)
 		return false
@@ -2139,10 +2146,107 @@ func deleteOpName(isDir bool) string {
 	return "Unlink"
 }
 
+// deleteENOKind — классификация ENOENT при удалении ИЗВЕСТНОЙ записи
+// (change fix-cfapi-backend-path-case, задачи 3.1–3.2): absent — записи в
+// backend нет совсем (фантом-детектор); deleted-case — найден ровно один
+// регистровый вариант имени с совпавшим inode и удаление исполнено по нему
+// (H1); ambiguous — кандидаты неоднозначны (больше одного или чужая
+// идентичность), ничего не удалено; quiet — классификация не выполнялась
+// (запись неизвестна, штатные каталоговые ENOENT replay, отказ листинга
+// родителя, отказ удаления кандидата).
+type deleteENOKind int
+
+const (
+	enoentQuiet       deleteENOKind = iota
+	enoentAbsent                    // backend=absent
+	enoentDeletedCase               // backend=deleted-case
+	enoentAmbiguous                 // backend=ambiguous
+)
+
+// marker — маркер в строке исхода (grep-стабильность: значение
+// outcome=propagated не меняется, маркер добавляется суффиксом); quiet — пустой.
+func (k deleteENOKind) marker() string {
+	switch k {
+	case enoentAbsent:
+		return "backend=absent"
+	case enoentDeletedCase:
+		return "backend=deleted-case"
+	case enoentAmbiguous:
+		return "backend=ambiguous"
+	default:
+		return ""
+	}
+}
+
+// outcomeLine — строка исхода с маркером классификации ENOENT (change
+// fix-cfapi-backend-path-case, задача 3.1): базовое значение исхода
+// (outcome=propagated) сохраняется, маркер — суффикс той же строки.
+func outcomeLine(base deleteOutcome, kind deleteENOKind) deleteOutcome {
+	if m := kind.marker(); m != "" {
+		return base + deleteOutcome(" "+m)
+	}
+	return base
+}
+
+// resolveDeleteENOENT — наблюдаемость и ремонт регистрового сдвига при
+// ENOENT удаления известной записи (change fix-cfapi-backend-path-case,
+// задачи 3.1–3.2; H1 включён решением владельца 13.12). Родительский
+// каталог backend листится ОДИН раз (новый I/O — только аномальный путь,
+// design.md Invariants): ровно один регистровый вариант имени с совпавшим
+// inode — удаление по нему (backend=deleted-case, WARN); кандидатов нет —
+// backend=absent + WARN (ino, путь); больше одного или чужой inode —
+// backend=ambiguous + WARN, НИЧЕГО не удалять. Отказ листинга — quiet
+// (идемпотентный ENOENT как раньше). Возврат — errno для вызывающего:
+// 0 — запись удалена (по кандидату), ENOENT — записи нет (индекс чистит
+// вызывающий), прочее — отказ удаления кандидата (транзиентный повтор).
+func (p *Provider) resolveDeleteENOENT(mctx meta.Context, fsPath string, ino uint64, isDir bool) (deleteENOKind, syscall.Errno) {
+	if p.backend == nil {
+		return enoentQuiet, syscall.ENOENT
+	}
+	dir := path.Dir(fsPath)
+	base := path.Base(fsPath)
+	entries, err := p.backend.List(mctx, dir)
+	if err != nil {
+		logger.Debugf("delete %s: case-repair parent listing failed: %v (ino=%d)", fsPath, err, ino)
+		return enoentQuiet, syscall.ENOENT
+	}
+	var candidates []BackendEntry
+	for _, e := range entries {
+		if strings.EqualFold(e.Name, base) {
+			candidates = append(candidates, e)
+		}
+	}
+	switch {
+	case len(candidates) == 0:
+		logger.Warnf("delete %s: backend=absent; entry known to the index but missing in backend (ino=%d)", fsPath, ino)
+		return enoentAbsent, syscall.ENOENT
+	case len(candidates) == 1 && candidates[0].Inode == ino:
+		cand := fsJoin(dir, candidates[0].Name)
+		var eno syscall.Errno
+		if isDir || candidates[0].IsDir {
+			eno = p.ibackend.Rmdir(mctx, cand)
+		} else {
+			eno = p.ibackend.Delete(mctx, cand)
+		}
+		if eno != 0 {
+			logger.Warnf("delete %s: backend=deleted-case; removal via %s failed: %v (ino=%d)", fsPath, cand, eno, ino)
+			return enoentQuiet, eno
+		}
+		logger.Warnf("delete %s: backend=deleted-case; removed via %s (ino=%d)", fsPath, cand, ino)
+		return enoentDeletedCase, 0
+	default:
+		logger.Warnf("delete %s: backend=ambiguous; %d case-variant entries in %s; nothing removed (ino=%d)", fsPath, len(candidates), dir, ino)
+		return enoentAmbiguous, syscall.ENOENT
+	}
+}
+
 // propagateDelete — удаление известного плейсхолдера в backend (задачи
 // 6.1–6.2): fs.Unlink (файл) / fs.Rmdir (каталог); ENOENT — записи уже нет
-// (исполнено). Успех — индекс чистится (каталог — с потомками).
-func (p *Provider) propagateDelete(mctx meta.Context, fsPath string, ino uint64, isDir bool) syscall.Errno {
+// (исполнено), для известной записи — с классификацией и ремонтом
+// регистрового сдвига (resolveDeleteENOENT). Успех — индекс чистится
+// (каталог — с потомками). Второй возврат — классификация ENOENT для
+// маркера в строке исхода (задача 3.1).
+func (p *Provider) propagateDelete(mctx meta.Context, fsPath string, ino uint64, isDir bool) (syscall.Errno, deleteENOKind) {
 	// Трассировка U19: backend-хоп до/после (fs.Unlink/Rmdir → meta).
 	logger.Debugf("delete %s: backend %s...", fsPath, deleteOpName(isDir))
 	var eno syscall.Errno
@@ -2152,8 +2256,15 @@ func (p *Provider) propagateDelete(mctx meta.Context, fsPath string, ino uint64,
 		eno = p.ibackend.Delete(mctx, fsPath)
 	}
 	logger.Debugf("delete %s: backend done, errno=%v", fsPath, eno)
+	kind := enoentQuiet
+	if eno == syscall.ENOENT && ino != 0 {
+		// ENOENT известной записи — классификация + H1 (change
+		// fix-cfapi-backend-path-case 3.1/3.2); отказ удаления кандидата —
+		// возвращается как обычная ошибка (транзиентный повтор).
+		kind, eno = p.resolveDeleteENOENT(mctx, fsPath, ino, isDir)
+	}
 	if eno != 0 && eno != syscall.ENOENT {
-		return eno
+		return eno, kind
 	}
 	if err := p.idx.Delete(ino); err != nil {
 		logger.Warnf("delete %s: index: %v", fsPath, err)
@@ -2163,7 +2274,7 @@ func (p *Provider) propagateDelete(mctx meta.Context, fsPath string, ino uint64,
 			logger.Warnf("delete %s: index prefix: %v", fsPath, err)
 		}
 	}
-	return 0
+	return 0, kind
 }
 
 // notifyDeletePath — NOTIFY_FILE_DELETED / NOTIFY_DIRECTORY_DELETED (задачи
@@ -2202,7 +2313,11 @@ func (p *Provider) notifyDeletePath(localPath string, fileID uint64, isDir bool,
 	if p.ibackend == nil || p.idx == nil {
 		return // режим этапа 1 (без data path) — распространять нечем
 	}
-	fsPath := p.fsPathOf(localPath)
+	// Путь backend канонизируется по индексу (change
+	// fix-cfapi-backend-path-case): удаление известной записи — по
+	// verbatim-пути из byIno (известность по LookupPath не зависит от
+	// регистра — ключ lower).
+	fsPath := p.backendPathOf(p.fsPathOf(localPath))
 	if fsPath == "" {
 		logger.Debugf("delete %q: outside sync root, ignored", localPath)
 		return
@@ -2293,7 +2408,7 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool, 
 	}
 	mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
-	eno := p.propagateDelete(mctx, fsPath, ino, isDir)
+	eno, enoKind := p.propagateDelete(mctx, fsPath, ino, isDir)
 	switch {
 	case eno == 0:
 		logger.Debugf("delete %s: removed from backend", fsPath)
@@ -2330,7 +2445,11 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool, 
 		logger.Warnf("delete %s: %v (transient; retry via user rm, journal or next reconcile)", fsPath, eno)
 		return cfapi.StatusFromErrno(eno), ""
 	}
-	return cfapi.StatusSuccess, outcomePropagated
+	// Идемпотентный исход: передано и исполнено (включая ENOENT — записи уже
+	// нет). Маркер классификации ENOENT известной записи (backend=absent/
+	// deleted-case/ambiguous) — суффикс строки исхода, значение
+	// outcome=propagated не меняется (change fix-cfapi-backend-path-case 3.1).
+	return cfapi.StatusSuccess, outcomeLine(outcomePropagated, enoKind)
 }
 
 // notifyDehydrate — NOTIFY_DEHYDRATE (fix-cfapi-followups 29.11, дефект
@@ -2426,7 +2545,11 @@ func (p *Provider) notifyRenamePaths(ctx context.Context, sourcePath, targetPath
 	if p.ibackend == nil || p.idx == nil {
 		return
 	}
-	oldFsPath := p.fsPathOf(sourcePath)
+	// Old — существующая запись: канонизация по индексу (change
+	// fix-cfapi-backend-path-case). New — НОВОЕ имя: канонизация запрещена
+	// (design.md D2): LookupPath(new) — это запись old по lower-ключу,
+	// канонизация схлопнула бы case-only rename в no-op.
+	oldFsPath := p.backendPathOf(p.fsPathOf(sourcePath))
 	newFsPath := p.fsPathOf(targetPath)
 	if oldFsPath == "" || newFsPath == "" {
 		logger.Debugf("rename %q -> %q: outside sync root, ignored", sourcePath, targetPath)

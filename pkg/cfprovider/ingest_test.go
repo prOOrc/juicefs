@@ -6612,3 +6612,41 @@ func TestFetchHydrationCommitChain(t *testing.T) {
 		t.Errorf("fetch-commit-ok point=guard mode=force: %d, ожидается 1", n)
 	}
 }
+
+// TestBackendPathCaseStrictDouble — T0 (change fix-cfapi-backend-path-case,
+// задача 5.1): двойники backend строгие exact-match — фиксируется
+// регистрозависимая модель: List по lower-каталогу не отвечает записями
+// (каталог с регистром backend не матчится), Open/Delete lower-путей —
+// not found, объект под фактическим регистром цел. Впервые даёт негативное
+// покрытие регистра: маскировки регистра-промаха двойником нет.
+func TestBackendPathCaseStrictDouble(t *testing.T) {
+	log := &opLog{}
+	backend := newFakeIngestBackend(log)
+	backend.mu.Lock()
+	backend.dirs["/00PRODUCTION"] = true
+	backend.inodes["/00PRODUCTION"] = 2
+	backend.files["/00PRODUCTION/data.bin"] = []byte("payload")
+	backend.inodes["/00PRODUCTION/data.bin"] = 5
+	backend.mu.Unlock()
+
+	if f, eno := backend.OpenWrite(nil, "/00production/data.bin"); eno != syscall.ENOENT || f != nil {
+		t.Errorf("OpenWrite lower = (%v, %v), ожидается (nil, ENOENT)", f, eno)
+	}
+	if eno := backend.Delete(nil, "/00production/data.bin"); eno != syscall.ENOENT {
+		t.Errorf("Delete lower = %v, ожидается ENOENT", eno)
+	}
+	if got := string(backend.content("/00PRODUCTION/data.bin")); got != "payload" {
+		t.Errorf("объект повреждён строгой моделью: %q", got)
+	}
+
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{
+		"/": {{Name: "00PRODUCTION", Inode: 2, IsDir: true}},
+	}}
+	if entries, err := lister.List(context.Background(), "/00production"); err == nil || len(entries) != 0 {
+		t.Errorf("List lower = (%v, %v), ожидается (пусто, ошибка нет-каталога)", entries, err)
+	}
+	entries, err := lister.List(context.Background(), "/")
+	if err != nil || len(entries) != 1 || entries[0].Name != "00PRODUCTION" {
+		t.Errorf("List verbatim = (%v, %v), ожидается [00PRODUCTION]", entries, err)
+	}
+}
