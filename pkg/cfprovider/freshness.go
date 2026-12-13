@@ -42,6 +42,20 @@ import (
 // месте).
 const freshMtimeSlack = 2 * time.Second
 
+// isUntrackedLocalEdit — признак нетрекнутой локальной правки (change
+// cfapi-offline-edit-startup-reconcile, предикат design.md): плейсхолдер
+// in sync (презумпция VerifyInSync/платформы) при ненулевом
+// ModifiedDataSize (CF_PLACEHOLDER_STANDARD_INFO — грязные байты с
+// последней синхронизации, трекаются фильтром наперекор залипшему in-sync;
+// верификация probe'ом 12.12). inSync и modifiedDataSize — из уже
+// выполняемого STANDARD-ответа (localPlaceholderState/placeholderSyncState)
+// — детекция без дополнительных запросов. Устаревший плейсхолдер (чужая
+// выгрузка не применена, локальных записей нет) даёт modified=0 — не
+// подозрение; FETCH-гидрация читателем modified не поднимает.
+func isUntrackedLocalEdit(inSync bool, modifiedDataSize int64) bool {
+	return inSync && modifiedDataSize > 0
+}
+
 // freshVerdict — вердикт сверки свежести локальной записи и записи hub.
 type freshVerdict int
 
@@ -134,7 +148,9 @@ type freshCheck struct {
 // assessFreshness) и ДЕЙСТВИЯ вердикта (2.3): localNewer — очередь
 // выгрузки (read-only → Warn; out-of-sync → ветка за reconcileDir);
 // backendNewer — markSelfEvent + Update(VerifyInSync|Dehydrate)
-// (pinned/out-of-sync → skip + Warn); ambiguous — skip + Warn. Ошибка
+// (pinned/out-of-sync → skip + Warn); при признаке нетрекнутой локальной
+// правки — задача выгрузки без ревалидации (H1, change
+// cfapi-offline-edit-startup-reconcile); ambiguous — skip + Warn. Ошибка
 // STANDARD-запроса — консервативный skip без действий и без счётчика
 // (повтор на следующем walk: ревалидация на недоказанном состоянии могла
 // бы задеть pinned).
@@ -225,6 +241,30 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 				return fc
 			}
 			fc.counts.revalidated++
+			return fc
+		}
+		// Подозрение нетрекнутой локальной правки (change
+		// cfapi-offline-edit-startup-reconcile, H1): backendNewer при
+		// признаке (in-sync залип, фильтр несёт грязные байты) — ревалидация
+		// и pinned-цепочка затёрли бы локальную правку (потеря R9 12.12).
+		// Детектор — ходок (R2): задача выгрузки, арбитраж исхода — гейт
+		// воркера ([suspect_arbitrated]). Ветка стоит ДО pinned-ветки и
+		// ПОСЛЕ out-of-sync (сюда доходит только in-sync backendNewer);
+		// ambiguous (отдельный case ниже) детекцию не получает — прежний
+		// skip + Warn (S6). Read-only — как ветка localNewer: Warn без
+		// очереди (спека «Режим без записи»).
+		if isUntrackedLocalEdit(assess.inSync, assess.modifiedDataSize) {
+			if p.readOnly {
+				fc.counts.readonly++
+				logger.Warnf("walk fresh: %s: untracked local edit; read-only mode, upload not queued", rel)
+				return fc
+			}
+			if p.events != nil {
+				p.events.incCounter(cntSuspectDetected)
+			}
+			fc.counts.queuedUpload++
+			logger.Debugf("walk fresh: %s: untracked local edit; upload queued", rel)
+			p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
 			return fc
 		}
 		if assess.pinned {

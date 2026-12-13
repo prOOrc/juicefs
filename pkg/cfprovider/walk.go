@@ -657,10 +657,24 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 				*dirs = append(*dirs, rel)
 				continue
 			}
-			isPh, inSync, qerr := p.standardOnce(local)
+			isPh, inSync, modified, qerr := p.standardOnce(local)
 			if qerr != nil {
 				// состояние недоказано (занятая запись) — следующая сверка
 				logger.Debugf("local scan %s: state unavailable: %v", rel, qerr)
+				continue
+			}
+			// Признак нетрекнутой локальной правки (change
+			// cfapi-offline-edit-startup-reconcile, H3): известный in-sync
+			// плейсхолдер с грязными байтами — офлайн-правка при выключенном
+			// serve; молчаливый пропуск проглотил бы её. Задача выгрузки БЕЗ
+			// запросов к hub (носитель локальный — hub-less сверка старта
+			// сохранена); арбитраж исхода — гейт воркера ([suspect_arbitrated]).
+			if isPh && isUntrackedLocalEdit(inSync, modified) {
+				if p.events != nil {
+					p.events.incCounter(cntSuspectDetected)
+				}
+				logger.Debugf("local scan %s: untracked local edit; upload queued", rel)
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 				continue
 			}
 			if isPh && inSync {

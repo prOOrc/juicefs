@@ -439,6 +439,19 @@ func (s *fakeIngestStore) setStandard(path string, inSync uint32) {
 	s.standard[path] = &cfapi.CFPlaceholderStandardInfo{InSyncState: inSync}
 }
 
+// setModified — носитель подозрения «нетрекнутая локальная правка» (change
+// cfapi-offline-edit-startup-reconcile, задача 4.1): ModifiedDataSize
+// STANDARD-записи пути (грязные байты с последней синхронизации). Запись
+// должна существовать (setStandard) — гейт-фикстура подозрения:
+// setStandard(InSync) + setModified(>0).
+func (s *fakeIngestStore) setModified(path string, n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if info, ok := s.standard[path]; ok {
+		info.ModifiedDataSize = n
+	}
+}
+
 func (s *fakeIngestStore) SetInSync(path string) error {
 	s.mu.Lock()
 	gate := s.setSyncGate
@@ -4564,6 +4577,329 @@ func TestRunIngestInSyncDuplicateAfterUploadSkips(t *testing.T) {
 	}
 	if n := len(store.setSyncs); n != 1 {
 		t.Errorf("SetInSync = %d, ожидается 1 (финализация первой задачи)", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Арбитраж подозрения в гейте (change cfapi-offline-edit-startup-reconcile,
+// задача 3.1): признак перечитывается на исполнении (boundedSyncState —
+// ModifiedDataSize того же STANDARD-ответа); исходы — конфликтная копия
+// (backendNewer/ambiguous), сброс+выгрузка (equal), прежний skip
+// (modified=0). G13-G19.
+// ---------------------------------------------------------------------------
+
+// gateSuspectSetup — фикстура подозрения: файл реально выгружен
+// (gateRealUploadOnce), локальная запись переписана size/mtime теста
+// (gateDivergeLocal; localMtimeDelta — от базы mtime выгрузки, может быть
+// отрицательным), классификация отвечает placeholder in-sync с носителем
+// setModified(n). remoteSize/remoteMtimeDelta — запись-правка backend для
+// листера (версия «с другой машины»). Возвращает её и локальный путь.
+// Вызывается ОДИН раз на тест — gateRealUploadOnce внутри неё выполняет
+// саму выгрузку фикстуры.
+func gateSuspectSetup(t *testing.T, p *Provider, backend *fakeIngestBackend, fstore *fakeStore, idx *Index, istore *fakeIngestStore, name string, uploaded int, localSize int64, localMtimeDelta time.Duration, remoteSize int64, remoteMtimeDelta time.Duration, modified int64) (BackendEntry, string) {
+	t.Helper()
+	entry := gateRealUploadOnce(t, p, backend, fstore, idx, name, patternBytes(uploaded))
+	base := time.Unix(entry.MtimeSec, int64(entry.MtimeNsec))
+	gateDivergeLocal(t, p, name, int(localSize), base.Add(localMtimeDelta))
+	local := filepath.Join(p.root, name)
+	istore.setStandard(local, cfapi.InSyncStateInSync)
+	if modified > 0 {
+		istore.setModified(local, modified)
+	}
+	remote := entry
+	remote.Size = remoteSize
+	remote.MtimeSec = base.Add(remoteMtimeDelta).Unix()
+	remote.MtimeNsec = uint32(base.Add(remoteMtimeDelta).Nanosecond())
+	return remote, local
+}
+
+// TestRunIngestSuspectStaleListingModifiedZeroSkips — G13 (спека
+// «Устаревший листинг»): свежий List гейта равен локальной записи, признак
+// на исполнении отсутствует (modified=0) — пропуск без мутаций: ни сброса,
+// ни выгрузки, ни конфликтной копии, ни маркеров подозрения, счётчики не
+// растут.
+func TestRunIngestSuspectStaleListingModifiedZeroSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate13.txt"
+	const uploaded = 10
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, 23)
+	// «свежий» List уже видит версию, равную локальной записи (правка
+	// донесена другим путём); признака нет (setStandard без setModified)
+	mtime := time.Unix(entry.MtimeSec, int64(entry.MtimeNsec)).Add(time.Minute)
+	gatePrimeLister(lister, "/", BackendEntry{
+		Name: name, Inode: 777, Size: 23,
+		MtimeSec: mtime.Unix(), MtimeNsec: uint32(mtime.Nanosecond()),
+	})
+	e := withEvents(t, p)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := len(fstore.revertCalls()); n != 0 {
+		t.Errorf("конфликтных копий = %d, ожидается 0", n)
+	}
+	for _, marker := range []string{"[suspect_arbitrated]", "[insync_size_mismatch_gate]"} {
+		if n := hook.count(marker); n != 0 {
+			t.Errorf("маркер %s в логе: %d, ожидается 0", marker, n)
+		}
+	}
+	if c := e.counter(cntSuspectDetected); c != 0 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 0", c)
+	}
+	if c := e.counter(cntSuspectUpload); c != 0 {
+		t.Errorf("счётчик suspect-upload = %d, ожидается 0", c)
+	}
+}
+
+// TestRunIngestSuspectBackendNewerConflictCopy — G14 (спека «Свежий List
+// подтверждает backendNewer»): задача подозрения (modified>0) при более
+// новой записи hub — одна конфликтная копия локального содержимого, затем
+// плейсхолдер версии бэкенда (createEntry); ни Update(Dehydrate) до копии,
+// ни выгрузки исходного пути, ни сброса in-sync.
+func TestRunIngestSuspectBackendNewerConflictCopy(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate14.txt"
+	const uploaded = 23
+	// локальная офлайн-правка (10 байт) СТАРШЕ версии backend (99 байт,
+	// на 10 минут свежее) — правка с другой машины донесена в hub
+	remote, local := gateSuspectSetup(t, p, backend, fstore, idx, store, name, uploaded, 10, -300*time.Second, 99, 600*time.Second, 10)
+	base := time.Unix(remote.MtimeSec, int64(remote.MtimeNsec)).Add(-600 * time.Second)
+	gatePrimeLister(lister, "/", remote)
+	p.WithEvents(&fakeEventsMeta{}, applyCfg(), EventsHooks{})
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v (конфликтная копия не прерывает задачу ошибкой)", err)
+	}
+	// Конфликтная копия — обычный файл с содержимым локальной правки
+	// (mtime копии — локальное время модификации записи).
+	cn := conflictName(name, base.Add(-300*time.Second), func(string) bool { return false })
+	b, err := os.ReadFile(filepath.Join(p.root, cn))
+	if err != nil || len(b) != 10 {
+		t.Fatalf("конфликтная копия %s: %d байт err=%v, ожидается содержимое правки (10)", cn, len(b), err)
+	}
+	// Ни сброса in-sync, ни выгрузки исходного пути, ни Update до копии.
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки исходного пути нет)", backend.creates, createsBaseline)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0 (дегидратации нет)", n)
+	}
+	// Плейсхолдер версии бэкенда построен заново createEntry-примитивом.
+	converts := fstore.convertCalls()
+	if len(converts) != 2 || converts[1].path != local || converts[1].ino != remote.Inode {
+		t.Fatalf("конверсии = %+v, ожидается рекреация %s с identity %d", converts, local, remote.Inode)
+	}
+	if n := hook.count("[suspect_arbitrated] verdict=backend-newer outcome=conflict-copy"); n != 1 {
+		t.Errorf("маркер исхода conflict-copy: %d, ожидается 1", n)
+	}
+}
+
+// TestRunIngestSuspectAmbiguousConflictCopy — G15 (арбитраж, строка
+// ambiguous): размер разошёлся при |Δmtime| ≤ freshMtimeSlack при признаке —
+// исход как у backendNewer: конфликтная копия без выгрузки и сброса.
+func TestRunIngestSuspectAmbiguousConflictCopy(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate15.txt"
+	const uploaded = 23
+	// правили обе стороны в пределах допуска: локаль 10 байт на +1с от
+	// версии hub (99 байт)
+	remote, local := gateSuspectSetup(t, p, backend, fstore, idx, store, name, uploaded, 10, time.Second, 99, 0, 10)
+	base := time.Unix(remote.MtimeSec, int64(remote.MtimeNsec))
+	gatePrimeLister(lister, "/", remote)
+	p.WithEvents(&fakeEventsMeta{}, applyCfg(), EventsHooks{})
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	cn := conflictName(name, base.Add(time.Second), func(string) bool { return false })
+	if _, err := os.Stat(filepath.Join(p.root, cn)); err != nil {
+		t.Fatalf("конфликтная копия %s: %v", cn, err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки исходного пути нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[suspect_arbitrated] verdict=ambiguous outcome=conflict-copy"); n != 1 {
+		t.Errorf("маркер исхода conflict-copy (ambiguous): %d, ожидается 1", n)
+	}
+}
+
+// TestRunIngestSuspectLocalNewerResetsAndUploads — G16 (стоп-регрессия G1
+// с признаком): freshLocalNewer при признаке — прежний путь diverged-ветки
+// (сброс + выгрузка), арбитраж подозрения не затрагивается (нет маркеров
+// [suspect_arbitrated]).
+func TestRunIngestSuspectLocalNewerResetsAndUploads(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate16.txt"
+	const uploaded, edited = 10, 23
+	entry, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	store.setModified(local, 13) // признак есть, но вердикт localNewer — прежний путь
+	gatePrimeLister(lister, "/", entry)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	resets := store.setSyncStateCalls()
+	if len(resets) != 1 || resets[0].state != cfapi.InSyncStateNotInSync {
+		t.Fatalf("сбросы in-sync = %+v, ожидается один NotInSync", resets)
+	}
+	if backend.creates != createsBaseline+1 {
+		t.Errorf("creates = %d, ожидается %d (выгрузка после сброса)", backend.creates, createsBaseline+1)
+	}
+	if got := backend.content("/" + name); len(got) != edited {
+		t.Errorf("размер контента backend = %d, ожидается %d (правка донесена)", len(got), edited)
+	}
+	if n := hook.count("[insync_size_mismatch_gate]"); n != 1 {
+		t.Errorf("маркеров insync_size_mismatch_gate = %d, ожидается 1", n)
+	}
+	if n := hook.count("[suspect_arbitrated]"); n != 0 {
+		t.Errorf("маркер арбитража подозрения при diverged: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestSuspectAbsentNoConflictCopy — G17 (не подозрение:
+// modified=0 при размере ≠ бэкенду — backendNewer): прежний skip без
+// конфликтной копии (правка с другой машины ещё не применена локально,
+// локальных записей нет).
+func TestRunIngestSuspectAbsentNoConflictCopy(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate17.txt"
+	const uploaded = 23
+	// локальная запись старее версии hub (модель «правка с другой машины
+	// записана в backend, локально ещё старая версия»); ПРИЗНАКА НЕТ
+	remote, local := gateSuspectSetup(t, p, backend, fstore, idx, store, name, uploaded, 10, -300*time.Second, 99, 600*time.Second, 0)
+	gatePrimeLister(lister, "/", remote)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := len(fstore.revertCalls()); n != 0 {
+		t.Errorf("конфликтных копий = %d, ожидается 0 (не подозрение)", n)
+	}
+	if n := hook.count("[suspect_arbitrated]"); n != 0 {
+		t.Errorf("маркер арбитража без признака: %d, ожидается 0", n)
+	}
+}
+
+// TestRunIngestSuspectAbsentEqualVerdictSkips — G18 (спека «Устаревший
+// листинг» при равном вердикте): свежий List равен локали по размеру и
+// времени, признак на исполнении отсутствует — skip без мутаций; счётчики
+// подозрения не растут (листинг walk-а при этом устарел: его запись была
+// меньшего размера — потому задача и дошла до гейта).
+func TestRunIngestSuspectAbsentEqualVerdictSkips(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate18.txt"
+	const uploaded, edited = 10, 23
+	// запись листинга walk-а (uploaded=10) не равна локальной записи (23) —
+	// задача доходит до гейта
+	_, local := gateDivergedInSyncSetup(t, p, backend, fstore, idx, store, name, uploaded, edited)
+	// «свежий» List равен локальной записи; признак на исполнении
+	// отсутствует (завершившаяся синхронизация обнулила modified)
+	mtime := time.Unix(1700000000, 500000000).Add(time.Minute)
+	gatePrimeLister(lister, "/", BackendEntry{
+		Name: name, Inode: 777, Size: int64(edited),
+		MtimeSec: mtime.Unix(), MtimeNsec: uint32(mtime.Nanosecond()),
+	})
+	e := withEvents(t, p)
+	createsBaseline := backend.creates
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	assertNoInsyncReset(t, store)
+	if backend.creates != createsBaseline {
+		t.Errorf("creates = %d, ожидается %d (выгрузки нет)", backend.creates, createsBaseline)
+	}
+	if n := hook.count("[suspect_arbitrated]"); n != 0 {
+		t.Errorf("маркер арбитража: %d, ожидается 0", n)
+	}
+	for _, k := range []evCounter{cntSuspectDetected, cntSuspectConflict, cntSuspectUpload} {
+		if c := e.counter(k); c != 0 {
+			t.Errorf("счётчик %d = %d, ожидается 0", k, c)
+		}
+	}
+}
+
+// TestRunIngestSuspectRepeatNoSecondConflictCopy — G19 (спека «Повторная
+// задача»): после исхода «конфликтная копия» повторная задача того же пути
+// (плейсхолдер уже версии бэкенда, modified=0 — синхронизация завершилась)
+// проходит прежним skip — вторая конфликтная копия не создаётся.
+func TestRunIngestSuspectRepeatNoSecondConflictCopy(t *testing.T) {
+	p, backend, store, fstore, idx, _ := newIngestTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	const name = "gate19.txt"
+	const uploaded = 23
+	remote, local := gateSuspectSetup(t, p, backend, fstore, idx, store, name, uploaded, 10, -300*time.Second, 99, 600*time.Second, 10)
+	gatePrimeLister(lister, "/", remote)
+	p.WithEvents(&fakeEventsMeta{}, applyCfg(), EventsHooks{})
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("первый runIngest: %v", err)
+	}
+	if n := len(fstore.revertCalls()); n != 1 {
+		t.Fatalf("конфликтных копий после первой задачи = %d, ожидается 1", n)
+	}
+	// Завершившаяся синхронизация (createEntry MARK_IN_SYNC) обнуляет
+	// признак (модель фильтра; верификация probe'ом 12.12).
+	store.setModified(local, 0)
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("повторный runIngest: %v (skip завершает задачу без ошибки)", err)
+	}
+	if n := len(fstore.revertCalls()); n != 1 {
+		t.Errorf("конфликтных копий = %d, ожидается 1 (вторая копия не создаётся)", n)
+	}
+	assertNoInsyncReset(t, store)
+	if n := hook.count("outcome=conflict-copy"); n != 1 {
+		t.Errorf("маркеров исхода conflict-copy = %d, ожидается 1", n)
 	}
 }
 

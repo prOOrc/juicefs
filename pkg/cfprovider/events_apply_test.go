@@ -490,6 +490,47 @@ func TestEventsApplyFileWrittenDirtyConflictCopy(t *testing.T) {
 	}
 }
 
+// TestEventsApplyFileWrittenSuspectQueuesUpload — S7 (спека «Событие записи
+// файла», change cfapi-offline-edit-startup-reconcile): own in-sync с
+// признаком нетрекнутой правки (ModifiedDataSize > 0) при удалённом
+// обновлении — Update с дегидратацией НЕ выполняется (залипший in-sync
+// прошёл бы VerifyInSync и затёр локальную правку), задача выгрузки
+// поставлена (арбитраж — гейт воркера). Устаревшая запись без признака —
+// прежняя ревалидация (S7-база — TestEventsApplyFileWrittenUpdatesPlaceholder).
+func TestEventsApplyFileWrittenSuspectQueuesUpload(t *testing.T) {
+	p, e, _, fstore, _, j := newApplyEvents(t, nil)
+	base := baseTime()
+	local := seedPlaceholder(t, p, fstore, "/doc.txt", 400, 10, base, true, false)
+	fstore.setModified(local, 11)
+	inv := &fakeInvalidator{}
+	e.inv = inv
+
+	ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/doc.txt", 400, 50, base.Add(time.Hour).UnixNano())
+	if v := applyOne(e, ev); v != verdictSkipped {
+		t.Fatalf("verdict = %v, ожидается skipped (задача выгрузки вместо Update)", v)
+	}
+	if n := len(fstore.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0", n)
+	}
+	if n := len(fstore.opLog()); n != 0 {
+		t.Errorf("мутаций (oplog) = %v, ожидается 0", fstore.opLog())
+	}
+	if inv.hasAttr(400) {
+		t.Error("InvalidateAttr вызван — мутаций быть не должно")
+	}
+	if !j.HasPending(OpUpload, "/doc.txt") {
+		t.Error("задача выгрузки не поставлена в журнал")
+	}
+	if c := e.counter(cntSuspectDetected); c != 1 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 1", c)
+	}
+	// Локальная правка не тронута: содержимое на месте.
+	b, err := os.ReadFile(local)
+	if err != nil || len(b) != 10 {
+		t.Errorf("локальная запись: %d байт err=%v, ожидается 10 (правка сохранена)", len(b), err)
+	}
+}
+
 // TestEventsApplyFileWrittenOwnUploadEchoNoConflict — спека «Своё эхо
 // выгрузки» (design.md D1: сравнение версий ДО ветки правок): правленная
 // запись, size и mtime события совпадают в пределах допуска → без действий,

@@ -526,3 +526,156 @@ func TestCheckFreshnessAdoptDivergedSkipsNormalization(t *testing.T) {
 		t.Errorf("adopted = %d, ожидается 1", res.adopted)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Подозрение нетрекнутой локальной правки (change
+// cfapi-offline-edit-startup-reconcile, детекторы H1; S1-S6).
+// ---------------------------------------------------------------------------
+
+// suspectBackendNewerStore — fakeStore с вердиктом backendNewer (размер
+// локальной записи меньше, mtime старее за допуском), in-sync и носителем
+// подозрения (ModifiedDataSize).
+func suspectBackendNewerStore(localPath string, ino uint64, modified int64, pinned bool) *fakeStore {
+	store := divergedStore(localPath, ino, fakeStat{size: 7, mtime: time.Unix(10, 0)}, func(info *cfapi.CFPlaceholderStandardInfo) {
+		info.ModifiedDataSize = modified
+		if pinned {
+			info.PinState = cfapi.PinStatePinned
+		}
+	})
+	return store
+}
+
+// TestCheckFreshnessSuspectBackendNewerQueuesUpload — S1 (спека «Проверка
+// свежести, backendNewer», change cfapi-offline-edit-startup-reconcile):
+// backend новее при признаке (in-sync залип, ModifiedDataSize > 0) — задача
+// выгрузки вместо ревалидации: ни Update, ни дегидратации; число
+// STANDARD-запросов прежнее (тот же единственный запрос assessFreshness —
+// дополнительных нет).
+func TestCheckFreshnessSuspectBackendNewerQueuesUpload(t *testing.T) {
+	root := t.TempDir()
+	entry := BackendEntry{Name: "suspect.bin", Inode: 419, Size: 99, MtimeSec: 42}
+	localPath := root + "\\suspect.bin"
+	store := suspectBackendNewerStore(localPath, entry.Inode, 15, false)
+	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+
+	fc := p.checkFreshness(entry, "/suspect.bin", localPath)
+
+	if fc.counts.queuedUpload != 1 || fc.counts.total() != 1 {
+		t.Errorf("счётчики: %+v, ожидается queued-upload=1", fc.counts)
+	}
+	select {
+	case got := <-db.reqs:
+		if got.fsPath != "/suspect.bin" {
+			t.Errorf("задание выгрузки: %+v, ожидается /suspect.bin", got)
+		}
+	default:
+		t.Error("задание выгрузки не поставлено в очередь")
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0 (ревалидации нет)", n)
+	}
+	if n := len(store.opLog()); n != 0 {
+		t.Errorf("мутаций (oplog) = %v, ожидается 0", store.opLog())
+	}
+	if n := store.standardOfCalls; n != 1 {
+		t.Errorf("STANDARD-запросов = %d, ожидается 1 (тот же единственный assessFreshness)", n)
+	}
+}
+
+// TestCheckFreshnessSuspectPinnedNoUnpin — S2 (спека «...ревалидация,
+// дегидратация и unpin не выполнялись»): pinned при признаке — задача
+// выгрузки БЕЗ цепочки резерва спайка 5.2 (unpin → Update → re-pin →
+// гидрация не начинались).
+func TestCheckFreshnessSuspectPinnedNoUnpin(t *testing.T) {
+	root := t.TempDir()
+	entry := BackendEntry{Name: "pin-suspect.bin", Inode: 420, Size: 99, MtimeSec: 42}
+	localPath := root + "\\pin-suspect.bin"
+	store := suspectBackendNewerStore(localPath, entry.Inode, 15, true)
+	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+
+	fc := p.checkFreshness(entry, "/pin-suspect.bin", localPath)
+
+	if fc.counts.queuedUpload != 1 || fc.counts.total() != 1 {
+		t.Errorf("счётчики: %+v, ожидается queued-upload=1", fc.counts)
+	}
+	select {
+	case got := <-db.reqs:
+		if got.fsPath != "/pin-suspect.bin" {
+			t.Errorf("задание выгрузки: %+v, ожидается /pin-suspect.bin", got)
+		}
+	default:
+		t.Error("задание выгрузки не поставлено в очередь")
+	}
+	if n := len(store.opLog()); n != 0 {
+		t.Errorf("мутаций (oplog) = %v, ожидается 0 (unpin/Update/hydrate не выполнялись)", store.opLog())
+	}
+}
+
+// TestCheckFreshnessSuspectLocalNewerDRelaxUnchanged — S5 (D-relax не
+// тронут): localNewer при признаке — прежняя ветка localNewer (предохранитель
+// устаревшего листинга, счётчик stale_listing), детекция подозрения в этой
+// ветке отсутствует (H1 — только backendNewer).
+func TestCheckFreshnessSuspectLocalNewerDRelaxUnchanged(t *testing.T) {
+	root := t.TempDir()
+	entry := BackendEntry{Name: "newer.bin", Inode: 421, Size: 7, MtimeSec: 10}
+	localPath := root + "\\newer.bin"
+	store := divergedStore(localPath, entry.Inode, fakeStat{size: 7, mtime: time.Unix(13, 0)}, func(info *cfapi.CFPlaceholderStandardInfo) {
+		info.ModifiedDataSize = 4
+	})
+	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+	e := withEvents(t, p)
+
+	fc := p.checkFreshness(entry, "/newer.bin", localPath)
+
+	if fc.counts.queuedUpload != 1 || fc.counts.total() != 1 {
+		t.Errorf("счётчики: %+v, ожидается queued-upload=1", fc.counts)
+	}
+	if c := e.counter(cntStaleListing); c != 1 {
+		t.Errorf("счётчик stale_listing = %d, ожидается 1 (D-relax прежний)", c)
+	}
+	if c := e.counter(cntSuspectDetected); c != 0 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 0 (H1 — только backendNewer)", c)
+	}
+}
+
+// TestCheckFreshnessSuspectAmbiguousSkips — S6 (спека: ambiguous-ветка без
+// изменений): размер разошёлся в пределах допуска при признаке — прежний
+// skip + Warn без очереди (детекция в ambiguous-ветке отсутствует;
+// конфликт разрешает арбитраж гейта, если задача пришла из других
+// детекторов).
+func TestCheckFreshnessSuspectAmbiguousSkips(t *testing.T) {
+	root := t.TempDir()
+	entry := BackendEntry{Name: "amb-s.bin", Inode: 422, Size: 99, MtimeSec: 10}
+	localPath := root + "\\amb-s.bin"
+	store := divergedStore(localPath, entry.Inode, fakeStat{size: 7, mtime: time.Unix(11, 0)}, func(info *cfapi.CFPlaceholderStandardInfo) {
+		info.ModifiedDataSize = 5
+	})
+	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	fc := p.checkFreshness(entry, "/amb-s.bin", localPath)
+
+	if fc.verdict != freshAmbiguous || fc.counts.ambiguous != 1 || fc.counts.total() != 1 {
+		t.Errorf("verdict=%v счётчики: %+v, ожидается ambiguous=1", fc.verdict, fc.counts)
+	}
+	select {
+	case got := <-db.reqs:
+		t.Errorf("ambiguous с признаком поставил выгрузку: %+v", got)
+	default:
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("ambiguous с признаком отревалидирован: %d вызовов Update", n)
+	}
+	if n := hook.count("both sides diverged"); n != 1 {
+		t.Errorf("строк Warn ambiguous: %d, ожидается 1", n)
+	}
+}

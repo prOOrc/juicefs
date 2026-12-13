@@ -346,6 +346,42 @@ func TestLocalScanQueuesUploadKeyedByPath(t *testing.T) {
 	}
 }
 
+// TestRunLocalScanSuspectQueuesUpload — S12 (спека «Локальный скан при
+// старте», change cfapi-offline-edit-startup-reconcile, H3): известный
+// in-sync плейсхолдер с признаком (офлайн-правка при выключенном serve) —
+// задача выгрузки БЕЗ запросов к hub; известный in-sync без признака —
+// прежний молчаливый пропуск (журнал пуст).
+func TestRunLocalScanSuspectQueuesUpload(t *testing.T) {
+	root := t.TempDir()
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	store := newFakeStore()
+	p, _ := newTestProvider(t, root, backend, store)
+	j := withJournal(t, p)
+	e := withEvents(t, p)
+
+	// known in-sync с признаком — задача выгрузки.
+	suspectLocal := seedPlaceholder(t, p, store, "/suspect.bin", 203, 5, baseTime(), true, false)
+	store.setModified(suspectLocal, 7)
+	// known in-sync без признака — пропуск.
+	seedPlaceholder(t, p, store, "/clean.bin", 204, 6, baseTime(), true, false)
+
+	if err := p.RunLocalScan(context.Background()); err != nil {
+		t.Fatalf("RunLocalScan: %v", err)
+	}
+	if n := backend.listCalls(); n != 0 {
+		t.Errorf("RunLocalScan запросил листинг hub %d раз, ожидается 0", n)
+	}
+	if !j.HasPending(OpUpload, "/suspect.bin") {
+		t.Error("задача выгрузки для подозрения не поставлена")
+	}
+	if j.HasPending(OpUpload, "/clean.bin") {
+		t.Error("in-sync без признака поставлен в очередь выгрузки")
+	}
+	if c := e.counter(cntSuspectDetected); c != 1 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 1", c)
+	}
+}
+
 // hookLocalLister — localLister с вызовом хука перед перечислением каталога
 // (синхронизация: применитель мутирует путь, пока скан идёт — тест
 // TestLocalScanSkipsTouchedEntries).

@@ -751,12 +751,15 @@ func logStreamError(what string, err error) {
 
 // statsLine — строка `[events] stats` (design.md D7): раз в StatsInterval;
 // buffered — текущая длина буфера, deferred — текущая длина очереди
-// отложенных (оба gauge).
+// отложенных (оба gauge). suspect-* — диагностика нетрекнутых правок
+// (change cfapi-offline-edit-startup-reconcile, задача 3.2): detected —
+// детекции детекторов, conflict/upload — исходы арбитража гейта.
 func (e *Events) statsLine() string {
 	return fmt.Sprintf(
-		"[events] stats applied=%d noop=%d conflict=%d pinned=%d journal=%d deferred=%d dedup=%d unknown=%d buffered=%d",
+		"[events] stats applied=%d noop=%d conflict=%d pinned=%d journal=%d deferred=%d dedup=%d unknown=%d suspect-detected=%d suspect-conflict=%d suspect-upload=%d buffered=%d",
 		e.counter(cntApplied), e.counter(cntNoop), e.counter(cntConflict), e.counter(cntPinned),
-		e.counter(cntJournal), e.defq.len(), e.counter(cntDedup), e.counter(cntUnknown), e.buf.Len(),
+		e.counter(cntJournal), e.defq.len(), e.counter(cntDedup), e.counter(cntUnknown),
+		e.counter(cntSuspectDetected), e.counter(cntSuspectConflict), e.counter(cntSuspectUpload), e.buf.Len(),
 	)
 }
 

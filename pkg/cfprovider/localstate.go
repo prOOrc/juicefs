@@ -42,6 +42,11 @@ type localPlaceholderState struct {
 	identity identityKind
 	pinned   bool
 	inSync   bool
+	// modified — CF_PLACEHOLDER_STANDARD_INFO.ModifiedDataSize того же
+	// ответа (носитель подозрения «нетрекнутая локальная правка», change
+	// cfapi-offline-edit-startup-reconcile): значим только при
+	// доказанном own/in-sync, как pin/in-sync.
+	modified int64
 	err      error
 }
 
@@ -61,6 +66,7 @@ func (p *Provider) localPlaceholderState(localPath string, inode uint64) localPl
 	}
 	st.pinned = info.PinState == cfapi.PinStatePinned
 	st.inSync = info.InSyncState == cfapi.InSyncStateInSync
+	st.modified = info.ModifiedDataSize
 	return st
 }
 
@@ -80,7 +86,13 @@ type freshAssess struct {
 	identity identityKind
 	pinned   bool
 	inSync   bool
-	stateErr error
+	// modifiedDataSize — носитель подозрения «нетрекнутая локальная правка»
+	// (change cfapi-offline-edit-startup-reconcile): ModifiedDataSize из
+	// ТОГО ЖЕ STANDARD-ответа, что identity/pin/in-sync (дополнительного
+	// I/O нет); значим только при вердиктах STANDARD-ветки (при equal
+	// STANDARD-запроса нет — идемпотентность тёплого рестарта).
+	modifiedDataSize int64
+	stateErr         error
 }
 
 // assessFreshness — оценка записи перед выбором действия (design.md D3:
@@ -112,6 +124,7 @@ func (p *Provider) assessFreshness(e BackendEntry, rel, localPath string) (fresh
 	a.identity = st.identity
 	a.pinned = st.pinned
 	a.inSync = st.inSync
+	a.modifiedDataSize = st.modified
 	a.stateErr = st.err
 	return a, nil
 }

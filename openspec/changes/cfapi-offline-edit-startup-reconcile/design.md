@@ -118,3 +118,68 @@ H1/H2/H3 полностью живут в ADDED «Обнаружение нет�
 их детальные правила остаются в SoT как есть, уточнение носителя входит новой
 требованием-исключением (прецедент: ADDED «Коммит FETCH-гидрации» уточнял базовую
 «Гидрацию по требованию» без её MODIFIED).
+
+## Apply-заметки (13.12, фактические решения спорных точек)
+
+**H1 — размещение относительно ambiguous.** По факту кода ambiguous — ОТДЕЛЬНЫЙ case
+того же switch (`case freshAmbiguous:` после `case freshBackendNewer:`), не общая
+ветка. Решение: H1-гейт поставлен только в `case freshBackendNewer`, между веткой
+конфликт-копии out-of-sync (донор) и pinned-веткой — ровно как в эскизе design;
+ambiguous детекцию не получает (прежний skip + Warn; гейт S6-тест это закрепляет).
+Дополнение вне эскиза: read-only гард (Warn + счётчик readonly, очередь не
+затрагивается) — зеркально соседней ветке localNewer того же switch, спека «Режим
+без записи» (queueUpload иначе писал бы журнал в read-only).
+
+**H2 — fc.inSync/fc.modifiedDataSize НЕ добавлены (отклонение от эскиза диспетча).**
+Предложенное расширение freshCheck неработоспособно: при freshEqual assessFreshness
+возвращается ДО STANDARD-запроса (инвариант S8 — ноль STANDARD-чтений в equal-ветке
+checkFreshness), поэтому fc нёс бы нули ровно там, где H2 нужен (freshEqual).
+Решение: признак детектируется в ensureDehydrated из STANDARD-ответа, который она и
+так читает — проверка ПЕРЕД веткой OnDiskDataSize (same-size-правка гидратирует
+запись: on_disk > 0, прежняя ветка дегидратировала бы поверх правки). Сигнатура
+ensureDehydrated → `(untrackedEdit bool, err error)`; вызывающий (classifyOccupied)
+ставит queueUpload (read-only — Warn без очереди), усыновление idx.Put без изменений.
+Единственный вызывающий ensureDehydrated — точка усыновления, других правок нет.
+
+**H5 — расширение boundedSyncState.** placeholderSyncState/boundedSyncState
+возвращают третий результат `modified int64` (ModifiedDataSize из ТОГО ЖЕ
+StandardInfo-ответа) — «перечитывание признака на исполнении» без дополнительного
+I/O. classifyNotifyClose значение игнорирует (close-путь — non-goal change).
+Строка late-сборщика расширена `modified=%d` хвостом — substring-проверка
+timeline-теста сохранена.
+
+**H5 — verifyInsyncDivergence.** Единственный вызывающий — гейт; возврат переведён
+на структуру insyncGate: прежние diverged/localSize/backendSize/err + вердикт
+сравнения целиком (verdict), запись backend для конфликтной копии (entry),
+локальный mtime (имя копии), флаг haveEntry. diverged == (verdict ==
+freshLocalNewer) — прежняя семантика дословно.
+
+**makeConflictCopy при events == nil.** Как у донора freshness.go:203-210:
+конфликтная копия — метод *Events; при выключенной подписке копию создать нечем.
+Безопасный фолбэк — прежний skip с Warn-маркером
+`[suspect_arbitrated] verdict=… outcome=skipped-noevents` (выгрузка недопустима —
+затёрла бы чужую версию; сброс in-sync — недоказан). Тот же фолбэк
+(`outcome=skipped-no-evidence`) для подозрения при ошибке сверки (stat/List/каталог)
+и при отсутствии записи backend. Исход equal+признак (сброс+выгрузка) от events не
+зависит — работает и без подписки; счётчики гейта инкрементируются под
+`p.events != nil`.
+
+**Счётчики (3.2).** cntSuspectDetected (детекторы H1/H2/H3/H4 — все инкременты под
+`p.events != nil`, детекторы ходят и без подписки), cntSuspectConflict /
+cntSuspectUpload (исходы арбитража гейта). statsLine расширен
+`suspect-detected/suspect-conflict/suspect-upload` хвостом — существующие тесты
+проверяют только префикс `[events] stats applied=`, формат не ломается.
+Прометей-метрики не заводились (минимальный вариант диспетча).
+
+**Стенд-поправка P-f (честная семантика).** На стенде populate-плейсхолдеры
+hydrated (on_disk > 0), не dehydrated. Юнит-фикстура S9/S10 зеркалит это
+(ownStdInfo с on_disk > 0); проверка признака в ensureDehydrated стоит ДО ветки
+on_disk, поэтому семантика одинакова для hydrated и dehydrated форм.
+
+**Верификация apply.** `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,
+nogateway,nowebdav .` — ок; vet с тегами ./pkg/cfprovider/... — чисто;
+`go test -tags … ./pkg/cfprovider/...` — весь пакет зелёный: базовая линия
+a86a2212 — 409 тестов, после apply — 424 (+15: G13-G19, S1/S2/S5/S6, S7, S9/S10,
+S12). Инварианты S8 (TestCheckFreshnessEqualNoMutations), D-relax
+(TestWalkLocalNewerInSyncNoJournalSkipsUpload), G1-G12, R1 — без правок тел,
+зелёные. Пробы P-a..P-f и стенд-циклы 5.3 — вне этого apply (см. tasks.md).

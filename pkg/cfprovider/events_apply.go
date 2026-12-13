@@ -88,6 +88,14 @@ const (
 	cntWalkSkippedTouched
 	cntStaleListing
 	cntWalkTouchOverflow
+	// Подозрение нетрекнутой локальной правки (change
+	// cfapi-offline-edit-startup-reconcile, задача 3.2): detected —
+	// детекции детекторов (H1/H2/H3/H4); conflict — исходы арбитража
+	// гейта «конфликтная копия»; upload — исходы «сброс + выгрузка»
+	// (equal+признак; diverged считается прежней статистикой гейта).
+	cntSuspectDetected
+	cntSuspectConflict
+	cntSuspectUpload
 	evCountLast
 )
 
@@ -609,7 +617,10 @@ func (e *Events) retryDeferredItem(ctx context.Context, d deferredEvent) {
 // правок (design.md D1: иначе эхо собственной выгрузки создавало бы
 // конфликтную копию самого себя); правленная запись (вне in-sync) →
 // конфликтная копия + создание записи версии события (pinned уходит с
-// копией — решение владельца № 6); иначе — обновление: markSelfEvent →
+// копией — решение владельца № 6); признак нетрекнутой локальной правки —
+// задача выгрузки без Update (H4, change
+// cfapi-offline-edit-startup-reconcile: ревалидация затёрла бы правку,
+// арбитраж — гейт воркера); иначе — обновление: markSelfEvent →
 // Update(VerifyInSync|Dehydrate), для pinned — с сохранением pin и
 // гидрацией (резерв спайка 5.2 — revalidatePlaceholder), затем
 // InvalidateAttr. Расхождение размера при mtime в допуске и mtime события
@@ -684,6 +695,19 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 			logger.Warnf("events apply FILE_WRITTEN: index delete failed: %v", err)
 		}
 		return e.createRecord(ctx, parentRel, rel, local, entry)
+	}
+	// Подозрение нетрекнутой локальной правки (change
+	// cfapi-offline-edit-startup-reconcile, H4): in-sync залип (VerifyInSync
+	// прошёл бы), но фильтр несёт грязные байты — ревалидация затёрла бы
+	// локальную правку удалённым обновлением (онлайн-класс «проглоченной
+	// правки», R9 12.12). Update не выполняется (и markSelfEvent не нужен —
+	// мутации нет): задача выгрузки, арбитраж исхода — гейт воркера
+	// ([suspect_arbitrated]).
+	if isUntrackedLocalEdit(st.inSync, st.modified) {
+		e.incCounter(cntSuspectDetected)
+		logger.Warnf("events apply FILE_WRITTEN: %s: untracked local edit; upload queued, update skipped (inode %d)", rel, ev.GetInode())
+		e.p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+		return verdictSkipped
 	}
 	// Обновление до версии события (pinned — с сохранением pin и гидрацией,
 	// резерв спайка 5.2): супрессия ДО Update обязательна (сбой Update или

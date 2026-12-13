@@ -1122,3 +1122,92 @@ func TestWalkAdoptionDehydratedSkipsNormalization(t *testing.T) {
 		t.Errorf("строк `walk adopt: entries=1`: %d, ожидается 1", n)
 	}
 }
+
+// suspectAdoptionCase — фикстура S9/S10 (change
+// cfapi-offline-edit-startup-reconcile, H2): усыновляемый own-плейсхолдер
+// при равных версиях (equal) с носителем подозрения (ModifiedDataSize > 0,
+// hydrated — populate-плейсхолдеры на стенде несут данные на диске).
+func suspectAdoptionCase(t *testing.T) (*Provider, *Index, *fakeStore, *Journal, *Events, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	backend := newRecordingBackend(map[string][]BackendEntry{
+		"/adopt": {{Name: "lost.bin", Inode: 181, Size: 3, MtimeSec: 1}},
+	})
+	store := &fakeStore{
+		local: map[string]bool{filepath.Join(root, "adopt", "lost.bin"): true},
+		standard: map[string]*cfapi.CFPlaceholderStandardInfo{
+			filepath.Join(root, "adopt", "lost.bin"): ownStdInfo(181, 3), // hydrated
+		},
+		stats: map[string]fakeStat{
+			filepath.Join(root, "adopt", "lost.bin"): {size: 3, mtime: time.Unix(1, 0)},
+		},
+	}
+	store.standard[filepath.Join(root, "adopt", "lost.bin")].InSyncState = cfapi.InSyncStateInSync
+	p, idx := newWalkTestProvider(t, root, backend, store, fakeLocal{store})
+	j := withJournal(t, p)
+	e := withEvents(t, p)
+	local := filepath.Join(root, "adopt", "lost.bin")
+	store.setModified(local, 3)
+	return p, idx, store, j, e, local, root
+}
+
+// TestWalkAdoptionSuspectQueuesUpload — S10 (спека «Нормализация из
+// метаданных hub»): усыновление при равных версиях встречает плейсхолдер с
+// признаком (same-size-правка при freshEqual прежде была невидима) —
+// дегидратация НЕ выполняется, задача выгрузки поставлена, запись
+// усыновляется (idx.Put).
+func TestWalkAdoptionSuspectQueuesUpload(t *testing.T) {
+	p, idx, store, j, e, local, root := suspectAdoptionCase(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	mkdirPlaceholder(t, root, "/adopt")
+	runWalkOnce(t, p, []string{"/adopt"})
+
+	if got, ok := idx.Path(181); !ok || got != "/adopt/lost.bin" {
+		t.Fatalf("idx.Path(181) = (%q, %v), ожидается /adopt/lost.bin (усыновлена)", got, ok)
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0 (дегидратации нет)", n)
+	}
+	if !j.HasPending(OpUpload, "/adopt/lost.bin") {
+		t.Error("задача выгрузки не поставлена в журнал")
+	}
+	if c := e.counter(cntSuspectDetected); c != 1 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 1", c)
+	}
+	if n := hook.count("walk adopt: /adopt/lost.bin: untracked local edit"); n != 1 {
+		t.Errorf("строки детекции подозрения: %d, ожидается 1", n)
+	}
+	// Правка сохранена в модели фильтра: запись осталась плейсхолдером.
+	store.mu.Lock()
+	_, stillThere := store.local[local]
+	store.mu.Unlock()
+	if !stillThere {
+		t.Error("запись исчезла из модели фильтра (правка не сохранена)")
+	}
+}
+
+// TestWalkAdoptionSuspectRepeatSingleUpload — S9 (спека «Локальный скан при
+// старте» → идемпотентность populate при старте): повторный проход walk по
+// усыновлённой с признаком записи — задача выгрузки в журнале по-прежнему
+// ОДНА (дедупликация по ключу), Update по-прежнему ноль.
+func TestWalkAdoptionSuspectRepeatSingleUpload(t *testing.T) {
+	p, _, store, j, _, _, root := suspectAdoptionCase(t)
+
+	mkdirPlaceholder(t, root, "/adopt")
+	runWalkOnce(t, p, []string{"/adopt"})
+	if !j.HasPending(OpUpload, "/adopt/lost.bin") {
+		t.Fatal("первый проход: задачи выгрузки нет")
+	}
+	before := j.Len()
+
+	runWalkOnce(t, p, []string{"/adopt"})
+
+	if after := j.Len(); after != before {
+		t.Errorf("операций журнала после повторного прохода = %d, ожидается %d (одна задача)", after, before)
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0 (и на повторе)", n)
+	}
+}

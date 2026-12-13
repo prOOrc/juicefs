@@ -388,10 +388,11 @@ func (f *fakeStore) SetInSyncState(path string, state uint32) error {
 // факты ack проверяются fakeIngestStore.
 
 // PlaceholderFacts подменного store — модель для walk/бенч-подмены istore:
-// InSync/Pinned из STANDARD-записи пути, Declared — размер из stats
-// (модель osStore: логический размер из метаданных). Нет STANDARD-записи —
-// ошибка «не плейсхолдер» (как StandardInfoOf для неизвестного пути);
-// нет stats — Declared 0 (модель дегидратированной записи без сверки).
+// InSync/Pinned/Modified из STANDARD-записи пути, Declared — размер из
+// stats (модель osStore: логический размер из метаданных). Нет
+// STANDARD-записи — ошибка «не плейсхолдер» (как StandardInfoOf для
+// неизвестного пути); нет stats — Declared 0 (модель дегидратированной
+// записи без сверки).
 func (f *fakeStore) PlaceholderFacts(path string) (placeholderFacts, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -407,7 +408,19 @@ func (f *fakeStore) PlaceholderFacts(path string) (placeholderFacts, error) {
 		Declared: declared,
 		InSync:   info.InSyncState == cfapi.InSyncStateInSync,
 		Pinned:   info.PinState == cfapi.PinStatePinned,
+		Modified: info.ModifiedDataSize,
 	}, nil
+}
+
+// setModified — носитель подозрения «нетрекнутая локальная правка» (change
+// cfapi-offline-edit-startup-reconcile, задача 4.1): ModifiedDataSize
+// STANDARD-записи пути. Запись должна существовать (local/standard/identities).
+func (f *fakeStore) setModified(path string, n int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if info, ok := f.standard[path]; ok {
+		info.ModifiedDataSize = n
+	}
 }
 func (f *fakeStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return nil

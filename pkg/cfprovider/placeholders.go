@@ -440,6 +440,7 @@ func (osStore) PlaceholderFacts(path string) (placeholderFacts, error) {
 		Declared: fi.Size(),
 		InSync:   info.InSyncState == cfapi.InSyncStateInSync,
 		Pinned:   info.PinState == cfapi.PinStatePinned,
+		Modified: info.ModifiedDataSize,
 	}, nil
 }
 
@@ -914,7 +915,8 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 		// флаге; независимо от исхода сверки запись усыновляется
 		// (идентичность доказана — idx.Put ниже).
 		if fc.statErr == nil && fc.verdict == freshEqual && isPlaceholder {
-			if nerr := ensureDehydrated(p, e, localPath); nerr != nil {
+			edited, nerr := ensureDehydrated(p, e, localPath)
+			if nerr != nil {
 				if rerr := rollbackEntry(localPath); rerr != nil {
 					nerr = fmt.Errorf("%v; rollback: %w", nerr, rerr)
 					var q *quarantineError
@@ -927,6 +929,24 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 					*failedExamples = append(*failedExamples, e.Name)
 				}
 				return
+			}
+			// Признак нетрекнутой локальной правки (change
+			// cfapi-offline-edit-startup-reconcile, H2): same-size-правка
+			// при freshEqual прежде была невидима, и нормализация-дегидратация
+			// затёрла бы её (равные версии — условие дегидратации). Дегидратация
+			// НЕ выполнялась; задача выгрузки — арбитраж исхода за гейтом
+			// воркера ([suspect_arbitrated]); усыновление не меняется (idx.Put
+			// ниже). Read-only — Warn без очереди (спека «Режим без записи»).
+			if edited {
+				if p.readOnly {
+					logger.Warnf("walk adopt: %s: untracked local edit; read-only mode, upload not queued", rel)
+				} else {
+					if p.events != nil {
+						p.events.incCounter(cntSuspectDetected)
+					}
+					logger.Infof("walk adopt: %s: untracked local edit; upload queued, dehydrate skipped", rel)
+					p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+				}
 			}
 		}
 	}
@@ -947,15 +967,26 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 // MARK_IN_SYNC); недоступное состояние (ошибка CfGetPlaceholderInfo) —
 // консервативная повторная дегидратация. Отказ нормализации — ошибка:
 // вызывающий откатывает запись (гидратированных нулей не остаётся).
-func ensureDehydrated(p *Provider, e BackendEntry, localPath string) error {
+//
+// Возврат untrackedEdit — на записи признак нетрекнутой локальной правки
+// (in-sync + ModifiedDataSize > 0 того же STANDARD-ответа, change
+// cfapi-offline-edit-startup-reconcile, H2): дегидратация НЕ выполнялась
+// (затёрла бы правку), вызывающий ставит задачу выгрузки. Признак
+// проверяется ДО ветки OnDiskDataSize: same-size-правка на
+// дегидратированном-бы плейсхолдере гидратирует его (OnDiskDataSize > 0) —
+// прежняя ветка дегидратировала бы поверх правки.
+func ensureDehydrated(p *Provider, e BackendEntry, localPath string) (untrackedEdit bool, err error) {
 	info, err := p.store.StandardInfo(localPath)
+	if err == nil && isUntrackedLocalEdit(info.InSyncState == cfapi.InSyncStateInSync, info.ModifiedDataSize) {
+		return true, nil
+	}
 	if err == nil && info.OnDiskDataSize == 0 {
-		return nil // дегидратирован — нормализация не нужна
+		return false, nil // дегидратирован — нормализация не нужна
 	}
 	if err != nil {
 		logger.Debugf("adopt %s: placeholder info unavailable: %v; re-dehydrating conservatively", localPath, err)
 	}
-	return p.store.Update(localPath, makeFsMetadata(e), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
+	return false, p.store.Update(localPath, makeFsMetadata(e), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
 }
 
 // populateTopLevel наполняет верхний уровень sync root примитивом

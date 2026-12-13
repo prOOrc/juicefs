@@ -325,11 +325,16 @@ type localRemover interface {
 // объявленный размер S_p (логический размер плейсхолдера из метаданных
 // фильтра; CF_PLACEHOLDER_STANDARD_INFO размера не несёт — чтение os.Lstat,
 // как в StatOf), InSync — состояние CfSetInSyncState, Pinned — PinState
-// (коммит/ремонт на pinned пропускаются — решение владельца Q9).
+// (коммит/ремонт на pinned пропускаются — решение владельца Q9), Modified —
+// ModifiedDataSize того же STANDARD-ответа (носитель подозрения
+// «нетрекнутая локальная правка», change
+// cfapi-offline-edit-startup-reconcile; коммиту не нужен — поле для
+// диагностик/детекций на той же точке чтения).
 type placeholderFacts struct {
 	Declared int64
 	InSync   bool
 	Pinned   bool
+	Modified int64
 }
 
 // placeholderFactsOf — факты плейсхолдера через точку подмены istore (та же,
@@ -971,7 +976,11 @@ func (p *Provider) selfRenameSuppressed(oldFsPath, newFsPath string) bool {
 
 // placeholderSyncState — честное состояние записи sync root через
 // CF_PLACEHOLDER_STANDARD_INFO (CfGetPlaceholderInfo): isPlaceholder —
-// у записи есть плейсхолдерность, inSync — она помечена синхронизированной.
+// у записи есть плейсхолдерность, inSync — она помечена синхронизированной,
+// modified — ModifiedDataSize того же ответа (носитель подозрения
+// «нетрекнутая локальная правка», change
+// cfapi-offline-edit-startup-reconcile — гейт воркера перечитывает признак
+// на исполнении).
 // После convert-DEHYDRATE фильтр чистит basic-атрибуты — FileBasicInfo-
 // эвристика (CF_PLACEHOLDER_STATE) возвращает 0 для РЕАЛЬНОГО плейсхолдера,
 // что давало повторные выгрузки того же контента (write amplification,
@@ -979,22 +988,22 @@ func (p *Provider) selfRenameSuppressed(oldFsPath, newFsPath string) bool {
 // у записи нет плейсхолдерности (plain-файл, new file). Отказ из-за
 // занятости (sharing violation — писатель держит запись) — повтор с
 // нарастающей паузой до ingestMaxRetryDelay: писатель закроет запись.
-func (p *Provider) placeholderSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, err error) {
+func (p *Provider) placeholderSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, modified int64, err error) {
 	delay := p.ingestRetryDelay
 	for attempt := 1; ; attempt++ {
 		info, qerr := p.istore.StandardInfo(local)
 		if qerr == nil {
-			return true, info.InSyncState == cfapi.InSyncStateInSync, nil
+			return true, info.InSyncState == cfapi.InSyncStateInSync, info.ModifiedDataSize, nil
 		}
 		if !isSharingViolation(qerr) {
-			return false, false, qerr
+			return false, false, 0, qerr
 		}
 		if ctx.Err() != nil {
-			return false, false, qerr
+			return false, false, 0, qerr
 		}
 		logger.Debugf("ingest %s: local record busy (attempt %d): %v; retrying in %s", local, attempt, qerr, delay)
 		if !sleepCtx(ctx, p.stopChan(), delay) {
-			return false, false, qerr
+			return false, false, 0, qerr
 		}
 		delay *= 2
 		if delay > p.ingestMaxRetryDelay {
@@ -1037,25 +1046,26 @@ func filterErrorClassOf(err error) cfapi.FilterErrorClass {
 // зависший в CreateFile syscall'а, вернуть нельзя — горутина освобождается
 // при ближайшем возврате/отмене ctx, прототип это принимает). Таймаут —
 // errStateQueryTimeout.
-func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, err error) {
+func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceholder, inSync bool, modified int64, err error) {
 	timeout := p.stateQueryTimeout
 	type stateResult struct {
 		isPh, inSync bool
+		modified     int64
 		err          error
 	}
 	started := time.Now()
 	ch := make(chan stateResult, 1)
 	qctx, cancel := context.WithCancel(ctx)
 	go func() {
-		isPh, inSync, qerr := p.placeholderSyncState(qctx, local)
-		ch <- stateResult{isPh: isPh, inSync: inSync, err: qerr}
+		isPh, inSync, modified, qerr := p.placeholderSyncState(qctx, local)
+		ch <- stateResult{isPh: isPh, inSync: inSync, modified: modified, err: qerr}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case r := <-ch:
 		cancel()
-		return r.isPh, r.inSync, r.err
+		return r.isPh, r.inSync, r.modified, r.err
 	case <-timer.C:
 		cancel()
 		logger.Debugf("state query %s: timed out after %s; treating as plain file", local, timeout)
@@ -1069,15 +1079,15 @@ func (p *Provider) boundedSyncState(ctx context.Context, local string) (isPlaceh
 		go func() {
 			select {
 			case r := <-ch:
-				logger.Debugf("state query %s: late result after %s (isPlaceholder=%v, inSync=%v, err=%v)", local, time.Since(started).Truncate(time.Millisecond), r.isPh, r.inSync, r.err)
+				logger.Debugf("state query %s: late result after %s (isPlaceholder=%v, inSync=%v, err=%v, modified=%d)", local, time.Since(started).Truncate(time.Millisecond), r.isPh, r.inSync, r.err, r.modified)
 			case <-time.After(stateQueryLateResultWait):
 				logger.Debugf("state query %s: no late result within %s (still stuck in syscall)", local, stateQueryLateResultWait)
 			}
 		}()
-		return false, false, errStateQueryTimeout
+		return false, false, 0, errStateQueryTimeout
 	case <-ctx.Done():
 		cancel()
-		return false, false, ctx.Err()
+		return false, false, 0, ctx.Err()
 	}
 }
 
@@ -1148,8 +1158,10 @@ func (p *Provider) classifyNotifyClose(ctx context.Context, job *cfapi.NotifyFil
 	// потолок времени — запрос по pending-delete блокируется навсегда, U19):
 	// отказ запроса — plain-файл, новый файл пользователя → to-upload;
 	// placeholder+in-sync — выгружать нечего (создан walk-ом/уже выгружен) →
-	// ignore; placeholder без in-sync — изменённый → to-upload.
-	isPlaceholder, inSync, err := p.boundedSyncState(ctx, local)
+	// ignore; placeholder без in-sync — изменённый → to-upload. Признак
+	// нетрекнутой правки (modified) здесь НЕ детектируется: close-путь вне
+	// этого change (non-goals, TOCTOU — отдельный change поверх).
+	isPlaceholder, inSync, _, err := p.boundedSyncState(ctx, local)
 	if err != nil {
 		// Таймаут запроса — состояние НЕдоступно (unknown), а не «не
 		// плейсхолдер» (design B-(ii), change cfapi-ingest-sync-guard;
@@ -1678,6 +1690,25 @@ func (p *Provider) skipKnownUnchanged(ctx context.Context, f statSource, fsPath 
 	return skip
 }
 
+// insyncGate — исход верификации in-sync плейсхолдера в воркере. Прежний
+// контракт (diverged/localSize/backendSize/err — change
+// insync-size-mismatch-gate) расширен арбитражем подозрения (change
+// cfapi-offline-edit-startup-reconcile): verdict — полный вердикт сверки и
+// entry — запись backend для конфликтной копии (значимы при haveEntry),
+// localMtime — локальное время модификации (имя копии, как у донора
+// freshness.go). err — «нет доказательства» (stat/лист/каталог/запись
+// отсутствует): diverged=false, вердикт недоказан.
+type insyncGate struct {
+	verdict     freshVerdict
+	haveEntry   bool
+	diverged    bool
+	localSize   int64
+	backendSize int64
+	localMtime  time.Time
+	entry       BackendEntry
+	err         error
+}
+
 // verifyInsyncDivergence — верификация расхождения in-sync плейсхолдера
 // перед пропуском задачи (change insync-size-mismatch-gate, design.md §3):
 // локальные размер/mtime (StatOf — os.Lstat, логический размер плейсхолдера)
@@ -1687,28 +1718,36 @@ func (p *Provider) skipKnownUnchanged(ctx context.Context, f statSource, fsPath 
 // через готовый compareVersion (freshness.go). diverged — только
 // freshLocalNewer: гейт повторяет решение walk на свежем List, строго
 // консервативнее walk. Не-файл, ошибки stat/листа, запись отсутствует,
-// запись-каталог, вердикт не freshLocalNewer — не diverged (err — причина
-// для строки лога; nil при «верного вердикта нет»): гейт не имеет права
-// превращать неопределённость в сброс состояния (spec «Нет доказательства»).
-func (p *Provider) verifyInsyncDivergence(ctx context.Context, task ingestTask) (diverged bool, localSize, backendSize int64, err error) {
+// запись-каталог — не diverged (err — причина для строки лога; nil при
+// «верного вердикта нет»): гейт не имеет права превращать неопределённость
+// в сброс состояния (spec «Нет доказательства»). Полный вердикт при
+// haveEntry нужен арбитражу подозрения: backendNewer/ambiguous при
+// признаке — конфликтная копия, equal при признаке — сброс + выгрузка.
+func (p *Provider) verifyInsyncDivergence(ctx context.Context, task ingestTask) insyncGate {
 	size, mtime, isDir, serr := osStore{}.StatOf(task.local)
 	if serr != nil {
-		return false, 0, 0, serr
+		return insyncGate{err: serr}
 	}
 	if isDir {
-		return false, 0, 0, fmt.Errorf("%s is a directory", task.local)
+		return insyncGate{err: fmt.Errorf("%s is a directory", task.local)}
 	}
 	be, berr := p.backendEntryStat(ctx, task.fsPath)
 	if berr != nil {
-		return false, 0, 0, berr
+		return insyncGate{err: berr}
 	}
 	if be.IsDir {
-		return false, 0, 0, fmt.Errorf("%s: backend entry is a directory", task.fsPath)
+		return insyncGate{err: fmt.Errorf("%s: backend entry is a directory", task.fsPath)}
 	}
-	if compareVersion(size, mtime, be) != freshLocalNewer {
-		return false, 0, 0, nil
+	v := insyncGate{
+		haveEntry:   true,
+		verdict:     compareVersion(size, mtime, be),
+		localSize:   size,
+		backendSize: be.Size,
+		localMtime:  mtime,
+		entry:       be,
 	}
-	return true, size, be.Size, nil
+	v.diverged = v.verdict == freshLocalNewer
+	return v
 }
 
 // backendHasEntry — существует ли запись backend по пути (проверка ложного
@@ -2236,7 +2275,10 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	// состояние могло измениться (выгружено параллельным заданием, сверткой,
 	// файл удалён/переименован пользователем) — тот же честный
 	// STANDARD-запрос под потолком времени (см. boundedSyncState, U19).
-	isPlaceholder, inSync, serr := p.boundedSyncState(ctx, task.local)
+	// modified — носитель подозрения из ТОГО ЖЕ ответа (change
+	// cfapi-offline-edit-startup-reconcile: признак перечитывается на
+	// исполнении, детекторы только ставят задачу).
+	isPlaceholder, inSync, modified, serr := p.boundedSyncState(ctx, task.local)
 	// Гейт «не плейсхолдер + известен + неизменён» (change
 	// cfapi-not-a-cloud-file-known-skip): известность и inode записи для
 	// решения и строки гейта. Известность — тем же способом, что у ветки
@@ -2267,13 +2309,13 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 				return nil
 			}
 			logger.Warnf("ingest %s: state query timed out on reclassification; unknown record -> uploading as new file", task.fsPath)
-			isPlaceholder, inSync = false, false
+			isPlaceholder, inSync, modified = false, false, 0
 		} else {
 			// Definitive-отказ запроса — у записи нет плейсхолдерности
 			// (plain-файл): выгружаем как новый (семантика классификации).
 			// Класс ошибки — в лог (задача 1.1).
 			logger.Debugf("ingest %s: no placeholder record (%v; class=%s) -> uploading as new file", task.fsPath, serr, filterErrorClassOf(serr))
-			isPlaceholder, inSync = false, false
+			isPlaceholder, inSync, modified = false, false, 0
 			// Определённый ответ «не плейсхолдер» (ERROR_NOT_A_CLOUD_FILE) для
 			// известной записи — кандидат на пропуск: фильтр мог отвязать файл
 			// в suppression-гонке удаления при уже выгруженном содержимом.
@@ -2291,35 +2333,97 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		// прежде гасла здесь (broken promise). Верификация свежим List:
 		// не freshLocalNewer (в т.ч. устаревший листинг walk-а — бэкенд уже
 		// равен локальной записи) — пропуск как прежде, состояние не тронуто.
-		diverged, localSize, backendSize, verr := p.verifyInsyncDivergence(ctx, task)
-		if verr != nil || !diverged {
+		// Подозрение (признак перечитан выше с тем же STANDARD-ответа,
+		// change cfapi-offline-edit-startup-reconcile) уводит исходы в
+		// арбитраж: equal — сброс + выгрузка, backendNewer/ambiguous —
+		// конфликтная копия без выгрузки исходного пути; modified=0 —
+		// прежние ветки без мутаций (G8 цел).
+		g := p.verifyInsyncDivergence(ctx, task)
+		suspect := isUntrackedLocalEdit(inSync, modified)
+		switch {
+		case g.err != nil:
 			// «no evidence» и ошибка сверки различимы в диагностике, но в
 			// штатном пропуске причина не печатается (ревью P3: шум «<nil>»).
-			if verr != nil {
-				logger.Debugf("ingest %s: already in sync, skipped (gate error: %v)", task.fsPath, verr)
-			} else {
-				logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
+			// Подозрение при недоказанной сверке: исход арбитража требует
+			// вердикта (конфликтная копия строится от записи, сброс+выгрузка —
+			// от равных версий); выгрузка без вердикта могла бы затереть
+			// чужую версию — консервативный skip с Warn-маркером (повтор —
+			// следующее событие/рестарт).
+			if suspect {
+				logger.Warnf("ingest %s: suspect state; gate error: %v; skipped [suspect_arbitrated] verdict=unknown outcome=skipped-no-evidence", task.fsPath, g.err)
+				return nil
 			}
+			logger.Debugf("ingest %s: already in sync, skipped (gate error: %v)", task.fsPath, g.err)
+			return nil
+		case g.diverged:
+			logger.Infof("ingest %s: in-sync placeholder diverged from backend; local=%d backend=%d [insync_size_mismatch_gate]", task.fsPath, g.localSize, g.backendSize)
+			// Сброс залипшего in-sync под бюджетом (мы под uploadPathLock):
+			// гард реестра зависших вызовов и Warn при неудаче — общий с
+			// исходом «равные метаданные при локальной записи».
+			p.resetInSyncGuarded(ctx, task)
+			// Дальше задача идёт как not-in-sync: кулдаун → реестр stuck →
+			// открытие → skipKnownUnchanged (бэкенд 6 vs локально 23 → mismatch →
+			// выгрузка) → finalize → честный MarkInSync.
+			inSync = false
+		case suspect && g.haveEntry && g.verdict == freshEqual:
+			// Равные метаданные при локальной записи (same-size-правка,
+			// наследие до-D9): прежний skip оставлял бы файл в подозрении
+			// навсегда, reset без выгрузки скрывал бы невыгруженную правку.
+			// Сброс in-sync + выгрузка без потерь (запись hub равна локали
+			// по размеру и времени; finalize сбрасывает modified) — спека
+			// «Равные метаданные при локальной записи».
+			if p.events != nil {
+				p.events.incCounter(cntSuspectUpload)
+			}
+			logger.Infof("ingest %s: suspect with equal metadata; local=%d backend=%d [suspect_arbitrated] verdict=equal outcome=reset-upload", task.fsPath, g.localSize, g.backendSize)
+			p.resetInSyncGuarded(ctx, task)
+			inSync = false
+		case suspect && g.haveEntry:
+			// backendNewer/ambiguous при признаке (обе стороны правили):
+			// конфликтная копия локального содержимого (донор freshness.go —
+			// ветка out-of-sync backendNewer), затем плейсхолдер версии
+			// бэкенда createEntry-примитивом; выгрузка исходного пути и сброс
+			// in-sync не выполняются (спека «Свежий List подтверждает
+			// backendNewer»). Повторная задача того же пути — плейсхолдер уже
+			// версии бэкенда (equal, modified=0) — прежний skip: вторая
+			// копия не создаётся (спека «Повторная задача»).
+			if p.events == nil {
+				// применителя нет (подписка выключена) — копию создать нечем:
+				// прежний skip + Warn (повтор — следующее событие/рестарт;
+				// выгрузка затёрла бы чужую версию — недопустимо)
+				logger.Warnf("ingest %s: suspect, verdict=%s; events consumer disabled, conflict copy unavailable; skipped [suspect_arbitrated] verdict=%s outcome=skipped-noevents", task.fsPath, g.verdict, g.verdict)
+				return nil
+			}
+			parentRel, _ := splitEventPath(task.fsPath)
+			if _, ok := p.events.makeConflictCopy(parentRel, task.fsPath, task.local, g.localMtime); !ok {
+				logger.Warnf("ingest %s: conflict copy failed; skipped [suspect_arbitrated] verdict=%s outcome=conflict-copy-failed", task.fsPath, g.verdict)
+				return nil
+			}
+			if kind, cerr := createEntry(p, parentRel, g.entry); kind != resultCreated {
+				// копия правок сохранена; записи плейсхолдера на пути нет,
+				// индекс освобождается — рекреация следующим событием/walk
+				// (имя свободно, inode вне индекса → to-create)
+				if derr := p.idx.Delete(g.entry.Inode); derr != nil {
+					logger.Warnf("ingest %s: index delete failed: %v", task.fsPath, derr)
+				}
+				logger.Warnf("ingest %s: placeholder recreate failed: %v; skipped [suspect_arbitrated] verdict=%s outcome=conflict-copy-failed", task.fsPath, g.verdict, cerr)
+				return nil
+			}
+			p.events.incCounter(cntSuspectConflict)
+			logger.Infof("ingest %s: untracked local edit preserved as conflict copy [suspect_arbitrated] verdict=%s outcome=conflict-copy", task.fsPath, g.verdict)
+			return nil
+		case suspect:
+			// признак при отсутствии записи backend: конфликтной копии не из
+			// чего строить, выгрузка без вердикта небезопасна — skip с
+			// Warn-маркером (повтор — следующее событие/рестарт)
+			logger.Warnf("ingest %s: suspect state; no backend entry; skipped [suspect_arbitrated] verdict=none outcome=skipped-no-evidence", task.fsPath)
+			return nil
+		default:
+			// не подозрение (modified=0) при равных/чужих/неопределённых
+			// версиях — прежний пропуск без мутаций
+			logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
 			return nil
 		}
-		logger.Infof("ingest %s: in-sync placeholder diverged from backend; local=%d backend=%d [insync_size_mismatch_gate]", task.fsPath, localSize, backendSize)
-		// Сброс залипшего in-sync под бюджетом (мы под uploadPathLock).
-		// Гард реестра зависших вызовов ПЕРЕД сбросом (R4, паттерн
-		// applyFileRenamed): поздний брошенный SetInSync поверх нашего
-		// NotInSync законсервировал бы расхождение (эффект применён фильтром,
-		// хотя late снял запись). Ошибка/таймаут сброса (живой держатель) —
-		// задача НЕ прерывается: продолжается по бюджетам выгрузки; запись
-		// stuck сбросом не ставится (реестр — для фаз выгрузки, занял бы путь
-		// против последующих задач).
-		if p.ingestStuckGate(task.key) {
-			logger.Warnf("ingest %s: in-sync reset skipped: stuck registry live [insync_reset_failed]", task.fsPath)
-		} else if rerr := p.setInSyncStateBounded(ctx, task.local); rerr != nil {
-			logger.Warnf("ingest %s: in-sync reset failed: %v [insync_reset_failed]", task.fsPath, rerr)
-		}
-		// Дальше задача идёт как not-in-sync: кулдаун → реестр stuck →
-		// открытие → skipKnownUnchanged (бэкенд 6 vs локально 23 → mismatch →
-		// выгрузка) → finalize → честный MarkInSync.
-		inSync = false
 	}
 	// Кулдаун заблокированного источника (change cfapi-ingest-open-budget,
 	// после skip-гейта до mctx): недавний исход «занят» по пути — задача
@@ -2861,6 +2965,26 @@ func (p *Provider) setInSyncStateBounded(ctx context.Context, local string) erro
 		return fmt.Errorf("reset in-sync (phase finalize): %w", err)
 	}
 	return err
+}
+
+// resetInSyncGuarded — сброс залипшего in-sync гейтом воркера (общий для
+// исходов «путь выгрузки»: diverged и «равные метаданные при локальной
+// записи», change cfapi-offline-edit-startup-reconcile). Сброс под бюджетом
+// (мы под uploadPathLock); гард реестра зависших вызовов ПЕРЕД сбросом
+// (R4, паттерн applyFileRenamed): поздний брошенный SetInSync поверх нашего
+// NotInSync законсервировал бы расхождение (эффект применён фильтром, хотя
+// late снял запись). Ошибка/таймаут сброса (живой держатель) — задача НЕ
+// прерывается: продолжается по бюджетам выгрузки; запись stuck сбросом не
+// ставится (реестр — для фаз выгрузки, занял бы путь против последующих
+// задач).
+func (p *Provider) resetInSyncGuarded(ctx context.Context, task ingestTask) {
+	if p.ingestStuckGate(task.key) {
+		logger.Warnf("ingest %s: in-sync reset skipped: stuck registry live [insync_reset_failed]", task.fsPath)
+		return
+	}
+	if rerr := p.setInSyncStateBounded(ctx, task.local); rerr != nil {
+		logger.Warnf("ingest %s: in-sync reset failed: %v [insync_reset_failed]", task.fsPath, rerr)
+	}
 }
 
 // uploadedEntry — полная BackendEntry выгруженной записи (имя, inode,
