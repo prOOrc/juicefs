@@ -1,0 +1,271 @@
+//go:build windows
+// +build windows
+
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Диагностика fetch-пути (change add-fetch-diagnostics, design.md D1–D7):
+// однострочные key=value-записи FETCH_JOB / FETCH_CANCEL / REVALIDATE —
+// только наблюдаемость, поведение чтения/ответа не меняется (инвариант I1).
+// Тексты записей — чистые функции (тесты сверяют текст без захвата лога);
+// эмит — logFetchJob/logRevalidate с проверкой уровня до форматирования
+// (design.md Risks: стоимость логирования на read-пути ничтожна).
+package cfprovider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/sirupsen/logrus"
+
+	"github.com/juicedata/juicefs/pkg/cfapi"
+)
+
+// hresultCancelResponseRejected — HRESULT 0x8007018e, которым CfExecute
+// отвергает ответ со статусом отмены (design.md D6, задача 3.2). Декод
+// certutil (14.12): Win32 398 «The cloud operation was canceled by user» —
+// диапазон ERROR_CLOUD_FILE_* (cldflt-специфика; прежнее неверное имя
+// POSSIBLE_DEADLOCK снято). В тексте записи — только код, символьное имя —
+// здесь.
+const hresultCancelResponseRejected uint32 = 0x8007018e
+
+// fetchDiag — счётчики и признак отмены одного fetch-задания (design.md
+// D1/D2: «счётчики на job»; в pkg/cfapi.FetchDataJob поле добавить нельзя
+// — diag живёт рядом, создаётся в handleFetchData и передаётся в
+// readFetch). bytes/pieces/lastPiece/readErr пишет только горутина
+// воркера; cancel/watchdog — атомарные (писатели: воркер и таймер
+// watchdog'а).
+type fetchDiag struct {
+	start     time.Time   // старт обслуживания задания (монотонные часы, D8)
+	lastPiece time.Time   // старт последней порции (pieceMs)
+	bytes     int64       // прочитано на текущий момент
+	pieces    int         // завершённых порций
+	cancel    atomic.Bool // CANCEL_FETCH_DATA дошёл до джобы (filter-cancel)
+	watchdog  atomic.Bool // fetch-watchdog сработал до терминала
+	readErr   error       // ошибка чтения/открытия/резолва (failed/deadline/shutdown)
+}
+
+// fetchXferOf — transfer key задания для записей (design.md D1):
+// hex при ненулевом ключе, na — задание ключа не несёт.
+func fetchXferOf(tk cfapi.TransferKey) string {
+	if tk == 0 {
+		return "na"
+	}
+	return "0x" + strconv.FormatInt(int64(tk), 16)
+}
+
+// fetchInitiatorOf — чистый классификатор инициатора задания (design.md
+// D4, задача 1.4): self — подключение колбэка совпало с СВОИМ (own);
+// foreign — чужое; unknown — колбэк не раскрыл источник. Поле-источник в
+// задании одно — ConnectionKey (ProcessInfo thunk'и не маршаллят, см.
+// initiatorOf), поэтому unknown — только при пустом ConnectionKey.
+func fetchInitiatorOf(conn, own cfapi.ConnectionKey) string {
+	if conn == (cfapi.ConnectionKey{}) {
+		return "unknown"
+	}
+	if conn == own {
+		return "self"
+	}
+	return "foreign"
+}
+
+// fetchCauseOf — причина отмены для терминальной записи (design.md D3):
+// filter-cancel — CANCEL-колбэк дошёл до джобы; deadline/shutdown — из
+// ошибки контекста джобы на терминальной записи (истёк дедлайн / отменён
+// ctx serve: mctx readFetch — потомок ctx воркера, его отмена = остановка
+// движка); watchdog — сторожевой таймер сработал до терминала (warn-only:
+// корреляция «задание уже было помечено сторожем», не прерывание);
+// other — источник не идентифицирован.
+func fetchCauseOf(diag *fetchDiag) string {
+	if diag.cancel.Load() {
+		return "filter-cancel"
+	}
+	if diag.readErr != nil {
+		if errors.Is(diag.readErr, context.DeadlineExceeded) {
+			return "deadline"
+		}
+		if errors.Is(diag.readErr, context.Canceled) {
+			return "shutdown"
+		}
+	}
+	if diag.watchdog.Load() {
+		return "watchdog"
+	}
+	return "other"
+}
+
+// fetchTerminalPhaseOf — терминальная фаза FETCH_JOB по статусу
+// отправленного ответа: успех — completed, отмена — canceled, прочий
+// отказ — failed.
+func fetchTerminalPhaseOf(status cfapi.NTStatus) string {
+	switch status {
+	case cfapi.StatusSuccess:
+		return "completed"
+	case cfapi.StatusCloudFileRequestCanceled:
+		return "canceled"
+	default:
+		return "failed"
+	}
+}
+
+// fetchTerm — терминальные поля записи (design.md D1): отправленный ответ
+// и исход CfExecute.
+type fetchTerm struct {
+	status  cfapi.NTStatus // отправленный CompletionStatus
+	respLen int64          // отправленный Length (на отказе — RequiredLength)
+	hresult uint32         // HRESULT CfExecute (0 — успех)
+	hrFail  bool           // CfExecute завершился с ошибкой
+	errText string         // err=<...> — ошибка чтения (отличная от отмены)
+}
+
+// hresultOfErr — HRESULT из ошибки CfExecute (*cfapi.HRESULTError).
+func hresultOfErr(err error) (uint32, bool) {
+	var hr *cfapi.HRESULTError
+	if errors.As(err, &hr) {
+		return uint32(hr.Code), true
+	}
+	return 0, false
+}
+
+// fetchJobText — чистая сборка текста FETCH_JOB (design.md D1): одна
+// grep-абельная key=value-строка, ключи в порядке контракта D1. now —
+// точка форматирования (elapsed/pieceMs — по монотонным часам, D8).
+// term — только на терминальных фазах; cause — на canceled всегда, на
+// failed — если идентифицирован (не other).
+func fetchJobText(job *cfapi.FetchDataJob, initiator, phase string, diag *fetchDiag, inflight int64, now time.Time, term *fetchTerm) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "FETCH_JOB fileID=%d xfer=%s off=%d len=%d initiator=%s inflight=%d phase=%s bytes=%d pieces=%d elapsed=%dms",
+		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength,
+		initiator, inflight, phase, diag.bytes, diag.pieces, now.Sub(diag.start).Milliseconds())
+	if phase == "piece" {
+		fmt.Fprintf(&b, " pieceMs=%d", now.Sub(diag.lastPiece).Milliseconds())
+	}
+	if term != nil {
+		cause := fetchCauseOf(diag)
+		if phase == "canceled" || (phase == "failed" && cause != "other") {
+			fmt.Fprintf(&b, " cause=%s", cause)
+		}
+		fmt.Fprintf(&b, " status=%#x respLen=%d hresult=%#x", uint32(term.status), term.respLen, term.hresult)
+		if term.errText != "" {
+			fmt.Fprintf(&b, " err=%s", term.errText)
+		}
+	}
+	return b.String()
+}
+
+// logFetchJob — эмит FETCH_JOB-записи (design.md D5): started/piece/
+// completed — Debug (с проверкой уровня до форматирования); canceled/
+// failed и неудачный HRESULT CfExecute — Warn.
+func (p *Provider) logFetchJob(job *cfapi.FetchDataJob, phase string, diag *fetchDiag, term *fetchTerm, now time.Time) {
+	warn := phase == "canceled" || phase == "failed" || (term != nil && term.hrFail)
+	if !warn && !logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), phase, diag, p.fetchInflight.Load(), now, term)
+	if warn {
+		logger.Warnf("%s", text)
+	} else {
+		logger.Debugf("%s", text)
+	}
+}
+
+// fetchCancelText — чистая сборка текста FETCH_CANCEL (spec, задача 2.2):
+// fileID и xfer задания. NTSTATUS в колбэке не несётся (CancelFetchDataJob
+// содержит только ключи/флаги/диапазон — cancel-флаги классифицирует
+// диспетчер), ключ опускается.
+func fetchCancelText(job *cfapi.FetchDataJob) string {
+	return fmt.Sprintf("FETCH_CANCEL fileID=%d xfer=%s", job.FileID, fetchXferOf(job.TransferKey))
+}
+
+// fetchCancelRejectedText — чистая сборка Warn-записи class=
+// cancel-response-rejected (design.md D6, задача 3.1): чтение было
+// прервано отменой, CfExecute отверг CANCEL-статус ответа — параметры
+// отправленного ответа.
+func fetchCancelRejectedText(job *cfapi.FetchDataJob, cause string, term *fetchTerm) string {
+	return fmt.Sprintf("FETCH_CANCEL_REJECTED fileID=%d xfer=%s off=%d len=%d cause=%s class=cancel-response-rejected status=%#x respLen=%d hresult=%#x",
+		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength,
+		cause, uint32(term.status), term.respLen, term.hresult)
+}
+
+// revalidateText — чистая сборка текста REVALIDATE (design.md D7): шаги
+// PIN-revalidate гидрации. deadline — остаток дедлайна контекста (none —
+// контекста на пути нет); read/elapsed — hydrate-end; err — отказ шага.
+func revalidateText(fileID uint64, step string, size int64, hasDeadline bool, remaining time.Duration, read int64, elapsedMs int64, errText string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "REVALIDATE fileID=%d step=%s size=%d", fileID, step, size)
+	if step == "hydrate-begin" || step == "hydrate-end" {
+		if hasDeadline {
+			if remaining < 0 {
+				remaining = 0
+			}
+			fmt.Fprintf(&b, " deadline=%dms", remaining.Milliseconds())
+		} else {
+			b.WriteString(" deadline=none")
+		}
+	}
+	if step == "hydrate-end" {
+		fmt.Fprintf(&b, " read=%d elapsed=%dms", read, elapsedMs)
+	}
+	if errText != "" {
+		fmt.Fprintf(&b, " err=%s", errText)
+	}
+	return b.String()
+}
+
+// logRevalidate — эмит REVALIDATE-записи (design.md D7): Debug;
+// hydrate-end с ошибкой — Warn.
+func logRevalidate(fileID uint64, step string, size int64, hasDeadline bool, remaining time.Duration, read int64, elapsedMs int64, errText string) {
+	if errText == "" && !logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+	text := revalidateText(fileID, step, size, hasDeadline, remaining, read, elapsedMs, errText)
+	if errText != "" && step == "hydrate-end" {
+		logger.Warnf("%s", text)
+	} else {
+		logger.Debugf("%s", text)
+	}
+}
+
+// logRevalidateStep — REVALIDATE-запись шага unpin/update/repin
+// (err — отказ шага, design.md D7).
+func logRevalidateStep(fileID uint64, step string, size int64, err error) {
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	logRevalidate(fileID, step, size, false, 0, 0, 0, errText)
+}
+
+// logRevalidateHydrateBegin — REVALIDATE step=hydrate-begin: размер и
+// остаток дедлайна контекста (hasDeadline=false — контекста нет).
+func logRevalidateHydrateBegin(fileID uint64, size int64, hasDeadline bool, remaining time.Duration) {
+	logRevalidate(fileID, "hydrate-begin", size, hasDeadline, remaining, 0, 0, "")
+}
+
+// logRevalidateHydrateEnd — REVALIDATE step=hydrate-end: прочитано,
+// elapsed, err (Warn при ошибке).
+func logRevalidateHydrateEnd(fileID uint64, size int64, hasDeadline bool, remaining time.Duration, read int64, elapsed time.Duration, err error) {
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	logRevalidate(fileID, "hydrate-end", size, hasDeadline, remaining, read, elapsed.Milliseconds(), errText)
+}

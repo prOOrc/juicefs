@@ -806,14 +806,20 @@ func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, 
 	// in-place ревалидация — размещающая мутация с НЕИЗМЕННОЙ идентичностью
 	// (placedID = inode записи hub); завершается фактическим исходом Update.
 	p.markSelfMutation(rel, 0, 0)
+	// Шаги цепочки — записи REVALIDATE (change add-fetch-diagnostics,
+	// design.md D7, задача 4.1): по порядку относительно FETCH_CANCEL/
+	// FETCH_JOB видно, кто ведёт ретрай-цикл гидрации — движок или фильтр.
 	if pinned {
 		if err := p.store.SetPinState(local, cfapi.PinStateUnpinned, cfapi.SetPinFlagNone); err != nil {
+			logRevalidateStep(entry.Inode, "unpin", entry.Size, err)
 			p.settleSelfMutation(rel, false, 0, false)
 			return fmt.Errorf("unpin: %w", err)
 		}
+		logRevalidateStep(entry.Inode, "unpin", entry.Size, nil)
 	}
 	uerr := p.store.Update(local, makeFsMetadata(entry), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate)
 	if uerr != nil {
+		logRevalidateStep(entry.Inode, "update", entry.Size, uerr)
 		if pinned {
 			// обновление не состоялось — вернуть запись в исходное состояние
 			if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
@@ -823,12 +829,28 @@ func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, 
 		p.settleSelfMutation(rel, false, 0, false)
 		return fmt.Errorf("update: %w", uerr)
 	}
+	logRevalidateStep(entry.Inode, "update", entry.Size, nil)
 	p.settleSelfMutation(rel, false, entry.Inode, true)
 	if pinned {
 		if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
+			logRevalidateStep(entry.Inode, "repin", entry.Size, rerr)
 			logger.Warnf("revalidate: re-pin failed (update kept): %v", rerr)
+		} else {
+			logRevalidateStep(entry.Inode, "repin", entry.Size, nil)
 		}
-		if herr := p.store.Hydrate(local); herr != nil {
+		// Гидрация чтением: begin/end вокруг store.Hydrate (design.md D7).
+		// Контекста у пути нет (Hydrate — os.ReadFile), deadline=none;
+		// прочитано — размер записи при успехе, 0 при ошибке (os.ReadFile
+		// частичный объём не возвращает).
+		hydrateStart := time.Now()
+		logRevalidateHydrateBegin(entry.Inode, entry.Size, false, 0)
+		herr := p.store.Hydrate(local)
+		hRead := entry.Size
+		if herr != nil {
+			hRead = 0
+		}
+		logRevalidateHydrateEnd(entry.Inode, entry.Size, false, 0, hRead, time.Since(hydrateStart), herr)
+		if herr != nil {
 			// обновление состоялось; офлайн-данные появятся при следующем
 			// обращении (Warn без отмены обновления)
 			logger.Warnf("revalidate: pinned re-hydration failed (update kept): %v", herr)

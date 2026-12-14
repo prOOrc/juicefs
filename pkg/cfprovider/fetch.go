@@ -226,6 +226,10 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		}
 	}
 	defer finish()
+	// Диагностика задания (change add-fetch-diagnostics, design.md D1/D2):
+	// счётчики порций и признак отмены; создаётся ДО сторожевого таймера —
+	// watchdog помечает diag.watchdog для cause на терминальной записи.
+	diag := &fetchDiag{start: time.Now()}
 	// Сторожевой таймер сессии (задача 2.3): time.AfterFunc не блокирует
 	// горячий путь и не держит воркер; при срабатывании — Warn с фазой,
 	// на которой сессия остановлена, и путём. Останавливается в момент
@@ -234,6 +238,9 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		if finished.Load() {
 			return // терминал достигнут в гонке со срабатыванием таймера
 		}
+		// Причина «watchdog» на терминальной записи (design.md D3): сеттинг
+		// до логирования; таймер warn-only, прерывания не выполняет.
+		diag.watchdog.Store(true)
 		ph, _ := phase.Load().(string)
 		logger.Warnf("fetch-watchdog path=%s fileID=%d: no terminal answer within %s (last phase=%s)", job.Path, job.FileID, p.fetchWatchdogTimeout, ph)
 	})
@@ -253,7 +260,13 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// P1 = нет этого маркера после принятого колбэка.
 	phase.Store("read")
 	logger.Debugf("fetch %s: fetch-phase=read off=%d len=%d", job.Path, job.RequiredOffset, job.RequiredLength)
-	status, buf, length, release := p.readFetch(ctx, job)
+	// FETCH_JOB phase=started (change add-fetch-diagnostics, design.md D2):
+	// перед readFetch; inflight считает начатые и не завершённые задания —
+	// инкремент здесь (в записи задание учтено), декремент defer'ом.
+	p.fetchInflight.Add(1)
+	defer p.fetchInflight.Add(-1)
+	p.logFetchJob(job, "started", diag, nil, time.Now())
+	status, buf, length, release := p.readFetch(ctx, job, diag)
 	if status == cfapi.StatusSuccess {
 		phase.Store("read-ok")
 		logger.Debugf("fetch %s: fetch-phase=read-ok len=%d", job.Path, length)
@@ -290,6 +303,28 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	transferErr := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf)
 	if transferErr != nil {
 		logger.Warnf("FETCH_DATA fileID=%d: transfer status=%#x: %v", job.FileID, uint32(status), transferErr)
+	}
+	// Терминальная FETCH_JOB (change add-fetch-diagnostics, design.md D2):
+	// после возврата CfExecute, на обоих путях (существующая строка Warn
+	// выше сохранена — I2). Фаза — по статусу отправленного ответа; уровень
+	// — Warn при прерывании/ошибке чтения/неудачном HRESULT CfExecute (D5).
+	term := &fetchTerm{status: status, respLen: answerLength}
+	if hr, ok := hresultOfErr(transferErr); ok {
+		term.hresult = hr
+		term.hrFail = true
+	}
+	if diag.readErr != nil {
+		term.errText = diag.readErr.Error()
+	}
+	p.logFetchJob(job, fetchTerminalPhaseOf(status), diag, term, time.Now())
+	// Отвергнутый ответ-отмена (change add-fetch-diagnostics, design.md D6,
+	// задача 3.1): чтение было прервано отменой, CfExecute отверг
+	// CANCEL-статус ответа HRESULT 0x8007018e (Win32 398 «The cloud
+	// operation was canceled by user», диапазон ERROR_CLOUD_FILE_* — см.
+	// fetch_diagnostics.go; в тексте записи только код). Влияет ли отказ на
+	// ретрай-цикл — не утверждается: запись — факт, не диагноз.
+	if term.hrFail && status == cfapi.StatusCloudFileRequestCanceled && term.hresult == hresultCancelResponseRejected {
+		logger.Warnf("%s", fetchCancelRejectedText(job, fetchCauseOf(diag), term))
 	}
 	// Точка таймлайна FETCH «ответ TRANSFER» (задача 1.2): длительность
 	// CfExecute и переданные байты.
@@ -354,17 +389,24 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 // любой отказ — код статуса с nil-буфером. Буфер берётся из пула
 // (страница-выровненный VirtualAlloc); release возвращает его пулу —
 // вызывающий ОБЯЗАН вызвать release после ответа фильтру (страницы не
-// должны освободиться/переиспользоваться до CfExecute).
-func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfapi.NTStatus, []byte, int64, func()) {
+// должны освободиться/переиспользоваться до CfExecute). diag (change
+// add-fetch-diagnostics) копит счётчики порций и причину отмены; логика
+// чтения не меняется — только записи FETCH_JOB phase=piece и FETCH_CANCEL.
+func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag) (cfapi.NTStatus, []byte, int64, func()) {
 	noRelease := func() {}
 	// Отмена до начала работы (задание могло быть отменено в очереди).
 	if job.Cancel.Load() {
 		logger.Debugf("FETCH_DATA fileID=%d: canceled before start", job.FileID)
+		// FETCH_CANCEL до отмены джобы + cause=filter-cancel на терминальной
+		// записи (change add-fetch-diagnostics, задача 2.1/2.2).
+		diag.cancel.Store(true)
+		logger.Debugf("%s", fetchCancelText(job))
 		return cfapi.StatusCloudFileRequestCanceled, nil, 0, noRelease
 	}
 	// Границы диапазона — до проверки длины: отрицательный offset при
 	// RequiredLength == 0 в противном случае отвечал бы успехом.
 	if job.RequiredOffset < 0 || job.RequiredLength < 0 {
+		diag.readErr = errors.New("invalid required range")
 		return cfapi.StatusCloudFileInvalidRequest, nil, 0, noRelease
 	}
 	if job.RequiredLength == 0 {
@@ -372,6 +414,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 	}
 	buf, release := p.bufs.Get(int(job.RequiredLength))
 	if buf == nil {
+		diag.readErr = errors.New("no buffer for required length")
 		return cfapi.StatusInsufficientResources, nil, 0, noRelease
 	}
 	path, ok := p.idx.Path(job.FileID)
@@ -380,6 +423,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 	}
 	if !ok {
 		logger.Warnf("FETCH_DATA fileID=%d: path not resolved (index miss, no parent chain)", job.FileID)
+		diag.readErr = errors.New("path not resolved (index miss, no parent chain)")
 		return cfapi.StatusObjectNameNotFound, nil, 0, release
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
@@ -391,6 +435,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 	openDur := time.Since(openStart).Truncate(time.Millisecond)
 	if errno != 0 {
 		logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open failed after %s: errno=%d (class=%s)", job.FileID, path, openDur, errno, filterErrorClassOf(errno))
+		diag.readErr = errno
 		return cfapi.StatusFromErrno(errno), nil, 0, release
 	}
 	logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open in %s", job.FileID, path, openDur)
@@ -406,6 +451,10 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 		// задача 3.3): ответ статусом отмены, буфер вернёт release().
 		if job.Cancel.Load() {
 			logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, done, job.RequiredLength)
+			// FETCH_CANCEL до отмены джобы + cause=filter-cancel на
+			// терминальной записи (change add-fetch-diagnostics).
+			diag.cancel.Store(true)
+			logger.Debugf("%s", fetchCancelText(job))
 			return cfapi.StatusCloudFileRequestCanceled, nil, 0, release
 		}
 		end := done + fetchBlock
@@ -413,6 +462,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 			end = job.RequiredLength
 		}
 		portion := buf[done:end]
+		diag.lastPiece = time.Now() // старт порции — для pieceMs (design.md D1)
 		n, err := f.Pread(mctx, portion, job.RequiredOffset+done)
 		if n < 0 {
 			n = 0
@@ -429,14 +479,24 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 			// (задача 3.4), процесс жив. Точка таймлайна «чтение backend»:
 			// длительность до ошибки и класс (задача 1.2).
 			logger.Debugf("FETCH_DATA fileID=%d path=%s: read error after %s of %d bytes: %v (class=%s)", job.FileID, path, time.Since(readStart).Truncate(time.Millisecond), done, err, filterErrorClassOf(err))
+			diag.readErr = err
 			return fetchStatusOf(err), nil, 0, release
 		}
 		if n == 0 {
 			// Нет прогресса без ошибки — конец данных (defensive; Pread
 			// обычно возвращает io.EOF).
+			diag.readErr = io.EOF
 			return cfapi.StatusEndOfFile, nil, 0, release
 		}
 		done += int64(n)
+		diag.bytes = done
+		diag.pieces++
+		// FETCH_JOB phase=piece (change add-fetch-diagnostics, design.md
+		// D2/D5): после каждой успешной порции multi-piece задания — одна
+		// запись на порцию (задание с len не больше fetchBlock — без piece).
+		if job.RequiredLength > fetchBlock {
+			p.logFetchJob(job, "piece", diag, nil, time.Now())
+		}
 	}
 	// Точка таймлайна FETCH «чтение backend» (задача 1.2): порции и
 	// длительность чтения — медленный backend (H4) виден отдельно от
@@ -460,10 +520,10 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob) (cfap
 // незакоммиченная гидрация обрабатывается на close-completion любого
 // читателя.
 func (p *Provider) initiatorOf(key cfapi.ConnectionKey) string {
-	if p.ownConnKey == key {
-		return "self"
-	}
-	return "foreign"
+	// Классификатор — чистая функция fetchInitiatorOf (change
+	// add-fetch-diagnostics, задача 1.4): поведение на реальных колбэках
+	// прежнее (ConnectionKey ненулевой всегда — unknown недостижим).
+	return fetchInitiatorOf(key, p.ownConnKey)
 }
 
 // probeFetchMismatch — FETCH-проба (change cfapi-fetch-hydration-commitment,

@@ -85,6 +85,10 @@ type Provider struct {
 	// вне Go-кучи — M3).
 	fetchWorkers int
 	bufs         *cfapi.BufferPool
+	// fetchInflight — fetch-джобы, начатые и не завершённые (change
+	// add-fetch-diagnostics, design.md D2): инкремент на started-записи
+	// handleFetchData, декремент defer'ом; значение — в каждой FETCH_JOB.
+	fetchInflight atomic.Int64
 
 	// Пул выгрузки (этап 5, design.md D8/D9): istore — CfAPI-операции
 	// плейсхолдеров write-пути (PlaceholderState/SetInSync), ibackend —
