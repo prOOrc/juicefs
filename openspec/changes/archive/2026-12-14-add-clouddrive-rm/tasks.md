@@ -5,20 +5,20 @@
 
 ## 1. Скаффолдинг change — основная сессия
 
-- [ ] 1.1 Написать артефакты change
+- [x] 1.1 Написать артефакты change
   - Файлы: `openspec/changes/add-clouddrive-rm/proposal.md`, `design.md`,
     `tasks.md`, `specs/domain-cfapi-provider/spec.md`
   - Verify: `openspec validate add-clouddrive-rm --strict`
 
 ## 2. Characterization-гейт — coder (без продакшен-кода)
 
-- [ ] 2.1 Добавить `cmd/clouddrive_rm_test.go` (`//go:build windows`,
+- [x] 2.1 Добавить `cmd/clouddrive_rm_test.go` (`//go:build windows`,
   `package main`) с мета-only fixture `newClouddriveRmTestFS(t)`, скопированным
   из паттерна `createTestFS` (pkg/fs/fs_test.go:691): клиент `memkv://`,
   `Format{BlockSize: 4096}`, `Init`, `vfs.Config{Meta: meta.DefaultConf()}`,
   `chunk.NewCachedStore`, `fs.NewFileSystem`. Fixture возвращает fs-ручку и
   сырой мета-клиент для Lookup-ассертов.
-- [ ] 2.2 Добавить `TestClouddriveRmDelete0Contract`: закрепить errno,
+- [x] 2.2 Добавить `TestClouddriveRmDelete0Contract`: закрепить errno,
   возвращаемый `fs.Delete` для существующего файла, существующей пустой
   директории, отсутствующего пути и непустой директории. Записать, попадают ли
   удалённый файл и удалённая пустая директория в trash на fixture. Исход
@@ -27,15 +27,15 @@
 
 ## 3. Реализация — coder
 
-- [ ] 3.1 Зарегистрировать `rm` в списке Subcommands (cmd/clouddrive.go:268-330,
+- [x] 3.1 Зарегистрировать `rm` в списке Subcommands (cmd/clouddrive.go:268-330,
   после `hash`): имя, usage, usage text и args usage по design.md, без
   собственных флагов.
-- [ ] 3.2 Реализовать per-path логику в cmd/clouddrive.go по code contract из
+- [x] 3.2 Реализовать per-path логику в cmd/clouddrive.go по code contract из
   design.md. Валидация аргументов — до сборки стека. Внутри
   `withCloudDriveStack`: отказ `..`/корня, `normalizeFsPath`, один `fs.Delete`
   на валидный путь под контекстом `meta.WrapWithCancel`, строки результатов,
   код возврата.
-- [ ] 3.3 ~~Только если 2.2 показала, что `fs.Delete` возвращает `0` для
+- [x] 3.3 ~~Только если 2.2 показала, что `fs.Delete` возвращает `0` для
   отсутствующего пути: добавить явный existence-lookup перед `Delete`~~ —
   снято сбором (explorer №2): `Delete0` ENOENT не глотает (fs_test.go:234),
   pre-lookup не нужен; design D1 заполнен.
@@ -43,14 +43,14 @@
 
 ## 4. Тесты — coder (имена тестов = Verified-by якоря дельты спеки)
 
-- [ ] 4.1 `TestClouddriveRmFile`, `TestClouddriveRmEmptyDir`
-- [ ] 4.2 `TestClouddriveRmExactCaseTwin`, `TestClouddriveRmWrongCaseENOENT`,
+- [x] 4.1 `TestClouddriveRmFile`, `TestClouddriveRmEmptyDir`
+- [x] 4.2 `TestClouddriveRmExactCaseTwin`, `TestClouddriveRmWrongCaseENOENT`,
   `TestClouddriveRmMissingENOENT`, `TestClouddriveRmNonEmptyDir`
-- [ ] 4.3 `TestClouddriveRmRejectsParentTraversal`,
+- [x] 4.3 `TestClouddriveRmRejectsParentTraversal`,
   `TestClouddriveRmRejectsRoot`, `TestClouddriveRmPathNormalization`
-- [ ] 4.4 `TestClouddriveRmAllRemoved`, `TestClouddriveRmPartialSuccess`,
+- [x] 4.4 `TestClouddriveRmAllRemoved`, `TestClouddriveRmPartialSuccess`,
   `TestClouddriveRmRepeatedPath`, `TestClouddriveRmArgumentValidation`
-- [ ] 4.5 `TestClouddriveRmFlagSurface`, `TestClouddriveRmRegistered`,
+- [x] 4.5 `TestClouddriveRmFlagSurface`, `TestClouddriveRmRegistered`,
   `TestClouddriveRmUsesFsDelete`, `TestClouddriveRmTrashPlacement`
   - `TestClouddriveRmUsesFsDelete` — recording-обёртка над fs-ручкой fixture.
   - `TestClouddriveRmTrashPlacement`: если fixture держит trash выключенным,
@@ -61,19 +61,19 @@
 
 ## 5. Definition of Done — coder
 
-- [ ] 5.1 `go build ./...`
-- [ ] 5.2 `go vet ./...`
-- [ ] 5.3 `go test ./...`
-- [ ] 5.4 Линт: локально `staticcheck ./...` (есть в ~/go/bin) — golangci-lint
+- [x] 5.1 `go build ./...`
+- [x] 5.2 `go vet ./...`
+- [x] 5.3 `go test ./...`
+- [x] 5.4 Линт: локально `staticcheck ./...` (есть в ~/go/bin) — golangci-lint
   v2.6 гоняется только CI (verify.yml:45-47, .golangci.yml: run.tests=false,
   govet off); зафиксировать исход в транскрипте
-- [ ] 5.5 Сборка с релизными тегами и проверка usage:
+- [x] 5.5 Сборка с релизными тегами и проверка usage:
   `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -buildvcs=false -o <out>/juicefs.exe ./cmd`
   (рецепт: openspec/changes/archive/2026-11-29-implement-cfapi-drive-app/tasks.md:76),
   затем `<out>/juicefs.exe clouddrive rm --help` печатает usage.
-- [ ] 5.6 `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./cmd/ -run TestClouddriveRm -count=1`
-- [ ] 5.7 `GOOS=linux go vet ./cmd/` (не-Windows заглушка компилируется)
-- [ ] 5.8 Коммит на `feature/fix-cfapi-followups`, SHA зафиксирован.
+- [x] 5.6 `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./cmd/ -run TestClouddriveRm -count=1`
+- [x] 5.7 `GOOS=linux go vet ./cmd/` (не-Windows заглушка компилируется)
+- [x] 5.8 Коммит на `feature/fix-cfapi-followups`, SHA зафиксирован.
 
 ## 6. Продакшен-исполнение — только владелец/оператор
 
@@ -88,20 +88,20 @@
 - Никакая другая lowercase-запись, найденная `ls`, не удаляется без отдельного
   GO.
 
-- [ ] 6.1 Pre-flight тем же бинарником
+- [x] 6.1 Pre-flight тем же бинарником
   - `juicefs.exe clouddrive --subdir "<subdir>" ls "<meta-url>" "<parent>"`
     листит оба lowercase-близнеца точным регистром рядом с живыми
     UPPERCASE-записями и показывает их пустыми.
   - Статус тома показывает trash-ретеншн 1 день.
   - Вывод `juicefs.exe version` зафиксирован.
   - Verify: транскрипт с замаскированным `META-URL`.
-- [ ] 6.2 Снос из PowerShell или cmd, НЕ Git Bash (риск R5):
+- [x] 6.2 Снос из PowerShell или cmd, НЕ Git Bash (риск R5):
   `juicefs.exe clouddrive --subdir "<subdir>" rm "<meta-url>" "<twin-1>" "<twin-2>"`.
   Ожидание: две строки `removed`, сводка `2 of 2`, rc=0.
-- [ ] 6.3 Пост-чек: `ls <parent>` листит только UPPERCASE-записи.
-- [ ] 6.4 mac-инспекция (dump + скан коллизий): 0 коллизий, оба lowercase-пути
+- [x] 6.3 Пост-чек: `ls <parent>` листит только UPPERCASE-записи.
+- [x] 6.4 mac-инспекция (dump + скан коллизий): 0 коллизий, оба lowercase-пути
   отсутствуют.
-- [ ] 6.5 Контрольный verbatim-walk владельца: 0 скипованных коллайдеров.
+- [x] 6.5 Контрольный verbatim-walk владельца: 0 скипованных коллайдеров.
 
 Если 6.2 вернул ненулевой rc: стоп и читать построчные результаты.
 `ENOTEMPTY` — директория перестала быть пустой. `ENOENT` — неверный регистр
