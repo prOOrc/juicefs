@@ -251,6 +251,10 @@ $ juicefs clouddrive ls grpc://meta-proxy:9900?tls=1 /docs
 # SHA-256 of a backend file (relative to --subdir when set)
 $ juicefs clouddrive hash grpc://meta-proxy:9900?tls=1 /docs/report.pdf
 
+# Delete a backend file or an empty directory (exact-case match; no recursion;
+# each PATH is processed independently, rc=0 only if every PATH was removed)
+$ juicefs clouddrive rm grpc://meta-proxy:9900?tls=1 /docs/tmp-dir /docs/old.txt
+
 # Pin a placeholder (downloads its content; requires a running serve)
 $ juicefs clouddrive pin docs/report.pdf
 
@@ -304,6 +308,12 @@ $ juicefs clouddrive cleanup`,
 				ArgsUsage: "META-URL PATH",
 				Usage:     "Print SHA-256 of a backend file (hex; path relative to --subdir when set)",
 				Action:    cloudDriveHash,
+			},
+			{
+				Name:      "rm",
+				ArgsUsage: "META-URL PATH [PATH...]",
+				Usage:     "Delete a backend file or an empty directory (exact-case name match, no recursion; paths relative to --subdir when set)",
+				Action:    cloudDriveRm,
 			},
 			{
 				Name:      "pin",
@@ -1193,6 +1203,143 @@ func cloudDriveHash(c *cli.Context) error {
 		}
 		fmt.Printf("%x  %s\n", digest.Sum(nil), p)
 		return nil
+	})
+}
+
+// clouddriveRmResult — исход одного PATH верба rm (design.md Code contract):
+// Path — нормализованный путь как напечатан; Errno — 0 = удалено, иначе errno
+// отказа (EINVAL = «неверный путь», lookup для него не выполнялся — design D4).
+type clouddriveRmResult struct {
+	Path  string
+	Errno syscall.Errno
+}
+
+// parseClouddriveRmArgs — валидация аргументов rm до сборки стека: META-URL и
+// хотя бы один PATH (design Execution Flow 2). Повторы PATH не схлопываются
+// (design D7).
+func parseClouddriveRmArgs(args []string) (string, []string, error) {
+	if len(args) == 0 || args[0] == "" {
+		return "", nil, errors.New("META-URL is required, e.g. grpc://host:9900?tls=1")
+	}
+	paths := args[1:]
+	if len(paths) == 0 {
+		return "", nil, errors.New("at least one PATH is required: juicefs clouddrive rm META-URL PATH [PATH...]")
+	}
+	return args[0], paths, nil
+}
+
+// clouddriveRmValidatePath — rejection до lookup и нормализации (design D4):
+// путь с сегментом ".." или обозначающий корень ("/", ".", пустой аргумент,
+// формы из одних "."-сегментов) — EINVAL; лексическое сворачивание ".." у
+// корня реанкорило бы путь внутрь subdir (normalizeFsPath НЕ делает Clean).
+func clouddriveRmValidatePath(p string) syscall.Errno {
+	trimmed := strings.TrimSpace(filepath.ToSlash(p))
+	realSegments := 0
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return syscall.EINVAL
+		}
+		if seg != "" && seg != "." {
+			realSegments++
+		}
+	}
+	if realSegments == 0 {
+		return syscall.EINVAL
+	}
+	return 0
+}
+
+// clouddriveRmPaths — per-path обработка в порядке аргументов (design
+// Execution Flow 5, инвариант I5): «неверный путь» — rejection без lookup;
+// иначе normalizeFsPath и один fs.Delete (файл — Unlink, директория — Rmdir
+// только пустой; design D1). Отказ записывается, цикл продолжается.
+func clouddriveRmPaths(ctx meta.Context, fsys *fs.FileSystem, paths []string) []clouddriveRmResult {
+	results := make([]clouddriveRmResult, 0, len(paths))
+	for _, p := range paths {
+		display := normalizeFsPath(p)
+		if errno := clouddriveRmValidatePath(p); errno != 0 {
+			results = append(results, clouddriveRmResult{Path: display, Errno: errno})
+			continue
+		}
+		results = append(results, clouddriveRmResult{
+			Path:  display,
+			Errno: fsys.Delete(ctx, display),
+		})
+	}
+	return results
+}
+
+// clouddriveRmExitCode — 0 только когда удалён каждый PATH, иначе 1
+// (design D3; CLI-консистентность с Deletion ENOENT Observability).
+func clouddriveRmExitCode(results []clouddriveRmResult) int {
+	for _, res := range results {
+		if res.Errno != 0 {
+			return 1
+		}
+	}
+	return 0
+}
+
+// clouddriveRmReason — причина отказа для строки stderr. Имена errno:
+// на Windows syscall.Errno.Error() отдаёт текст Win32, а операторские
+// ожидания (tasks секция 6) оперируют ENOENT/ENOTEMPTY.
+func clouddriveRmReason(errno syscall.Errno) string {
+	switch errno {
+	case syscall.ENOENT:
+		return "ENOENT"
+	case syscall.ENOTEMPTY:
+		return "ENOTEMPTY"
+	case syscall.EACCES:
+		return "EACCES"
+	case syscall.EPERM:
+		return "EPERM"
+	case syscall.EISDIR:
+		return "EISDIR"
+	case syscall.ENOTDIR:
+		return "ENOTDIR"
+	case syscall.EINVAL:
+		return "invalid path"
+	case syscall.EIO:
+		return "EIO"
+	default:
+		return errno.Error()
+	}
+}
+
+// cloudDriveRm — верб rm (change add-clouddrive-rm): точнорегистровое
+// удаление файла или ПУСТОЙ директории на мета-уровне тем же стеком, что
+// ls/hash, без маунта и без доступа к данным объектов. Без рекурсии (I3),
+// без trash-оверрайда (I4), per-path независимость (I5), ENOENT видим (I6).
+func cloudDriveRm(c *cli.Context) error {
+	// Минимум META-URL + один PATH, максимум не ограничен (per-path список);
+	// отказ количества — usage-ошибка setup0 (rc=1) до сборки стека.
+	setup0(c, 2, 0)
+	_, paths, err := parseClouddriveRmArgs(c.Args().Slice())
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("ERROR: %s", err), 1)
+	}
+	return withCloudDriveStack(c, func(stack *cloudDriveStack) error {
+		// Контекст meta — как в hash: uid/gid процесса, права доступа
+		// backend применяются честно (design.md, Execution Flow 4).
+		mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+		defer mctx.Cancel()
+		results := clouddriveRmPaths(mctx, stack.fsys, paths)
+		removed := 0
+		for _, res := range results {
+			if res.Errno == 0 {
+				fmt.Printf("%s: removed\n", res.Path)
+				removed++
+			} else {
+				fmt.Fprintf(os.Stderr, "%s: %s\n", res.Path, clouddriveRmReason(res.Errno))
+			}
+		}
+		summary := fmt.Sprintf("%d of %d removed", removed, len(results))
+		if clouddriveRmExitCode(results) == 0 {
+			fmt.Println(summary)
+			return nil
+		}
+		fmt.Fprintln(os.Stderr, summary)
+		return cli.Exit("", 1)
 	})
 }
 
