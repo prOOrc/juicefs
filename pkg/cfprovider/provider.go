@@ -52,6 +52,13 @@ var logger = utils.GetLogger("cfprovider")
 // при N=1/8/64 параллельных FETCH_DATA).
 const DefaultFetchWorkers = 4
 
+// DefaultFetchWatchdogTimeout — сторожевой интервал fetch-задания по
+// умолчанию (change add-fetch-watchdog-timeout, design.md D2): единая точка
+// правды для флага --fetch-watchdog-timeout serve (значение по умолчанию)
+// и New. Переопределяется WithFetchWatchdogTimeout (гидрация объектов
+// крупнее ~100 МБ на медленном backend — таймаут 15 минут на стенде).
+const DefaultFetchWatchdogTimeout = 60 * time.Second
+
 // Provider — провайдер Cloud Files API (design.md): проверка регистрации,
 // единственный экземпляр (именованный mutex), подключение
 // CfConnectSyncRoot с таблицей callback'ов; с подключённым data path
@@ -110,6 +117,12 @@ type Provider struct {
 	ingestReadBudget     time.Duration
 	ingestFinalizeBudget time.Duration
 	stopWait             time.Duration
+	// fetchWatchdogTimeout — сторожевой интервал fetch-задания гидрации
+	// (change add-fetch-watchdog-timeout): лимит на весь job до предупреждения
+	// watchdog'а (fetch.go); дефолт DefaultFetchWatchdogTimeout, конфиг —
+	// WithFetchWatchdogTimeout (флаг --fetch-watchdog-timeout serve;
+	// опции — до Start).
+	fetchWatchdogTimeout time.Duration
 	// ingestStuckCnt — задачи, снятые исходом «вызов не вернулся за бюджет»
 	// (диагностика; в строку [progress] не входит — исход редкий, наблюдаем
 	// Warn'ом [ingest_source_stuck] и Warn'ом [ingest_stop_cap]).
@@ -305,6 +318,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		ingestReadBudget:     ingestReadBudget,
 		ingestFinalizeBudget: ingestFinalizeBudget,
 		stopWait:             ingestStopWait,
+		fetchWatchdogTimeout: DefaultFetchWatchdogTimeout,
 		selfEventUntil:       make(map[string]time.Time),
 		selfMutations:        make(map[string]*selfMutationRecord),
 		selfRenameUntil:      make(map[string]time.Time),
@@ -368,6 +382,21 @@ func (p *Provider) WithFetchWorkers(n int) *Provider {
 		}
 		p.bufs = cfapi.NewBufferPool(n)
 	}
+	return p
+}
+
+// WithFetchWatchdogTimeout задаёт сторожевой интервал fetch-задания
+// гидрации (change add-fetch-watchdog-timeout, design.md D1; флаг
+// --fetch-watchdog-timeout serve): лимит на весь job, по истечении —
+// предупреждение fetch-watchdog (fetch.go). Неположительные значения (в
+// том числе 0 — «выключено» нет: зависший fetch без прогресса занимал бы
+// слот воркера бессрочно) приводятся к DefaultFetchWatchdogTimeout.
+// Опции вызываются до Start (значение фиксируется до старта воркеров).
+func (p *Provider) WithFetchWatchdogTimeout(d time.Duration) *Provider {
+	if d <= 0 {
+		d = DefaultFetchWatchdogTimeout
+	}
+	p.fetchWatchdogTimeout = d
 	return p
 }
 

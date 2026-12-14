@@ -182,6 +182,17 @@ func cmdCloudDrive() *cli.Command {
 				Value: cfprovider.DefaultFetchWorkers,
 				Usage: "number of hydration workers for serve (FETCH_DATA pool size; parallel reads beyond the pool wait in the queue)",
 			},
+			&cli.DurationFlag{
+				// Сторожевой интервал fetch-задания (serve, change
+				// add-fetch-watchdog-timeout, design.md D3/D7): лимит на весь
+				// job гидрации до предупреждения fetch-watchdog. На родителе —
+				// как все флаги команды (reorderOptions/parent-chain),
+				// значение читает serve-экшен. Единица обязательна (D7):
+				// «15» парсится как 15 наносекунд.
+				Name:  "fetch-watchdog-timeout",
+				Value: cfprovider.DefaultFetchWatchdogTimeout,
+				Usage: "watchdog timeout for a single FETCH_DATA hydration job in serve; a job without a terminal answer within this limit is logged as fetch-watchdog (a unit is REQUIRED, e.g. 15m or 90s — a bare 15 means 15 nanoseconds)",
+			},
 			&cli.BoolFlag{
 				// Режим без записи (serve, спека «Режим без записи», задача
 				// 5.6): close-уведомления игнорируются — локальные изменения
@@ -784,7 +795,7 @@ func cloudDriveServe(c *cli.Context) error {
 	// повисло бы до таймаута фильтра. Пул гидратации — --hydration-workers
 	// (этап 3, замер M2); --read-only отключает выгрузку локальных
 	// изменений и распространение операций в backend (задача 5.6).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithReadOnly(c.Bool("read-only"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithReadOnly(c.Bool("read-only"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

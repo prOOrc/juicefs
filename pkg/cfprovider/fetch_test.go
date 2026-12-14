@@ -1166,3 +1166,143 @@ func TestFetchPoolTearDownNoActiveSessions(t *testing.T) {
 		t.Errorf("утечка горутин: было %d, стало %d", baseline, n)
 	}
 }
+
+// --- Fetch-watchdog (change add-fetch-watchdog-timeout, задачи 2.1–2.4): ---
+// --- дефолт, нормализация сеттера, срабатывание на настроенном значении. ---
+
+// stalledFetchFile — обёртка fetchFile: Pread блокируется до закрытия
+// release (или отмены ctx) — симуляция «backend не отдаёт данные» (fake
+// fetch_test.go этого не умеет: reader оборачивается, design.md Testing).
+type stalledFetchFile struct {
+	fetchFile
+	release chan struct{}
+}
+
+func (f *stalledFetchFile) Pread(ctx meta.Context, b []byte, off int64) (int, error) {
+	select {
+	case <-f.release:
+		return f.fetchFile.Pread(ctx, b, off)
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// stalledFetchBackend — обёртка fetchBackend: каждый открытый файл
+// заворачивается в stalledFetchFile с общим каналом релиза.
+type stalledFetchBackend struct {
+	inner   fetchBackend
+	release chan struct{}
+}
+
+func (b *stalledFetchBackend) Open(ctx meta.Context, path string) (fetchFile, syscall.Errno) {
+	f, errno := b.inner.Open(ctx, path)
+	if errno != 0 {
+		return nil, errno
+	}
+	return &stalledFetchFile{fetchFile: f, release: b.release}, 0
+}
+
+// TestNewUsesDefaultFetchWatchdogTimeout — провайдер из New без опции несёт
+// дефолт (спека «Дефолт без использования опции», инвариант I1): поле
+// читается напрямую (тесты in-package).
+func TestNewUsesDefaultFetchWatchdogTimeout(t *testing.T) {
+	p, _, _, _, _ := newFetchTestProvider(t)
+	if p.fetchWatchdogTimeout != DefaultFetchWatchdogTimeout {
+		t.Errorf("fetchWatchdogTimeout = %s, ожидается дефолт %s", p.fetchWatchdogTimeout, DefaultFetchWatchdogTimeout)
+	}
+}
+
+// TestWithFetchWatchdogTimeout — таблица сеттера (спека «Неположительные
+// значения выбирают дефолт», design.md D1): 0 и отрицательные — дефолт
+// (режима «выключено» нет, ошибки нет), положительные принимаются как есть.
+func TestWithFetchWatchdogTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"zero falls back to default", 0, DefaultFetchWatchdogTimeout},
+		{"negative falls back to default", -time.Second, DefaultFetchWatchdogTimeout},
+		{"90s accepted", 90 * time.Second, 90 * time.Second},
+		{"15m accepted", 15 * time.Minute, 15 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _, _, _ := newFetchTestProvider(t)
+			p.WithFetchWatchdogTimeout(tc.in)
+			if p.fetchWatchdogTimeout != tc.want {
+				t.Errorf("WithFetchWatchdogTimeout(%s): fetchWatchdogTimeout = %s, ожидается %s", tc.in, p.fetchWatchdogTimeout, tc.want)
+			}
+		})
+	}
+}
+
+// TestFetchWatchdogTimeoutValueReachesProvider — настроенное значение доходит
+// до поля провайдера (доступ in-package; исполнение настроенного значения на
+// живом fetch — TestFetchWatchdogKillsStalledFetch).
+func TestFetchWatchdogTimeoutValueReachesProvider(t *testing.T) {
+	p, _, _, _, _ := newFetchTestProvider(t)
+	p.WithFetchWatchdogTimeout(90 * time.Millisecond)
+	if p.fetchWatchdogTimeout != 90*time.Millisecond {
+		t.Errorf("fetchWatchdogTimeout = %s, ожидается 90ms (значение опции не дошло до провайдера)", p.fetchWatchdogTimeout)
+	}
+}
+
+// TestFetchWatchdogKillsStalledFetch — спека «Настроенное значение
+// исполняется»: таймаут 50ms на стоящем fetch (блокирующий reader) даёт
+// РОВНО одно предупреждение `fetch-watchdog` по настроенному интервалу.
+// Watchdog предупреждение только логирует (семантика change'ем не менялась):
+// после наблюдения предупреждения тест отпускает reader — handleFetchData
+// завершается обычным путём за ≤5 c. Baseline-подстрока перед вызовом и
+// дельта — паттерн events_stream_test.go:424; таймер — отдельная горутина,
+// предупреждение дожидается Eventually (waitFor). Релиз — в теле теста,
+// страховка — в cleanup (канал не закрывается дважды).
+func TestFetchWatchdogKillsStalledFetch(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(1 << 20)
+	backend.files["/stalled.bin"] = data
+	if err := idx.Put(23, "/stalled.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	release := make(chan struct{})
+	p.fbackend = &stalledFetchBackend{inner: backend, release: release}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	p.WithFetchWatchdogTimeout(50 * time.Millisecond)
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	baseline := hook.count("fetch-watchdog")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleFetchData(context.Background(), p, fetchJob(23, 0, int64(len(data))))
+	}()
+
+	// Предупреждение по настроенному интервалу, пока fetch стоит в reader.
+	waitFor(t, func() bool { return hook.count("fetch-watchdog")-baseline == 1 })
+
+	// Релиз: job доходит до терминала обычным путём ≤5 c.
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleFetchData не завершился за 5 c после отпускания stalled reader")
+	}
+	if n := hook.count("fetch-watchdog") - baseline; n != 1 {
+		t.Errorf("предупреждений fetch-watchdog = %d, ожидается ровно 1", n)
+	}
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess {
+		t.Errorf("после релиза ответов = %d (%+v), ожидается один SUCCESS", len(calls), calls)
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
+	}
+}

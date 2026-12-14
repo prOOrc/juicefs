@@ -456,3 +456,13 @@ func TestMutexName(t *testing.T) {
 	}
 	_ = windows.CloseHandle(h3)
 }
+
+// TestDefaultFetchWatchdogTimeoutValue — дефолт сторожевого интервала
+// fetch-задания не меняется (change add-fetch-watchdog-timeout, design.md
+// D2): 60 секунд, как прежняя константа fetch.go — поведение без опции и
+// без флага сохраняется.
+func TestDefaultFetchWatchdogTimeoutValue(t *testing.T) {
+	if DefaultFetchWatchdogTimeout != 60*time.Second {
+		t.Errorf("DefaultFetchWatchdogTimeout = %s, ожидается 1m0s", DefaultFetchWatchdogTimeout)
+	}
+}

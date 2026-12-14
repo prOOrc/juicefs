@@ -65,13 +65,6 @@ const fetchBlock = 4 << 20
 // воркеров не исчерпывает, ответ фильтру уже передан.
 const fetchProbeTimeout = 30 * time.Second
 
-// fetchWatchdogTimeout — сторожевой интервал сессии FETCH (задача 2.3):
-// принятая сессия, не достигшая терминального ответа за это время,
-// фиксируется в журнале Warn с фазой, на которой остановлена, и путём
-// (спека «Диагностика незавершённой сессии»). Таймер не блокирует горячий
-// путь и не вмешивается в обслуживание очереди остальными воркерами.
-const fetchWatchdogTimeout = 60 * time.Second
-
 // fetchFile — открытый для чтения файл: минимальная поверхность *fs.File,
 // нужная гидрации. Реальная реализация — *fs.File (fs.FileSystem.Open
 // с flags=0, как в cmd/clouddrive.go cloudDriveHash); подменная — в тестах.
@@ -124,6 +117,11 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 		return
 	}
 	logger.Debugf("hydration pool started: workers=%d queue=%d block=%d", p.fetchWorkers, d.QueueCapacity().FetchData, fetchBlock)
+	// Эффективный сторожевой интервал при старте (change
+	// add-fetch-watchdog-timeout, design.md D6): подстрока для grep —
+	// «fetch watchdog timeout»; токен fetch-watchdog строка НЕ содержит
+	// (не мешать счёту предупреждений watchdog'а).
+	logger.Infof("hydration pool: workers=%d, fetch watchdog timeout %s", p.fetchWorkers, p.fetchWatchdogTimeout)
 	for i := 0; i < p.fetchWorkers; i++ {
 		p.wg.Add(1)
 		go func() {
@@ -232,12 +230,12 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// горячий путь и не держит воркер; при срабатывании — Warn с фазой,
 	// на которой сессия остановлена, и путём. Останавливается в момент
 	// терминала; finished-проверка гасит гонку срабатывания с терминалом.
-	watchdog := time.AfterFunc(fetchWatchdogTimeout, func() {
+	watchdog := time.AfterFunc(p.fetchWatchdogTimeout, func() {
 		if finished.Load() {
 			return // терминал достигнут в гонке со срабатыванием таймера
 		}
 		ph, _ := phase.Load().(string)
-		logger.Warnf("fetch-watchdog path=%s fileID=%d: no terminal answer within %s (last phase=%s)", job.Path, job.FileID, fetchWatchdogTimeout, ph)
+		logger.Warnf("fetch-watchdog path=%s fileID=%d: no terminal answer within %s (last phase=%s)", job.Path, job.FileID, p.fetchWatchdogTimeout, ph)
 	})
 	defer watchdog.Stop()
 	// Инструментирование пробы U3 (этап 3): FileIdentity передаётся в
