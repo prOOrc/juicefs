@@ -81,6 +81,14 @@ const (
 	// fetchAggMinWindows — минимум глобального лимита окон (design.md D5:
 	// «8 окон × 4 МиБ = 32 МиБ default, минимум 4»; флаг --fetch-agg-windows).
 	fetchAggMinWindows = 4
+
+	// fetchAggFillWait — бюджет ожидания фронта заполнения СВОЕГО окна
+	// (итерация 3, спека «Окно агрегации fetch-джоб» в ред. живого трафика):
+	// джоба вне опубликованного префикса при фон-заполнении её окна ждёт
+	// публикации порций до этого бюджета (последовательный читатель едет на
+	// фронте — hit-поток вместо монолитов), дальше — монолит. Завершения
+	// фона ожидание не превышает (цель I4 сохранена).
+	fetchAggFillWait = 2 * time.Second
 )
 
 // aggOptions — параметры агрегатора (design.md D4/D5); дефолты — константы
@@ -95,6 +103,7 @@ type aggOptions struct {
 	fillSlots   int           // глобальный лимит фон-горутин
 	ttl         time.Duration // TTL неактивности файла
 	sweepEvery  time.Duration // интервал свипов (TTL + сводка)
+	fillWait    time.Duration // бюджет ожидания фронта заполнения своего окна
 }
 
 // defaultAggOptions — производственные параметры (D4/D5/D8).
@@ -108,6 +117,7 @@ func defaultAggOptions() aggOptions {
 		fillSlots:   fetchAggFillGoroutines,
 		ttl:         fetchAggTTL,
 		sweepEvery:  fetchAggSweepInterval,
+		fillWait:    fetchAggFillWait,
 	}
 }
 
@@ -151,6 +161,7 @@ const (
 	aggResetTTL        = "ttl"         // TTL неактивности (sweep)
 	aggResetShutdown   = "shutdown"    // Stop провайдера после остановки воркеров
 	aggEvictReason     = "lru"         // вытеснение по глобальному лимиту окон
+	aggEvictTrain      = "train"       // перестройка поезда: окно файла позади курсора уступает место новому (итерация 3)
 )
 
 // errAggHandleClosed — попытка чтения через закрытый хэндл (гвард I7;
@@ -240,13 +251,21 @@ type aggFile struct {
 	// полёте, конкурентная джоба ждёт канал (ограничено ctx джобы); открывший
 	// публикует f.h и закрывает канал; отказ — закрытие без значения (ждущие
 	// уходят монолитом).
-	opening    chan *aggHandle
-	filling    bool               // жива фон-горутина заполнения (одна на файл, D4)
-	fillDone   chan struct{}      // закрытие — фон-горутина вышла (ожидание сбросом)
-	fillCancel context.CancelFunc // отмена ctx фон-заполнения (сброс/вытеснение)
-	cursor     int64              // furthest обслуженная позиция (окна позади — фон не читает)
-	lastUsed   time.Time          // последняя обслуженная джоба (TTL/LRU)
-	dead       bool               // файл вытеснен/сброшен — новые окна и фон запрещены
+	opening chan *aggHandle
+	filling bool // жива фон-горутина заполнения (одна на файл, D4)
+	// fillWin — окно-цель фон-горутины (D10; итерация 3): джоба вне префикса
+	// СВОЕГО окна-цели ждёт фронт ограниченно (hit-поток последовательного
+	// чтения), чужое окно — монолит немедленно.
+	fillWin *aggWindow
+	// fillProgress — сигнал публикации порции (ёмкость 1, неблокирующая
+	// посылка): ожидающие фронта джобы просыпаются на каждой порции, на
+	// выходе фона и на retire файла.
+	fillProgress chan struct{}
+	fillDone     chan struct{}      // закрытие — фон-горутина вышла (ожидание сбросом)
+	fillCancel   context.CancelFunc // отмена ctx фон-заполнения (сброс/вытеснение)
+	cursor       int64              // furthest обслуженная позиция (окна позади — фон не читает)
+	lastUsed     time.Time          // последняя обслуженная джоба (TTL/LRU)
+	dead         bool               // файл вытеснен/сброшен — новые окна и фон запрещены
 }
 
 // windowCovering — окно, целиком покрывающее диапазон [off, off+length)
@@ -438,7 +457,7 @@ func (a *fetchAggregator) serve(ctx context.Context, key int64, ino uint64, file
 	a.mu.Lock()
 	f := a.files[key]
 	if f == nil {
-		f = &aggFile{key: key, ino: ino, lastUsed: now}
+		f = &aggFile{key: key, ino: ino, lastUsed: now, fillProgress: make(chan struct{}, 1)}
 		a.files[key] = f
 	}
 	f.lastUsed = now
@@ -454,6 +473,19 @@ func (a *fetchAggregator) serve(ctx context.Context, key int64, ino uint64, file
 // продление окна (D2/D6).
 func (a *fetchAggregator) serveCovered(ctx context.Context, f *aggFile, w *aggWindow, off, length int64, dst []byte, open aggOpen) aggOutcome {
 	localEnd := off + length - w.off
+	// Ограниченное ожидание фронта заполнения СВОЕГО окна (итерация 3, спека
+	// в ред. живого трафика): джоба вне префикса при фон-заполнении её окна
+	// ждёт публикации порций в рамках бюджета (≤ fillWait, ctx джобы) —
+	// последовательный читатель едет на фронте (hit-поток вместо монолитов).
+	// Чужое окно/нет фона/eof-окно — монолит немедленно (I4: ожидание чужого
+	// read-ahead и завершения фона по-прежнему запрещены).
+	if w.err == nil && !w.eof && localEnd > w.filled && f.filling && f.fillWin == w {
+		if !a.awaitFillFront(ctx, f, w, localEnd) {
+			a.misses.Add(1)
+			a.mu.Unlock()
+			return aggMiss
+		}
+	}
 	if w.err == nil && localEnd <= w.filled {
 		// Попадание в буфер (I3): копия диапазона под a.mu (D1 — «под ним
 		// только копии 4КБ и изменения состояния»).
@@ -500,13 +532,50 @@ func (a *fetchAggregator) serveCovered(ctx context.Context, f *aggFile, w *aggWi
 	return aggExtended
 }
 
+// awaitFillFront — ограниченное ожидание фронта заполнения своего окна
+// (итерация 3): вызывается ПОД a.mu, отпускает его на время ожидания и
+// возвращает под a.mu. Джоба просыпается на каждой опубликованной порции
+// (fillProgress), на выходе фона и на retire; covered=true — префикс
+// докрыл диапазон (ответ из буфера), false — бюджет fillWait исчерпан /
+// ctx отменён / окно умерло или инертно / фон кончился не докрыв — монолит.
+// Завершение фона ожидание не превышает: все выходы фона сигналят
+// fillProgress (fillFile-порции, wrapper-выход, retireLocked).
+func (a *fetchAggregator) awaitFillFront(ctx context.Context, f *aggFile, w *aggWindow, localEnd int64) bool {
+	timer := time.NewTimer(a.opt.fillWait)
+	defer timer.Stop()
+	timedOut := false
+	for {
+		if f.dead || w.dead || w.err != nil {
+			return false
+		}
+		if localEnd <= w.filled {
+			return true
+		}
+		if !f.filling || timedOut || ctx.Err() != nil {
+			return false
+		}
+		prog := f.fillProgress
+		a.mu.Unlock() // ожидание строго вне a.mu (D1/D6)
+		select {
+		case <-prog:
+		case <-timer.C:
+			timedOut = true
+		case <-ctx.Done():
+		}
+		a.mu.Lock()
+	}
+}
+
 // serveAnchor — джоба без покрывающего окна (a.mu ЗАДЕРЖАН, все пути Unlock):
 // якорь нового окна на off (D2) с лимитами — на файле ≤ maxPerFile окон (I2),
 // буферы в рамках глобального бюджета (I1, вытеснение LRU при исчерпании).
 // Джоба, начинающаяся внутри спана чужого окна, но не помещающаяся в нём,
 // монолитом (перекрытия окон не создаются).
 func (a *fetchAggregator) serveAnchor(ctx context.Context, f *aggFile, off, length, fileSize int64, dst []byte, open aggOpen) aggOutcome {
-	if f.dead || f.spanContaining(off) != nil || len(f.windows) >= a.opt.maxPerFile {
+	// Кап окон (I2) проверяется в newWindowLocked с перестройкой поезда
+	// (итерация 3): якорь за спаном файла на капе вытесняет своё старое
+	// окно, а не уходит вечным монолитом.
+	if f.dead || f.spanContaining(off) != nil {
 		a.misses.Add(1)
 		a.mu.Unlock()
 		return aggMiss
@@ -869,6 +938,12 @@ func (a *fetchAggregator) startFill(f *aggFile) {
 		return
 	}
 	f.filling = true
+	// fillWin — синхронно ДО запуска горутины (итерация 3): джоба, пришедшая
+	// сразу после startFill, видит цель и едет на фронте; горутина
+	// переустанавливает fillWin на каждой итерации выбора.
+	if wt := f.nextFillTarget(); wt != nil {
+		f.fillWin = wt
+	}
 	done := make(chan struct{})
 	f.fillDone = done
 	fctx, cancel := context.WithCancel(context.Background())
@@ -882,6 +957,13 @@ func (a *fetchAggregator) startFill(f *aggFile) {
 		a.fillFile(fctx, f)
 		a.mu.Lock()
 		f.filling = false
+		f.fillWin = nil // цели больше нет — ожидающие немедленно решаются
+		if f.fillProgress != nil {
+			select {
+			case f.fillProgress <- struct{}{}:
+			default:
+			}
+		}
 		a.mu.Unlock()
 		<-a.fillSem
 	}()
@@ -913,6 +995,7 @@ func (a *fetchAggregator) fillFile(fctx context.Context, f *aggFile) {
 		// окна — буфер активного заполнения не уходит в free-list, пока фон
 		// пишет в него после Unlock (владение буфером — у владельца busy+refs).
 		w.refs++
+		f.fillWin = w // цель фона: ожидающие фронта джобы СВОЕГО окна ждут
 		a.mu.Unlock()
 
 		select {
@@ -983,6 +1066,12 @@ func (a *fetchAggregator) fillFile(fctx context.Context, f *aggFile) {
 			w.eof = true
 			w.size = w.filled
 		}
+		if f.fillProgress != nil {
+			select {
+			case f.fillProgress <- struct{}{}:
+			default:
+			}
+		}
 		a.mu.Unlock()
 		<-w.busy
 		a.releaseWindow(w)
@@ -1025,8 +1114,13 @@ func (a *fetchAggregator) newWindowLocked(f *aggFile, off, size int64) (*aggWind
 	var logs []aggLogItem
 	if len(f.windows) >= a.opt.maxPerFile {
 		// Лимит окон на файл (I2: ≤ maxPerFile): якорные и RA-окна — через
-		// одну точку; джобы за лимитом идут монолитом.
-		return nil, closes, logs
+		// одну точку. Поезд на капе ПЕРЕСТРАИВАЕТСЯ (итерация 3): окно файла,
+		// целиком позади курсора (а при отсутствии таких — старейшее
+		// незапиненное), уступает место новому — последовательное чтение
+		// любого объёма держит hit-поток, миссы не вечны.
+		if !a.evictOwnWindowLocked(f, &logs) {
+			return nil, closes, logs
+		}
 	}
 	buf := a.takeBufLocked()
 	for buf == nil {
@@ -1044,6 +1138,49 @@ func (a *fetchAggregator) newWindowLocked(f *aggFile, off, size int64) (*aggWind
 	f.windows = append(f.windows, w)
 	a.opens.Add(1)
 	return w, closes, logs
+}
+
+// evictOwnWindowLocked — перестройка поезда окон файла (итерация 3, под
+// a.mu): файл на капе, джоба якорится за пределами спана — одно СВОЁ окно
+// уступает место. Кандидаты: не dead и не запинено (refs==0 — живые
+// владельцы busy/пина неприкосновенны, буфер у них); предпочтение — окну,
+// ЦЕЛИКОМ позади курсора с минимальным off (голова поезда), фолбэк —
+// старейшему незапиненному (jump-чтение: частично прочитанное окно тоже
+// уступает — возврат читателя просто переанкорится/дочитается). Буфер — в
+// free-list, хэндл файла жив (остальные окна его используют).
+func (a *fetchAggregator) evictOwnWindowLocked(f *aggFile, logs *[]aggLogItem) bool {
+	var victim *aggWindow
+	var fallback *aggWindow
+	for _, w := range f.windows {
+		if w.dead || w.refs > 0 {
+			continue
+		}
+		if fallback == nil || w.off < fallback.off {
+			fallback = w
+		}
+		if w.off+w.size <= f.cursor && (victim == nil || w.off < victim.off) {
+			victim = w
+		}
+	}
+	if victim == nil {
+		victim = fallback
+	}
+	if victim == nil {
+		return false
+	}
+	victim.dead = true
+	if victim.buf != nil {
+		a.putBufLocked(victim.buf)
+		victim.buf = nil
+	}
+	for i, w := range f.windows {
+		if w == victim {
+			f.windows = append(f.windows[:i], f.windows[i+1:]...)
+			break
+		}
+	}
+	*logs = append(*logs, aggLogItem{text: fetchAggEvictText(f.ino, aggEvictTrain, 1)})
+	return true
 }
 
 // evictLRULocked — вытеснение LRU-файла без запиненных окон (под a.mu;
@@ -1098,6 +1235,14 @@ func (a *fetchAggregator) retireLocked(f *aggFile) (uint64, int, *aggHandle) {
 		}
 		a.putBufLocked(w.buf)
 		w.buf = nil
+	}
+	// Ожидающие фронта просыпаются немедленно (dead → монолит), а не по
+	// истечении бюджета ожидания.
+	if f.fillProgress != nil {
+		select {
+		case f.fillProgress <- struct{}{}:
+		default:
+		}
 	}
 	f.windows = nil
 	h := f.h

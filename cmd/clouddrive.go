@@ -203,8 +203,12 @@ func cmdCloudDrive() *cli.Command {
 				// (приёмка A/B на одном билде OFF/ON; перевод дефолта в ON —
 				// отдельное решение владельца после цифр стенда). На родителе —
 				// как все флаги команды (reorderOptions/parent-chain).
+				// Deployment-билд владельца 15.12: Value true — см. coord
+				// 2026-12-15-2205 (A/B цифры), флаг --fetch-aggregate=false
+				// остаётся откатом без пересборки.
 				Name:  "fetch-aggregate",
-				Usage: "for serve: aggregate small FETCH_DATA jobs into per-file 4 MiB windows with read-ahead (default off — monolithic per-job reads)",
+				Usage: "for serve: aggregate small FETCH_DATA jobs into per-file 4 MiB windows with read-ahead (deployment default on; --fetch-aggregate=false reverts)",
+				Value: true,
 			},
 			&cli.IntFlag{
 				// Глобальный лимит окон агрегации (serve, change

@@ -342,9 +342,11 @@ func TestFetchAggBufferHits(t *testing.T) {
 	}
 }
 
-// TestFetchAggNoWaitOnReadAhead — спека «Ответ не ждёт чужой read-ahead»:
-// джоба вне опубликованного префикса в момент фон-заполнения обслуживается
-// монолитным порядком, не дожидаясь заблокированного фона.
+// TestFetchAggNoWaitOnReadAhead — спека «Ответ не ждёт чужой read-ahead»
+// (в ред. живого трафика, итерация 3): джоба вне префикса ЧУЖОГО окна
+// (фон таргетит другое) — монолит НЕМЕДЛЕННО; джоба вне префикса СВОЕГО
+// окна-цели ждёт фронт ограниченно (бюджет fillWait) и при застрявшем
+// фронте всё же уходит монолитом — завершения фона ожидание не превышает.
 func TestFetchAggNoWaitOnReadAhead(t *testing.T) {
 	p, backend, store, idx := newAggTestProvider(t, true)
 	data := patternBytes(8 << 20)
@@ -353,6 +355,7 @@ func TestFetchAggNoWaitOnReadAhead(t *testing.T) {
 		t.Fatalf("index put: %v", err)
 	}
 	a := p.fetchAgg
+	a.opt.fillWait = 300 * time.Millisecond // бюджет ожидания фронта — тестовый
 	t.Cleanup(a.resetAll)
 
 	// Якорь [0, 4 МиБ), префикс 32 КиБ.
@@ -370,44 +373,67 @@ func TestFetchAggNoWaitOnReadAhead(t *testing.T) {
 		t.Fatal("фон-заполнение не активно — сценарий не воспроизведён")
 	}
 
-	// Джоба вне опубликованного префикса: монолит БЕЗ ожидания фона (гейт
-	// держится) — ответ передан фильтру.
-	job := aggJob(63, 6300, 3500<<10, 4096)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handleFetchData(context.Background(), p, job)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		close(gate)
-		t.Fatal("джоба ждала фон-заполнение (нарушение I4)")
+	// Попадание в пределах фронта: окно 1, RA-окно 2 [4, 8 МиБ) создаётся
+	// (вторая половина); фронт в момент джобы не нужен — диапазон покрыт.
+	handleFetchData(context.Background(), p, aggJob(63, 6300, 5<<20/2, 32<<10)) // 2.5 МиБ
+	if st := aggState(a, 6300); len(st.windows) != 2 {
+		t.Fatalf("RA-окно не создано: windows=%d", len(st.windows))
+	}
+
+	// ЧУЖОЕ окно: джоба в спане окна 2 (фон таргетит окно 1) — монолит
+	// НЕМЕДЛЕННО, без какого-либо ожидания.
+	jobForeign := aggJob(63, 6300, 5<<20, 4096)
+	start := time.Now()
+	handleFetchData(context.Background(), p, jobForeign)
+	if el := time.Since(start); el > time.Second {
+		t.Errorf("джоба чужого окна ждала %s — ожидается немедленный монолит", el.Truncate(time.Millisecond))
 	}
 	calls := store.transferCalls()
-	if len(calls) != 3 {
-		t.Fatalf("ответов = %d, ожидается 3", len(calls))
-	}
-	if c := calls[2]; c.status != cfapi.StatusSuccess || c.offset != job.RequiredOffset || !bytes.Equal(c.data, data[c.offset:c.offset+c.length]) {
-		t.Errorf("монолитный ответ: status=%#x offset=%d", uint32(c.status), c.offset)
+	// Ответов 4: якорь, intent-джоба, попадание 2.5 МиБ, монолит чужого окна.
+	if len(calls) != 4 || calls[3].status != cfapi.StatusSuccess || !cOffsetIs(calls[3], jobForeign.RequiredOffset) || !bytes.Equal(calls[3].data, data[calls[3].offset:calls[3].offset+calls[3].length]) {
+		t.Fatalf("монолитный ответ чужого окна: %d ответов", len(calls))
 	}
 	if backend.openCount() != 2 {
-		t.Errorf("открытий backend = %d, ожидается 2 (хэндл агрегатора + монолит)", backend.openCount())
+		t.Errorf("открытий backend = %d, ожидается 2 (хэндл агрегатора + монолит чужого окна)", backend.openCount())
 	}
-	// Фон всё ещё заблокирован: окно не дочитано, байты не растут.
+	if s := a.snapshot(); s.Misses == 0 {
+		t.Error("джоба чужого окна не учтена промахом агрегатора")
+	}
+
+	// СВОЁ окно-цель застрявшего фронта: джоба вне префикса ждёт БЮДЖЕТ
+	// (300 мс) и, не дождавшись (фон стоит на гейте), уходит монолитом.
+	jobSelf := aggJob(63, 6300, 3500<<10, 4096)
+	start = time.Now()
+	handleFetchData(context.Background(), p, jobSelf)
+	el := time.Since(start)
+	if el < 200*time.Millisecond {
+		t.Errorf("джоба своего окна не ждала фронт: %s — ожидается ожидание в рамках бюджета", el.Truncate(time.Millisecond))
+	}
+	if el > 5*time.Second {
+		t.Errorf("джоба своего окна ждала %s — завершения фона ждать нельзя (I4)", el.Truncate(time.Millisecond))
+	}
+	calls = store.transferCalls()
+	if len(calls) != 5 || calls[4].status != cfapi.StatusSuccess || !bytes.Equal(calls[4].data, data[calls[4].offset:calls[4].offset+calls[4].length]) {
+		t.Fatalf("монолитный ответ своего окна после бюджета: %d ответов", len(calls))
+	}
+	if backend.openCount() != 3 {
+		t.Errorf("открытий backend = %d, ожидается 3 (+ монолит своего окна)", backend.openCount())
+	}
+	// Фон всё ещё заблокирован: окно не дочитано.
 	if f := backend.openedOf("/nora.bin"); f.bytesRead() >= 4<<20 {
 		t.Errorf("фон дочитал окно при держащемся гейте: bytes=%d", f.bytesRead())
 	}
-	s := a.snapshot()
-	if s.Misses == 0 {
-		t.Error("джоба вне префикса не учтена промахом агрегатора")
-	}
-	// Снятие гейта: фон дочитывает окно.
+	// Снятие гейта: фон дочитывает окна поезда.
 	close(gate)
 	waitFor(t, func() bool {
 		st := aggState(a, 6300)
-		return len(st.windows) == 1 && (st.windows[0].eof || st.windows[0].filled >= st.windows[0].size)
+		return !st.filling
 	})
+}
+
+// cOffsetIs — offset ответа равен ожидаемому (читаемость проверок выше).
+func cOffsetIs(c transferCall, want int64) bool {
+	return c.offset == want
 }
 
 // TestFetchAggBulkUnchanged — спека «Bulk-джоба не агрегируется»: джоба
@@ -572,7 +598,7 @@ func TestFetchAggIntentThreshold(t *testing.T) {
 // файл не более 4 окон (≤ 16 МиБ), далее — монолит.
 func TestFetchAggReadAhead(t *testing.T) {
 	p, backend, store, idx := newAggTestProvider(t, true)
-	data := patternBytes(24 << 20)
+	data := patternBytes(32 << 20)
 	backend.files["/ra.bin"] = data
 	if err := idx.Put(67, "/ra.bin"); err != nil {
 		t.Fatalf("index put: %v", err)
@@ -586,18 +612,12 @@ func TestFetchAggReadAhead(t *testing.T) {
 	handleFetchData(context.Background(), p, aggJob(67, 6700, 7<<20+(1<<20)/2, 32<<10))  // 7.5 МиБ → окно 3
 	handleFetchData(context.Background(), p, aggJob(67, 6700, 11<<20+(1<<20)/2, 32<<10)) // 11.5 МиБ → окно 4 + intent
 	waitFor(t, func() bool { st := aggState(a, 6700); return len(st.windows) == 4 && !st.filling })
-	handleFetchData(context.Background(), p, aggJob(67, 6700, 15<<20+(1<<20)/2, 32<<10)) // 15.5 МиБ — пятого окна нет (I2)
+	// 15.5 МиБ — в спане окна 4: RA-попытка на капе ПЕРЕСТРАИВАЕТ поезд
+	// (итерация 3) — окно 1 [0, 4 МиБ) целиком позади курсора уступает место
+	// окну 5 [16, 20 МиБ); I2 (≤ 4 окон) соблюдён.
+	handleFetchData(context.Background(), p, aggJob(67, 6700, 15<<20+(1<<20)/2, 32<<10))
 
-	st := aggState(a, 6700)
-	if len(st.windows) != 4 {
-		t.Fatalf("окон = %d, ожидается 4 (I2: ≤ 4 на файл)", len(st.windows))
-	}
-	for i, w := range st.windows {
-		want := int64(i) * 4 << 20
-		if w.off != want {
-			t.Errorf("окно %d: off=%d, ожидается %d", i, w.off, want)
-		}
-	}
+	assertTrainOffs(t, a, 6700, []int64{4, 8, 12, 16})
 	calls := store.transferCalls()
 	if len(calls) != 5 {
 		t.Fatalf("ответов = %d, ожидается 5", len(calls))
@@ -611,14 +631,58 @@ func TestFetchAggReadAhead(t *testing.T) {
 	if backend.openCount() != 1 {
 		t.Errorf("открытий backend = %d, ожидается 1", backend.openCount())
 	}
-	// Джоба за спаном четвёртого окна (файл 24 МиБ): окно уже не создастся
-	// (лимит на файл) — монолит.
+
+	// Джоба в спане нового окна 5 — обслужена кэш-хэндлом (не монолит);
+	// её intent-чанк и RA-попытка перестраивают поезд ещё на шаг
+	// (окно 2 [4, 8 МиБ) уступает место окну 6 [20, 24 МиБ)).
 	handleFetchData(context.Background(), p, aggJob(67, 6700, 19<<20, 32<<10))
-	if st := aggState(a, 6700); len(st.windows) != 4 {
-		t.Errorf("после лимита окон стало %d, ожидается 4", len(st.windows))
+	calls = store.transferCalls()
+	if len(calls) != 6 || calls[5].status != cfapi.StatusSuccess || !bytes.Equal(calls[5].data, data[19<<20:19<<20+32<<10]) {
+		t.Fatalf("джоба за спаном старых окон не обслужена окном: %d ответов", len(calls))
 	}
-	if backend.openCount() != 2 {
-		t.Errorf("монолит за лимитом окон открыл не свой хэндл: opens=%d", backend.openCount())
+	if backend.openCount() != 1 {
+		t.Errorf("поезд обслуживает новый спан открытием backend: opens=%d", backend.openCount())
+	}
+	waitFor(t, func() bool { st := aggState(a, 6700); return len(st.windows) == 4 && !st.filling })
+	assertTrainOffs(t, a, 6700, []int64{8, 12, 16, 20})
+
+	// Ещё шаг: якорь за спаном поезда — окно 3 [8, 12 МиБ) уступает место
+	// окну [24, 28 МиБ); moov-паттерн (seek за спан) сразу якорится.
+	handleFetchData(context.Background(), p, aggJob(67, 6700, 25<<20, 32<<10))
+	calls = store.transferCalls()
+	if len(calls) != 7 || calls[6].status != cfapi.StatusSuccess || !bytes.Equal(calls[6].data, data[25<<20:25<<20+32<<10]) {
+		t.Fatalf("якорь за спаном поезда не обслужен: %d ответов", len(calls))
+	}
+	waitFor(t, func() bool { st := aggState(a, 6700); return len(st.windows) == 4 && !st.filling })
+	// Якорь — на off джобы (25 МиБ), не на сетке: {12, 16, 20, 25} МиБ.
+	assertTrainOffs(t, a, 6700, []int64{12, 16, 20, 25})
+	if backend.openCount() != 1 {
+		t.Errorf("перестройка поезда открыла backend: opens=%d", backend.openCount())
+	}
+}
+
+// assertTrainOffs — окна файла ровно на ожидаемых смещениях (I2: ≤ 4, поезд).
+func assertTrainOffs(t *testing.T, a *fetchAggregator, key int64, wantOffsMiB []int64) {
+	t.Helper()
+	st := aggState(a, key)
+	if len(st.windows) != len(wantOffsMiB) {
+		t.Fatalf("окон = %d, ожидается %d (%v MiB)", len(st.windows), len(wantOffsMiB), wantOffsMiB)
+	}
+	got := make([]int64, 0, len(st.windows))
+	for _, w := range st.windows {
+		got = append(got, w.off)
+	}
+	for _, want := range wantOffsMiB {
+		wantAbs := want * (1 << 20)
+		found := false
+		for _, g := range got {
+			if g == wantAbs {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("окна поезда = %v, ожидается наличие off=%d МиБ", got, want)
+		}
 	}
 }
 
@@ -1115,5 +1179,137 @@ func TestFetchAggEventsResetByIno(t *testing.T) {
 	}
 	if backend.fileAt(2).closeCalls() != 0 {
 		t.Errorf("хэндл закрыт при чужом inode FILE_WRITTEN: closes=%d", backend.fileAt(2).closeCalls())
+	}
+}
+
+// TestFetchAggWaitFillFrontHit — спека «Джоба ждёт фронт заполнения своего
+// окна ограниченно» (итерация 3): джоба вне префикса СВОЕГО окна-цели ждёт
+// публикации порций (fillProgress) и отвечается из буфера без backend-хода,
+// как только фронт докрывает диапазон.
+func TestFetchAggWaitFillFrontHit(t *testing.T) {
+	a := newFetchAggregator(defaultAggOptions())
+	t.Cleanup(a.resetAll)
+	backend := &aggTestBackend{files: map[string][]byte{"/front.bin": patternBytes(8 << 20)}}
+	const key = int64(93)
+
+	if _, oc := aggServe(a, backend, "/front.bin", key, 93, 0, 32<<10); oc != aggOpened {
+		t.Fatalf("якорь: outcome=%d", oc)
+	}
+	// Гейт ДО intent-джобы: первая же порция фона (off ≈ 1.06 МиБ ≥ 1.05 МиБ)
+	// встаёт детерминированно — инстантный фейковый backend не перегонит фронт.
+	gate := backend.fileAt(0).setGate((105 << 20) / 100)
+	// Intent: продление + синхронный чанк 1 МиБ (off 64 КиБ < гейта — читается)
+	// + старт фона; фронт замерает на 1.0625 МиБ.
+	if _, oc := aggServe(a, backend, "/front.bin", key, 93, 32<<10, 32<<10); oc != aggExtended {
+		t.Fatalf("intent-джоба: outcome=%d", oc)
+	}
+	waitFor(t, func() bool {
+		st := aggState(a, key)
+		return len(st.windows) == 1 && st.windows[0].filled >= 1<<20 && st.filling
+	})
+
+	// Джоба за фронтом (1.05 МиБ > 1.0625 МиБ — локальный конец 1.08 МиБ):
+	// ждёт публикации порции СВОЕГО окна; через 150 мс гейт снимается — фронт
+	// докрывает диапазон — HIT из буфера, backend не открывался.
+	time.AfterFunc(150*time.Millisecond, func() { close(gate) })
+	start := time.Now()
+	dst, oc := aggServe(a, backend, "/front.bin", key, 93, (105<<20)/100, 32<<10)
+	el := time.Since(start)
+	if oc != aggHit {
+		t.Fatalf("outcome = %d, ожидается aggHit (езда на фронте своего окна)", oc)
+	}
+	if !bytes.Equal(dst, backend.files["/front.bin"][(105<<20)/100:(105<<20)/100+32<<10]) {
+		t.Error("данные фронта не совпали с backend")
+	}
+	if el < 100*time.Millisecond {
+		t.Errorf("джоба не ждала фронт: %s — ожидается ожидание до публикации порции", el.Truncate(time.Millisecond))
+	}
+	if backend.openCount() != 1 {
+		t.Errorf("открытий backend = %d, ожидается 1 (hit без монолита)", backend.openCount())
+	}
+	if s := a.snapshot(); s.Hits == 0 || s.Misses != 0 {
+		t.Errorf("счётчики: hits=%d misses=%d, ожидается попадание без промаха", s.Hits, s.Misses)
+	}
+}
+
+// TestFetchAggWindowTrainAdvance — регресс прод-дефекта застывшего поезда
+// (итерация 3): последовательное чтение 40 МиБ через 64К-джобы — поезд окон
+// переезжает за курсором (старые позади курсора уступают место новым якорям),
+// hits доминируют, miss-шторма нет, I2 (≤ 4 окон) соблюдён на каждом шаге.
+func TestFetchAggWindowTrainAdvance(t *testing.T) {
+	a := newFetchAggregator(defaultAggOptions())
+	t.Cleanup(a.resetAll)
+	const total = 40 << 20
+	const jobLen = 64 << 10
+	backend := &aggTestBackend{files: map[string][]byte{"/train.bin": patternBytes(48 << 20)}}
+	const key = int64(95)
+
+	var hits, opened, extended, misses int
+	const jobs = int(total / jobLen)
+	for i := 0; i < jobs; i++ {
+		off := int64(i) * jobLen
+		dst, oc := aggServe(a, backend, "/train.bin", key, 95, off, jobLen)
+		switch oc {
+		case aggHit:
+			hits++
+		case aggOpened:
+			opened++
+		case aggExtended:
+			extended++
+		case aggMiss:
+			misses++
+		default:
+			t.Fatalf("джоба %d: неожиданный outcome=%d", i, oc)
+		}
+		// Байт-в-байт на выборке и на каждом 32-м шаге: поезд не портит данные.
+		if i%32 == 0 || i == jobs-1 {
+			if !bytes.Equal(dst, backend.files["/train.bin"][off:off+jobLen]) {
+				t.Fatalf("джоба %d (off=%d): данные не совпали с backend", i, off)
+			}
+		}
+		// I2 на каждом шаге: на файле не более 4 окон.
+		if st := aggState(a, key); len(st.windows) > 4 {
+			t.Fatalf("джоба %d: окон %d > 4 (I2 нарушен)", i, len(st.windows))
+		}
+	}
+
+	st := a.snapshot()
+	if st.Hits != int64(hits) || st.Misses != int64(misses) {
+		t.Fatalf("счётчики расходятся с исходами: hits=%d/%d misses=%d/%d", st.Hits, hits, st.Misses, misses)
+	}
+	if hits < 580 {
+		t.Errorf("hits = %d из %d — hits должны доминировать в последовательном чтении", hits, jobs)
+	}
+	if misses > 30 {
+		t.Errorf("misses = %d — miss-шторма быть не должно (порог 30)", misses)
+	}
+	if opened+extended == 0 {
+		t.Fatal("якорей/продлений нет — поезд не строился")
+	}
+	// Поезд переезжал: окон создано заметно больше начальных 4+RA.
+	if st.Opens < 10 {
+		t.Errorf("opens = %d — ожидается ≥ 10 (переезд поезда за курсором 40 МиБ)", st.Opens)
+	}
+	// Фон ехал вместе с поездом (read-ahead живых окон).
+	if st.FillBytes == 0 {
+		t.Error("fillBytes = 0 — фон не заполнял окна поезда")
+	}
+	// Глобальный LRU не должен был вмешаться (4 окна файла < лимита 8).
+	if st.Evictions != 0 {
+		t.Errorf("evictions = %d — глобальное вытеснение не ожидалось", st.Evictions)
+	}
+	if bufCount, _ := aggBuffers(a); bufCount > 8 {
+		t.Errorf("буферов %d > лимита 8 (I1 нарушен)", bufCount)
+	}
+	// Инвариант финала: ≤ 4 окон, файл жив; следующий шаг чтения — снова hit.
+	if stt := aggState(a, key); len(stt.windows) > 4 || !stt.exists {
+		t.Fatalf("финал: windows=%d exists=%v", len(stt.windows), stt.exists)
+	}
+	dst, oc := aggServe(a, backend, "/train.bin", key, 95, total, jobLen)
+	if oc != aggHit && oc != aggExtended && oc != aggOpened {
+		t.Fatalf("джоба за 40 МиБ: outcome=%d — чтение любого объёма не должно навсегда уходить в монолит", oc)
+	}
+	if !bytes.Equal(dst, backend.files["/train.bin"][total:total+jobLen]) {
+		t.Error("данные за 40 МиБ не совпали с backend")
 	}
 }
