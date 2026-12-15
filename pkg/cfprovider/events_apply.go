@@ -726,6 +726,13 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 		e.incCounter(cntNoop)
 		return verdictNoop
 	}
+	// Сброс окон агрегации fetch (change add-fetch-aggregator, design.md D11):
+	// событие дошло сюда только при расхождении с версией события — ниже
+	// контент записи backend заменяется; окна файла с прежним содержимым
+	// устаревают. Ложный сброс (skip-ветка) стоит одного re-open ~70 мс.
+	if e.p.fetchAgg != nil {
+		e.p.fetchAgg.resetByIno(ev.GetInode())
+	}
 	if !st.inSync {
 		// правленная запись: конфликтная копия (pinned уходит с ней —
 		// решение № 6), затем создание записи версии события
@@ -1017,6 +1024,12 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 		e.incCounter(cntConflict)
 		logger.Warnf("events apply FILE_DELETED: path holds another identity; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
+	}
+	// Сброс окон агрегации fetch (change add-fetch-aggregator, design.md D11):
+	// файл удаляется/заменяется ниже (включая surviving-edit — контент
+	// меняется довыгрузкой); окна с прежним содержимым устаревают.
+	if e.p.fetchAgg != nil {
+		e.p.fetchAgg.resetByIno(ev.GetInode())
 	}
 	local := localJoin(e.p.root, rel)
 	parentRel, name := splitEventPath(rel)

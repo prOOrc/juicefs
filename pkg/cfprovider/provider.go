@@ -59,6 +59,12 @@ const DefaultFetchWorkers = 4
 // крупнее ~100 МБ на медленном backend — таймаут 15 минут на стенде).
 const DefaultFetchWatchdogTimeout = 60 * time.Second
 
+// DefaultFetchAggWindows — глобальный лимит окон агрегации fetch по умолчанию
+// (change add-fetch-aggregator, design.md D5: 8 × 4 МиБ = 32 МиБ памяти,
+// минимум 4); единая точка правды для флага --fetch-agg-windows serve
+// (значение по умолчанию) и New. Переопределяется WithFetchAggWindows.
+const DefaultFetchAggWindows = 8
+
 // Provider — провайдер Cloud Files API (design.md): проверка регистрации,
 // единственный экземпляр (именованный mutex), подключение
 // CfConnectSyncRoot с таблицей callback'ов; с подключённым data path
@@ -102,6 +108,14 @@ type Provider struct {
 	// add-fetch-diagnostics, design.md D2): инкремент на started-записи
 	// handleFetchData, декремент defer'ом; значение — в каждой FETCH_JOB.
 	fetchInflight atomic.Int64
+
+	// Агрегация мелких fetch-джоб (change add-fetch-aggregator, design.md
+	// D8/D10): fetchAgg — агрегатор пер-файловых окон (nil — выключено,
+	// дефолт --fetch-aggregate OFF: прежний монолит без изменений);
+	// fetchAggWindows — глобальный лимит окон (--fetch-agg-windows,
+	// дефолт DefaultFetchAggWindows, минимум 4). Опции — до Start.
+	fetchAgg        *fetchAggregator
+	fetchAggWindows int
 
 	// Пул выгрузки (этап 5, design.md D8/D9): istore — CfAPI-операции
 	// плейсхолдеров write-пути (PlaceholderState/SetInSync), ibackend —
@@ -341,6 +355,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		ingestFinalizeBudget: ingestFinalizeBudget,
 		stopWait:             ingestStopWait,
 		fetchWatchdogTimeout: DefaultFetchWatchdogTimeout,
+		fetchAggWindows:      DefaultFetchAggWindows,
 		selfEventUntil:       make(map[string]time.Time),
 		selfMutations:        make(map[string]*selfMutationRecord),
 		selfRenameUntil:      make(map[string]time.Time),
@@ -446,6 +461,47 @@ func (p *Provider) WithIngestWorkers(n int) *Provider {
 		n = 1
 	}
 	p.ingestWorkers = n
+	return p
+}
+
+// WithFetchAggregate включает агрегацию мелких FETCH_DATA-джоб (change
+// add-fetch-aggregator, design.md D8; флаг serve --fetch-aggregate, дефолт
+// OFF — прежний монолит без изменений: приёмка A/B на одном билде, перевод
+// в ON — отдельное решение владельца после цифр стенда). Создаёт агрегатор
+// с текущим fetchAggWindows и вешает сброс окон на удаление сессии файла
+// из реестра по любой причине (design.md D7). Опции — до Start.
+func (p *Provider) WithFetchAggregate(on bool) *Provider {
+	if !on || p.fetchAgg != nil {
+		return p
+	}
+	opt := defaultAggOptions()
+	opt.maxWindows = p.fetchAggWindows
+	p.fetchAgg = newFetchAggregator(opt)
+	// Сброс окон при удалении/сбросе сессии файла (design.md D7, спека
+	// «Границы и сброс»): Hydrate-поток и on-the-fly unpin — все удаления
+	// проходят hydrationRegistry.remove; ложный сброс стоит одного
+	// re-open ~70 мс (design.md D1).
+	if p.hydration != nil {
+		p.hydration.onRemove = func(fileKey int64) {
+			p.fetchAgg.resetFile(fileKey, aggResetSession)
+		}
+	}
+	return p
+}
+
+// WithFetchAggWindows задаёт глобальный лимит окон агрегации (change
+// add-fetch-aggregator, design.md D5; флаг serve --fetch-agg-windows):
+// 8 × 4 МиБ = 32 МиБ памяти на буферы по умолчанию; минимум 4. Если
+// агрегатор уже создан (WithFetchAggregate раньше) — лимит применяется к
+// нему. Опции — до Start.
+func (p *Provider) WithFetchAggWindows(n int) *Provider {
+	if n < fetchAggMinWindows {
+		n = fetchAggMinWindows
+	}
+	p.fetchAggWindows = n
+	if p.fetchAgg != nil {
+		p.fetchAgg.opt.maxWindows = n
+	}
 	return p
 }
 
@@ -592,6 +648,13 @@ func (p *Provider) Stop() error {
 	}
 	p.stopMu.Unlock()
 	p.awaitWorkers()
+	// Сброс окон агрегации ПОСЛЕ остановки воркеров (change
+	// add-fetch-aggregator, T3: shutdown → resetAll): джобы не отвечаются,
+	// фон-заполнения остановлены и дожидается, хэндлы закрыты, буферы
+	// отброшены. Фон-горутины агрегатора в wg не входят — ожидание внутри.
+	if p.fetchAgg != nil {
+		p.fetchAgg.resetAll()
+	}
 	// stopCtx не протекает за Stop (ревью P3): на обычном пути он не
 	// отменялся и жил до следующего Start; после awaitWorkers ни один
 	// bounded-контекст не жив — отмена безопасна на обоих путях.

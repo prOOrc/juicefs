@@ -5,37 +5,37 @@
 
 ## 1. Реализация
 
-- [ ] T1 `pkg/cfprovider/fetch_aggregator.go`: типы `fetchAggregator`/`aggFile`/
+- [x] T1 `pkg/cfprovider/fetch_aggregator.go`: типы `fetchAggregator`/`aggFile`/
   `aggHandle`/`aggWindow` + `newFetchAggregator/serve/resetFile/resetAll/snapshot`
   по design.md D10 (окно-якорь, растущий префикс, intent-порог 64КиБ, RA ≤4 окон,
   free-list буферов, TTL 60с, LRU, fillSem≤2, порядок блокировок a.mu→h.mu).
   Проверка: юнит-тесты на фейках (fetchFile в памяти, программные задержки open,
   короткие чтения, EOF, ошибки) — все 11 сценариев спеки как тесты
   TestFetchAgg* (fetchagg_test.go) [НОВЫЕ ТЕСТЫ].
-- [ ] T2 Хуки fetch.go: вынос open-последовательности в `openFetchFile`
+- [x] T2 Хуки fetch.go: вынос open-последовательности в `openFetchFile`
   (fetch.go:637-659, readFetch пользуется тем же хелпером — поведение не
   меняется); переключатель перед readFetch (fetch.go:328) с guard
   `session == nil && len < B`; хвост после TransferData (fetch.go:380) без
   изменений. Проверка: агрегатор OFF — путь readFetch побайтно прежний
   [НОВЫЙ ТЕСТ TestFetchAggDisabledUnchanged].
-- [ ] T3 Флаги `--fetch-aggregate` (default OFF) и `--fetch-agg-windows`
+- [x] T3 Флаги `--fetch-aggregate` (default OFF) и `--fetch-agg-windows`
   (default 8) по образцу `--hydration-workers` (cmd/clouddrive.go:181, 813,
   provider.go:53); shutdown — `resetAll` после остановки воркеров; `resetFile`
   на удалении сессии (hydration.go, все причины) и на cancel FETCH_DATA;
   сброс на события изменения/удаления файла (events → resetFile) — D11.
   Проверка: TestFetchAggResetOnSessionRemove [НОВЫЙ ТЕСТ].
-- [ ] T4 Диагностика: FETCH_AGG (редкие события) + счётчики + FETCH_AGG_SUMMARY
+- [x] T4 Диагностика: FETCH_AGG (редкие события) + счётчики + FETCH_AGG_SUMMARY
   ≤1/5с в fetch_diagnostics.go (формат FETCH_JOB). Проверка:
   TestFetchAggDiagnostics [НОВЫЙ ТЕСТ].
 
 ## 2. Верификация
 
-- [ ] 2.1 `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -buildvcs=false .`
-- [ ] 2.2 `CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/ ./cmd/`
-- [ ] 2.3 `CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/ -count=1` — полный пакет (вкл. 30 тестов add-explicit-self-hydration, тесты (а) и FETCH_AGG).
-- [ ] 2.4 `CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./cmd/ -run TestClouddrive -count=1` — cmd-регресс.
-- [ ] 2.5 `openspec validate add-fetch-aggregator --strict` — зелёный.
-- [ ] 2.6 gofmt изменённых файлов (CRLF-checkout — проверка по LF-нормализованному содержимому).
+- [x] 2.1 `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -buildvcs=false .`
+- [x] 2.2 `CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/ ./cmd/`
+- [x] 2.3 `CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/ -count=1` — полный пакет (вкл. 30 тестов add-explicit-self-hydration, тесты (а) и FETCH_AGG).
+- [x] 2.4 `CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./cmd/ -run TestClouddrive -count=1` — cmd-регресс.
+- [x] 2.5 `openspec validate add-fetch-aggregator --strict` — зелёный.
+- [x] 2.6 gofmt изменённых файлов (CRLF-checkout — проверка по LF-нормализованному содержимому).
 
 ## 3. Стенд-приёмка (A/B, один билд, флаг OFF/ON)
 

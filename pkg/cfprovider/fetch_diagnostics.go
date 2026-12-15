@@ -283,3 +283,44 @@ func logRevalidateHydrateEnd(fileID uint64, size int64, hasDeadline bool, remain
 	}
 	logRevalidate(fileID, "hydrate-end", size, hasDeadline, remaining, read, elapsed.Milliseconds(), errText)
 }
+
+// --- FETCH_AGG (change add-fetch-aggregator, design.md D9): полные записи ---
+// --- только на редкие события; buffer-hit — счётчики + сводка ≤ 1/5 c.    ---
+
+// fetchAggWindowOpenText — чистая сборка записи открытия окна (якорь или
+// read-ahead вперёд, ra=): файл, якорь, размер, признак RA-окна.
+func fetchAggWindowOpenText(fileID uint64, off, size int64, ra bool) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=window-open off=%d size=%d ra=%t", fileID, off, size, ra)
+}
+
+// fetchAggReadAheadStartedText — чистая сборка записи старта фон-заполнения
+// файла (intent подтверждён): файл и позиция курсора.
+func fetchAggReadAheadStartedText(fileID uint64, off int64) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=read-ahead-started off=%d", fileID, off)
+}
+
+// fetchAggEvictText — чистая сборка записи вытеснения файла по глобальному
+// лимиту окон: причина и число освобождённых окон.
+func fetchAggEvictText(fileID uint64, reason string, windows int) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=evict reason=%s windows=%d", fileID, reason, windows)
+}
+
+// fetchAggFillErrorText — чистая сборка записи ошибки фон-заполнения (Warn):
+// файл, offset порции, текст ошибки.
+func fetchAggFillErrorText(fileID uint64, off int64, errText string) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=fill-error off=%d err=%s", fileID, off, errText)
+}
+
+// fetchAggResetText — чистая сборка записи сброса состояния файла: причина
+// (session/cancel/file-change/ttl/shutdown) и число освобождённых окон.
+func fetchAggResetText(fileID uint64, reason string, windows int) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=reset reason=%s windows=%d", fileID, reason, windows)
+}
+
+// fetchAggSummaryText — чистая сборка FETCH_AGG_SUMMARY (из sweep, ≤ 1/5 c,
+// design.md D9): счётчики попаданий/продлений/промахов/фона/вытеснений и
+// живые окна/файлы.
+func fetchAggSummaryText(st aggStats, windows, files int) string {
+	return fmt.Sprintf("FETCH_AGG_SUMMARY hits=%d hitBytes=%d opens=%d extends=%d misses=%d syncBytes=%d fillBytes=%d fillErrs=%d evictions=%d windows=%d files=%d",
+		st.Hits, st.HitBytes, st.Opens, st.Extends, st.Misses, st.SyncReadBytes, st.FillBytes, st.FillErrors, st.Evictions, windows, files)
+}

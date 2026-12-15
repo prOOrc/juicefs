@@ -194,6 +194,27 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "watchdog timeout for a single FETCH_DATA hydration job in serve; a job without a terminal answer within this limit is logged as fetch-watchdog (a unit is REQUIRED, e.g. 15m or 90s — a bare 15 means 15 nanoseconds)",
 			},
 			&cli.BoolFlag{
+				// Агрегация мелких FETCH_DATA (serve, change
+				// add-fetch-aggregator, design.md D8): пер-файловые окна 4 МиБ
+				// с read-ahead — 4КБ-джобы непрогретых плейсхолдеров
+				// отвечаются из буфера вместо полного цикла open+probe+ACK
+				// на каждую (cldflt 26300 дробит самочтение до ~12 КиБ/с).
+				// По умолчанию выключена — прежний монолит без изменений
+				// (приёмка A/B на одном билде OFF/ON; перевод дефолта в ON —
+				// отдельное решение владельца после цифр стенда). На родителе —
+				// как все флаги команды (reorderOptions/parent-chain).
+				Name:  "fetch-aggregate",
+				Usage: "for serve: aggregate small FETCH_DATA jobs into per-file 4 MiB windows with read-ahead (default off — monolithic per-job reads)",
+			},
+			&cli.IntFlag{
+				// Глобальный лимит окон агрегации (serve, change
+				// add-fetch-aggregator, design.md D5): 8 × 4 МиБ = 32 МиБ
+				// памяти на буферы; минимум 4. С вытеснением LRU и TTL 60 с.
+				Name:  "fetch-agg-windows",
+				Value: cfprovider.DefaultFetchAggWindows,
+				Usage: "global limit of fetch aggregation windows in serve (each window buffers 4 MiB of RAM; minimum 4; evicted LRU when exceeded)",
+			},
+			&cli.BoolFlag{
 				// Guard неявной само-гидрации (serve, change
 				// add-explicit-self-hydration, design.md C5): CF_CONNECT_FLAG_
 				// BLOCK_SELF_IMPLICIT_HYDRATION (0x8) — фильтр блокирует
@@ -810,7 +831,7 @@ func cloudDriveServe(c *cli.Context) error {
 	// изменений и распространение операций в backend (задача 5.6);
 	// --block-self-implicit-hydration включает guard неявной само-гидрации
 	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

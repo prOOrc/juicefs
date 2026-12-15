@@ -325,7 +325,16 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 			return
 		}
 	}
-	status, buf, length, delivered, release := p.readFetch(ctx, job, diag, sess)
+	// Обслуживание джобы: окно агрегации (change add-fetch-aggregator,
+	// guard «session == nil && len < B» в fetchOrRead) или прежний монолит.
+	status, buf, length, delivered, release := p.fetchOrRead(ctx, job, diag, sess)
+	// Сброс окон агрегации при отмене задания (change add-fetch-aggregator,
+	// спека «Границы и сброс состояния агрегации»): CANCEL_FETCH_DATA, дошедший
+	// до джобы (до старта или между порциями), сбрасывает пер-файловое
+	// состояние; ложный сброс стоит одного re-open ~70 мс (design.md D1).
+	if job.Cancel.Load() && p.fetchAgg != nil {
+		p.fetchAgg.resetFile(job.FileKey, aggResetCancel)
+	}
 	if status == cfapi.StatusSuccess {
 		phase.Store("read-ok")
 		logger.Debugf("fetch %s: fetch-phase=read-ok len=%d", job.Path, length)
@@ -588,6 +597,97 @@ func (p *Provider) pinnedStillOf(path string) (pinned, definite bool) {
 	return info.PinState == cfapi.PinStatePinned, true
 }
 
+// fetchPathOf — резолв пути задания по inode: карта индекса, промах —
+// ResolveIno с подъёмом по родителям (U12). Общий для readFetch и хука
+// агрегации (change add-fetch-aggregator): агрегатору путь нужен ДО решения
+// об открытии — буферные попадания открывать backend не должны. ResolveIno
+// кеширует найденный путь в карту — стоимость на джобу после первого промаха
+// сводится к lookup.
+func (p *Provider) fetchPathOf(ctx context.Context, fileID uint64) (string, bool) {
+	path, ok := p.idx.Path(fileID)
+	if !ok {
+		path, ok = p.idx.ResolveIno(ctx, fileID)
+	}
+	return path, ok
+}
+
+// openFetchFile — общий хелпер открытия backend fetch-путей (change
+// add-fetch-aggregator, design.md D3): резолв пути (fetchPathOf) и Open через
+// fbackend (MODE_MASK_R — FEK-семантика по построению). Возврат: mctx
+// (Cancel — на вызывающем, после Close), открытый файл, путь. status !=
+// StatusSuccess — diag.readErr и логи выставлены здесь: путь не разрешился →
+// StatusObjectNameNotFound, Open отказал → StatusFromErrno(errno).
+func (p *Provider) openFetchFile(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag) (mctx meta.Context, f fetchFile, path string, status cfapi.NTStatus) {
+	path, ok := p.fetchPathOf(ctx, job.FileID)
+	if !ok {
+		logger.Warnf("FETCH_DATA fileID=%d: path not resolved (index miss, no parent chain)", job.FileID)
+		diag.readErr = errors.New("path not resolved (index miss, no parent chain)")
+		return nil, nil, "", cfapi.StatusObjectNameNotFound
+	}
+	mctx = meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	// Точка таймлайна FETCH «открытие backend» (задача 1.2): длительность Open
+	// отделяет медленный backend (H4) от медленного провайдера (H1/H3).
+	openStart := time.Now()
+	f, errno := p.fbackend.Open(mctx, path)
+	openDur := time.Since(openStart).Truncate(time.Millisecond)
+	if errno != 0 {
+		logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open failed after %s: errno=%d (class=%s)", job.FileID, path, openDur, errno, filterErrorClassOf(errno))
+		diag.readErr = errno
+		return mctx, nil, path, cfapi.StatusFromErrno(errno)
+	}
+	logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open in %s", job.FileID, path, openDur)
+	return mctx, f, path, cfapi.StatusSuccess
+}
+
+// fetchOrRead — обслуживание джобы: окно агрегации (change
+// add-fetch-aggregator) или монолит readFetch. Гварды агрегатора (D7):
+// сессии нет, отмены нет, ключ файла раскрыт, границы корректны и
+// len < B — иначе прежний монолит без изменений (I6).
+func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession) (cfapi.NTStatus, []byte, int64, int64, func()) {
+	if sess == nil && p.fetchAgg != nil && !job.Cancel.Load() && job.FileKey != 0 &&
+		job.RequiredOffset >= 0 && job.RequiredLength > 0 && job.RequiredLength < p.fetchAgg.windowBytes() {
+		status, buf, length, release, ok := p.fetchAggAnswer(ctx, job)
+		if ok {
+			// diag.bytes — для терминальной FETCH_JOB (change
+			// add-fetch-diagnostics): байты джобы известны здесь.
+			diag.bytes = length
+			return status, buf, length, 0, release
+		}
+	}
+	return p.readFetch(ctx, job, diag, sess)
+}
+
+// fetchAggAnswer — ответ джобы из окна агрегации: буфер — из пула
+// (страница-выровненный, U4), байты — из окна (serve копирует в буфер джобы;
+// буфер окна никогда не уходит в TransferData, design.md D1). ok=false —
+// агрегатор не взял джобу (buf возвращён пулу) — вызывающий идёт в readFetch.
+func (p *Provider) fetchAggAnswer(ctx context.Context, job *cfapi.FetchDataJob) (cfapi.NTStatus, []byte, int64, func(), bool) {
+	a := p.fetchAgg
+	path, ok := p.fetchPathOf(ctx, job.FileID)
+	if !ok {
+		return 0, nil, 0, nil, false // монолит ответит NotFound по своим логам
+	}
+	buf, release := p.bufs.Get(int(job.RequiredLength))
+	if buf == nil {
+		return 0, nil, 0, nil, false
+	}
+	open := func(octx context.Context) (fetchFile, error) {
+		mctx := meta.WrapWithCancel(octx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+		defer mctx.Cancel()
+		f, errno := p.fbackend.Open(mctx, path)
+		if errno != 0 {
+			return nil, errno
+		}
+		return f, nil
+	}
+	outcome := a.serve(ctx, job.FileKey, job.FileID, 0, job.RequiredOffset, job.RequiredLength, buf, open)
+	if outcome == aggMiss {
+		release()
+		return 0, nil, 0, nil, false
+	}
+	return cfapi.StatusSuccess, buf, job.RequiredLength, release, true
+}
+
 // readFetch читает данные задания: путь по inode (индекс, промах —
 // ResolveIno с подъёмом по родителям, U12), чтение fetchBackend порциями
 // не больше fetchBlock с проверкой job.Cancel между порциями. Возвращает
@@ -634,28 +734,13 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 		diag.readErr = errors.New("no buffer for required length")
 		return cfapi.StatusInsufficientResources, nil, 0, 0, noRelease
 	}
-	path, ok := p.idx.Path(job.FileID)
-	if !ok {
-		path, ok = p.idx.ResolveIno(ctx, job.FileID) // подъём по родителям (U12)
+	mctx, f, path, status := p.openFetchFile(ctx, job, diag)
+	if mctx != nil {
+		defer mctx.Cancel()
 	}
-	if !ok {
-		logger.Warnf("FETCH_DATA fileID=%d: path not resolved (index miss, no parent chain)", job.FileID)
-		diag.readErr = errors.New("path not resolved (index miss, no parent chain)")
-		return cfapi.StatusObjectNameNotFound, nil, 0, 0, release
+	if status != cfapi.StatusSuccess {
+		return status, nil, 0, 0, release
 	}
-	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
-	defer mctx.Cancel()
-	// Точка таймлайна FETCH «открытие backend» (задача 1.2): длительность Open
-	// отделяет медленный backend (H4) от медленного провайдера (H1/H3).
-	openStart := time.Now()
-	f, errno := p.fbackend.Open(mctx, path)
-	openDur := time.Since(openStart).Truncate(time.Millisecond)
-	if errno != 0 {
-		logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open failed after %s: errno=%d (class=%s)", job.FileID, path, openDur, errno, filterErrorClassOf(errno))
-		diag.readErr = errno
-		return cfapi.StatusFromErrno(errno), nil, 0, 0, release
-	}
-	logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open in %s", job.FileID, path, openDur)
 	defer func() {
 		if errno := f.Close(mctx); errno != 0 {
 			logger.Warnf("FETCH_DATA %s: close: %v", path, errno)

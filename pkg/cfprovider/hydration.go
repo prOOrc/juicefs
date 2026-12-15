@@ -202,6 +202,12 @@ func wideningStateOf(effective bool) string {
 type hydrationRegistry struct {
 	mu       sync.Mutex
 	sessions map[int64][]*hydrationSession
+	// onRemove — хук после фактического удаления (change add-fetch-aggregator,
+	// design.md D7: resetFile агрегатора на удаление/сброс сессии файла ПО
+	// ЛЮБОЙ причине — Hydrate-поток, on-the-fly unpin; ложный сброс стоит
+	// одного re-open ~70 мс). Вызывается ВНЕ mu (порядок блокировок a.mu →
+	// h.mu агрегатора не должен пересекаться с mu реестра); nil — хука нет.
+	onRemove func(fileKey int64)
 }
 
 func newHydrationRegistry() *hydrationRegistry {
@@ -242,10 +248,11 @@ func (r *hydrationRegistry) addOnTheFly(fileKey int64, start, end, block int64) 
 }
 
 // remove — закрыть сессию (после завершения потока гидратации); удаляется
-// именно эта сессия — параллельные сессии файла остаются.
+// именно эта сессия — параллельные сессии файла остаются. После фактического
+// удаления вызывается onRemove (вне mu) — сброс окон агрегации файла
+// (change add-fetch-aggregator, design.md D7).
 func (r *hydrationRegistry) remove(fileKey int64, s *hydrationSession) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	list := r.sessions[fileKey]
 	for i, cur := range list {
 		if cur == s {
@@ -255,9 +262,14 @@ func (r *hydrationRegistry) remove(fileKey int64, s *hydrationSession) {
 	}
 	if len(list) == 0 {
 		delete(r.sessions, fileKey)
-		return
+	} else {
+		r.sessions[fileKey] = list
 	}
-	r.sessions[fileKey] = list
+	onRemove := r.onRemove
+	r.mu.Unlock()
+	if onRemove != nil {
+		onRemove(fileKey)
+	}
 }
 
 // lookup — сессия файла, покрывающая offset (nil — реестра нет, ключ 0 или
