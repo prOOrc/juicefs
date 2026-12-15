@@ -43,13 +43,15 @@ path.
 ### Requirement: Расширение мелких FETCH-джобов сессии явной гидратации
 
 Когда FETCH_DATA приходит для файла с активной сессией явной гидратации, запрошенный
-Length < W и Offset + Length < конец сессии, движок SHALL отвечать RESTART_HYDRATION
-с MinimumOffset = Offset и MinimumLength = min(W, конец сессии − Offset), без передачи
-данных. Guard'ы — в сценариях.
+Length < W и Offset + Length < конец сессии, движок SHALL отвечать `CfExecute` типа
+`CF_OPERATION_TYPE_RESTART_HYDRATION` (Flags = None, FsMetadata/FileIdentity — как в
+ответе, БЕЗ TransferData-данных в этом вызове), сигнализируя платформе перезапуск
+гидрации файла; размер повторных запросов определяет платформа (в SDK 26100 параметры
+RestartHydration не несут MinimumOffset/MinimumLength). Guard'ы — в сценариях.
 
 #### Scenario: Мелкий fetch в сессии
 - **WHEN** сессия покрывает [0, 216 МиБ) и FETCH_DATA пришёл с Offset 0, Length 4096
-- **THEN** RESTART_HYDRATION выпущен с MinimumOffset 0 и MinimumLength 32 МиБ
+- **THEN** RESTART_HYDRATION выпущен (Flags=None, без TransferData-данных); платформа пере-запрашивает гидрацию файла своими порциями
 - **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningDecision [НОВЫЙ ТЕСТ]
 
 #### Scenario: Хвост сессии
