@@ -89,6 +89,13 @@ type hydrationSession struct {
 	restartCap   int            // бюджет: 2×ceil(диапазон/W) + 8
 	effective    bool           // false — расширение отключено до конца сессии
 	jobs         int            // обслуженных FETCH-джобов сессии (summary T7)
+
+	// onTheFly — сессия-на-лету (мини-change c1-gap-pin-driven): создана
+	// self-fetch'ем запиненного файла (fetch.go sessionOnTheFly), а не
+	// потоком osStore.Hydrate; pin перепроверяется на следующих джобах
+	// (ленивый жизненный цикл — unpin снимает сессию). Пишется один раз
+	// при регистрации под mu.
+	onTheFly bool
 }
 
 // newHydrationSession — сессия диапазона [start, end) с блоком block:
@@ -168,6 +175,15 @@ func (s *hydrationSession) restartStats() (count, budget int) {
 	return s.restartCount, s.restartCap
 }
 
+// isOnTheFly — сессия-на-лету (self-fetch запиненного файла): такие сессии
+// перепроверяют pin перед widening-решением (fetch.go) — unpin снимает
+// сессию на первой следующей джобе файла.
+func (s *hydrationSession) isOnTheFly() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.onTheFly
+}
+
 // wideningStateOf — значение widening= в HYDRATE_SUMMARY/FETCH_JOB-тексте:
 // on — расширение активно, off — отключено (неэффективность/бюджет).
 func wideningStateOf(effective bool) string {
@@ -197,6 +213,30 @@ func (r *hydrationRegistry) add(fileKey int64, start, end, block int64) *hydrati
 	s := newHydrationSession(start, end, block)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.sessions[fileKey] = append(r.sessions[fileKey], s)
+	return s
+}
+
+// addOnTheFly — открыть сессию-НА-ЛЕТУ (change add-session-on-the-fly):
+// та же структура и guard'ы, что у сессий явной гидратации, но владелец —
+// не поток osStore.Hydrate, а сам fetch-путь (первый self-fetch запиненного
+// файла). Флаг onTheFly ставится ДО публикации сессии в реестре — читатели
+// (lookup) не видят сессию без флага. Дедупликация: гоночный self-fetch
+// того же файла (lookup и add не атомарны) возвращает УЖЕ существующую
+// сессию, покрывающую start (в т.ч. сессию явной гидратации, добавленную
+// между lookup и add) — двойного создания нет.
+func (r *hydrationRegistry) addOnTheFly(fileKey int64, start, end, block int64) *hydrationSession {
+	s := newHydrationSession(start, end, block)
+	s.mu.Lock()
+	s.onTheFly = true
+	s.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, cur := range r.sessions[fileKey] {
+		if cur.start <= start && start < cur.end {
+			return cur
+		}
+	}
 	r.sessions[fileKey] = append(r.sessions[fileKey], s)
 	return s
 }

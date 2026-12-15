@@ -40,7 +40,7 @@ inflight=1, pieceMs 317–380).
 - Не менять FETCH_JOB-диагностику (change add-fetch-diagnostics @26ddfe85).
 - Не менять поведение foreign FETCH: чужие чтения, монолитная доставка малых и
   foreign-джобов, приоритеты, overflow-drain.
-- Не расширять RESTART_HYDRATION запросы файлов вне активной сессии явной гидратации.
+- Не расширять RESTART_HYDRATION запросы файлов вне активных сессий явной гидратации и сессий-на-лету self-fetch запиненных файлов (add-session-on-the-fly).
 - Не включать `BlockSelfImplicitHydration` по умолчанию (перевод default в ON —
   отдельный change после стенд-гейта).
 - Не реализовывать запись в плейсхолдер + ACK_DATA вне pending fetch, revert +

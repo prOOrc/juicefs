@@ -276,6 +276,19 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// domain-cfapi-provider) widening НЕ получает: проваливается в readFetch
 	// с его cancel-веткой — cancel-ответ, а не рестарт.
 	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
+	// Сессия-на-лету (change add-session-on-the-fly, follow-up
+	// add-fetch-diagnostics): платформенная pin-гидрация запиненных файлов
+	// (cldflt U5) идёт МИМО store.Hydrate — self-fetch без сессии дробится
+	// на 4–36 КиБ джобы (~12 КиБ/с). Pin-проверка — ТОЛЬКО при создании
+	// сессии (один STANDARD-запрос на файл, до регистрации); на пути ответа
+	// синхронного I/O по гидрируемому пути нет — pendинг-FETCH блокируется
+	// на локе фильтра (circular wait, инцидент 12.12, комментарий выше).
+	// Снятие сессии после unpin — асинхронно после терминала джобы
+	// (watchOnTheFlyPin): следующая джоба файла не находит сессию и уходит
+	// монолитом (новая не создаётся — файл не pinned).
+	if sess == nil && !job.Cancel.Load() && p.initiatorOf(job.ConnectionKey) == "self" {
+		sess = p.sessionOnTheFly(job)
+	}
 	if sess != nil && !job.Cancel.Load() {
 		sess.served()
 		sess.observe(job.RequiredOffset, job.RequiredLength)
@@ -302,6 +315,13 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 			// Терминальная FETCH_JOB phase=restarted (C7): данных джоба не
 			// несла — bytes=0, respLen=0; сессия видна в session=on.
 			p.logFetchJob(job, "restarted", diag, term, time.Now())
+			// Асинхронная проверка pin — и на RESTART-пути (change
+			// add-session-on-the-fly): без неё unpin между рестартами не
+			// снимал бы сессию никогда (ранний return минует post-finish
+			// watcher ниже).
+			if sess.isOnTheFly() {
+				p.watchOnTheFlyPin(job, sess)
+			}
 			return
 		}
 	}
@@ -418,6 +438,13 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// освобождён, сессия достигла терминала независимо от пробы и от
 	// последующих close-уведомлений.
 	finish()
+	// Асинхронная проверка pin сессии-на-лету после терминала джобы (change
+	// add-session-on-the-fly): не-Pinned — сессия снята, следующая джоба
+	// файла уходит монолитом. Рядом с FETCH-пробой — та же модель
+	// fire-and-forget вне воркер-пула.
+	if sess != nil && sess.isOnTheFly() {
+		p.watchOnTheFlyPin(job, sess)
+	}
 	// FETCH-проба ПОСЛЕ ответа (задача 2.1, ремонт P2 «Не-блокирующая
 	// проба FETCH»; change cfapi-fetch-hydration-commitment — семантика
 	// регистрации): гидрация, начавшаяся на in-sync плейсхолдере с S_p != S_b,
@@ -441,6 +468,124 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		}
 		logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
 	}()
+}
+
+// sessionOnTheFly — сессия на лету для self-fetch запиненного файла (change
+// add-session-on-the-fly; follow-up add-fetch-diagnostics, вердикт mac-
+// архитектора: «быстрый путь, guard'ы сессий и widening переиспользуются»).
+// Пин-гидрация платформой (cldflt U5) идёт FETCH_DATA к самому себе МИМО
+// store.Hydrate: файл запинен (STANDARD PinState PINNED) и offset в пределах
+// логического размера плейсхолдера → в общий реестр регистрируется сессия
+// [offset, округлённый вниз до W, размер файла), block=W — дальше обычный
+// widening/порционный путь (RESTART, budget, «один на offset» — те же;
+// RESTART ответит и на ЭТУ джобу, платформа пере-запросит крупными
+// порциями). Pin-проверка — ЕДИНСТВЕННЫЙ синхронный STANDARD-запрос на
+// путь ответа (раз на файл, до регистрации сессии; перепроверок на джобах
+// нет — pendинг-FETCH блокируется на локе фильтра, инцидент 12.12; снятие —
+// watchOnTheFlyPin). Не pinned/не плейсхолдер/путь не раскрыт/пустой файл —
+// nil: текущее поведение (монолит).
+func (p *Provider) sessionOnTheFly(job *cfapi.FetchDataJob) *hydrationSession {
+	if job.FileKey == 0 || job.RequiredOffset < 0 {
+		return nil
+	}
+	path := p.onTheFlyPathOf(job)
+	if path == "" {
+		return nil
+	}
+	pinned, size := p.pinnedSizeOf(path)
+	if !pinned || size <= 0 || job.RequiredOffset >= size {
+		return nil
+	}
+	start := job.RequiredOffset - job.RequiredOffset%hydrationBlock
+	sess := p.hydration.addOnTheFly(job.FileKey, start, size, hydrationBlock)
+	logger.Debugf("FETCH_DATA fileID=%d: on-the-fly hydration session [%d,%d) ready for pinned self-fetch path=%s off=%d len=%d", job.FileID, sess.start, sess.end, path, job.RequiredOffset, job.RequiredLength)
+	return sess
+}
+
+// watchOnTheFlyPin — асинхронная проверка pin сессии-на-лету после
+// терминала джобы (change add-session-on-the-fly). Сессия-на-лету не
+// наблюдает unpin (нет владельца-потока с фиксацией исхода, как у
+// osStore.Hydrate); синхронная перепроверка на fetch-воркере запрещена —
+// STANDARD-запрос при pendинг-FETCH блокируется на локе фильтра (circular
+// wait, инцидент 12.12; FETCH-проба вынесена после ответа по той же
+// причине). ОПРЕДЕЛЁННЫЙ ответ не-Pinned или определённое «не плейсхолдер» —
+// сессия снята: следующая джоба файла не находит сессию (монолит) и не
+// создаёт новую (файл не pinned). Отказ запроса состояния (ошибка, путь не
+// раскрыт — definite=false) — сессия остаётся до следующей проверки:
+// активную гидрацию не рвём из-за отказавшего запроса (design.md D2).
+func (p *Provider) watchOnTheFlyPin(job *cfapi.FetchDataJob, sess *hydrationSession) {
+	go func() {
+		path := p.onTheFlyPathOf(job)
+		pinned, definite := p.pinnedStillOf(path)
+		if path == "" || pinned || !definite {
+			logger.Debugf("FETCH_DATA fileID=%d: on-the-fly pin-probe keep session [%d,%d) path=%q pinned=%t definite=%t", job.FileID, sess.start, sess.end, path, pinned, definite)
+			return
+		}
+		p.hydration.remove(job.FileKey, sess)
+		logger.Debugf("FETCH_DATA fileID=%d: on-the-fly pin-probe dropped session [%d,%d): file is no longer pinned", job.FileID, sess.start, sess.end)
+	}()
+}
+
+// onTheFlyPathOf — локальный путь плейсхолдера для pin-операций сессии-на-
+// лету (создание и асинхронная проверка): NormalizedPath задания (прод:
+// полный путь sync root — тот же путь, что у STANDARD-запроса FETCH-пробы)
+// или индекс (inode → fs-путь → путь под sync root). Пустая строка — путь
+// не раскрыт ни одним источником: сессия не создаётся; существующая —
+// остаётся до проверки, которая путь раскроет. Второй ступени readFetch
+// (ResolveIno с подъёмом по родителям) здесь нет: это meta-I/O, на пути
+// создания лишний (пин-гидрация таргетирует плейсхолдеры из индекса), а
+// асинхронная проверка просто оставляет сессию.
+func (p *Provider) onTheFlyPathOf(job *cfapi.FetchDataJob) string {
+	if job.Path != "" {
+		return job.Path
+	}
+	if p.idx == nil {
+		return ""
+	}
+	if rel, ok := p.idx.Path(job.FileID); ok {
+		return localJoin(p.root, rel)
+	}
+	return ""
+}
+
+// pinnedSizeOf — pin-факт и логический размер плейсхолдера для создания
+// сессии-на-лету: STANDARD-запрос (PinState; ответ «не плейсхолдер» —
+// определённый) и Lstat (S_p — размер метаданных фильтра, те же источники,
+// что у osStore.Hydrate). Единственный синхронный запрос состояния на пути
+// ответа — раз на файл, до регистрации сессии (см. sessionOnTheFly).
+// Ошибка/не плейсхолдер/каталог — (false, 0): сессии-на-лету быть не должно.
+func (p *Provider) pinnedSizeOf(path string) (bool, int64) {
+	info, isPlaceholder, err := p.store.StandardInfoOf(path)
+	if err != nil || !isPlaceholder || info.PinState != cfapi.PinStatePinned {
+		return false, 0
+	}
+	size, _, isDir, err := p.store.StatOf(path)
+	if err != nil || isDir {
+		return false, 0
+	}
+	return true, size
+}
+
+// pinnedStillOf — pin ещё активен? Вызывается ТОЛЬКО из асинхронной
+// проверки watchOnTheFlyPin (после терминала джобы) — синхронных запросов
+// состояния на пути ответа нет. Возврат (pinned, definite): definite=true —
+// ответ ПОЛУЧЕН и определён (в т.ч. определённое «не плейсхолдер» —
+// StandardInfoOfPath по сентинелу); definite=false — отказ запроса или
+// нераскрытый путь, ответа нет. Снимает сессию только вызывающий при
+// !pinned && definite; при отказе сессия остаётся (design.md D2 — активную
+// гидрацию не рвём из-за отказавшего запроса состояния).
+func (p *Provider) pinnedStillOf(path string) (pinned, definite bool) {
+	if path == "" {
+		return false, false
+	}
+	info, isPlaceholder, err := p.store.StandardInfoOf(path)
+	if err != nil {
+		return false, false
+	}
+	if !isPlaceholder {
+		return false, true
+	}
+	return info.PinState == cfapi.PinStatePinned, true
 }
 
 // readFetch читает данные задания: путь по inode (индекс, промах —
