@@ -157,11 +157,11 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 }
 
-// TestFetchHydrationHappyPath — спека «Содержимое совпадает с backend» и
-// «Ровно один ответ на задание»: чтение 10 MiB идёт порциями не больше
-// fetchBlock (3 вызова Pread), данные байт-в-байт совпадают с backend,
-// ответ TRANSFER_DATA ровно один, буфер возвращён в пул, задание снято
-// с учёта. Второе задание с ненулевым offset читает середину файла.
+// TestFetchHydrationHappyPath — спека «Содержимое совпадает с backend»:
+// чтение 10 MiB (> P) идёт ПОРЦИОННО (итерация 3б: 2 порции 8+2 МиБ,
+// немедленный TransferData каждой), данные байт-в-байт совпадают с backend,
+// буфер возвращён в пул, задание снято с учёта. Второе задание с ненулевым
+// offset (3 MiB ≤ P) читает середину файла монолитом — ровно один ответ.
 func TestFetchHydrationHappyPath(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(10 << 20)
@@ -174,24 +174,29 @@ func TestFetchHydrationHappyPath(t *testing.T) {
 	handleFetchData(context.Background(), p, job)
 
 	calls := store.transferCalls()
-	if len(calls) != 1 {
-		t.Fatalf("ответов TRANSFER_DATA = %d, ожидается ровно 1", len(calls))
+	// 10 MiB > P — порционная доставка: 8 + 2 МиБ, финального CfExecute нет.
+	if len(calls) != 2 {
+		t.Fatalf("ответов TRANSFER_DATA = %d, ожидается 2 (порции 8+2 МиБ)", len(calls))
 	}
-	c := calls[0]
-	if c.status != cfapi.StatusSuccess {
-		t.Errorf("status = %#x, ожидается SUCCESS", uint32(c.status))
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess {
+			t.Errorf("порция %d: status = %#x, ожидается SUCCESS", i, uint32(c.status))
+		}
+		if c.transferKey != job.TransferKey || c.requestKey != job.RequestKey {
+			t.Errorf("порция %d: ключи ответа не совпали с заданием", i)
+		}
+		if c.length > hydrationPortion {
+			t.Errorf("порция %d: length=%d > P=%d", i, c.length, hydrationPortion)
+		}
 	}
-	if c.transferKey != job.TransferKey || c.requestKey != job.RequestKey {
-		t.Error("ключи ответа не совпали с заданием")
+	if calls[0].offset != 0 || calls[0].length != hydrationPortion || !bytes.Equal(calls[0].data, data[:hydrationPortion]) {
+		t.Error("порция 1 не совпала с backend (offset/данные)")
 	}
-	if c.length != int64(len(data)) {
-		t.Errorf("length = %d, ожидается %d", c.length, len(data))
+	if calls[1].offset != hydrationPortion || calls[1].length != int64(len(data))-hydrationPortion || !bytes.Equal(calls[1].data, data[hydrationPortion:]) {
+		t.Error("порция 2 не совпала с backend (offset/данные)")
 	}
-	if !bytes.Equal(c.data, data) {
-		t.Error("данные ответа не совпали с backend (byte-for-byte)")
-	}
-	if f := backend.file(); f == nil || f.calls != 3 {
-		t.Errorf("вызовов Pread = %d, ожидается 3 (10 MiB / 4 MiB fetchBlock)", backend.file().calls)
+	if f := backend.file(); f == nil || f.calls != 2 {
+		t.Errorf("вызовов Pread = %d, ожидается 2 (по порции ≤ P)", backend.file().calls)
 	}
 	if backend.opens() != 1 {
 		t.Errorf("открытий файла = %d, ожидается 1", backend.opens())
@@ -208,10 +213,10 @@ func TestFetchHydrationHappyPath(t *testing.T) {
 	jobMid := fetchJob(7, 5<<20, 3<<20)
 	handleFetchData(context.Background(), p, jobMid)
 	calls = store.transferCalls()
-	if len(calls) != 2 {
-		t.Fatalf("после второго задания ответов = %d, ожидается 2", len(calls))
+	if len(calls) != 3 {
+		t.Fatalf("после второго задания ответов = %d, ожидается 3 (2 порции + монолит середины)", len(calls))
 	}
-	c = calls[1]
+	c := calls[2]
 	if c.status != cfapi.StatusSuccess || c.offset != 5<<20 || c.length != 3<<20 {
 		t.Errorf("второй ответ: status=%#x offset=%d length=%d", uint32(c.status), c.offset, c.length)
 	}
@@ -251,8 +256,9 @@ func TestFetchCancelBeforeStart(t *testing.T) {
 }
 
 // TestFetchCancelMidRead — спека «Прерванное чтение» (задача 3.3): отмена
-// во время чтения останавливает цикл между порциями, ответ — статус отмены,
-// буфер возвращён в пул.
+// во время чтения останавливает цикл между порциями; порционная доставка
+// (итерация 3б: 10 MiB > P) сохраняет УЖЕ доставленные порции, ответ отмены
+// покрывает только остаток; буфер возвращён в пул.
 func TestFetchCancelMidRead(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(10 << 20) // 3 порции: 4 + 4 + 2 MiB
@@ -266,7 +272,8 @@ func TestFetchCancelMidRead(t *testing.T) {
 		f.onRead = func(call int, off int64) {
 			if call == 1 {
 				// Отмена приходит во время первой порции: воркер увидит флаг
-				// перед второй (проверка между порциями).
+				// перед второй (проверка между порциями); порция 1 уже
+				// доставлена — ответ отмены покроет только остаток.
 				job.Cancel.Store(true)
 			}
 		}
@@ -276,19 +283,25 @@ func TestFetchCancelMidRead(t *testing.T) {
 	handleFetchData(context.Background(), p, job)
 
 	calls := store.transferCalls()
-	if len(calls) != 1 {
-		t.Fatalf("ответов = %d, ожидается 1", len(calls))
+	if len(calls) != 2 {
+		t.Fatalf("ответов = %d, ожидается 2 (порция 1 доставлена + ответ отмены на остаток)", len(calls))
 	}
-	if calls[0].status != cfapi.StatusCloudFileRequestCanceled {
-		t.Errorf("status = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[0].status))
+	if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion {
+		t.Errorf("порция 1: status=%#x offset=%d length=%d, ожидается SUCCESS [0, 8 МиБ)", uint32(calls[0].status), calls[0].offset, calls[0].length)
 	}
-	// Отмена несёт запрошенный диапазон без данных (Length=0 фильтр
-	// отвергает — см. handleFetchData).
-	if calls[0].length != int64(10<<20) {
-		t.Errorf("ответ отмены несёт length=%d, ожидается RequiredLength=10MiB", calls[0].length)
+	if calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Errorf("status = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[1].status))
+	}
+	// Отмена покрывает ТОЛЬКО остаток (доставленные порции не перекрываются,
+	// I4): offset=8 МиБ, length=2 МиБ, без данных.
+	if calls[1].offset != hydrationPortion || calls[1].length != int64(10<<20)-hydrationPortion {
+		t.Errorf("ответ отмены: offset=%d length=%d, ожидается остаток [8 МиБ, 10 МиБ)", calls[1].offset, calls[1].length)
+	}
+	if len(calls[1].data) != 0 {
+		t.Errorf("ответ отмены несёт данные: %d байт", len(calls[1].data))
 	}
 	if f := backend.file(); f.calls != 1 {
-		t.Errorf("вызовов Pread = %d, ожидается 1 (отмена между порциями)", f.calls)
+		t.Errorf("вызовов Pread = %d, ожидается 1 (отмена между порциями, остаток не читался)", f.calls)
 	}
 	if p.bufs.Busy() != 0 {
 		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
@@ -1301,6 +1314,165 @@ func TestFetchWatchdogKillsStalledFetch(t *testing.T) {
 	calls := store.transferCalls()
 	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess {
 		t.Errorf("после релиза ответов = %d (%+v), ожидается один SUCCESS", len(calls), calls)
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
+	}
+}
+
+// --- Гигантские несессионные джобы порциями (итерация 3б, change ---
+// --- add-fetch-aggregator: батчи mount-progress pass len=61-78 МиБ)  ---
+
+// TestFetchGiantJobPortioned — спека «Гигантская джоба доставляется
+// порциями»: несессионная джоба 20 МиБ (> P) доставляется порциями ≤ P
+// немедленным TransferData (финального CfExecute при полном успехе нет),
+// склейка порций байт-в-байт равна диапазону джобы; отмена посреди чтения —
+// доставленные порции целы, ответ отмены покрывает только остаток.
+func TestFetchGiantJobPortioned(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const giant = 20 << 20
+	data := patternBytes(giant)
+	backend.files["/giant.bin"] = data
+	if err := idx.Put(30, "/giant.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+
+	// Полный успех: 3 порции 8+8+4 МиБ.
+	handleFetchData(context.Background(), p, fetchJob(30, 0, giant))
+	calls := store.transferCalls()
+	if len(calls) < 2 {
+		t.Fatalf("ответов = %d, ожидается ≥ 2 (порционная доставка гиганта)", len(calls))
+	}
+	if len(calls) != 3 {
+		t.Fatalf("ответов = %d, ожидается 3 (20 МиБ / порция 8 МиБ)", len(calls))
+	}
+	off := int64(0)
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess {
+			t.Errorf("порция %d: status = %#x, ожидается SUCCESS", i, uint32(c.status))
+		}
+		if c.offset != off {
+			t.Errorf("порция %d: offset=%d, ожидается %d (непрерывность без пропусков/перекрытий)", i, c.offset, off)
+		}
+		if c.length > hydrationPortion {
+			t.Errorf("порция %d: length=%d > P=%d", i, c.length, hydrationPortion)
+		}
+		if !bytes.Equal(c.data, data[off:off+c.length]) {
+			t.Errorf("порция %d: данные не совпали с backend", i)
+		}
+		off += c.length
+	}
+	if off != giant {
+		t.Errorf("сумма порций = %d, ожидается %d", off, giant)
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
+	}
+	if d := p.dispatch.(*cfapi.Dispatcher); d.ActiveFetch() != 0 {
+		t.Errorf("задание не снято с учёта: ActiveFetch = %d", d.ActiveFetch())
+	}
+
+	// Отмена посреди чтения (во время первой порции): порция 1 доставлена,
+	// ответ отмены покрывает только остаток [P, 20 МиБ).
+	p2, backend2, store2, idx2, _ := newFetchTestProvider(t)
+	backend2.files["/giant2.bin"] = data
+	if err := idx2.Put(31, "/giant2.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	job := fetchJob(31, 0, giant)
+	backend2.mu.Lock()
+	backend2.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if call == 1 {
+				// Отмена во время первой порции: воркер увидит флаг перед
+				// второй (проверка между порциями); порция 1 уже доставлена.
+				job.Cancel.Store(true)
+			}
+		}
+	}
+	backend2.mu.Unlock()
+
+	handleFetchData(context.Background(), p2, job)
+
+	calls = store2.transferCalls()
+	if len(calls) != 2 {
+		t.Fatalf("ответов = %d, ожидается 2 (порция 1 + ответ отмены на остаток)", len(calls))
+	}
+	if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion || !bytes.Equal(calls[0].data, data[:hydrationPortion]) {
+		t.Errorf("порция 1: status=%#x offset=%d length=%d", uint32(calls[0].status), calls[0].offset, calls[0].length)
+	}
+	if calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Errorf("статус ответа = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[1].status))
+	}
+	if calls[1].offset != hydrationPortion || calls[1].length != giant-hydrationPortion || len(calls[1].data) != 0 {
+		t.Errorf("ответ отмены: offset=%d length=%d data=%d, ожидается остаток [P, 20 МиБ) без данных",
+			calls[1].offset, calls[1].length, len(calls[1].data))
+	}
+	if p2.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p2.bufs.Busy())
+	}
+}
+
+// TestFetchGiantJobSlowBackend — спека «Медленный бэкенд — порции выходят
+// до завершения чтения»: чтение второй порции гигантской джобы стоит на
+// гейте («медленный бэкенд»), а первая порция УЖЕ доставлена TransferData —
+// практический таймаут фильтра сбрасывается каждой порцией (монолит
+// read-all-then-answer на просадке клинился с потерей всех байтов).
+func TestFetchGiantJobSlowBackend(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const giant = 20 << 20
+	data := patternBytes(giant)
+	backend.files["/slow.bin"] = data
+	if err := idx.Put(32, "/slow.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	gate := make(chan struct{})
+	backend.mu.Lock()
+	backend.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if off >= hydrationPortion {
+				<-gate // вторая порция стоит на «медленном бэкенде»
+			}
+		}
+	}
+	backend.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleFetchData(context.Background(), p, fetchJob(32, 0, giant))
+	}()
+
+	// Первая порция доставлена, ПОКА вторая ещё читается (гейт держится —
+	// полное чтение не завершено).
+	waitFor(t, func() bool { return len(store.transferCalls()) == 1 })
+	c := store.transferCalls()[0]
+	if c.status != cfapi.StatusSuccess || c.offset != 0 || c.length != hydrationPortion {
+		t.Fatalf("первая порция: status=%#x offset=%d length=%d, ожидается SUCCESS [0, 8 МиБ)", uint32(c.status), c.offset, c.length)
+	}
+	if !bytes.Equal(c.data, data[:hydrationPortion]) {
+		t.Error("первая порция: данные не совпали с backend")
+	}
+
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("джоба не завершилась за 5 c после отпускания гейта")
+	}
+	calls := store.transferCalls()
+	if len(calls) != 3 {
+		t.Fatalf("ответов = %d, ожидается 3 (8+8+4 МиБ порциями)", len(calls))
+	}
+	off := int64(0)
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess || c.offset != off || !bytes.Equal(c.data, data[off:off+c.length]) {
+			t.Errorf("порция %d: status=%#x offset=%d (ожидается %d)", i, uint32(c.status), c.offset, off)
+		}
+		off += c.length
+	}
+	if off != giant {
+		t.Errorf("сумма порций = %d, ожидается %d", off, giant)
 	}
 	if p.bufs.Busy() != 0 {
 		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())

@@ -722,11 +722,16 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	if job.RequiredLength == 0 {
 		return cfapi.StatusSuccess, nil, 0, 0, noRelease
 	}
-	// Порционный режим сессии (change add-explicit-self-hydration, C4):
-	// сессионная джоба крупнее P держит буфер не больше порции — память
-	// на джобу ограничена даже для гигантских диапазонов (I4/M3).
+	// Порционный режим крупных джоб (change add-explicit-self-hydration, C4
+	// — сессии; итерация 3б add-fetch-aggregator — несессионные гиганты):
+	// джоба крупнее P держит буфер не больше порции и доставляется порциями
+	// ≤ P немедленным TransferData — каждая порция сбрасывает практический
+	// таймаут фильтра (120 с): монолит read-all-then-answer гигантской джобы
+	// на просадке бэкенда клинился таймаутом с потерей всех прочитанных
+	// байтов (батчи mount-progress pass len=61-78 МиБ). Память на джобу
+	// ограничена P даже для гигантских диапазонов (I4/M3).
 	portionCap := job.RequiredLength
-	if sess != nil && job.RequiredLength > hydrationPortion {
+	if job.RequiredLength > hydrationPortion {
 		portionCap = hydrationPortion
 	}
 	buf, release := p.bufs.Get(int(portionCap))
@@ -746,9 +751,10 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 			logger.Warnf("FETCH_DATA %s: close: %v", path, errno)
 		}
 	}()
-	// Сессионная джоба крупнее порции — порционная доставка (change
-	// add-explicit-self-hydration, C4): буфер уже размера P (см. portionCap),
-	// каждая порция доставляется немедленно; отказ покрывает только остаток.
+	// Джоба крупнее порции (сессионная или несессионная) — порционная
+	// доставка (change add-explicit-self-hydration, C4; итерация 3б):
+	// буфер уже размера P (см. portionCap), каждая порция доставляется
+	// немедленно; отказ/отмена покрывает только остаток.
 	if portionCap < job.RequiredLength {
 		return p.readFetchPortioned(mctx, job, diag, f, path, buf, release)
 	}

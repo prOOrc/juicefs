@@ -174,9 +174,10 @@ func TestFetchJobStartedRecord(t *testing.T) {
 }
 
 // TestFetchJobPieceRecords — спека «Прогресс multi-piece джобы»: у задания
-// с len больше fetchBlock — piece-запись за каждую завершённую порцию
-// (10 MiB = 4+4+2 MiB) с накопленными bytes/pieces и pieceMs порции;
-// задание с len не больше порции — без piece-записей.
+// с len больше порции — piece-запись за каждую завершённую порцию
+// (10 MiB > P — порционная доставка итерации 3б: 8+2 МиБ) с накопленными
+// bytes/pieces и pieceMs порции; задание с len не больше порции — без
+// piece-записей.
 func TestFetchJobPieceRecords(t *testing.T) {
 	p, backend, _, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(10 << 20) // 3 порции: 4 + 4 + 2 MiB
@@ -189,12 +190,12 @@ func TestFetchJobPieceRecords(t *testing.T) {
 	handleFetchData(context.Background(), p, fetchJob(32, 0, int64(len(data))))
 
 	pieces := fetchLines(hook, "FETCH_JOB", "phase=piece", "fileID=32")
-	if len(pieces) != 3 {
-		t.Fatalf("piece-записей = %d, ожидается 3 (по порции): %v", len(pieces), pieces)
+	if len(pieces) != 2 {
+		t.Fatalf("piece-записей = %d, ожидается 2 (по порции ≤ P): %v", len(pieces), pieces)
 	}
-	// Накопленные счётчики: после первой порции 4 MiB/1, после второй
-	// 8 MiB/2, после третьей 10 MiB/3; у каждой — pieceMs длительности.
-	for i, want := range []string{"bytes=4194304 pieces=1", "bytes=8388608 pieces=2", "bytes=10485760 pieces=3"} {
+	// Накопленные счётчики: после первой порции 8 MiB/1, после второй
+	// 10 MiB/2; у каждой — pieceMs длительности.
+	for i, want := range []string{"bytes=8388608 pieces=1", "bytes=10485760 pieces=2"} {
 		if !strings.Contains(pieces[i], want) {
 			t.Errorf("piece-запись %d без %q: %s", i+1, want, pieces[i])
 		}
@@ -210,7 +211,7 @@ func TestFetchJobPieceRecords(t *testing.T) {
 	if len(completed) != 1 {
 		t.Fatalf("completed-записей = %d, ожидается 1", len(completed))
 	}
-	if !strings.Contains(completed[0], "bytes=10485760 pieces=3") {
+	if !strings.Contains(completed[0], "bytes=10485760 pieces=2") {
 		t.Errorf("completed без итоговых bytes/pieces: %s", completed[0])
 	}
 
@@ -295,10 +296,10 @@ func TestFetchJobCanceledRecord(t *testing.T) {
 	c := canceled[0]
 	for _, key := range []string{
 		"cause=filter-cancel",       // источник отмены (design.md D3)
-		"bytes=4194304", "pieces=1", // прогресс на момент прерывания
+		"bytes=8388608", "pieces=1", // прогресс: порция 1 доставлена (итерация 3б)
 		"hresult=0x0",       // CfExecute успешен (fake-ответ принят)
 		"status=0xc000cf1b", // отправленный CompletionStatus
-		"respLen=10485760",  // отправленный Length = RequiredLength
+		"respLen=2097152",   // отправленный Length = ТОЛЬКО остаток (I4)
 	} {
 		if !strings.Contains(c, key) {
 			t.Errorf("canceled-запись без %q: %s", key, c)
@@ -387,16 +388,11 @@ func TestCancelResponseRejectedRecord(t *testing.T) {
 	u := uint32(hresultCancelResponseRejected)
 	store := &hrStore{fakeStore: fstore, err: &cfapi.HRESULTError{Call: "CfExecute", Code: cfapi.HRESULT(int32(u))}}
 	p.store = store
+	// Отмена ДО старта чтения (отменено в очереди): доставленных порций нет
+	// (delivered=0) — ответ отмены покрывает ВЕСЬ запрошенный диапазон;
+	// hrStore отвергает его HRESULT'ом 0x8007018e (design.md D6).
 	job := fetchJob(36, 0, int64(len(data)))
-	backend.mu.Lock()
-	backend.fileHook = func(f *fakeFetchFile) {
-		f.onRead = func(call int, off int64) {
-			if call == 1 {
-				job.Cancel.Store(true)
-			}
-		}
-	}
-	backend.mu.Unlock()
+	job.Cancel.Store(true)
 	hook := diagHook(t)
 
 	handleFetchData(context.Background(), p, job)
@@ -608,10 +604,11 @@ func TestSessionDeliverySmallJobMonolith(t *testing.T) {
 	p.hydration.remove(fileKey, sess)
 }
 
-// TestSessionDeliveryForeignUnchanged — спека «Foreign джоба»: джоба вне
-// активных сессий явной гидратации доставляется монолитом как прежде
-// (32 МиБ — ровно один TRANSFER_DATA с полной джобой).
-func TestSessionDeliveryForeignUnchanged(t *testing.T) {
+// TestSessionDeliveryForeignPortioned — спека «Foreign джоба» (в ред.
+// итерации 3б): джоба вне активных сессий явной гидратации крупнее P
+// доставляется ПОРЦИЯМИ (как несессионная вообще; сессионный путь не
+// затронут) — 32 МиБ = 4 порции ≤ P смежными TransferData без финала.
+func TestSessionDeliveryForeignPortioned(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(int(32 << 20))
 	sessionDeliveryScenario(t, p, backend, idx, data, 81, 8199, 0) // файл с сессией по ДРУГОМУ ключу
@@ -621,12 +618,18 @@ func TestSessionDeliveryForeignUnchanged(t *testing.T) {
 	handleFetchData(context.Background(), p, job)
 
 	calls := store.transferCalls()
-	if len(calls) != 1 {
-		t.Fatalf("TRANSFER_DATA вызовов = %d, ожидается 1 (монолит, поведение прежнее)", len(calls))
+	if len(calls) != 4 {
+		t.Fatalf("TRANSFER_DATA вызовов = %d, ожидается 4 (32 МиБ / порция 8 МиБ)", len(calls))
 	}
-	c := calls[0]
-	if c.status != cfapi.StatusSuccess || c.offset != 0 || c.length != int64(len(data)) || !bytes.Equal(c.data, data) {
-		t.Errorf("foreign монолит: status=%#x off=%d len=%d", uint32(c.status), c.offset, c.length)
+	off := int64(0)
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess || c.offset != off || c.length > hydrationPortion || !bytes.Equal(c.data, data[off:off+c.length]) {
+			t.Errorf("foreign порция %d: status=%#x off=%d (ожидается %d) len=%d", i, uint32(c.status), c.offset, off, c.length)
+		}
+		off += c.length
+	}
+	if off != int64(len(data)) {
+		t.Errorf("сумма порций = %d, ожидается %d", off, len(data))
 	}
 }
 

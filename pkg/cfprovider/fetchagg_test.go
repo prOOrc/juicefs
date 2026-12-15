@@ -895,26 +895,30 @@ func TestFetchAggDisabledUnchanged(t *testing.T) {
 		t.Fatalf("index put: %v", err)
 	}
 
-	// Первый цикл: полный диапазон порциями fetchBlock — прежнее поведение.
+	// Первый цикл: 10 МиБ > P — порционная доставка (итерация 3б, fetch.go
+	// монолитная ветка при выключенном агрегаторе): 8+2 МиБ порциями.
 	handleFetchData(context.Background(), p, fetchJob(70, 0, int64(len(data))))
-	// Второй: середина файла.
+	// Второй: середина файла (3 МиБ ≤ P) — монолит.
 	handleFetchData(context.Background(), p, fetchJob(70, 5<<20, 3<<20))
 
 	calls := store.transferCalls()
-	if len(calls) != 2 {
-		t.Fatalf("ответов = %d, ожидается 2", len(calls))
+	if len(calls) != 3 {
+		t.Fatalf("ответов = %d, ожидается 3 (2 порции + монолит середины)", len(calls))
 	}
-	if c := calls[0]; c.status != cfapi.StatusSuccess || c.length != int64(len(data)) || !bytes.Equal(c.data, data) {
-		t.Errorf("первый ответ: status=%#x length=%d", uint32(c.status), c.length)
+	if c := calls[0]; c.status != cfapi.StatusSuccess || c.offset != 0 || c.length != hydrationPortion || !bytes.Equal(c.data, data[:hydrationPortion]) {
+		t.Errorf("порция 1: status=%#x offset=%d length=%d", uint32(c.status), c.offset, c.length)
 	}
-	if c := calls[1]; c.status != cfapi.StatusSuccess || c.offset != 5<<20 || c.length != 3<<20 || !bytes.Equal(c.data, data[5<<20:8<<20]) {
-		t.Errorf("второй ответ: status=%#x offset=%d length=%d", uint32(c.status), c.offset, c.length)
+	if c := calls[1]; c.status != cfapi.StatusSuccess || c.offset != hydrationPortion || c.length != int64(len(data))-hydrationPortion || !bytes.Equal(c.data, data[hydrationPortion:]) {
+		t.Errorf("порция 2: status=%#x offset=%d length=%d", uint32(c.status), c.offset, c.length)
 	}
-	if f := backend.openedOf("/off.bin"); f == nil || f.preadCalls() != 3 {
-		t.Errorf("вызовов Pread = %d, ожидается 3 (10 МиБ / 4 МиБ fetchBlock)", backend.fileAt(0).preadCalls())
+	if c := calls[2]; c.status != cfapi.StatusSuccess || c.offset != 5<<20 || c.length != 3<<20 || !bytes.Equal(c.data, data[5<<20:8<<20]) {
+		t.Errorf("монолит середины: status=%#x offset=%d length=%d", uint32(c.status), c.offset, c.length)
+	}
+	if f := backend.openedOf("/off.bin"); f == nil || f.preadCalls() != 2 {
+		t.Errorf("вызовов Pread = %d, ожидается 2 (по порции ≤ P)", backend.fileAt(0).preadCalls())
 	}
 	if backend.openCount() != 2 {
-		t.Errorf("открытий = %d, ожидается 2 (по одному на задание — прежний монолит)", backend.openCount())
+		t.Errorf("открытий = %d, ожидается 2 (по одному на задание)", backend.openCount())
 	}
 	if p.bufs.Busy() != 0 {
 		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
