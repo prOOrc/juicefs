@@ -79,6 +79,60 @@ func AnswerFetchData(conn ConnectionKey, transferKey TransferKey, requestKey Req
 	return CfExecute(&opInfo, &opParams)
 }
 
+// newRestartHydrationOperation — сборка операции CfExecute
+// CF_OPERATION_TYPE_RESTART_HYDRATION (change add-explicit-self-hydration,
+// дизайн C2): ответ на мелкий FETCH_DATA внутри активной сессии явной
+// гидратации — СИГНАЛ платформе перезапустить гидратацию файла своими
+// порциями. Маршаллинг по cfapi.h (union CF_OPERATION_PARAMETERS, ветка
+// RestartHydration, SDK 26100 — поля без диапазонов):
+//
+//	opInfo.Type = CF_OPERATION_TYPE_RESTART_HYDRATION (3)
+//	RestartHydration.Flags = заданные флаги (прод — NONE);
+//	RestartHydration.FsMetadata = nil (опциональное — метаданные фильтр
+//	    берёт с записи);
+//	RestartHydration.FileIdentity = эхо identity колбэка (копия в задании);
+//	RestartHydration.FileIdentityLength = длина копии (0 при пустой);
+//	ParamSize = sizeof(CF_OPERATION_PARAMETERS) (union целиком — как в
+//	    AnswerFetchData/AnswerFetchPlaceholders).
+//
+// Буфера данных в вызове НЕТ по определению ветки (T0.1: параметры
+// RestartHydration в SDK 26100 не несят MinimumOffset/MinimumLength —
+// размер повторных запросов определяет платформа). Сборка выделена в
+// чистую функцию для юнит-проверки маршаллинга — CfExecute в юнитах не
+// вызывается (design.md Testing).
+func newRestartHydrationOperation(conn ConnectionKey, transferKey TransferKey, requestKey RequestKey, fileIdentity []byte, flags uint32) (*CFOperationInfo, *CFOperationParameters) {
+	opInfo := &CFOperationInfo{
+		StructSize:    uint32(unsafe.Sizeof(CFOperationInfo{})),
+		Type:          OperationTypeRestartHydration,
+		ConnectionKey: conn,
+		TransferKey:   transferKey,
+		RequestKey:    requestKey,
+	}
+	opParams := &CFOperationParameters{
+		// ParamSize — размер union'а целиком (см. AnswerFetchData).
+		ParamSize: uint32(unsafe.Sizeof(CFOperationParameters{})),
+	}
+	p := opParams.OperationRestartHydration()
+	p.Flags = flags
+	if len(fileIdentity) > 0 {
+		p.FileIdentity = bytesPtr(fileIdentity)
+		p.FileIdentityLength = uint32(len(fileIdentity))
+	}
+	return opInfo, opParams
+}
+
+// AnswerRestartHydration отвечает на задание FETCH_DATA операцией
+// RESTART_HYDRATION (change add-explicit-self-hydration, дизайн C2) — см.
+// newRestartHydrationOperation. fileIdentity — копия FileIdentity колбэка
+// (FetchDataJob.FileIdentity); пустая — эхо без identity (поле опциональное,
+// фильтр берёт его с записи). Ответ обязателен на задание ровно один раз —
+// как TRANSFER_DATA: фильтр завершает исходный запрос гидратации и
+// пере-запрашивает данные своими порциями.
+func AnswerRestartHydration(conn ConnectionKey, transferKey TransferKey, requestKey RequestKey, fileIdentity []byte, flags uint32) error {
+	opInfo, opParams := newRestartHydrationOperation(conn, transferKey, requestKey, fileIdentity, flags)
+	return CfExecute(opInfo, opParams)
+}
+
 // AnswerFetchPlaceholders отвечает на задание FETCH_PLACEHOLDERS операцией
 // TRANSFER_PLACEHOLDERS: записи создаются фильтром относительно каталога,
 // с которым связан TransferKey (RelativeFileName каждой записи — имя внутри

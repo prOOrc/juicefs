@@ -85,6 +85,19 @@ type Provider struct {
 	// вне Go-кучи — M3).
 	fetchWorkers int
 	bufs         *cfapi.BufferPool
+	// hydration — реестр сессий явной гидратации (change
+	// add-explicit-self-hydration, дизайн C2; общий экземпляр с osStore):
+	// osStore.Hydrate открывает сессию файла на время CfHydratePlaceholder,
+	// воркеры пула опрашивают её для widening-решения FETCH_DATA. Создаётся
+	// в New — ненулевой всегда.
+	hydration *hydrationRegistry
+	// blockSelfImplicit — флаг подключения BlockSelfImplicitHydration
+	// (consts.go 0x8; change add-explicit-self-hydration, дизайн C5): с
+	// флагом serve --block-self-implicit-hydration фильтр блокирует
+	// НЕЯВНУЮ гидратацию плейсхолдеров собственными чтениями провайдера
+	// (явная CfHydratePlaceholder не затрагивается). Дефолт false — прежнее
+	// поведение; конфиг — WithBlockSelfImplicitHydration.
+	blockSelfImplicit bool
 	// fetchInflight — fetch-джобы, начатые и не завершённые (change
 	// add-fetch-diagnostics, design.md D2): инкремент на started-записи
 	// handleFetchData, декремент defer'ом; значение — в каждой FETCH_JOB.
@@ -301,17 +314,22 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 	if dispatch == nil {
 		dispatch = &loggingDispatcher{}
 	}
+	// Реестр сессий явной гидратации (change add-explicit-self-hydration):
+	// один экземпляр на Provider, osStore держит тот же указатель —
+	// Hydrate открывает сессии, fetch-воркеры опрашивают (C2).
+	hydration := newHydrationRegistry()
 	return &Provider{
 		root:                 root,
 		volume:               volume,
 		api:                  api,
 		dispatch:             dispatch,
 		backend:              nil,
-		store:                osStore{},
+		store:                &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
 		local:                osLocalLister{},
 		fetchWorkers:         DefaultFetchWorkers,
 		bufs:                 cfapi.NewBufferPool(DefaultFetchWorkers),
-		istore:               osStore{},
+		hydration:            hydration,
+		istore:               &osStore{},
 		remover:              osRemover{},
 		ingestWorkers:        DefaultIngestWorkers,
 		ingestDelay:          ingestDebounceDelay,
@@ -380,12 +398,29 @@ func (p *Provider) WithFetchWorkers(n int) *Provider {
 		n = 1
 	}
 	p.fetchWorkers = n
+	// Fanout явной гидратации (change add-explicit-self-hydration, C3):
+	// osStore держит F = max(1, workers/2); store может быть подменён
+	// тестами — замена только для родного osStore.
+	if s, ok := p.store.(*osStore); ok {
+		s.fanout = hydrationFanoutOf(n)
+	}
 	if p.bufs == nil || poolUnused(p.bufs) {
 		if p.bufs != nil {
 			p.bufs.Close()
 		}
 		p.bufs = cfapi.NewBufferPool(n)
 	}
+	return p
+}
+
+// WithBlockSelfImplicitHydration включает флаг подключения
+// BlockSelfImplicitHydration (change add-explicit-self-hydration, дизайн
+// C5; флаг serve --block-self-implicit-hydration, дефолт OFF — прежнее
+// поведение): фильтр блокирует неявную гидратацию плейсхолдеров чтениями
+// самого провайдера; явная CfHydratePlaceholder не затрагивается. Опции —
+// до Start.
+func (p *Provider) WithBlockSelfImplicitHydration(on bool) *Provider {
+	p.blockSelfImplicit = on
 	return p
 }
 
@@ -467,7 +502,15 @@ func (p *Provider) Start(ctx context.Context) error {
 	// Приёмник заданий устанавливается до подключения: callback'и могут
 	// прийти сразу после CfConnectSyncRoot.
 	cfapi.SetDispatcher(p.dispatch)
-	conn, err := p.api.Connect(p.root, cfapi.CallbackTable(), 0, cfapi.ConnectFlagRequireFullFilePath)
+	// Флаги подключения: RequireFullFilePath всегда; BlockSelfImplicit-
+	// Hydration — по serve --block-self-implicit-hydration (change
+	// add-explicit-self-hydration, C5: с флагом неявная гидратация
+	// собственными чтениями заблокирована фильтром, явная — разрешена).
+	connectFlags := cfapi.ConnectFlagRequireFullFilePath
+	if p.blockSelfImplicit {
+		connectFlags |= cfapi.ConnectFlagBlockSelfImplicitHydration
+	}
+	conn, err := p.api.Connect(p.root, cfapi.CallbackTable(), 0, connectFlags)
 	if err != nil {
 		cfapi.SetDispatcher(nil)
 		_ = windows.CloseHandle(h)

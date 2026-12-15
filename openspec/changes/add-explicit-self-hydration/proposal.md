@@ -51,9 +51,11 @@ inflight=1, pieceMs 317–380).
 
 ## Related Requirements
 
-- `domain-cfapi-provider` «Гидратация по требованию» (spec.md:201-215) — монолитный
-  SHALL «ровно один CfExecute на задание» сохраняется для малых/foreign джобов;
-  явная гидратация сессионных джобов — новый ADDED-контракт (порции).
+- `domain-cfapi-provider` «Гидратация по требованию» (spec.md:201-215) — MODIFIED:
+  монолитный SHALL «ровно один CfExecute на задание» ограничен джобами вне
+  активных сессий явной гидратации (малые/foreign — прежнее поведение);
+  сессионные джобы — RESTART_HYDRATION (мелкие) и порционная доставка (крупные)
+  по ADDED-требованиям этого change.
 - `domain-cfapi-provider` «Pin и unpin» (spec.md:225-244) — pin → немедленная
   гидрация: теперь через явный механизм (платформа формирует FETCH на диапазоны).
 - `domain-cfapi-provider` «Коммит FETCH-гидрации» (spec.md:1243) и «Терминальность
@@ -66,8 +68,10 @@ inflight=1, pieceMs 317–380).
 
 - `domain-cfapi-provider`: дельта specs/domain-cfapi-provider/spec.md —
   `## ADDED Requirements` (6 требований явной гидратации: явная гидратация, fan-out,
-  RESTART-расширение, порционная доставка, guard-флаг, summary-лог). Существующие
-  требования не изменяются.
+  RESTART-расширение, порционная доставка, guard-флаг, summary-лог) и
+  `## MODIFIED Requirements` («Гидратация по требованию» — монолитный SHALL
+  ограничен джобами вне активных сессий явной гидратации; сценарий
+  «Ровно один ответ на задание» — для джоб вне сессий).
 
 ## Impact
 
@@ -76,7 +80,7 @@ inflight=1, pieceMs 317–380).
   порционная доставка), pkg/cfprovider/placeholders.go (store.Hydrate → явная
   гидратация), pkg/cfprovider/events_apply.go (порядок revalidate сохранён),
   cmd/clouddrive.go (CLI-флаг), pkg/cfprovider/provider.go (Connect-флаг по конфигу).
-- Спеки: дельта домена (ADDED ×6).
+- Спеки: дельта домена (ADDED ×6 + MODIFIED «Гидратация по требованию»).
 - Стенд: деплой движка, стенд-гейт T8 (критерии МБ/мин, отсутствие <1МиБ джоб).
 - Совместимость: флаг default OFF — поведение без флага прежнее; после гейта флаг
   включается на стенде config'ом/аргументом serve.

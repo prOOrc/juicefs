@@ -182,10 +182,46 @@ structs.go:411; `CfExecute`-маршаллинг переиспользуетс�
 - Код привязан к build tag windows; реестр, widening, splitRanges, порции —
   платформенно-независимые и тестируются на любой ОС.
 
-## Сверка с SDK (T0.1 — заполняется по cfapi.h машины сборки)
-⟨выписка: CfHydratePlaceholder сигнатура и права handle; RESTART_HYDRATION поля и
-семантика MinimumLength; BlockSelfImplicitHydration + ошибка заблокированного self-read;
-одновременные вызовы на один файл; ProcessInfo.ProcessId у fetch от явной гидратации⟩
+## Сверка с SDK (T0.1 — cfapi.h машины сборки: Windows SDK 10.0.26100.0)
+
+- **CfHydratePlaceholder** (cfapi.h:867): сигнатура `(HANDLE FileHandle,
+  LARGE_INTEGER StartingOffset, LARGE_INTEGER Length, CF_HYDRATE_FLAGS
+  HydrateFlags, _Inout_opt_ LPOVERLAPPED Overlapped)` — соответствует обёртке
+  pkg/cfapi/cfapi.go:260; Overlapped опционален (nil — синхронный вызов, так в
+  продукте). HydrateFlags — только CF_HYDRATE_FLAG_NONE. Handle: заголовок
+  требует HANDLE записи sync root; продукт использует handle от
+  CfOpenFileWithOplock (cfapi.h:765 — «protected handle» предназначен для
+  Cf-операций плейсхолдеров, переживает дегидратацию/гидрацию). Вызовы — из
+  горутин потока гидратации (apply'ер/revalidate), НЕ из FETCH-колбэк-потоков
+  (C1; живая проба AV — гейт T2, отдельная задача основного сессии).
+- **CF_OPERATION_TYPE_RESTART_HYDRATION** (cfapi.h:552) = 3; параметры
+  (cfapi.h:662-668): `{Flags; CONST CF_FS_METADATA* FsMetadata;
+  LPCVOID FileIdentity; DWORD FileIdentityLength}` — **БЕЗ
+  MinimumOffset/MinimumLength** (подтверждено; ранний вариант дизайна с
+  MinimumOffset/MinimumLength скорректирован 04871059): рестарт — СИГНАЛ
+  платформе перезапустить гидратацию файла, размер повторных запросов
+  определяет платформа. Флаги — NONE (0x0) / MARK_IN_SYNC (0x1). Буфера данных
+  ветка не несёт. FsMetadata/FileIdentity опциональны (продукт: FsMetadata nil,
+  FileIdentity — эхо копии identity колбэка). Transкрипция struct
+  operationRestartHydrationParams (pkg/cfapi/structs.go:411) сверена эталонами
+  layout_dump (layout_test.go: goldSizeofOpRestartHydration = 32,
+  смещения 0/8/16/24).
+- **CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION** (cfapi.h:516) = 0x8 —
+  сверено; транскрипция consts.go:139. Конкретный HRESULT заблокированного
+  self-read заголовком 26100 не документируется (поведение фильтра); явная
+  гидратация CfHydratePlaceholder не является чтением данных через фильтр —
+  флагом не блокируется (флаг адресует только неявную гидратацию чтениями
+  процесса провайдера). Дефолт OFF — включение на стенде за гейтом T2/T8.
+- **Одновременные CfHydratePlaceholder на один файл**: заголовок запрета не
+  содержит; каждый поддиапазон открывает собственный protected-handle (как в
+  Flow дизайна). Живая проверка параллельных вызовов — гейт T2; при отказе —
+  F=1 (C3, деградация без потери механики: джобы остаются W-блочными).
+- **ProcessInfo.ProcessId у fetch от явной гидратации**: callback-флаг
+  CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION = 0x2 (cfapi.h, consts.go:66)
+  маркирует джобы явной гидратации; ProcessInfo маршаллируется только при
+  CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO (не подключено — классификация
+  инициатора осталась по ConnectionKey, fetch.go initiatorOf). Наблюдение
+  ProcessId — вне скоупа (заметка для будущей диагностики).
 
 ## Testing
 

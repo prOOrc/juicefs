@@ -148,13 +148,15 @@ func hresultOfErr(err error) (uint32, bool) {
 // fetchJobText — чистая сборка текста FETCH_JOB (design.md D1): одна
 // grep-абельная key=value-строка, ключи в порядке контракта D1. now —
 // точка форматирования (elapsed/pieceMs — по монотонным часам, D8).
+// session — принадлежность джобы активной сессии явной гидратации (change
+// add-explicit-self-hydration, C7: on|off|na — fetchSessionStateOf);
 // term — только на терминальных фазах; cause — на canceled всегда, на
 // failed — если идентифицирован (не other).
-func fetchJobText(job *cfapi.FetchDataJob, initiator, phase string, diag *fetchDiag, inflight int64, now time.Time, term *fetchTerm) string {
+func fetchJobText(job *cfapi.FetchDataJob, initiator, session, phase string, diag *fetchDiag, inflight int64, now time.Time, term *fetchTerm) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "FETCH_JOB fileID=%d xfer=%s off=%d len=%d initiator=%s inflight=%d phase=%s bytes=%d pieces=%d elapsed=%dms",
+	fmt.Fprintf(&b, "FETCH_JOB fileID=%d xfer=%s off=%d len=%d initiator=%s session=%s inflight=%d phase=%s bytes=%d pieces=%d elapsed=%dms",
 		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength,
-		initiator, inflight, phase, diag.bytes, diag.pieces, now.Sub(diag.start).Milliseconds())
+		initiator, session, inflight, phase, diag.bytes, diag.pieces, now.Sub(diag.start).Milliseconds())
 	if phase == "piece" {
 		fmt.Fprintf(&b, " pieceMs=%d", now.Sub(diag.lastPiece).Milliseconds())
 	}
@@ -172,19 +174,31 @@ func fetchJobText(job *cfapi.FetchDataJob, initiator, phase string, diag *fetchD
 }
 
 // logFetchJob — эмит FETCH_JOB-записи (design.md D5): started/piece/
-// completed — Debug (с проверкой уровня до форматирования); canceled/
-// failed и неудачный HRESULT CfExecute — Warn.
+// completed/restarted — Debug (с проверкой уровня до форматирования);
+// canceled/failed и неудачный HRESULT CfExecute — Warn.
 func (p *Provider) logFetchJob(job *cfapi.FetchDataJob, phase string, diag *fetchDiag, term *fetchTerm, now time.Time) {
 	warn := phase == "canceled" || phase == "failed" || (term != nil && term.hrFail)
 	if !warn && !logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
-	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), phase, diag, p.fetchInflight.Load(), now, term)
+	// session= — принадлежность джобы активной сессии явной гидратации
+	// (change add-explicit-self-hydration, C7): реестр опрашивается на
+	// каждой FETCH_JOB-записи — стенд-гейт T8.3 отличает сессионные джобы.
+	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset), phase, diag, p.fetchInflight.Load(), now, term)
 	if warn {
 		logger.Warnf("%s", text)
 	} else {
 		logger.Debugf("%s", text)
 	}
+}
+
+// fetchRestartText — чистая сборка FETCH_RESTART (change
+// add-explicit-self-hydration, C2): мелкий fetch активной сессии отвечен
+// RESTART_HYDRATION — файл, диапазон, запрошенный платформе блок и счётчик
+// бюджета. Запись дополнительная: FETCH_JOB-формат не меняется.
+func fetchRestartText(job *cfapi.FetchDataJob, block int64, restarts, budget int) string {
+	return fmt.Sprintf("FETCH_RESTART fileID=%d xfer=%s off=%d len=%d block=%d restarts=%d budget=%d",
+		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength, block, restarts, budget)
 }
 
 // fetchCancelText — чистая сборка текста FETCH_CANCEL (spec, задача 2.2):

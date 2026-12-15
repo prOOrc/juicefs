@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -75,6 +76,18 @@ type FetchDataJob struct {
 	PriorityHint   uint8
 	Path           string      // NormalizedPath (инструментирование пробы U3); пуст — фильтр не прислал
 	Cancel         atomic.Bool // ставится OnCancelFetchData (реестр активных заданий)
+	// FileKey — CF_CALLBACK_INFO.FileId (id файла у фильтра): ключ реестра
+	// сессий явной гидратации (change add-explicit-self-hydration; движок
+	// регистрирует сессии по CF_PLACEHOLDER_STANDARD_INFO.FileId того же
+	// файла). 0 — ключ не раскрыт (задания вне колбэка — тесты):
+	// widening-решение для таких заданий не принимается.
+	FileKey int64
+	// FileIdentity — КОПИЯ FileIdentity колбэка (change
+	// add-explicit-self-hydration): ответ RESTART_HYDRATION эхом возвращает
+	// identity записи; указатель в память Windows живёт лишь на стеке
+	// callback'а, а задание переживает его — копия, не более
+	// PlaceholderMaxFileIdentityLen.
+	FileIdentity []byte
 	// QueuedAt — момент постановки задания в очередь FETCH_DATA
 	// (change cfapi-filter-timeout-diagnostics: ожидание воркера в логе
 	// таймлайна; на стеке callback'а — только time.Now, I/O нет). Нулевое
@@ -255,6 +268,21 @@ func CallbackTable() []CFCallbackRegistration {
 	}
 }
 
+// copyFileIdentity — копия identity колбэка в Go-память (задания переживают
+// стек callback'а; указатель в память Windows после возврата thunk'а мёртв).
+// Длина ограничена PlaceholderMaxFileIdentityLen (cfapi.h).
+func copyFileIdentity(p unsafe.Pointer, length uint32) []byte {
+	if p == nil || length == 0 {
+		return nil
+	}
+	if length > PlaceholderMaxFileIdentityLen {
+		length = PlaceholderMaxFileIdentityLen
+	}
+	b := make([]byte, length)
+	copy(b, unsafe.Slice((*byte)(p), int(length)))
+	return b
+}
+
 // fetchDataCallback — thunk FETCH_DATA: marshal → dispatch, без I/O.
 func fetchDataCallback(info *CFCallbackInfo, params *CFCallbackParameters) uintptr {
 	p := params.FetchDataParams()
@@ -270,6 +298,8 @@ func fetchDataCallback(info *CFCallbackInfo, params *CFCallbackParameters) uintp
 		OptionalLength: p.OptionalLength,
 		PriorityHint:   info.PriorityHint,
 		Path:           utf16ToString(info.NormalizedPath), // только копирование памяти
+		FileKey:        info.FileId,                        // ключ сессий явной гидратации
+		FileIdentity:   copyFileIdentity(info.FileIdentity, info.FileIdentityLength),
 	}
 	if d := dispatch(); d != nil {
 		// Очередь переполнена: диспетчер посчитал drop; возврат из VOID-callback

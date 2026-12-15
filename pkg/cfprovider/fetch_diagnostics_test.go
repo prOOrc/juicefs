@@ -30,6 +30,7 @@
 package cfprovider
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"strings"
@@ -517,4 +518,205 @@ func TestRevalidateHydrateRecords(t *testing.T) {
 	if findLine(hook, "revalidate: pinned re-hydration failed (update kept)") < 0 {
 		t.Error("прежняя Warn-ветка ошибки гидрации исчезла (I2)")
 	}
+}
+
+// --- Порционная доставка сессионных джобов (change ---
+// --- add-explicit-self-hydration, дизайн C4, задача T4).          ---
+
+// sessionDeliveryScenario — джоба сессии по файлу /session.bin: данные
+// backend, индекс (fileID — inode), сессия [0, end) на fileKey (end 0 —
+// сессия не открывается).
+func sessionDeliveryScenario(t *testing.T, p *Provider, backend *fakeFetchBackend, idx *Index, data []byte, fileID uint64, fileKey int64, end int64) *hydrationSession {
+	t.Helper()
+	backend.files["/session.bin"] = data
+	if err := idx.Put(fileID, "/session.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	if end <= 0 {
+		return nil
+	}
+	return p.hydration.add(fileKey, 0, end, hydrationBlock)
+}
+
+// transferSummary — суммарные байты успешных ответов и число вызовов
+// TransferData (диагностика отказов).
+func transferSummary(calls []transferCall) (successBytes int64, n int) {
+	for _, c := range calls {
+		if c.status == cfapi.StatusSuccess {
+			successBytes += c.length
+		}
+		n++
+	}
+	return successBytes, n
+}
+
+// TestSessionDeliveryPortions — спека «Джоба 32 МиБ»: сессионная джоба
+// покрывает 32 МиБ при P = 8 МиБ — четыре TRANSFER_DATA вызова с длинами
+// 8 МиБ на смежных offset, данные байт-в-байт; суммарно доставлена вся
+// джоба (respLen терминальной записи — суммарно доставленное).
+func TestSessionDeliveryPortions(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(int(32 << 20)) // 32 МиБ = 4 порции P=8 МиБ
+	const fileKey = int64(8100)
+	sess := sessionDeliveryScenario(t, p, backend, idx, data, 81, fileKey, int64(len(data)))
+
+	handleFetchData(context.Background(), p, widenJob(81, fileKey, 0, int64(len(data))))
+
+	calls := store.transferCalls()
+	if len(calls) != 4 {
+		t.Fatalf("TRANSFER_DATA вызовов = %d, ожидается 4 (32 МиБ / P=8 МиБ)", len(calls))
+	}
+	for i, c := range calls {
+		wantOff := int64(i) * hydrationPortion
+		if c.status != cfapi.StatusSuccess || c.offset != wantOff || c.length != hydrationPortion {
+			t.Errorf("порция %d: status=%#x off=%d len=%d, ожидается success %d+%d", i, uint32(c.status), c.offset, c.length, wantOff, hydrationPortion)
+			continue
+		}
+		if !bytes.Equal(c.data, data[wantOff:wantOff+hydrationPortion]) {
+			t.Errorf("порция %d: данные не совпали с backend", i)
+		}
+	}
+	if got, _ := transferSummary(calls); got != int64(len(data)) {
+		t.Errorf("доставлено %d байт, ожидается %d (без пропусков)", got, len(data))
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер порции не возвращён в пул: Busy = %d", p.bufs.Busy())
+	}
+	if n := len(store.restartCalls()); n != 0 {
+		t.Errorf("крупная сессионная джоба получила RESTART: %d", n)
+	}
+	p.hydration.remove(fileKey, sess)
+}
+
+// TestSessionDeliverySmallJobMonolith — спека «Малая сессионная джоба»:
+// сессионная джоба с Length ≤ P доставляется одним TRANSFER_DATA вызовом.
+func TestSessionDeliverySmallJobMonolith(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(1 << 20)
+	const fileKey = int64(8101)
+	sess := sessionDeliveryScenario(t, p, backend, idx, data, 81, fileKey, int64(len(data)))
+
+	handleFetchData(context.Background(), p, widenJob(81, fileKey, 0, int64(len(data))))
+
+	calls := store.transferCalls()
+	if len(calls) != 1 {
+		t.Fatalf("TRANSFER_DATA вызовов = %d, ожидается 1 (монолит малой джобы)", len(calls))
+	}
+	if c := calls[0]; c.status != cfapi.StatusSuccess || c.offset != 0 || c.length != int64(len(data)) || !bytes.Equal(c.data, data) {
+		t.Errorf("монолит: status=%#x off=%d len=%d", uint32(c.status), c.offset, c.length)
+	}
+	p.hydration.remove(fileKey, sess)
+}
+
+// TestSessionDeliveryForeignUnchanged — спека «Foreign джоба»: джоба вне
+// активных сессий явной гидратации доставляется монолитом как прежде
+// (32 МиБ — ровно один TRANSFER_DATA с полной джобой).
+func TestSessionDeliveryForeignUnchanged(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(int(32 << 20))
+	sessionDeliveryScenario(t, p, backend, idx, data, 81, 8199, 0) // файл с сессией по ДРУГОМУ ключу
+	// Джоба без FileKey (вне реестра сессий) по тому же файлу.
+	job := fetchJob(81, 0, int64(len(data)))
+
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 {
+		t.Fatalf("TRANSFER_DATA вызовов = %d, ожидается 1 (монолит, поведение прежнее)", len(calls))
+	}
+	c := calls[0]
+	if c.status != cfapi.StatusSuccess || c.offset != 0 || c.length != int64(len(data)) || !bytes.Equal(c.data, data) {
+		t.Errorf("foreign монолит: status=%#x off=%d len=%d", uint32(c.status), c.offset, c.length)
+	}
+}
+
+// TestSessionDeliveryCancel — спека «Отмена между порциями»: CANCEL между
+// порциями — дальнейших TRANSFER_DATA нет; доставленное сохраняется,
+// терминальный ответ со статусом отмены покрывает ТОЛЬКО остаток (I4).
+func TestSessionDeliveryCancel(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(int(32 << 20))
+	const fileKey = int64(8102)
+	sess := sessionDeliveryScenario(t, p, backend, idx, data, 81, fileKey, int64(len(data)))
+	job := widenJob(81, fileKey, 0, int64(len(data)))
+	backend.mu.Lock()
+	backend.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if call == 1 {
+				// Отмена во время первой порции: порция доводится до конца,
+				// доставляется — следующей доставки нет (проверка между
+				// порциями).
+				job.Cancel.Store(true)
+			}
+		}
+	}
+	backend.mu.Unlock()
+
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 2 {
+		t.Fatalf("TRANSFER_DATA вызовов = %d (%+v), ожидается 2: порция 8 МиБ + остаток отмены", len(calls), calls)
+	}
+	if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion {
+		t.Errorf("порция: status=%#x off=%d len=%d, ожидается success 0+8МиБ", uint32(calls[0].status), calls[0].offset, calls[0].length)
+	}
+	last := calls[1]
+	if last.status != cfapi.StatusCloudFileRequestCanceled {
+		t.Errorf("терминальный статус = %#x, ожидается REQUEST_CANCELED", uint32(last.status))
+	}
+	if last.offset != hydrationPortion || last.length != int64(len(data))-hydrationPortion {
+		t.Errorf("остаток отмены: off=%d len=%d, ожидается %d+%d (только остаток, I4)", last.offset, last.length, hydrationPortion, int64(len(data))-hydrationPortion)
+	}
+	if len(last.data) != 0 {
+		t.Errorf("остаток отмены несёт данные: %d байт", len(last.data))
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер порции не возвращён: Busy = %d", p.bufs.Busy())
+	}
+	p.hydration.remove(fileKey, sess)
+}
+
+// TestSessionDeliveryShortRead — спека «Короткое чтение backend»: backend
+// вернул меньше байт, чем диапазон джобы — джоба завершается ошибкой
+// (END_OF_FILE), ни один TRANSFER_DATA не несёт байты за пределами
+// доступных данных (частичная порция не доставляется), отказ покрывает
+// только остаток.
+func TestSessionDeliveryShortRead(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const total = int64(32) << 20
+	avail := patternBytes(int(10 << 20)) // данных только 10 МиБ из 32
+	const fileKey = int64(8103)
+	sess := sessionDeliveryScenario(t, p, backend, idx, avail, 81, fileKey, total)
+
+	handleFetchData(context.Background(), p, widenJob(81, fileKey, 0, total))
+
+	var success []transferCall
+	var term transferCall
+	for _, c := range store.transferCalls() {
+		if c.status == cfapi.StatusSuccess {
+			success = append(success, c)
+		} else {
+			term = c
+		}
+	}
+	// Доставлена только полная первая порция (8 МиБ реальных данных).
+	if len(success) != 1 || success[0].offset != 0 || success[0].length != hydrationPortion || !bytes.Equal(success[0].data, avail[:hydrationPortion]) {
+		t.Fatalf("успешных порций %d (%+v), ожидается одна 8 МиБ с реальными данными", len(success), success)
+	}
+	if term.status != cfapi.StatusEndOfFile {
+		t.Errorf("терминальный статус = %#x, ожидается END_OF_FILE", uint32(term.status))
+	}
+	if term.offset != hydrationPortion || term.length != total-hydrationPortion {
+		t.Errorf("остаток отказа: off=%d len=%d, ожидается %d+%d (только остаток, I4)", term.offset, term.length, hydrationPortion, total-hydrationPortion)
+	}
+	// Ни один ответ не несёт байты за пределами доступных 10 МиБ.
+	for _, c := range store.transferCalls() {
+		if c.length > 0 && len(c.data) > 0 {
+			if c.offset+int64(len(c.data)) > int64(len(avail)) {
+				t.Errorf("ответ [%d,%d) уходит за пределы доступных данных %d", c.offset, c.offset+int64(len(c.data)), len(avail))
+			}
+		}
+	}
+	p.hydration.remove(fileKey, sess)
 }

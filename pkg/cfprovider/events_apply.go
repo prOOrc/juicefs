@@ -793,8 +793,11 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 // ОБЯЗАТЕЛЬНЫЙ резерв по спайку 5.2 (tasks.md §5) — Update с DEHYDRATE на
 // pinned платформа ОТКЛОНЯЕТ (0x80070188 «cannot be performed on pinned
 // cloud files»), поэтому: unpin → Update → re-pin → гидрация. Гидрация —
-// ЧТЕНИЕМ локального пути (os.ReadFile, данные отбрасываются — FETCH_DATA;
-// §5.2(4); CfHydratePlaceholder не заводится — сырой вызов AV, §5.2(3)).
+// ЯВНАЯ, платформой (change add-explicit-self-hydration, спека «Явная
+// гидратация pinned-плейсхолдеров движком»): store.Hydrate выпускает
+// CfHydratePlaceholder на [0, размер плейсхолдера) поддиапазонами с сессией
+// widening'а (hydration.go); историческая гидрация чтением (os.ReadFile —
+// FETCH_DATA по 4096 байт, ~12 КиБ/с; отклонение по спайку 5.2(3)) заменена.
 // Сбой unpin — отказ без мутаций (ошибка возвратом); сбой Update —
 // восстановление pin и отказ; сбои re-pin/гидрации — обновление остаётся
 // (Warn), требование сформулировано по результату (pinned + данные новой
@@ -838,10 +841,13 @@ func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, 
 		} else {
 			logRevalidateStep(entry.Inode, "repin", entry.Size, nil)
 		}
-		// Гидрация чтением: begin/end вокруг store.Hydrate (design.md D7).
-		// Контекста у пути нет (Hydrate — os.ReadFile), deadline=none;
-		// прочитано — размер записи при успехе, 0 при ошибке (os.ReadFile
-		// частичный объём не возвращает).
+		// Явная гидратация (change add-explicit-self-hydration, спека
+		// «Явная гидратация pinned-плейсхолдеров движком»): begin/end вокруг
+		// store.Hydrate (design.md D7) — CfHydratePlaceholder на
+		// [0, placeholderSize) поддиапазонами (hydration.go), чтения через
+		// sync root нет. Контекста у пути нет, deadline=none; «прочитано» —
+		// размер записи при успехе (данные валидны — fetch'ей нет), 0 при
+		// ошибке.
 		hydrateStart := time.Now()
 		logRevalidateHydrateBegin(entry.Inode, entry.Size, false, 0)
 		herr := p.store.Hydrate(local)

@@ -63,3 +63,34 @@ func TestFetchWatchdogTimeoutFlagRegistered(t *testing.T) {
 		t.Error("flag must have a usage line (a unit is required: 15 without a unit parses as nanoseconds)")
 	}
 }
+
+// TestClouddriveBlockSelfImplicitFlagRegistered — спека «Блокировка неявной
+// само-гидрации управляется конфигурацией» (change
+// add-explicit-self-hydration, задача T6): BoolFlag
+// --block-self-implicit-hydration зарегистрирован на родителе clouddrive
+// рядом с --hydration-workers, значение по умолчанию false (без флага —
+// текущее поведение).
+func TestClouddriveBlockSelfImplicitFlagRegistered(t *testing.T) {
+	parent := cmdCloudDrive()
+	var flag cli.Flag
+	for _, f := range parent.Flags {
+		for _, name := range f.Names() {
+			if name == "block-self-implicit-hydration" {
+				flag = f
+			}
+		}
+	}
+	if flag == nil {
+		t.Fatal("flag --block-self-implicit-hydration not registered on clouddrive")
+	}
+	bf, ok := flag.(*cli.BoolFlag)
+	if !ok {
+		t.Fatalf("flag --block-self-implicit-hydration is %T, want *cli.BoolFlag", flag)
+	}
+	if bf.Value {
+		t.Error("flag default = true, want false (default OFF; switching the default to ON is a separate change after the stand gate)")
+	}
+	if bf.Usage == "" {
+		t.Error("flag must have a usage line")
+	}
+}

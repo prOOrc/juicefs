@@ -131,7 +131,10 @@ func (e *Events) makeConflictCopy(parentRel, rel, local string, mtime time.Time)
 // copyAsPlainFile — резерв makeConflictCopy (отказ Revert): содержимое
 // правленной записи local читается и записывается обычным файлом под
 // конфликтным именем каталога parentRel (по design.md D2 — plain
-// чтение-запись). Исходная запись удаляется после записанной копии — имя
+// чтение-запись). Чтение — через helper ReadHydrated (change
+// add-explicit-self-hydration, C5: самочтение контента плейсхолдеров —
+// только с гарантией явной гидратации; ошибка гидратации — возврат без
+// чтения). Исходная запись удаляется после записанной копии — имя
 // освобождается для замены состоянием события (за вызывающим); отказ
 // удаления — копия откатывается, ok=false (правленная запись не тронута).
 func (e *Events) copyAsPlainFile(parentRel, rel, local string, mtime time.Time) (string, bool) {
@@ -139,7 +142,7 @@ func (e *Events) copyAsPlainFile(parentRel, rel, local string, mtime time.Time) 
 	cn := conflictName(name, mtime, func(n string) bool { return e.conflictTaken(parentRel, n) })
 	conflictRel := fsJoin(parentRel, cn)
 	conflictLocal := localJoin(e.p.root, conflictRel)
-	data, err := os.ReadFile(local)
+	data, err := e.p.store.ReadHydrated(local)
 	if err != nil {
 		logger.Warnf("events conflict copy: read failed: %v", err)
 		return "", false

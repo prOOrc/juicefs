@@ -215,7 +215,8 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		// индекса остаётся валидной (сверка в индекс не пишет); отказ копии —
 		// прежний skip + Warn. Pinned — ревалидация с сохранением pin и
 		// гидрацией (решение владельца № 2; резерв спайка 5.2 —
-		// revalidatePlaceholder: unpin → Update → re-pin → гидрация чтением).
+		// revalidatePlaceholder: unpin → Update → re-pin → явная гидратация
+		// CfHydratePlaceholder, change add-explicit-self-hydration).
 		if !assess.inSync {
 			if p.events == nil {
 				// применителя нет (подписка выключена) — копию создать нечем:

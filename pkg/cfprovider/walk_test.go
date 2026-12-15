@@ -893,7 +893,7 @@ func TestWalkExistsReclassifyConflict(t *testing.T) {
 	// Состояние — реальный os.Stat (osStore), CfAPI — подменные.
 	store := &stateAwareStore{
 		store: &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}},
-		state: osStore{},
+		state: &osStore{},
 	}
 	p, idx := newWalkTestProvider(t, root, backend, store, hidingLocal{inner: osLocalLister{}, hide: "clash.bin"})
 	hook := &logCapture{}

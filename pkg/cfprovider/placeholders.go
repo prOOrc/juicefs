@@ -93,12 +93,25 @@ type placeholderStore interface {
 	// pinFlags — CF_SET_PIN_FLAGS.
 	SetPinState(path string, pinState, pinFlags uint32) error
 	// Hydrate — сделать содержимое плейсхолдера доступным локально
-	// (гидрация обновлённой pinned-записи). Отклонение от design.md D3
-	// (спайк 5.2): CfHydratePlaceholder не заворачивается — сырой вызов
-	// падает AV внутри cldapi; гидрация выполняется ЧТЕНИЕМ локального
-	// пути — обращение к данным дегидратированного плейсхолдера заводит
-	// FETCH_DATA (подтверждено живьём), данные отбрасываются.
+	// (гидрация обновлённой pinned-записи): ЯВНАЯ гидратация платформой
+	// CfHydratePlaceholder на [0, размер плейсхолдера) — поддиапазонами,
+	// параллельно, с сессией widening'а в реестре (change
+	// add-explicit-self-hydration, hydration.go). Прежняя гидрация чтением
+	// (os.ReadFile — FETCH_DATA по 4096 байт, ~12 КиБ/с) заменена; ошибка
+	// гидратации возвращается вызывающему БЕЗ чтения через sync root.
 	Hydrate(path string) error
+	// ReadHydrated — helper readPlaceholderHydrated (дизайн C5): контент
+	// локальной записи с гарантией явной гидратации — дегидрированный
+	// плейсхолдер гидратируется до чтения; ошибка гидратации — возврат
+	// без чтения. Вызывающий — резерв конфликта copyAsPlainFile.
+	ReadHydrated(path string) ([]byte, error)
+	// RestartHydration — ответ на мелкий FETCH_DATA активной сессии явной
+	// гидратации операцией RESTART_HYDRATION (change
+	// add-explicit-self-hydration, дизайн C2): сигнал платформе
+	// перезапустить гидратацию файла своими порциями; fileIdentity — эхо
+	// identity колбэка (копия FetchDataJob.FileIdentity), flags —
+	// CF_OPERATION_RESTART_HYDRATION_FLAGS. Ровно один вызов на задание.
+	RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error
 	// StandardInfo — CF_PLACEHOLDER_STANDARD_INFO плейсхолдера (файлы):
 	// OnDiskDataSize — дегидратированность; проверка при усыновлении
 	// плейсхолдера без индексной записи (краш-окно fallback-дегидратации).
@@ -408,8 +421,24 @@ func (b *BackendFS) List(ctx context.Context, dir string) ([]BackendEntry, error
 	return out, nil
 }
 
-// osStore — placeholderStore на локальном диске и cldapi.dll.
-type osStore struct{}
+// osStore — placeholderStore на локальном диске и cldapi.dll. Явная
+// гидратация (change add-explicit-self-hydration) — с состоянием: fanout —
+// число параллельных поддиапазонов (F = max(1, fetchWorkers/2); синхронно с
+// WithFetchWorkers), sessions — общий с Provider реестр сессий widening'а;
+// хуки placeholderSize/placeholderOnDisk/hydratePlaceholder — точки подмены
+// юнитов (nil — реальные вызовы os/cfapi: движок проверяется без cldapi.dll).
+// Историческая заметка: гидрация чтением (os.ReadFile) была отклонением от
+// design.md D3 по спайку 5.2(3) «сырой вызов AV в cldapi»; новая явная
+// гидратация использует handle от CfOpenFileWithOplock и горутины apply'ера
+// (не FETCH-колбэки) — включение механизма за стенд-гейтом T2.
+type osStore struct {
+	fanout   int64              // F поддиапазонов явной гидратации
+	sessions *hydrationRegistry // реестр сессий widening'а (nil — без расширения)
+
+	placeholderSize    func(path string) (int64, error)                    // S_p (прод: os.Lstat)
+	placeholderOnDisk  func(path string) (onDisk, fileID int64, err error) // STANDARD (прод: cfapi)
+	hydratePlaceholder func(path string, off, length int64) error          // CfHydratePlaceholder
+}
 
 func (osStore) Convert(path string, isDir bool, fileIdentity []byte, convertFlags uint32) error {
 	return cfapi.ConvertToPlaceholderByPath(path, isDir, fileIdentity, convertFlags)
@@ -497,17 +526,10 @@ func (osStore) SetPinState(path string, pinState, pinFlags uint32) error {
 	return cfapi.SetPinStateByPath(path, pinState, pinFlags)
 }
 
-// Hydrate — гидрация ЧТЕНИЕМ (отклонение от design.md D3 по спайку 5.2:
-// CfHydratePlaceholder не заводится — сырой вызов AV в cldapi, §5.2(3);
-// обращение к данным дегидратированного плейсхолдера заводит FETCH_DATA,
-// подтверждено живьём — §5.2(4)). Данные отбрасываются: нужен сам факт
-// гидрации. Вызов из горутины применителя/обхода, не из воркера
-// гидратации — изоляция пулов (спека «Изоляция пула гидрации») не
-// затронута; неудавшееся чтение — ошибка вызывающему (обновление не
-// отменяется, Warn).
-func (osStore) Hydrate(path string) error {
-	_, err := os.ReadFile(path)
-	return err
+// RestartHydration — cfapi.AnswerRestartHydration (ответ на FETCH_DATA
+// операцией RESTART_HYDRATION; hydration.go/fetch.go — widening-решение).
+func (osStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
+	return cfapi.AnswerRestartHydration(conn, transferKey, requestKey, fileIdentity, flags)
 }
 
 func (osStore) StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, error) {

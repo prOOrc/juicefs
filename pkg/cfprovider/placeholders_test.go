@@ -120,6 +120,19 @@ type fakeStore struct {
 	oplog       []string
 	revertErrs  map[string]error
 	hydrateErrs map[string]error
+	// restarts — фиксация ответов RESTART_HYDRATION (change
+	// add-explicit-self-hydration, widening-тесты): ключи задания, эхо
+	// identity и флаги.
+	restarts []restartCall
+}
+
+// restartCall — фиксация CfExecute(RESTART_HYDRATION) fakeStore'ом.
+type restartCall struct {
+	conn        cfapi.ConnectionKey
+	transferKey cfapi.TransferKey
+	requestKey  cfapi.RequestKey
+	identity    []byte
+	flags       uint32
 }
 
 // pinCall — фиксация CfSetPinState (unpin/re-pin в цепочке резерва
@@ -215,14 +228,49 @@ func (f *fakeStore) SetPinState(path string, pinState, pinFlags uint32) error {
 	return nil
 }
 
-// Hydrate — фиксация гидрации чтением (FETCH_DATA-триггер); отказ —
-// инъекцией hydrateErrs (Warn-ветка «обновление не отменяется»).
+// Hydrate — фиксация гидрации (FETCH-триггер; для fakeStore модель
+// «гидратация состоялась»); отказ — инъекцией hydrateErrs (Warn-ветка
+// «обновление не отменяется»; helper ReadHydrated — возврат без чтения).
 func (f *fakeStore) Hydrate(path string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hydrates = append(f.hydrates, path)
 	f.oplog = append(f.oplog, "hydrate")
 	return f.hydrateErrs[path]
+}
+
+// ReadHydrated — helper readPlaceholderHydrated (change
+// add-explicit-self-hydration, C5): гидратация до чтения, отказ гидратации
+// — без чтения; чтение — os.ReadFile (тесты copyAsPlainFile работают с
+// реальными временными файлами).
+func (f *fakeStore) ReadHydrated(path string) ([]byte, error) {
+	if err := f.Hydrate(path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+// RestartHydration — фиксация ответов RESTART_HYDRATION (widening-тесты
+// change add-explicit-self-hydration): ровно один вызов на задание,
+// эхо identity колбэка.
+func (f *fakeStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restarts = append(f.restarts, restartCall{
+		conn:        conn,
+		transferKey: transferKey,
+		requestKey:  requestKey,
+		identity:    append([]byte(nil), fileIdentity...),
+		flags:       flags,
+	})
+	return nil
+}
+
+// restartCalls — копия журнала RESTART_HYDRATION (тесты widening'а).
+func (f *fakeStore) restartCalls() []restartCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]restartCall(nil), f.restarts...)
 }
 
 // Revert — фиксация CfRevertPlaceholder (конфликтная копия); отказ —
@@ -668,7 +716,7 @@ func TestPopulateTopLevelConflict(t *testing.T) {
 	}}
 	store := &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}}
 	// Комбинированный store: состояние локальных путей — реальный os.Stat.
-	mixed := &stateAwareStore{store: store, state: osStore{}}
+	mixed := &stateAwareStore{store: store, state: &osStore{}}
 	p, idx := newTestProvider(t, root, backend, mixed)
 
 	if err := populateTopLevel(context.Background(), p); err != nil {
@@ -744,6 +792,14 @@ func (s *stateAwareStore) SetPinState(path string, pinState, pinFlags uint32) er
 
 func (s *stateAwareStore) Hydrate(path string) error {
 	return s.store.Hydrate(path)
+}
+
+func (s *stateAwareStore) ReadHydrated(path string) ([]byte, error) {
+	return s.store.ReadHydrated(path)
+}
+
+func (s *stateAwareStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
+	return s.store.RestartHydration(conn, transferKey, requestKey, fileIdentity, flags)
 }
 
 // TestPopulateTopLevelRestartNoDuplicates — спека «Перезапуск без дублей»:

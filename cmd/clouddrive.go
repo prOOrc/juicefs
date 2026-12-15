@@ -194,6 +194,19 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "watchdog timeout for a single FETCH_DATA hydration job in serve; a job without a terminal answer within this limit is logged as fetch-watchdog (a unit is REQUIRED, e.g. 15m or 90s — a bare 15 means 15 nanoseconds)",
 			},
 			&cli.BoolFlag{
+				// Guard неявной само-гидрации (serve, change
+				// add-explicit-self-hydration, design.md C5): CF_CONNECT_FLAG_
+				// BLOCK_SELF_IMPLICIT_HYDRATION (0x8) — фильтр блокирует
+				// НЕЯВНУЮ гидратацию плейсхолдеров чтениями самого провайдера
+				// (явная CfHydratePlaceholder потока гидратации не
+				// затрагивается). По умолчанию выключен — прежнее поведение;
+				// перевод дефолта в ON — отдельный change после стенд-гейта.
+				// На родителе — как все флаги команды
+				// (reorderOptions/parent-chain), значение читает serve-экшен.
+				Name:  "block-self-implicit-hydration",
+				Usage: "for serve: ask the filter to block implicit self-hydration of placeholders by provider reads (CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION); the engine's explicit CfHydratePlaceholder is not affected (default off)",
+			},
+			&cli.BoolFlag{
 				// Режим без записи (serve, спека «Режим без записи», задача
 				// 5.6): close-уведомления игнорируются — локальные изменения
 				// не передаются в backend; файлы остаются на диске без
@@ -794,8 +807,10 @@ func cloudDriveServe(c *cli.Context) error {
 	// обслуживает FETCH_PLACEHOLDERS — перечисление каталогов детьми
 	// повисло бы до таймаута фильтра. Пул гидратации — --hydration-workers
 	// (этап 3, замер M2); --read-only отключает выгрузку локальных
-	// изменений и распространение операций в backend (задача 5.6).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithReadOnly(c.Bool("read-only"))
+	// изменений и распространение операций в backend (задача 5.6);
+	// --block-self-implicit-hydration включает guard неявной само-гидрации
+	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

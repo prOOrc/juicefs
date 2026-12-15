@@ -38,6 +38,7 @@ package cfprovider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -47,9 +48,9 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 	"github.com/juicedata/juicefs/pkg/fs"
-	"github.com/juicedata/juicefs/pkg/vfs"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/juicedata/juicefs/pkg/vfs"
 )
 
 // fetchBlock — порция чтения backend (design.md D7: «порциями не больше
@@ -266,7 +267,45 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	p.fetchInflight.Add(1)
 	defer p.fetchInflight.Add(-1)
 	p.logFetchJob(job, "started", diag, nil, time.Now())
-	status, buf, length, release := p.readFetch(ctx, job, diag)
+	// Сессия явной гидратации (change add-explicit-self-hydration, дизайн
+	// C2): widening-решение ДО чтения backend — RESTART отвечает без данных,
+	// платформа пере-запрашивает гидратацию своими порциями. served считает
+	// каждую обслуженную джобу сессии (HYDRATE_SUMMARY, T7); observe гасит
+	// расширение при неэффективности платформы; guard'ы — в widening.
+	// Отменённая джоба (спека «Отмена гидратации» — SoT
+	// domain-cfapi-provider) widening НЕ получает: проваливается в readFetch
+	// с его cancel-веткой — cancel-ответ, а не рестарт.
+	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
+	if sess != nil && !job.Cancel.Load() {
+		sess.served()
+		sess.observe(job.RequiredOffset, job.RequiredLength)
+		if ok, n := sess.widening(job.RequiredOffset, job.RequiredLength); ok {
+			phase.Store("restart")
+			logger.Debugf("fetch %s: fetch-phase=restart off=%d len=%d block=%d", job.Path, job.RequiredOffset, job.RequiredLength, n)
+			restarts, budget := sess.restartStats()
+			logger.Debugf("%s", fetchRestartText(job, n, restarts, budget))
+			rerr := p.store.RestartHydration(job.ConnectionKey, job.TransferKey, job.RequestKey, job.FileIdentity, cfapi.OperationRestartHydrationFlagNone)
+			term := &fetchTerm{status: cfapi.StatusSuccess, respLen: 0}
+			if rerr != nil {
+				// CfExecute отверг рестарт: ответа у фильтра нет — исходный
+				// запрос завершится таймаутом фильтра и пере-запросом; отказ
+				// учитывается как неудачная гидрация (change
+				// add-progress-markers) и логируется.
+				logger.Warnf("FETCH_DATA fileID=%d: restart hydration failed: %v", job.FileID, rerr)
+				p.progress.hydrateFailed.Add(1)
+				if hr, ok := hresultOfErr(rerr); ok {
+					term.hresult = hr
+					term.hrFail = true
+				}
+				term.errText = rerr.Error()
+			}
+			// Терминальная FETCH_JOB phase=restarted (C7): данных джоба не
+			// несла — bytes=0, respLen=0; сессия видна в session=on.
+			p.logFetchJob(job, "restarted", diag, term, time.Now())
+			return
+		}
+	}
+	status, buf, length, delivered, release := p.readFetch(ctx, job, diag, sess)
 	if status == cfapi.StatusSuccess {
 		phase.Store("read-ok")
 		logger.Debugf("fetch %s: fetch-phase=read-ok len=%d", job.Path, length)
@@ -288,19 +327,38 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// Паттерн сэмпла MS CloudMirror (FileCopierWithProgress.cpp:78-84):
 	// Buffer=NULL, Offset=RequiredFileOffset, Length=RequiredLength,
 	// CompletionStatus=код отказа — читающий процесс получает ошибку сразу.
-	// Обработку незакоммиченной гидрации несёт регистр needsResize: запись
+	// Обработку незакоммиченной гидрации несет регистр needsResize: запись
 	// снимает commitHydrationAfterClose на close-completion (ingest.go),
 	// гвард runIngest — страховкой.
+	answerOff := job.RequiredOffset
 	answerLength := length
 	if status != cfapi.StatusSuccess {
 		answerLength = job.RequiredLength
+	}
+	// Порционная доставка сессионной джобы (change
+	// add-explicit-self-hydration, дизайн C4, инвариант I4): доставленные
+	// порции перекрывать нельзя — финальный ответ покрывает ТОЛЬКО остаток
+	// [off+delivered, ...); полный успех остатка не имеет — финального
+	// CfExecute нет (respLen записи — суммарно доставленное).
+	portioned := delivered > 0
+	if portioned {
+		if status != cfapi.StatusSuccess {
+			answerLength = job.RequiredLength - delivered
+		} else {
+			answerLength = length - delivered
+		}
+		answerOff = job.RequiredOffset + delivered
+		buf = nil
 	}
 	transferStart := time.Now()
 	// Маркер фазы «передача фильтру» (задача 1.1). len — фактический ответ
 	// (отказная передача несёт запрошенный диапазон).
 	phase.Store("transfer")
 	logger.Debugf("fetch %s: fetch-phase=transfer len=%d status=%#x", job.Path, answerLength, uint32(status))
-	transferErr := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, job.RequiredOffset, answerLength, buf)
+	var transferErr error
+	if !(portioned && status == cfapi.StatusSuccess && answerLength <= 0) {
+		transferErr = p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, status, answerOff, answerLength, buf)
+	}
 	if transferErr != nil {
 		logger.Warnf("FETCH_DATA fileID=%d: transfer status=%#x: %v", job.FileID, uint32(status), transferErr)
 	}
@@ -309,6 +367,9 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 	// выше сохранена — I2). Фаза — по статусу отправленного ответа; уровень
 	// — Warn при прерывании/ошибке чтения/неудачном HRESULT CfExecute (D5).
 	term := &fetchTerm{status: status, respLen: answerLength}
+	if portioned && status == cfapi.StatusSuccess {
+		term.respLen = length // порциями доставлена вся джоба
+	}
 	if hr, ok := hresultOfErr(transferErr); ok {
 		term.hresult = hr
 		term.hrFail = true
@@ -385,14 +446,18 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 // readFetch читает данные задания: путь по inode (индекс, промах —
 // ResolveIno с подъёмом по родителям, U12), чтение fetchBackend порциями
 // не больше fetchBlock с проверкой job.Cancel между порциями. Возвращает
-// (статус, буфер, длину, release): успех — StatusSuccess с buf[:length];
-// любой отказ — код статуса с nil-буфером. Буфер берётся из пула
-// (страница-выровненный VirtualAlloc); release возвращает его пулу —
-// вызывающий ОБЯЗАН вызвать release после ответа фильтру (страницы не
-// должны освободиться/переиспользоваться до CfExecute). diag (change
-// add-fetch-diagnostics) копит счётчики порций и причину отмены; логика
-// чтения не меняется — только записи FETCH_JOB phase=piece и FETCH_CANCEL.
-func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag) (cfapi.NTStatus, []byte, int64, func()) {
+// (статус, буфер, длину, доставлено, release): успех монолита —
+// StatusSuccess с buf[:length]; любой отказ — код статуса с nil-буфером.
+// delivered > 0 — сессионная джоба доставлялась порциями (C4): length —
+// суммарно доставленное, буфера нет, финальный ответ вызывающего покрывает
+// только остаток (I4). Буфер берётся из пула (страница-выровненный
+// VirtualAlloc); release возвращает его пулу — вызывающий ОБЯЗАН вызвать
+// release после ответа фильтру (страницы не должны
+// освободиться/переиспользоваться до CfExecute). sess — сессия явной
+// гидратации файла (nil — вне сессий; lookup выполнен в handleFetchData
+// перед widening-решением — здесь же задаёт порционный режим). diag (change
+// add-fetch-diagnostics) копит счётчики порций и причину отмены.
+func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	noRelease := func() {}
 	// Отмена до начала работы (задание могло быть отменено в очереди).
 	if job.Cancel.Load() {
@@ -401,21 +466,28 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 		// записи (change add-fetch-diagnostics, задача 2.1/2.2).
 		diag.cancel.Store(true)
 		logger.Debugf("%s", fetchCancelText(job))
-		return cfapi.StatusCloudFileRequestCanceled, nil, 0, noRelease
+		return cfapi.StatusCloudFileRequestCanceled, nil, 0, 0, noRelease
 	}
 	// Границы диапазона — до проверки длины: отрицательный offset при
 	// RequiredLength == 0 в противном случае отвечал бы успехом.
 	if job.RequiredOffset < 0 || job.RequiredLength < 0 {
 		diag.readErr = errors.New("invalid required range")
-		return cfapi.StatusCloudFileInvalidRequest, nil, 0, noRelease
+		return cfapi.StatusCloudFileInvalidRequest, nil, 0, 0, noRelease
 	}
 	if job.RequiredLength == 0 {
-		return cfapi.StatusSuccess, nil, 0, noRelease
+		return cfapi.StatusSuccess, nil, 0, 0, noRelease
 	}
-	buf, release := p.bufs.Get(int(job.RequiredLength))
+	// Порционный режим сессии (change add-explicit-self-hydration, C4):
+	// сессионная джоба крупнее P держит буфер не больше порции — память
+	// на джобу ограничена даже для гигантских диапазонов (I4/M3).
+	portionCap := job.RequiredLength
+	if sess != nil && job.RequiredLength > hydrationPortion {
+		portionCap = hydrationPortion
+	}
+	buf, release := p.bufs.Get(int(portionCap))
 	if buf == nil {
 		diag.readErr = errors.New("no buffer for required length")
-		return cfapi.StatusInsufficientResources, nil, 0, noRelease
+		return cfapi.StatusInsufficientResources, nil, 0, 0, noRelease
 	}
 	path, ok := p.idx.Path(job.FileID)
 	if !ok {
@@ -424,7 +496,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	if !ok {
 		logger.Warnf("FETCH_DATA fileID=%d: path not resolved (index miss, no parent chain)", job.FileID)
 		diag.readErr = errors.New("path not resolved (index miss, no parent chain)")
-		return cfapi.StatusObjectNameNotFound, nil, 0, release
+		return cfapi.StatusObjectNameNotFound, nil, 0, 0, release
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
@@ -436,7 +508,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	if errno != 0 {
 		logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open failed after %s: errno=%d (class=%s)", job.FileID, path, openDur, errno, filterErrorClassOf(errno))
 		diag.readErr = errno
-		return cfapi.StatusFromErrno(errno), nil, 0, release
+		return cfapi.StatusFromErrno(errno), nil, 0, 0, release
 	}
 	logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open in %s", job.FileID, path, openDur)
 	defer func() {
@@ -444,6 +516,12 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 			logger.Warnf("FETCH_DATA %s: close: %v", path, errno)
 		}
 	}()
+	// Сессионная джоба крупнее порции — порционная доставка (change
+	// add-explicit-self-hydration, C4): буфер уже размера P (см. portionCap),
+	// каждая порция доставляется немедленно; отказ покрывает только остаток.
+	if portionCap < job.RequiredLength {
+		return p.readFetchPortioned(mctx, job, diag, f, path, buf, release)
+	}
 	done := int64(0)
 	readStart := time.Now()
 	for done < job.RequiredLength {
@@ -455,7 +533,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 			// терминальной записи (change add-fetch-diagnostics).
 			diag.cancel.Store(true)
 			logger.Debugf("%s", fetchCancelText(job))
-			return cfapi.StatusCloudFileRequestCanceled, nil, 0, release
+			return cfapi.StatusCloudFileRequestCanceled, nil, 0, 0, release
 		}
 		end := done + fetchBlock
 		if end > job.RequiredLength {
@@ -480,13 +558,13 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 			// длительность до ошибки и класс (задача 1.2).
 			logger.Debugf("FETCH_DATA fileID=%d path=%s: read error after %s of %d bytes: %v (class=%s)", job.FileID, path, time.Since(readStart).Truncate(time.Millisecond), done, err, filterErrorClassOf(err))
 			diag.readErr = err
-			return fetchStatusOf(err), nil, 0, release
+			return fetchStatusOf(err), nil, 0, 0, release
 		}
 		if n == 0 {
 			// Нет прогресса без ошибки — конец данных (defensive; Pread
 			// обычно возвращает io.EOF).
 			diag.readErr = io.EOF
-			return cfapi.StatusEndOfFile, nil, 0, release
+			return cfapi.StatusEndOfFile, nil, 0, 0, release
 		}
 		done += int64(n)
 		diag.bytes = done
@@ -502,7 +580,84 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	// длительность чтения — медленный backend (H4) виден отдельно от
 	// ожидания очереди и ответа TRANSFER.
 	logger.Debugf("FETCH_DATA fileID=%d path=%s: read %d of %d bytes in %s", job.FileID, path, done, job.RequiredLength, time.Since(readStart).Truncate(time.Millisecond))
-	return cfapi.StatusSuccess, buf, done, release
+	return cfapi.StatusSuccess, buf, done, 0, release
+}
+
+// readFetchPortioned — порционная доставка сессионной джобы крупнее P
+// (change add-explicit-self-hydration, дизайн C4, инвариант I4): читать
+// порциями ≤ P (фрагментами fetchBlock — та же гранулярность diag) и
+// немедленно доставлять каждую TRANSFER_DATA; CfExecute синхронный — буфер
+// порции переиспользуется следующей (память на джобу ≤ P плюс backend-
+// буфер). Отмена — между порциями: дальнейших доставок нет. Короткое чтение
+// backend (конец данных раньше диапазона джобы) — джоба ошибкой; частичная
+// порция НЕ доставляется (ни один TRANSFER_DATA не несёт байты за пределами
+// доступных данных). Отказ покрывает только остаток — caller (handleFetch-
+// Data) отвечает [off+delivered, off+len) кодом отказа (I4). buf — буфер
+// порции из пула; release возвращает его пулу.
+func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func()) (cfapi.NTStatus, []byte, int64, int64, func()) {
+	readStart := time.Now()
+	delivered := int64(0)
+	for delivered < job.RequiredLength {
+		// Отмена — между порциями (C4): текущая порция доводится до конца,
+		// следующей доставки нет.
+		if job.Cancel.Load() {
+			logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
+			diag.cancel.Store(true)
+			logger.Debugf("%s", fetchCancelText(job))
+			return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+		}
+		end := delivered + hydrationPortion
+		if end > job.RequiredLength {
+			end = job.RequiredLength
+		}
+		portionStart := job.RequiredOffset + delivered
+		portionLen := end - delivered
+		portion := buf[:portionLen]
+		have := 0
+		for have < len(portion) {
+			sub := portion[have:]
+			diag.lastPiece = time.Now() // старт фрагмента — pieceMs (design.md D1)
+			n, err := f.Pread(mctx, sub, job.RequiredOffset+delivered+int64(have))
+			if n < 0 {
+				n = 0
+			}
+			if err != nil {
+				// Ошибка чтения backend — джоба ошибкой, доставленные порции
+				// не перекрываются: финальный ответ caller'а покрывает
+				// остаток (I4).
+				logger.Debugf("FETCH_DATA fileID=%d path=%s: read error after %s of %d bytes: %v (class=%s)", job.FileID, path, time.Since(readStart).Truncate(time.Millisecond), delivered+int64(have), err, filterErrorClassOf(err))
+				diag.readErr = err
+				return fetchStatusOf(err), nil, delivered, delivered, release
+			}
+			if n == 0 {
+				// Короткое чтение backend (нет прогресса): конец данных
+				// раньше диапазона джобы — частичная порция не доставляется.
+				diag.readErr = io.EOF
+				return cfapi.StatusEndOfFile, nil, delivered, delivered, release
+			}
+			have += n
+			diag.bytes = delivered + int64(have)
+			diag.pieces++
+			// FETCH_JOB phase=piece — как в монолите (change
+			// add-fetch-diagnostics): по фрагменту fetchBlock.
+			if job.RequiredLength > fetchBlock {
+				p.logFetchJob(job, "piece", diag, nil, time.Now())
+			}
+		}
+		// Немедленная доставка порции (C4): фильтр получает данные регулярно
+		// — снижен риск таймаута fetch на медленном потоке (R5).
+		transferErr := p.store.TransferData(job.ConnectionKey, job.TransferKey, job.RequestKey, cfapi.StatusSuccess, portionStart, portionLen, portion)
+		if transferErr != nil {
+			logger.Warnf("FETCH_DATA fileID=%d: portion transfer status=%#x: %v", job.FileID, uint32(cfapi.StatusSuccess), transferErr)
+			diag.readErr = fmt.Errorf("transfer portion [%d,%d): %w", portionStart, portionStart+portionLen, transferErr)
+			return cfapi.StatusInternalError, nil, delivered, delivered, release
+		}
+		logger.Debugf("FETCH_DATA fileID=%d path=%s: portion delivered off=%d len=%d", job.FileID, path, portionStart, portionLen)
+		delivered = end
+		diag.bytes = delivered
+	}
+	logger.Debugf("FETCH_DATA fileID=%d path=%s: read %d of %d bytes in %s (portioned)", job.FileID, path, delivered, job.RequiredLength, time.Since(readStart).Truncate(time.Millisecond))
+	return cfapi.StatusSuccess, nil, delivered, delivered, release
 }
 
 // initiatorOf — self-детект инициатора задания по совпадению ConnectionKey
