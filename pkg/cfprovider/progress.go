@@ -190,11 +190,18 @@ func (p *Provider) startProgressReporter(ctx context.Context) {
 }
 
 // progressReporter — цикл эмиссии: на каждый тик — снапшоты гидрации и
-// выгрузки, решение эмиссии по состоянию серий. Канал тиков — параметр:
-// тесты двигают каденс без реального времени (фейковый тикер, задача 5.2).
+// выгрузки, решение эмиссии по состоянию серий. С включёнными полосами
+// (change add-fetch-priority-lanes, design.md D7, задача 4.1) — также
+// снапшот планировщика и маркер очереди `[progress] queue: …` (тот же
+// каденс: на каждом тике при непустом состоянии — K>0, или N+M>0, или
+// B=true; одна финальная строка при переходе в простой; тишина в простом
+// без паузы; nil-планировщик — legacy-режим, маркера нет). Канал тиков —
+// параметр: тесты двигают каденс без реального времени (фейковый тикер,
+// задача 5.2).
 func (p *Provider) progressReporter(ctx context.Context, stop chan struct{}, ticks <-chan time.Time) {
 	hydrate := &progressKindState{kind: "hydrate"}
 	ingest := &progressKindState{kind: "ingest"}
+	queue := &queueMarkerState{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -207,6 +214,11 @@ func (p *Provider) progressReporter(ctx context.Context, stop chan struct{}, tic
 			}
 			if line := ingest.step(p.ingestSnapshot()); line != "" {
 				logger.Info(line)
+			}
+			if lanes := p.fetchLanesPtr.Load(); lanes != nil {
+				if line := queue.step(lanes.snapshot()); line != "" {
+					logger.Info(line)
+				}
 			}
 		}
 	}

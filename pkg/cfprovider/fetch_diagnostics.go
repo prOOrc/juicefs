@@ -61,6 +61,10 @@ type fetchDiag struct {
 	cancel    atomic.Bool // CANCEL_FETCH_DATA дошёл до джобы (filter-cancel)
 	watchdog  atomic.Bool // fetch-watchdog сработал до терминала
 	readErr   error       // ошибка чтения/открытия/резолва (failed/deadline/shutdown)
+	// yielded — уступка полосы (change add-fetch-priority-lanes, задача
+	// 2.2): readFetchPortioned остановился до ответа ядру по решению
+	// планировщика; пишет только горутина воркера.
+	yielded bool
 }
 
 // fetchXferOf — transfer key задания для записей (design.md D1):

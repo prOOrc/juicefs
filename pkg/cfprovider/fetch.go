@@ -99,10 +99,16 @@ func (b fsFetchBackend) Open(ctx meta.Context, path string) (fetchFile, syscall.
 }
 
 // startFetchPool запускает пул гидратации: p.fetchWorkers воркеров очереди
-// FETCH_DATA и одну горутину ответов на переполнение (U13). Вызывается из
-// Start при подключённом data path; в logging/fallback-режиме (dispatch —
-// заглушка этапа 1, очередей нет) пул не запускается — служба всегда
-// работает с реальным диспетчером.
+// FETCH_DATA и одну горутину ответов на переполнение (U13). С включёнными
+// полосами (change add-fetch-priority-lanes, спека «Полосы ДОЛЖНЫ
+// включаться явно») между очередью и воркерами ставится планировщик
+// fetchLanes: фидер принимает джобы (nextIngress) и admit'ит их в полосы,
+// воркеры разбирают полосы acquire'ем; горутины фидера, run-цикла и
+// воркеров — в той же группе ожидания, что legacy-воркеры. Без полос —
+// прежний FIFO (воркеры сами читают очередь). Вызывается из Start при
+// подключённом data path; в logging/fallback-режиме (dispatch — заглушка
+// этапа 1, очередей нет) пул не запускается — служба всегда работает с
+// реальным диспетчером.
 func (p *Provider) startFetchPool(ctx context.Context) {
 	d, ok := p.dispatch.(*cfapi.Dispatcher)
 	if !ok {
@@ -123,12 +129,44 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 	// «fetch watchdog timeout»; токен fetch-watchdog строка НЕ содержит
 	// (не мешать счёту предупреждений watchdog'а).
 	logger.Infof("hydration pool: workers=%d, fetch watchdog timeout %s", p.fetchWorkers, p.fetchWatchdogTimeout)
-	for i := 0; i < p.fetchWorkers; i++ {
+	// Полосы приоритетов (change add-fetch-priority-lanes): nil — legacy
+	// FIFO (существующее поведение, спека «legacy-режим»).
+	lanes := p.newFetchLanesIfEnabled()
+	if lanes != nil {
+		// Выброшенные при выборке отменённые джобы (отмена до взятия
+		// воркером) минуют handleFetchData — здесь повторяются оба его
+		// отменных действия (fetchLanesOnDrop).
+		lanes.onDrop = p.fetchLanesOnDrop(d)
+		// Публикация до старта воркеров: репортер маркеров читает без
+		// блокировок (атомарный указатель).
+		p.fetchLanesPtr.Store(lanes)
+		logger.Infof("hydration pool: lanes enabled (pause file %q, pause poll %s, preempt after %s, max preempt %d, age after %s, high grace %s, reserve ratio %d)",
+			lanes.cfg.PauseFile, lanes.pollInterval(), lanes.cfg.PreemptAfter, lanes.cfg.MaxPreempt, lanes.cfg.AgeAfter, lanes.cfg.HighGrace, lanes.cfg.ReserveRatio)
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
-			p.fetchWorker(ctx, d, stop)
+			lanes.run(stop)
 		}()
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			p.fetchLanesFeeder(ctx, d, lanes, stop)
+		}()
+		for i := 0; i < p.fetchWorkers; i++ {
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				p.fetchLanesWorker(ctx, lanes, stop)
+			}()
+		}
+	} else {
+		for i := 0; i < p.fetchWorkers; i++ {
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				p.fetchWorker(ctx, d, stop)
+			}()
+		}
 	}
 	p.wg.Add(1)
 	go func() {
@@ -137,29 +175,122 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 	}()
 }
 
-// fetchWorker — воркер пула гидратации: задание из очереди FETCH_DATA →
-// handleFetchData. Остановка — отмена ctx или закрытие stop (воркер
-// дорабатывает текущее задание — каждый получает ровно один ответ).
+// nextIngress — приём следующего задания из очереди FETCH_DATA (задача
+// 3.1: то же выражение select, что у legacy-воркера до вынесения): ctx,
+// stop и канал диспетчера. ok=false — остановка пула (ctx отменён или
+// stop закрыт); nil-джоба (закрытие канала диспетчером) пропускается
+// вызывающим.
+func nextIngress(ctx context.Context, d *cfapi.Dispatcher, stop chan struct{}) (*cfapi.FetchDataJob, bool) {
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case <-stop:
+		return nil, false
+	case job := <-d.FetchData():
+		return job, true
+	}
+}
+
+// logFetchQueueWait — точка таймлайна FETCH «старт воркера» (задача 1.2):
+// время от постановки в канал диспетчером до взятия — голодание очереди
+// (H1: FETCH к самому себе ждёт занятых воркеров) видно в логе. Задания
+// вне диспетчера (тесты) — QueuedAt нулевой, лог опускается.
+func logFetchQueueWait(job *cfapi.FetchDataJob) {
+	if job.QueuedAt.IsZero() {
+		return
+	}
+	logger.Debugf("FETCH_DATA fileID=%d: worker picked job after queue wait %s", job.FileID, time.Since(job.QueuedAt).Truncate(time.Millisecond))
+}
+
+// fetchLanesOnDrop — хук выбрасывания отменённой джобы при выборке из
+// полосы (change add-fetch-priority-lanes; спека «Отменённые ядром джобы
+// ДОЛЖНЫ выбрасываться при выборке»). Отменённая в очереди/полосе джоба
+// минует handleFetchData — хук повторяет оба его отменных действия: сброс
+// пер-файловых окон агрегатора (change add-fetch-aggregator, спека
+// «Границы и сброс состояния агрегации»: CANCEL_FETCH_DATA, дошедший до
+// джобы, сбрасывает состояние файла; no-op для неизвестного ключа) и
+// снятие с учёта диспетчера (реестр активных заданий не течёт; ответа
+// фильтру нет — фильтр сам отменил запрос).
+func (p *Provider) fetchLanesOnDrop(d *cfapi.Dispatcher) func(*cfapi.FetchDataJob) {
+	return func(j *cfapi.FetchDataJob) {
+		if p.fetchAgg != nil {
+			p.fetchAgg.resetFile(j.FileKey, aggResetCancel)
+		}
+		d.Complete(j)
+	}
+}
+
+// fetchWorker — воркер пула гидратации (legacy FIFO): задание из очереди
+// FETCH_DATA → handleFetchData. Остановка — отмена ctx или закрытие stop
+// (воркер дорабатывает текущее задание — каждый получает ровно один ответ).
 func (p *Provider) fetchWorker(ctx context.Context, d *cfapi.Dispatcher, stop chan struct{}) {
+	for {
+		job, ok := nextIngress(ctx, d, stop)
+		if !ok {
+			return
+		}
+		if job == nil {
+			continue
+		}
+		logFetchQueueWait(job)
+		handleFetchData(ctx, p, job)
+	}
+}
+
+// fetchLanesFeeder — фидер полос (change add-fetch-priority-lanes,
+// design.md D1): принимает задания из очереди FETCH_DATA тем же
+// nextIngress и admit'ит в полосы (классификация по инициатору и длине;
+// high-подсказок в движке пока нет — false, см. design.md «Решения
+// кодера»). Фидер живёт в группе ожидания пула — при полосах очередь
+// диспетчера постоянно опустошается (overflow в production не срабатывает,
+// design.md, риски).
+func (p *Provider) fetchLanesFeeder(ctx context.Context, d *cfapi.Dispatcher, lanes *fetchLanes, stop chan struct{}) {
+	for {
+		job, ok := nextIngress(ctx, d, stop)
+		if !ok {
+			return
+		}
+		if job == nil {
+			continue
+		}
+		lanes.admit(job, job.RequiredLength, p.initiatorOf(job.ConnectionKey) == "self", false)
+	}
+}
+
+// fetchLanesWorker — воркер пула с полосами (change add-fetch-priority-
+// lanes, design.md D1): acquire → handleFetchData (с yld-хуком уступки
+// между порциями) → done либо yieldBack + повторный acquire
+// (afterYield — симметрия учёта yielding). Остановка — отмена ctx,
+// закрытие stop или lanes.stop(): каждый выход воркера гасит планировщик
+// (идемпотентно — design.md, инварианты); джоба, уступить-цикл которой
+// прерван остановкой, остаётся неотвеченной — при остановке пула это
+// допустимо (существующее поведение: воркер дорабатывает текущее задание).
+func (p *Provider) fetchLanesWorker(ctx context.Context, lanes *fetchLanes, stop chan struct{}) {
+	defer lanes.stop()
+	afterYield := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-stop:
 			return
-		case job := <-d.FetchData():
-			if job == nil {
-				continue
-			}
-			// Точка таймлайна FETCH «старт воркера» (задача 1.2): время от
-			// постановки в канал диспетчером до взятия — голодание очереди
-			// (H1: FETCH к самому себе ждёт занятых воркеров) видно в логе.
-			// Задания вне диспетчера (тесты) — QueuedAt нулевой, лог опускается.
-			if !job.QueuedAt.IsZero() {
-				logger.Debugf("FETCH_DATA fileID=%d: worker picked job after queue wait %s", job.FileID, time.Since(job.QueuedAt).Truncate(time.Millisecond))
-			}
-			handleFetchData(ctx, p, job)
+		default:
 		}
+		lj, ok := lanes.acquire(afterYield)
+		if !ok {
+			return
+		}
+		afterYield = false
+		logFetchQueueWait(lj.job)
+		err := handleFetchData(ctx, p, lj.job, func() bool {
+			return lanes.shouldYield(lj)
+		})
+		if errors.Is(err, errFetchYielded) {
+			lanes.yieldBack(lj)
+			afterYield = true
+			continue
+		}
+		lanes.done(lj)
 	}
 }
 
@@ -205,7 +336,18 @@ func (p *Provider) fetchOverflowDrain(ctx context.Context, d *cfapi.Dispatcher, 
 // фильтра, который сам ждал ответ FETCH (circular wait), — сессии
 // терминались только по таймаутам фильтра с протухшими ключами
 // (transfer-fail err=CfExecute) и перезапускались по кругу.
-func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) {
+//
+// Возврат errFetchYielded (change add-fetch-priority-lanes, design.md D4,
+// задача 2.2): yld-хук (полосы приоритетов) попросил уступить между
+// порциями readFetchPortioned — джоба возвращается в хвост LOW БЕЗ ответа
+// ядру, без терминальной записи и без учёта done/failed; воркер после
+// yieldBack обслужит её заново. Хук опционален (вариадик): все
+// существующие вызовы — монолитный путь без уступок.
+func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob, yld ...func() bool) error {
+	var yldFn func() bool
+	if len(yld) > 0 {
+		yldFn = yld[0]
+	}
 	// Датчик активной гидрации (change add-progress-markers): инкремент на
 	// срок ответа фильтру; декремент — в finish, вместе с Complete (до
 	// старта асинхронной пробы — проба активностью сессии не считается).
@@ -322,12 +464,27 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 			if sess.isOnTheFly() {
 				p.watchOnTheFlyPin(job, sess)
 			}
-			return
+			return nil
 		}
 	}
 	// Обслуживание джобы: окно агрегации (change add-fetch-aggregator,
 	// guard «session == nil && len < B» в fetchOrRead) или прежний монолит.
-	status, buf, length, delivered, release := p.fetchOrRead(ctx, job, diag, sess)
+	status, buf, length, delivered, release := p.fetchOrRead(ctx, job, diag, sess, yldFn)
+	// Уступка полосы (change add-fetch-priority-lanes, design.md D4, задача
+	// 2.2): джоба вернётся в хвост LOW и будет обслужена заново — ответа
+	// ядру НЕТ, терминальной записи НЕТ, учёта done/failed НЕТ. Complete не
+	// вызывается: реестр активных заданий диспетчера должен видеть джобу —
+	// CANCEL_FETCH_DATA адресуется по нему, пока джоба ждёт в полосе.
+	// Буфер недоставленной порции возвращён пулу немедленно (CfExecute для
+	// него не будет); датчик активности снимается — джоба не читается.
+	if diag.yielded {
+		logger.Debugf("FETCH_DATA fileID=%d: yielded back to low lane after %d of %d bytes", job.FileID, diag.bytes, job.RequiredLength)
+		release()
+		if finished.CompareAndSwap(false, true) {
+			p.progress.hydrateActive.Add(-1)
+		}
+		return errFetchYielded
+	}
 	// Сброс окон агрегации при отмене задания (change add-fetch-aggregator,
 	// спека «Границы и сброс состояния агрегации»): CANCEL_FETCH_DATA, дошедший
 	// до джобы (до старта или между порциями), сбрасывает пер-файловое
@@ -477,6 +634,7 @@ func handleFetchData(ctx context.Context, p *Provider, job *cfapi.FetchDataJob) 
 		}
 		logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
 	}()
+	return nil
 }
 
 // sessionOnTheFly — сессия на лету для self-fetch запиненного файла (change
@@ -642,8 +800,9 @@ func (p *Provider) openFetchFile(ctx context.Context, job *cfapi.FetchDataJob, d
 // fetchOrRead — обслуживание джобы: окно агрегации (change
 // add-fetch-aggregator) или монолит readFetch. Гварды агрегатора (D7):
 // сессии нет, отмены нет, ключ файла раскрыт, границы корректны и
-// len < B — иначе прежний монолит без изменений (I6).
-func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession) (cfapi.NTStatus, []byte, int64, int64, func()) {
+// len < B — иначе прежний монолит без изменений (I6). yld — хук уступки
+// полос (nil — вне полос/тесты; добирается до readFetchPortioned).
+func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	if sess == nil && p.fetchAgg != nil && !job.Cancel.Load() && job.FileKey != 0 &&
 		job.RequiredOffset >= 0 && job.RequiredLength > 0 && job.RequiredLength < p.fetchAgg.windowBytes() {
 		status, buf, length, release, ok := p.fetchAggAnswer(ctx, job)
@@ -654,7 +813,7 @@ func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, dia
 			return status, buf, length, 0, release
 		}
 	}
-	return p.readFetch(ctx, job, diag, sess)
+	return p.readFetch(ctx, job, diag, sess, yld)
 }
 
 // fetchAggAnswer — ответ джобы из окна агрегации: буфер — из пула
@@ -701,8 +860,10 @@ func (p *Provider) fetchAggAnswer(ctx context.Context, job *cfapi.FetchDataJob) 
 // освободиться/переиспользоваться до CfExecute). sess — сессия явной
 // гидратации файла (nil — вне сессий; lookup выполнен в handleFetchData
 // перед widening-решением — здесь же задаёт порционный режим). diag (change
-// add-fetch-diagnostics) копит счётчики порций и причину отмены.
-func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession) (cfapi.NTStatus, []byte, int64, int64, func()) {
+// add-fetch-diagnostics) копит счётчики порций и причину отмены; yielded —
+// уступка полос (change add-fetch-priority-lanes). yld — хук уступки
+// (nil — поведение прежнее), добирается до порционного пути.
+func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	noRelease := func() {}
 	// Отмена до начала работы (задание могло быть отменено в очереди).
 	if job.Cancel.Load() {
@@ -756,7 +917,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	// буфер уже размера P (см. portionCap), каждая порция доставляется
 	// немедленно; отказ/отмена покрывает только остаток.
 	if portionCap < job.RequiredLength {
-		return p.readFetchPortioned(mctx, job, diag, f, path, buf, release)
+		return p.readFetchPortioned(mctx, job, diag, f, path, buf, release, yld)
 	}
 	done := int64(0)
 	readStart := time.Now()
@@ -829,18 +990,33 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 // порция НЕ доставляется (ни один TRANSFER_DATA не несёт байты за пределами
 // доступных данных). Отказ покрывает только остаток — caller (handleFetch-
 // Data) отвечает [off+delivered, off+len) кодом отказа (I4). buf — буфер
-// порции из пула; release возвращает его пулу.
-func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func()) (cfapi.NTStatus, []byte, int64, int64, func()) {
+// порции из пула; release возвращает его пулу. yld — хук уступки полос
+// (change add-fetch-priority-lanes, design.md D4, задача 2.1): перед
+// КАЖДОЙ порцией LOW-джоба может уступить ждущей HIGH или паузе — тогда
+// (diag.yielded=true) чтение прекращается ДО ответа ядру и caller
+// возвращает errFetchYielded; nil-хук — поведение прежнее (все
+// существующие вызовы). Внутри порции чтение не прерывается (non-goal:
+// инкрементальный resume и отмена in-flight чтения вне скоупа).
+func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func(), yld func() bool) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	readStart := time.Now()
 	delivered := int64(0)
 	for delivered < job.RequiredLength {
 		// Отмена — между порциями (C4): текущая порция доводится до конца,
-		// следующей доставки нет.
+		// следующей доставки нет. Отмена сильнее уступки: ответ статусом
+		// отмены — штатный терминал.
 		if job.Cancel.Load() {
 			logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
 			diag.cancel.Store(true)
 			logger.Debugf("%s", fetchCancelText(job))
 			return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+		}
+		// Точка уступки (change add-fetch-priority-lanes, задача 2.1):
+		// решение планировщика — между порциями. Статус 0 здесь не
+		// используется: caller обязан проверить diag.yielded до статуса.
+		if yld != nil && yld() {
+			diag.yielded = true
+			logger.Debugf("FETCH_DATA fileID=%d: lane yield requested after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
+			return 0, nil, delivered, delivered, release
 		}
 		end := delivered + hydrationPortion
 		if end > job.RequiredLength {

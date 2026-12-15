@@ -219,6 +219,21 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "global limit of fetch aggregation windows in serve (each window buffers 4 MiB of RAM; minimum 4; evicted LRU when exceeded)",
 			},
 			&cli.BoolFlag{
+				// Полосы приоритетов FETCH_DATA (serve, change add-fetch-
+				// priority-lanes, design.md D1–D8): планировщик HIGH/LOW
+				// между очередью диспетчера и воркерами — интерактивное
+				// чтение не стоит за фоновыми батчами гидрации (гиганты
+				// движка уступают между порциями; aging против голодания
+				// LOW; пауза LOW-полосы файлом <state-dir>\hydration-paused
+				// — управление из аппа, Change B add-hydration-queue-
+				// control). По умолчанию включены (GO владельца 16.12 —
+				// приоритизация очереди и управление ею); --fetch-lanes=false
+				// возвращает прежний FIFO без изменений конфигурации.
+				Name:  "fetch-lanes",
+				Usage: "for serve: dispatch FETCH_DATA through HIGH/LOW priority lanes (interactive first, engine giants yield between portions, low-lane pause via the hydration-paused file in the state dir; --fetch-lanes=false reverts to plain FIFO)",
+				Value: true,
+			},
+			&cli.BoolFlag{
 				// Guard неявной само-гидрации (serve, change
 				// add-explicit-self-hydration, design.md C5): CF_CONNECT_FLAG_
 				// BLOCK_SELF_IMPLICIT_HYDRATION (0x8) — фильтр блокирует
@@ -831,11 +846,14 @@ func cloudDriveServe(c *cli.Context) error {
 	// Реальный диспетчер очередей: заглушка-логгер (dispatch=nil) не
 	// обслуживает FETCH_PLACEHOLDERS — перечисление каталогов детьми
 	// повисло бы до таймаута фильтра. Пул гидратации — --hydration-workers
-	// (этап 3, замер M2); --read-only отключает выгрузку локальных
+	// (этап 3, замер M2); --fetch-lanes включает полосы приоритетов
+	// (change add-fetch-priority-lanes, дефолт ON: sentinel паузы LOW-полосы
+	// — <state-dir>\hydration-paused, design.md D5 — тем же способом, каким
+	// state-dir доступен serve); --read-only отключает выгрузку локальных
 	// изменений и распространение операций в backend (задача 5.6);
 	// --block-self-implicit-hydration включает guard неявной само-гидрации
 	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

@@ -117,6 +117,16 @@ type Provider struct {
 	fetchAgg        *fetchAggregator
 	fetchAggWindows int
 
+	// Полосы приоритетов FETCH_DATA (change add-fetch-priority-lanes,
+	// design.md D1): fetchLanesCfg — конфиг (дефолты defaultFetchLanes-
+	// Config, переопределение With* до Start; дефолт — полосы выключены,
+	// legacy FIFO); fetchLanesPtr — активный планировщик, публикуется
+	// startFetchPool при включённых полосах для репортера маркера queue
+	// (атомарно — репортер читает без блокировок; nil — legacy-режим,
+	// маркер не выводится, sentinel не опрашивается).
+	fetchLanesCfg fetchLanesConfig
+	fetchLanesPtr atomic.Pointer[fetchLanes]
+
 	// Пул выгрузки (этап 5, design.md D8/D9): istore — CfAPI-операции
 	// плейсхолдеров write-пути (PlaceholderState/SetInSync), ibackend —
 	// write-API pkg/fs (ставится WithData); ingestWorkers воркеров
@@ -356,6 +366,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		stopWait:             ingestStopWait,
 		fetchWatchdogTimeout: DefaultFetchWatchdogTimeout,
 		fetchAggWindows:      DefaultFetchAggWindows,
+		fetchLanesCfg:        defaultFetchLanesConfig(),
 		selfEventUntil:       make(map[string]time.Time),
 		selfMutations:        make(map[string]*selfMutationRecord),
 		selfRenameUntil:      make(map[string]time.Time),
@@ -502,6 +513,76 @@ func (p *Provider) WithFetchAggWindows(n int) *Provider {
 	if p.fetchAgg != nil {
 		p.fetchAgg.opt.maxWindows = n
 	}
+	return p
+}
+
+// WithFetchLanes включает полосы приоритетов FETCH_DATA (change
+// add-fetch-priority-lanes, design.md D1; флаг serve --fetch-lanes;
+// production-обвязка включает явно — proposal, спека «Полосы ДОЛЖНЫ
+// включаться явно»: без этой опции пул — прежний FIFO). pauseFile — путь
+// sentinel-файла паузы LOW-полосы (serve: filepath.Join(state-dir,
+// HydrationPausedFilename), design.md D5); пустая строка — пауза не
+// настроена, файл не опрашивается (тесты). Опции — до Start.
+func (p *Provider) WithFetchLanes(on bool, pauseFile string) *Provider {
+	p.fetchLanesCfg.Enabled = on
+	p.fetchLanesCfg.PauseFile = pauseFile
+	return p
+}
+
+// WithFetchLanePausePoll задаёт каденс опроса sentinel-файла паузы
+// (change add-fetch-priority-lanes, спека «Параметры полос»: тот же
+// механизм, что WithFetchWorkers). Неположительное значение — дефолт
+// (каденс таймера обязан быть положительным).
+func (p *Provider) WithFetchLanePausePoll(d time.Duration) *Provider {
+	if d <= 0 {
+		d = DefaultFetchLanePausePoll
+	}
+	p.fetchLanesCfg.PausePoll = d
+	return p
+}
+
+// WithFetchLanePreemptAfter задаёт ожидание головы HIGH, после которого
+// запрашивается уступка LOW-джобы (change add-fetch-priority-lanes).
+// Неположительное значение — уступка без ожидания (буквальная семантика
+// спеки).
+func (p *Provider) WithFetchLanePreemptAfter(d time.Duration) *Provider {
+	p.fetchLanesCfg.PreemptAfter = d
+	return p
+}
+
+// WithFetchLaneMaxPreempt задаёт бюджет уступок одной LOW-джобы из-за
+// HIGH; исчерпание — защита от дальнейших уступок (change add-fetch-
+// priority-lanes). Неположительное значение — уступок из-за HIGH нет
+// (буквальная семантика спеки).
+func (p *Provider) WithFetchLaneMaxPreempt(n int) *Provider {
+	p.fetchLanesCfg.MaxPreempt = n
+	return p
+}
+
+// WithFetchLaneAgeAfter задаёт срок ожидания головы LOW до aging-переноса
+// в хвост HIGH (и минимальный интервал переносов; change add-fetch-
+// priority-lanes). Неположительное значение — переносы не ограничены
+// (буквальная семантика спеки).
+func (p *Provider) WithFetchLaneAgeAfter(d time.Duration) *Provider {
+	p.fetchLanesCfg.AgeAfter = d
+	return p
+}
+
+// WithFetchLaneHighGrace задаёт окно адаптивного резерва с последнего
+// поступления HIGH-джобы (change add-fetch-priority-lanes). Неположительное
+// значение — резерв действует всегда (спека: «при HighGrace <= 0 резерв
+// действует всегда»).
+func (p *Provider) WithFetchLaneHighGrace(d time.Duration) *Provider {
+	p.fetchLanesCfg.HighGrace = d
+	return p
+}
+
+// WithFetchLaneReserveRatio задаёт делитель доли пула, держимой свободной
+// от LOW в окне HighGrace: reserve = max(1, workers/ratio) (change
+// add-fetch-priority-lanes). Значение < 1 нормализуется к дефолту при
+// создании планировщика.
+func (p *Provider) WithFetchLaneReserveRatio(n int) *Provider {
+	p.fetchLanesCfg.ReserveRatio = n
 	return p
 }
 
@@ -668,6 +749,11 @@ func (p *Provider) Stop() error {
 	if p.bufs != nil {
 		p.bufs.Close()
 	}
+	// Полосы остановлены вместе с воркерами (lanes.stop из их выходов и из
+	// run-цикла); указатель снимается — репортер маркеров больше не читает
+	// прежний планировщик, до следующего Start маркера queue нет (change
+	// add-fetch-priority-lanes).
+	p.fetchLanesPtr.Store(nil)
 	// Walk завершён (goroutine'ы в wg) — разрешён на следующем запуске.
 	p.walkMu.Lock()
 	p.walkStarted = false
