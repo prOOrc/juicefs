@@ -256,7 +256,10 @@ func CfReleaseTransferKey(fileHandle syscall.Handle, transferKey *TransferKey) {
 }
 
 // CfHydratePlaceholder запрашивает гидратацию диапазона; блокирует до
-// завершения FETCH_DATA (разрешён только из пула выгрузки — design.md D3).
+// завершения FETCH_DATA. Вызов допустим из горутин гидрации движка
+// (не из FETCH-колбэк-потоков — см. change add-explicit-self-hydration,
+// design C1/Windows-специфика); историческая пометка «из пула выгрузки»
+// (design.md D3) снята change'ом.
 func CfHydratePlaceholder(fileHandle syscall.Handle, startingOffset, length int64, hydrateFlags uint32, overlapped uintptr) error {
 	r, _, _ := procCfHydratePlaceholder.Call(
 		uintptr(fileHandle),
