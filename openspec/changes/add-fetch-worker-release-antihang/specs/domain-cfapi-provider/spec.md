@@ -193,11 +193,19 @@ When полосы включены, планировщик SHALL NOT отдав�
 When полосы включены, после терминала джобы файла с исходом abandon либо с ошибочным
 HRESULT `CfExecute` (в том числе отвергнутый ответ-отмена `0x8007018e`) планировщик SHALL
 удерживать следующие джобы этого `FileID` в полосах, не занимая воркер: 2 секунды после
-первого такого исхода, удвоение при каждом следующем, потолок 30 секунд. Терминал
-`completed` файла SHALL снимать удержание. Терминал с отказом чтения backend (EIO, EOF,
-«не найдено») SHALL NOT начинать удержание. Запись файла без исходов 10 минут SHALL
-удаляться. Разблокировка SHALL происходить сигналом планировщика не позднее `PausePoll`
-после истечения паузы. В legacy FIFO удержание SHALL NOT действовать.
+первого такого исхода, удвоение при каждом следующем, потолок 30 секунд в первых трёх
+исходах серии. С четвёртого исхода серии и далее пауза SHALL эскалировать: кап удваивается
+за каждый новый abandon — 60 секунд, 120 секунд, 240 секунд, 480 секунд — до потолка
+10 минут и SHALL держаться на нём стабильно (амендимент D8 17.12: перманентно зависающие
+на backend-чтении файлы SHALL NOT ретраиться каждые 30 секунд вечно). Серия SHALL
+продолжаться, пока исходы файла приходят не позже IdleTTL от КОНЦА последней паузы
+(`now <= until + IdleTTL`) — кап не сбрасывается собственным потолком; терминал
+`completed` файла, чтение-отказ (EIO, EOF, «не найдено») и RESTART-ответ SHALL снимать
+удержание целиком — следующая серия начинается с базы. Запись SHALL удаляться после
+тишины дольше `until + IdleTTL`; следующий abandon после такой тишины SHALL начинать
+новую серию с базы (файл «зажил заново»). Разблокировка SHALL происходить сигналом
+планировщика не позднее `PausePoll` после истечения паузы. В legacy FIFO удержание
+SHALL NOT действовать.
 
 #### Scenario: пауза растёт
 - **WHEN** файл F дал три терминала подряд с исходом abandon
@@ -205,15 +213,31 @@ HRESULT `CfExecute` (в том числе отвергнутый ответ-от
   не занимает
 - **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffHoldsAndResets [НОВЫЙ ТЕСТ]
 
+#### Scenario: пауза эскалирует и держится на потолке
+- **WHEN** файл F дал подряд 12 терминалов с исходом abandon (каждый следующий — после
+  истечения паузы плюс время выполнения, как в реальном цикле)
+- **THEN** паузы перед следующими джобами F — 2 с, 4 с, 8 с, 60 с, 120 с, 240 с, 480 с,
+  далее 10 минут стабильно (сброса на 2 с у потолка нет); файл в паузе воркером не
+  занимает
+- **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffEscalatesAfterRepeatedAbandons [НОВЫЙ ТЕСТ]
+
 #### Scenario: успех снимает паузу
 - **WHEN** файл F в паузе завершил джобу с `completed`
 - **THEN** следующая джоба F берётся без паузы
 - **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffHoldsAndResets [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffEscalatesAfterRepeatedAbandons [НОВЫЙ ТЕСТ]
 
 #### Scenario: отказ чтения не начинает паузу
 - **WHEN** терминал джобы файла F — ошибка чтения backend
 - **THEN** пауза для F не начинается
 - **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffNoHoldOnReadError [НОВЫЙ ТЕСТ]
+
+#### Scenario: TTL от конца паузы
+- **WHEN** запись файла с паузой 10 минут обрабатывается TTL-чисткой при `now < until +
+  IdleTTL`
+- **THEN** запись не удаляется; при тишине дольше `until + IdleTTL` запись вычищается,
+  следующий abandon файла начинает новую серию с базы (attempts=1, пауза 2 с)
+- **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffLongCapBeatsIdleTTL [НОВЫЙ ТЕСТ]
 
 ### Requirement: FETCH-проба не конкурирует за доступ и пропускается при живой гидратации файла
 

@@ -91,6 +91,25 @@
       `TestFetchLanesBackoffHoldsAndResets` (2/4/8 с; сброс `completed`; TTL),
       `TestFetchLanesBackoffNoHoldOnReadError`, `TestFetchLanesYieldingCompensationOnAbandon`.
       Проверка: `go test ./pkg/cfprovider/ -run TestFetchLanes`.
+- [x] 3.5 Амендимент D8 17.12 — эскалация backoff при повторных abandon'ах (живая
+      фактура стенда: ~7 перманентных серверных висяков на meta-Read ретраились
+      каждые ~60 с вечно и держали ~7 прокси-слотов → конгестия): в `noteOutcome`
+      первые 3 исхода серии — 2/4/8 с (кап 30 с), с 4-го кап удваивается за каждый
+      abandon — 60/120/240/480 с до `fetchBackoffLongCap` 10 минут и ДЕРЖИТСЯ
+      стабильно (итерация 2 ревью: серия продолжается, пока исходы приходят не
+      позже IdleTTL от КОНЦА паузы — гвард по `lastFailure` сбрасывал серию
+      8-го исхода собственным потолком; после `until + IdleTTL` тишины запись
+      вычищается, следующий abandon — новая серия с базы); OK, чтение-отказы
+      (EIO/EOF/NotFound) и RESTART снимают серию, как completed
+      (fetchOutcomeOf → OK — запись удаляется); TTL-чистка не трогает запись с
+      живым `until` (`fetch_lanes.go`). Тесты:
+      `TestFetchLanesBackoffEscalatesAfterRepeatedAbandons` (12 abandons с
+      продвижением часов — паузы 2/4/8/60/120/240/480/600×5, сброса на 2 с нет;
+      completed → сброс к базе),
+      `TestFetchLanesBackoffLongCapBeatsIdleTTL` (живая пауза переживает
+      TTL-чистку; тишина `> until + IdleTTL` — вычищена; исход после тишины —
+      новая серия с базы). Маркер `[progress] queue` не меняется.
+      Проверка: `go test ./pkg/cfprovider/ -run TestFetchLanesBackoff`.
 
 ## 4. Проба FETCH
 - [ ] 4.1 `pkg/cfapi/cfapi.go`: `placeholderQueryOpenMode(isDir)` (GENERIC_READ;

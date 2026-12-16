@@ -364,3 +364,128 @@ func TestFetchLanesYieldingCompensationOnAbandon(t *testing.T) {
 	}
 	l.done(lj)
 }
+
+// TestFetchLanesBackoffEscalatesAfterRepeatedAbandons — амендимент D8
+// (живой факт стенда 17.12, итерация 2 ревью: часы продвигаются между
+// исходами — пауза + время выполнения джобы до abandon'а, как в реальном
+// цикле): первые три abandon'а серии — быстрый ритм 2/4/8 с (кап 30 с,
+// транзиентные зависания); с четвёртого кап удваивается — 60/120/240/480 с —
+// и с восьмого ДЕРЖИТСЯ стабильно на потолке 10 минут: серия НЕ сбрасывается
+// собственным потолком (ревью MAJOR-1: гвард серии и TTL считаются от КОНЦА
+// паузы, не от lastFailure); один completed в середине — полный сброс серии,
+// следующий abandon начинает с базы.
+func TestFetchLanesBackoffEscalatesAfterRepeatedAbandons(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	want := []time.Duration{
+		fetchBackoffBase,    // 1: 2 с
+		4 * time.Second,     // 2: 4 с
+		8 * time.Second,     // 3: 8 с (кап ещё 30 с)
+		60 * time.Second,    // 4: кап удвоился
+		120 * time.Second,   // 5
+		240 * time.Second,   // 6
+		480 * time.Second,   // 7
+		fetchBackoffLongCap, // 8: потолок 10 минут
+		fetchBackoffLongCap, // 9: серия переживает собственный потолок
+		fetchBackoffLongCap, // 10
+		fetchBackoffLongCap, // 11
+		fetchBackoffLongCap, // 12: стабильный потолок, сброса на 2 с нет
+	}
+	for i, w := range want {
+		l.noteOutcome(80, fetchOutcomeAbandoned)
+		l.mu.Lock()
+		b := l.backoff[80]
+		l.mu.Unlock()
+		if b.attempts != i+1 {
+			t.Fatalf("abandon #%d: attempts = %d, ожидается %d", i+1, b.attempts, i+1)
+		}
+		if got := b.until.Sub(b.lastFailure); got != w {
+			t.Fatalf("abandon #%d: пауза = %s, ожидается %s", i+1, got, w)
+		}
+		// Часы продвигаются: джоба берётся после истечения паузы, abandon —
+		// через 30 с выполнения (реальный цикл постоянного висяка).
+		clock.now = b.until.Add(30 * time.Second)
+	}
+	// Долгий кап удерживает файл в паузе: за минуту до конца 10-минутной
+	// паузы (30 с после 12-го исхода — «джоба взята») джобы файла воркером
+	// не берутся.
+	l.mu.Lock()
+	held := l.heldLocked(clock.now.Add(-time.Minute), 80)
+	l.mu.Unlock()
+	if !held {
+		t.Fatal("файл со стабильным капом 10 минут не удерживается в паузе")
+	}
+	// completed в середине цикла — полный сброс серии.
+	l.noteOutcome(80, fetchOutcomeOK)
+	l.mu.Lock()
+	_, held = l.backoff[80]
+	l.mu.Unlock()
+	if held {
+		t.Fatal("completed не сбросил эскалированную серию")
+	}
+	l.noteOutcome(80, fetchOutcomeAbandoned)
+	l.mu.Lock()
+	b := l.backoff[80]
+	l.mu.Unlock()
+	if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+		t.Fatalf("после сброса: attempts=%d пауза=%s, ожидается 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+	}
+}
+
+// TestFetchLanesBackoffLongCapBeatsIdleTTL — амендимент D8, итерация 2:
+// TTL-чистка считает от КОНЦА паузы — запись живёт до until + IdleTTL.
+// Достижимые состояния: живая пауза (until в будущем) — переживает чистку;
+// тишина дольше until + IdleTTL — вычищена; исход после такой тишины —
+// новая серия с базы (attempts=1).
+func TestFetchLanesBackoffLongCapBeatsIdleTTL(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+
+	// Живой long-cap: серия из восьми abandon'ов с продвижением часов
+	// (2/4/8/60/120/240/480 с, восьмой — 10 минут); в её пределах (until в
+	// будущем) запись переживает чистку чужим исходом.
+	wantPauses := []time.Duration{
+		fetchBackoffBase, 4 * time.Second, 8 * time.Second,
+		60 * time.Second, 120 * time.Second, 240 * time.Second, 480 * time.Second,
+		fetchBackoffLongCap,
+	}
+	for i, w := range wantPauses {
+		l.noteOutcome(73, fetchOutcomeAbandoned)
+		l.mu.Lock()
+		b := l.backoff[73]
+		l.mu.Unlock()
+		if b.until.Sub(b.lastFailure) != w {
+			t.Fatalf("пауза %d-го исхода = %s, ожидается %s", i+1, b.until.Sub(b.lastFailure), w)
+		}
+		clock.now = b.until.Add(30 * time.Second)
+	}
+	l.mu.Lock()
+	b := l.backoff[73]
+	l.mu.Unlock()
+	l.noteOutcome(72, fetchOutcomeOK) // чистка на исходе чужого файла
+	l.mu.Lock()
+	_, held := l.backoff[73]
+	l.mu.Unlock()
+	if !held {
+		t.Fatal("запись с живой паузой (until в будущем) вычищена TTL-чисткой")
+	}
+
+	// Тишина: now > until + IdleTTL (пауза закончилась 15 минут назад при
+	// последних исходах 25 минут назад — 10м пауза + 30с выполнения + тишина)
+	// — запись вычищена.
+	clock.now = b.until.Add(fetchBackoffIdleTTL).Add(5 * time.Minute)
+	l.noteOutcome(72, fetchOutcomeOK)
+	l.mu.Lock()
+	_, held = l.backoff[73]
+	l.mu.Unlock()
+	if held {
+		t.Fatal("запись не вычищена после until + IdleTTL тишины")
+	}
+
+	// Исход после долгой тишины — новая серия с базы (файл «зажил заново»).
+	l.noteOutcome(73, fetchOutcomeAbandoned)
+	l.mu.Lock()
+	b = l.backoff[73]
+	l.mu.Unlock()
+	if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+		t.Fatalf("после тишины: attempts=%d пауза=%s, ожидается новая серия 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+	}
+}

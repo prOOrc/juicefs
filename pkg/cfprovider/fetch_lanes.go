@@ -90,24 +90,31 @@ const HydrationPausedFilename = "hydration-paused"
 var errFetchYielded = errors.New("fetch job yielded back to the low lane")
 
 // Константы backoff файла (change add-fetch-worker-release-antihang,
-// design.md D8): после abandon или отвергнутого фильтром ответа следующие
-// джобы файла удерживаются в полосе — 2 с после первого исхода, удвоение
-// при каждом следующем до потолка 30 с (база взята равной PausePoll —
-// разблокировка запаздывает не больше тика планировщика); запись файла без
-// исходов 10 минут удаляется.
+// design.md D8, амендимент D8 17.12): после abandon или отвергнутого
+// фильтром ответа следующие джобы файла удерживаются в полосе — 2 с после
+// первого исхода, удвоение при каждом следующем до потолка 30 с (база взята
+// равной PausePoll — разблокировка запаздывает не больше тика планировщика).
+// ЭСКАЛАЦИЯ (живой факт стенда 17.12 — перманентные серверные висяки на
+// meta-Read не должны ретраиться каждые 30 с вечно): с 4-го исхода серии
+// кап удваивается за каждый новый abandon — 60 с, 120 с, 240 с, … до
+// fetchBackoffLongCap 10 минут. Запись файла без исходов 10 минут
+// удаляется (TTL-чистка не трогает запись с живым until).
 const (
-	fetchBackoffBase    = 2 * time.Second
-	fetchBackoffMax     = 30 * time.Second
-	fetchBackoffIdleTTL = 10 * time.Minute
+	fetchBackoffBase        = 2 * time.Second
+	fetchBackoffMax         = 30 * time.Second
+	fetchBackoffIdleTTL     = 10 * time.Minute
+	fetchBackoffCapAttempts = 3                // первые исходы серии — быстрый ритм (транзиентные зависания)
+	fetchBackoffLongCap     = 10 * time.Minute // потолок эскалации капа
 )
 
-// fetchBackoff — пауза файла после неудачных исходов (design.md D8): число
-// исходов в серии (удвоение), срок разблокировки, момент последнего исхода
-// (серии и TTL — по lastFailure).
+// fetchBackoff — пауза файла после неудачных исходов (design.md D8,
+// амендимент D8 17.12): число исходов в серии (удвоение с эскалацией капа
+// после третьего исхода), срок разблокировки, момент последнего исхода
+// (диагностика; серия и TTL-чистка считаются от until — конца паузы).
 type fetchBackoff struct {
 	attempts    int
 	until       time.Time
-	lastFailure time.Time
+	lastFailure time.Time // диагностическое: заполняется, читается тестами
 }
 
 // fetchOutcome — исход терминала fetch-джобы для backoff файла (design.md
@@ -664,11 +671,16 @@ func (l *fetchLanes) removeRunningLocked(lj *laneJob) {
 	}
 }
 
-// noteOutcome — исход терминала джобы (design.md D8): OK снимает паузу
-// файла; Abandoned/Rejected удваивают её от базы до потолка; запись старше
-// IdleTTL без исходов удаляется. Сигнал на выходе — разблокировка
-// запаздывает не больше тика планировщика (design.md D8: база паузы взята
-// равной PausePoll).
+// noteOutcome — исход терминала джобы (design.md D8, амендимент D8 17.12,
+// итерация 2 ревью): OK снимает паузу файла; Abandoned/Rejected — удвоение
+// от базы до потолка 30 с в первых трёх исходах серии, далее кап удваивается
+// за каждый исход до 10 минут и ДЕРЖИТСЯ стабильно — серия продолжается,
+// пока исходы приходят не позже IdleTTL от конца паузы (серия не сбрасывается
+// собственным потолком); после until + IdleTTL тишины запись вычищается и
+// следующий abandon начинает новую серию с базы. Постоянный висяк ретраится
+// ~10.5-минутным циклом (~5.7 ретрая/час) вместо ~16/час с бёрстами.
+// Сигнал на выходе — разблокировка запаздывает не больше тика планировщика
+// (design.md D8: база паузы взята равной PausePoll).
 func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome) {
 	if fileID == 0 {
 		return
@@ -680,25 +692,44 @@ func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome) {
 		delete(l.backoff, fileID)
 	case fetchOutcomeAbandoned, fetchOutcomeRejected:
 		b, ok := l.backoff[fileID]
-		if !ok || now.Sub(b.lastFailure) > fetchBackoffIdleTTL {
-			b = fetchBackoff{} // новая серия: запись протухла или её не было
+		// Серия продолжается, пока исходы приходят не позже IdleTTL от КОНЦА
+		// паузы (ревью MAJOR-1 амендимента: серия 8-го исхода с паузой 10 мин
+		// = прежний TTL не сбрасывается собственным потолком — кап держится
+		// стабильно); после until + IdleTTL тишины запись вычищается — файл
+		// «зажил заново» с базы (например, сервер починили).
+		if ok && now.After(b.until.Add(fetchBackoffIdleTTL)) {
+			ok = false
+		}
+		if !ok {
+			b = fetchBackoff{} // новая серия с базы
 		}
 		b.attempts++
-		d := fetchBackoffBase << (b.attempts - 1)
-		if d > fetchBackoffMax {
-			d = fetchBackoffMax
-		}
-		if d <= 0 {
-			d = fetchBackoffMax // переполнение сдвига — потолок
+		// Пауза (амендимент D8 17.12): первые fetchBackoffCapAttempts исходов
+		// серии — удвоение от базы с потолком 30 с (быстрый ритм для
+		// транзиентных зависаний); далее кап удваивается за каждый новый
+		// abandon до fetchBackoffLongCap (перманентные серверные висяки на
+		// meta-Read не ретраятся каждые 30 с вечно).
+		var d time.Duration
+		if b.attempts <= fetchBackoffCapAttempts {
+			d = fetchBackoffBase << (b.attempts - 1) // 2/4/8 с
+			if d > fetchBackoffMax {
+				d = fetchBackoffMax
+			}
+		} else {
+			d = fetchBackoffMax << (b.attempts - fetchBackoffCapAttempts) // 60/120/240/480 с…
+			if d > fetchBackoffLongCap || d <= 0 {
+				d = fetchBackoffLongCap // потолок эскалации (и переполнение сдвига)
+			}
 		}
 		b.until = now.Add(d)
 		b.lastFailure = now
 		l.backoff[fileID] = b
 	}
-	// TTL: записи без исходов дольше IdleTTL удаляются (рост ограничен
-	// числом файлов с неудачами).
+	// TTL: тишина дольше IdleTTL от КОНЦА паузы вычищает запись (рост
+	// ограничен числом файлов с неудачами). Запись с ЖИВЫМ until не
+	// вычищается раньше срока паузы.
 	for id, e := range l.backoff {
-		if now.Sub(e.lastFailure) > fetchBackoffIdleTTL {
+		if now.After(e.until.Add(fetchBackoffIdleTTL)) {
 			delete(l.backoff, id)
 		}
 	}

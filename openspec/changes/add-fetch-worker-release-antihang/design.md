@@ -272,9 +272,11 @@ type fetchBackoff struct {
 }
 
 const (
-    fetchBackoffBase     = 2 * time.Second
-    fetchBackoffMax      = 30 * time.Second
-    fetchBackoffIdleTTL  = 10 * time.Minute
+    fetchBackoffBase        = 2 * time.Second
+    fetchBackoffMax         = 30 * time.Second
+    fetchBackoffIdleTTL     = 10 * time.Minute
+    fetchBackoffCapAttempts = 3                // амендимент D8 17.12
+    fetchBackoffLongCap     = 10 * time.Minute // амендимент D8 17.12
 )
 
 type fetchOutcome int
@@ -284,8 +286,9 @@ const (
     fetchOutcomeRejected                      // CfExecute вернул ошибочный HRESULT
 )
 
-// noteOutcome — исход терминала джобы: OK снимает паузу файла; Abandoned/Rejected
-// удваивают её от базы до потолка; запись старше IdleTTL без исходов удаляется.
+// noteOutcome — исход терминала джобы (детали амендмента D8 — в блоке
+// «Амендимент D8 17.12» ниже): OK снимает паузу файла; серия и TTL-чистка
+// считаются от until — конца паузы.
 func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome)
 ```
 
@@ -295,6 +298,39 @@ func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome)
 фильтром ответ (`term.hrFail`, покрывает `0x8007018e` и `portion failed` из журнала
 стенда); отказ чтения backend (EIO/EOF/NotFound) паузу не начинает — ошибки вида
 «файл удалён» остаются мгновенными. В legacy FIFO паузы нет.
+
+**Амендимент D8 17.12 — эскалация капа при повторных abandon'ах.** Живая фактура
+стенда 17.12 ~02:00–02:40: ~7 файлов ПЕРМАНЕНТНО висят на meta-Read (реставрированные
+15.12; серверный класс — прокси без ffe56a64; не лечится ни компакцией — второй проход
+gc дал 169 chunks/0 bytes, ни клиентом). Каждая попытка висит ~5 минут серверно, наш
+abandon срабатывает на 30-й секунде, прежний кап 30 с давал вечный retry-цикл каждые
+~60 с на файл — 7 файлов держали ~7 прокси-слотов ПОСТОЯННО → конгестия: setup-RPC
+hydrate-CLI ребёнка стоял 11+ минут, здоровые файлы под штормом читались 180–300 с
+вместо 413 мс. Перманентные серверные висяки не должны ретраиться каждые 30 с вечно.
+Таблица пауз серии abandon'ов одного файла:
+
+| исход в серии | пауза |
+|---|---|
+| 1–3 | 2 с / 4 с / 8 с (кап 30 с — быстрый ритм для транзиентных зависаний) |
+| 4 | 60 с |
+| 5 | 120 с |
+| 6 | 240 с |
+| 7 | 480 с |
+| 8+ | 10 минут (`fetchBackoffLongCap`, потолок — СТАБИЛЬНО) |
+
+Формула: попытки 1–3 — `base << (attempts-1)` с капом `fetchBackoffMax`; попытки 4+ —
+`fetchBackoffMax << (attempts-fetchBackoffCapAttempts)` с капом
+`fetchBackoffLongCap`. Серия продолжается, пока исходы приходят не позже IdleTTL от КОНЦА
+паузы (`now <= until + IdleTTL`) — кап 10 минут держится стабильно (итерация 2 ревью:
+гвард серии по `lastFailure` сбрасывал серию 8-го исхода собственным потолком 10 м —
+реальный цикл ~29 мин с бёрстом 2/4/8 с; теперь постоянный висяк ретраится ~10.5-минутным
+циклом, ~5.7 ретрая/час вместо ~16/час). OK (completed), чтение-отказы (EIO/EOF/NotFound)
+и RESTART снимают серию, как completed (классификация `fetchOutcomeOf` даёт OK — запись
+удаляется). TTL записи 10 минут остаётся — от КОНЦА паузы: тишина дольше
+`until + IdleTTL` вычищает запись, следующий abandon после такой тишины начинает новую
+серию с базы (файл «зажил заново» — например сервер починили). Маркер
+`[progress] queue` не меняется; Warn-строки `fetch-first-byte`/`fetch-watchdog … worker
+released` при эскалированном капе достаточны — новых текстов нет.
 
 ### D9. Проба: read-only хендл и скип при живой гидратации файла
 
