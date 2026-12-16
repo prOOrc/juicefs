@@ -30,6 +30,7 @@ package meta
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"syscall"
 	"testing"
@@ -112,6 +113,15 @@ func nextChunkCounter(m *kvMeta) int64 {
 	return v
 }
 
+// freeSlicesNext (review minor 2): the sensitive slice-id oracle. The
+// nextChunk counter moves in sliceIdBatch (4096) steps and is insensitive to
+// a single burned id; freeSlices.next advances by exactly one per allocation.
+func freeSlicesNext(m *kvMeta) uint64 {
+	m.freeMu.Lock()
+	defer m.freeMu.Unlock()
+	return m.freeSlices.next
+}
+
 // TestServerModeReadFragmentedChunk (T005, T015a): a chunk of 14 slices read
 // through the full handler path (baseMeta.Read — the handler behind
 // MetaProxyServer.Read) in server mode succeeds and returns all 14 slices in
@@ -129,16 +139,16 @@ func TestServerModeReadFragmentedChunk(t *testing.T) {
 	// baseline: a single-slice chunk is read with zero compaction work
 	ino1 := newFile(t, m, "one")
 	writeChunkSlices(t, m, ino1, 0, 1, 1<<20)
-	baseBefore := nextChunkCounter(m)
+	baseBefore := freeSlicesNext(m)
 	var cs1 []Slice
 	require.Equal(t, syscall.Errno(0), m.Read(ctx, ino1, 0, &cs1))
 	require.Len(t, cs1, 1)
-	require.Equal(t, baseBefore, nextChunkCounter(m), "single-slice read must not allocate slice ids")
+	require.Equal(t, baseBefore, freeSlicesNext(m), "single-slice read must not allocate slice ids")
 
 	// the fragmented chunk: 14 slices in one chunk index
 	ino2 := newFile(t, m, "many")
 	ids := writeChunkSlices(t, m, ino2, 0, 14, 1<<20)
-	before := nextChunkCounter(m)
+	before := freeSlicesNext(m)
 	var cs []Slice
 	require.Equal(t, syscall.Errno(0), m.Read(ctx, ino2, 0, &cs))
 	require.Len(t, cs, 14)
@@ -153,7 +163,7 @@ func TestServerModeReadFragmentedChunk(t *testing.T) {
 	unsupported := entriesContaining(hook, "is not supported")
 	require.Empty(t, unsupported,
 		"server-mode read must not dispatch 1000/1001; got: %+v", unsupported)
-	require.Equal(t, before, nextChunkCounter(m),
+	require.Equal(t, before, freeSlicesNext(m),
 		"server-mode compaction must not allocate slice ids")
 	// the background goroutine triggered by the read cannot produce the
 	// dispatch either — poll for a quiet window
@@ -184,6 +194,25 @@ func TestServerModeReadSingleSliceChunk(t *testing.T) {
 
 	require.Empty(t, entriesContaining(hook, "is not supported"))
 	require.Equal(t, before, nextChunkCounter(m))
+}
+
+// TestServerModeReadTwoAndThreeSliceChunks (review minor 3): the spec pins
+// "a chunk of 2 or 3 slices" — both counts are read through the full handler
+// path and return all slices in stored order.
+func TestServerModeReadTwoAndThreeSliceChunks(t *testing.T) {
+	m := newProxyLikeMeta(t, "proxy-two-three-read")
+	ctx := Background()
+
+	for _, n := range []int{2, 3} {
+		ino := newFile(t, m, fmt.Sprintf("n%d", n))
+		ids := writeChunkSlices(t, m, ino, 0, n, 1<<20)
+		var cs []Slice
+		require.Equal(t, syscall.Errno(0), m.Read(ctx, ino, 0, &cs))
+		require.Len(t, cs, n)
+		for i, s := range cs {
+			require.Equal(t, ids[i], s.Id, "slice %d must keep its stored position", i)
+		}
+	}
 }
 
 // TestServerModeReadOverlappingSlices (T015c): a chunk of two overlapping
@@ -262,12 +291,12 @@ func TestServerModeDeleteSliceDeferred(t *testing.T) {
 	require.Len(t, cs, 1)
 	require.Equal(t, victimID, cs[0].Id, "deferred deletion must not touch the chunk list")
 
-	deferred := entriesContaining(hook, "is deferred")
+	deferred := entriesContaining(hook, fmt.Sprintf("Deletion of slice %d (", victimID))
 	require.Len(t, deferred, 1, "the deferred-deletion warning must fire once per slice id, got: %+v", deferred)
 
 	// another slice — one warning of its own
 	m.deleteSlice_(otherID, sliceSize)
-	require.Len(t, entriesContaining(hook, "is deferred"), 2)
+	require.Len(t, entriesContaining(hook, fmt.Sprintf("Deletion of slice %d (", otherID)), 1)
 	require.Empty(t, entriesContaining(hook, "is not supported"),
 		"the unsupported dispatch must be replaced by the deferred warning")
 

@@ -53,6 +53,11 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+
+	// fix-meta-proxy-fragmented-chunk-read (review minor 1): bound for the
+	// deferredDelWarned seen-id set — cleared when reached, so the
+	// deferred-deletion warning fires at most once per id per cycle.
+	deferredDelWarnedMax = 1 << 20
 )
 
 var (
@@ -307,7 +312,8 @@ type baseMeta struct {
 
 	// fix-meta-proxy-fragmented-chunk-read: slice ids whose deferred-deletion
 	// warning was already logged (server mode has no 1000 handler), so the
-	// warning fires at most once per id per process.
+	// warning fires at most once per id per engine lifetime. The set is
+	// bounded (review minor 1): cleared at deferredDelWarnedMax entries.
 	deferredDelWarnedMu sync.Mutex
 	deferredDelWarned   map[uint64]struct{}
 
@@ -3283,10 +3289,16 @@ func (m *baseMeta) deleteSlice_(id uint64, size uint32) {
 }
 
 // warnDeferredDelete logs the deferred-deletion warning at most once per
-// slice id for the process lifetime (fix-meta-proxy-fragmented-chunk-read).
+// slice id per engine lifetime (fix-meta-proxy-fragmented-chunk-read).
+// The seen-id set is bounded (review minor 1): cleared at
+// deferredDelWarnedMax entries, so an id may be re-warned at most once
+// per cycle.
 func (m *baseMeta) warnDeferredDelete(id uint64, size uint32) {
 	m.deferredDelWarnedMu.Lock()
 	if m.deferredDelWarned == nil {
+		m.deferredDelWarned = make(map[uint64]struct{})
+	}
+	if len(m.deferredDelWarned) >= deferredDelWarnedMax {
 		m.deferredDelWarned = make(map[uint64]struct{})
 	}
 	_, warned := m.deferredDelWarned[id]
