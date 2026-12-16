@@ -154,13 +154,20 @@ func hresultOfErr(err error) (uint32, bool) {
 // точка форматирования (elapsed/pieceMs — по монотонным часам, D8).
 // session — принадлежность джобы активной сессии явной гидратации (change
 // add-explicit-self-hydration, C7: on|off|na — fetchSessionStateOf);
-// term — только на терминальных фазах; cause — на canceled всегда, на
-// failed — если идентифицирован (не other).
+// explicit — флаг CallbackFetchDataFlagExplicitHydration колбэка (change
+// add-explicit-hydration-high, задача 1.4: 0|1 — отладка полосы на стенде,
+// новый маркер [progress] не вводится); term — только на терминальных
+// фазах; cause — на canceled всегда, на failed — если идентифицирован
+// (не other).
 func fetchJobText(job *cfapi.FetchDataJob, initiator, session, phase string, diag *fetchDiag, inflight int64, now time.Time, term *fetchTerm) string {
+	explicit := 0
+	if job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0 {
+		explicit = 1
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "FETCH_JOB fileID=%d xfer=%s off=%d len=%d initiator=%s session=%s inflight=%d phase=%s bytes=%d pieces=%d elapsed=%dms",
+	fmt.Fprintf(&b, "FETCH_JOB fileID=%d xfer=%s off=%d len=%d initiator=%s session=%s explicit=%d inflight=%d phase=%s bytes=%d pieces=%d elapsed=%dms",
 		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength,
-		initiator, session, inflight, phase, diag.bytes, diag.pieces, now.Sub(diag.start).Milliseconds())
+		initiator, session, explicit, inflight, phase, diag.bytes, diag.pieces, now.Sub(diag.start).Milliseconds())
 	if phase == "piece" {
 		fmt.Fprintf(&b, " pieceMs=%d", now.Sub(diag.lastPiece).Milliseconds())
 	}

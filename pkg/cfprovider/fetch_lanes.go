@@ -114,11 +114,27 @@ func (l fetchLane) String() string {
 // батчи mount-progress-прогрева и пинов). hintedHigh — место под реестр
 // подсказок: в движке его пока нет, production-фидер передаёт false
 // (решение кодера в design.md).
-func classifyFetch(highLenMax, length int64, selfInitiated, hintedHigh bool) fetchLane {
+//
+// explicitHydration — признак флага CallbackFetchDataFlagExplicitHydration
+// в колбэке (change add-explicit-hydration-high, правило 3: после
+// hintedHigh и !selfInitiated, до правила длины): блок приложения
+// («Скачать сейчас» ≤ HighLenMax) — HIGH независимо от инициатора. Блоки
+// длиннее HighLenMax полосу по флагу не меняют (гигант остаётся LOW —
+// иначе движковые store.Hydrate-гиганты перестали бы уступать).
+// Параметр вариадический: контракт формально закрепляет существующие
+// вызовы (feeder), а существующие тесты (fetch_lanes_test.go) не правятся —
+// они продолжают вызывать 4-аргументную форму (флаг не задан = false).
+func classifyFetch(highLenMax, length int64, selfInitiated, hintedHigh bool, explicitHydration ...bool) fetchLane {
+	explicit := len(explicitHydration) > 0 && explicitHydration[0]
 	switch {
 	case !selfInitiated:
 		return laneHigh
 	case hintedHigh:
+		return laneHigh
+	case explicit && length <= highLenMax:
+		// Явная гидрация приложения ≤ HighLenMax — контракт движок↔апп
+		// (change add-explicit-hydration-high): правило выделено отдельной
+		// веткой до правила длины.
 		return laneHigh
 	case length <= highLenMax:
 		return laneHigh
@@ -326,9 +342,13 @@ func (l *fetchLanes) stop() {
 }
 
 // admit — постановка джобы фидером (design.md, хуки): классификация и
-// хвост соответствующей полосы, сигнал воркерам.
-func (l *fetchLanes) admit(job *cfapi.FetchDataJob, length int64, selfInitiated, hintedHigh bool) {
-	lane := classifyFetch(l.cfg.HighLenMax, length, selfInitiated, hintedHigh)
+// хвост соответствующей полосы, сигнал воркерам. explicitHydration —
+// вариадический признак флага ExplicitHydration колбэка (change
+// add-explicit-hydration-high; см. classifyFetch — существующие вызовы
+// без флага не правятся).
+func (l *fetchLanes) admit(job *cfapi.FetchDataJob, length int64, selfInitiated, hintedHigh bool, explicitHydration ...bool) {
+	explicit := len(explicitHydration) > 0 && explicitHydration[0]
+	lane := classifyFetch(l.cfg.HighLenMax, length, selfInitiated, hintedHigh, explicit)
 	lj := &laneJob{job: job, lane: lane, enqAt: l.now()}
 	l.mu.Lock()
 	if lane == laneHigh {

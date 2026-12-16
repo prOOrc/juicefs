@@ -241,7 +241,10 @@ func (p *Provider) fetchWorker(ctx context.Context, d *cfapi.Dispatcher, stop ch
 // design.md D1): принимает задания из очереди FETCH_DATA тем же
 // nextIngress и admit'ит в полосы (классификация по инициатору и длине;
 // high-подсказок в движке пока нет — false, см. design.md «Решения
-// кодера»). Фидер живёт в группе ожидания пула — при полосах очередь
+// кодера»). Признак флага ExplicitHydration колбэка передаётся в admit
+// (change add-explicit-hydration-high: блоки приложения «Скачать сейчас»
+// ≤ HighLenMax — HIGH независимо от инициатора; контракт движок↔апп).
+// Фидер живёт в группе ожидания пула — при полосах очередь
 // диспетчера постоянно опустошается (overflow в production не срабатывает,
 // design.md, риски).
 func (p *Provider) fetchLanesFeeder(ctx context.Context, d *cfapi.Dispatcher, lanes *fetchLanes, stop chan struct{}) {
@@ -253,7 +256,8 @@ func (p *Provider) fetchLanesFeeder(ctx context.Context, d *cfapi.Dispatcher, la
 		if job == nil {
 			continue
 		}
-		lanes.admit(job, job.RequiredLength, p.initiatorOf(job.ConnectionKey) == "self", false)
+		explicit := job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0
+		lanes.admit(job, job.RequiredLength, p.initiatorOf(job.ConnectionKey) == "self", false, explicit)
 	}
 }
 
