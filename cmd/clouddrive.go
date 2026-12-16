@@ -291,6 +291,15 @@ func cmdCloudDrive() *cli.Command {
 				// данного корня.
 				Usage: "for cleanup (with --apply): additionally unregister the sync root and clean only the Explorer registry keys pointing to this sync root before reverting",
 			},
+			&cli.BoolFlag{
+				// repair (change add-clouddrive-repair): закрепить
+				// отремонтированный файл (PINNED) после успешного
+				// преобразования. На родителе — как все флаги команды
+				// (reorderOptions/parent-chain); значение читает действие
+				// подкоманды repair.
+				Name:  "pin",
+				Usage: "for repair: pin the file after successful repair (subsequent hydration requires a running `clouddrive serve`)",
+			},
 		}, nodeSTSFlags()...),
 		Description: `
 Manage a Windows Cloud Files API (CfAPI) sync root backed by a JuiceFS volume.
@@ -395,6 +404,16 @@ $ juicefs clouddrive cleanup`,
 				Name:   "cleanup",
 				Usage:  "Analyze orphaned placeholders in the sync root (dry-run report by default; refuse mutations behind --apply levels)",
 				Action: cloudDriveCleanup,
+			},
+			{
+				Name:      "repair",
+				ArgsUsage: "PATH [--pin]",
+				// Флаг --pin объявлен на родителе (как --recursive/--apply):
+				// reorderOptions в cmd/main.go валидирует опции против
+				// флагов верхнеуровневой команды, значение читается через
+				// parent-chain.
+				Usage:  "Repair one degraded file under the sync root (placeholder degraded to a plain file with holes after provider death): converts it back to a dehydrated placeholder using the engine index identity; local data of the target are discarded and the file is downloaded anew on next hydration",
+				Action: cloudDriveRepair,
 			},
 		},
 	}
@@ -755,6 +774,162 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 	fmt.Printf("Index:      %s\n", indexLine)
 	fmt.Printf("State:      %s (0x%08x)\n", strings.Join(parts, ", "), state)
 	return nil
+}
+
+// cloudDriveRepairOps — реальные RepairOps для CLI (change
+// add-clouddrive-repair, design.md): атрибуты и размер цели — os.Lstat
+// (Sys() как *syscall.Win32FileAttributeData, как в osStore.StateOf;
+// FILE_READ_ATTRIBUTES проходит на деградировавшем файле — спайк 16.12);
+// identity — индекс движка в каталоге состояния (тот же lookup, что
+// `status PATH`: IndexPathJournal + NewIndex + Index.LookupPath, путь в
+// стиле индекса "/a/b"); преобразование/постусловие/pin — cfapi ByPath-
+// обёртки (CfSetPinState/CfConvertToPlaceholder допустимы из любого
+// процесса с доступом к записи — изоляция design.md D3 ограничивает только
+// пул воркеров провайдера).
+type cloudDriveRepairOps struct {
+	root     string
+	stateDir string
+}
+
+// Lstat — атрибуты/размер/тип цели без открытия файла.
+func (o cloudDriveRepairOps) Lstat(path string) (uint32, int64, bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	var attrs uint32
+	if wd, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
+		attrs = wd.FileAttributes
+	}
+	return attrs, fi.Size(), fi.IsDir(), nil
+}
+
+// Lookup — inode записи по пути в стиле индекса; ожидаемый размер — «не
+// задан» (-1): журнал индекса движка (placeholders.journal) хранит только
+// пары inode→путь, размера в индексе нет — размерные проверки
+// size_mismatch/verify в production не выполняются (контракт RepairOps
+// полон, покрытие — repair_test.go; отклонение от design.md «ожидаемый
+// размер — из индекса» зафиксировано в отчёте change'а).
+func (o cloudDriveRepairOps) Lookup(path string) (uint64, int64, error) {
+	if o.stateDir == "" {
+		return 0, 0, errors.New("state directory is not set (pass --state-dir or --volume-name); identity source unavailable")
+	}
+	journal := cfprovider.IndexPathJournal(o.stateDir)
+	if _, err := os.Stat(journal); err != nil {
+		return 0, 0, fmt.Errorf("index journal %s: %w", journal, err)
+	}
+	idx, err := cfprovider.NewIndex(o.stateDir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open index %s: %w", o.stateDir, err)
+	}
+	defer func() {
+		_ = idx.Close()
+	}()
+	// Путь в стиле индекса плейсхолдеров ("/a/b"), как в cloudDriveStatusPath.
+	indexPath := "/"
+	if rel, rerr := filepath.Rel(o.root, path); rerr == nil && rel != "." {
+		indexPath = "/" + filepath.ToSlash(rel)
+	}
+	ino, ok := idx.LookupPath(indexPath)
+	if !ok {
+		return 0, 0, fmt.Errorf("no index record for %s", indexPath)
+	}
+	return ino, -1, nil
+}
+
+// Convert — CfConvertToPlaceholder по пути (isDir=false: каталоги
+// отклонены классификацией).
+func (o cloudDriveRepairOps) Convert(path string, identity []byte, flags uint32) error {
+	return cfapi.ConvertToPlaceholderByPath(path, false, identity, flags)
+}
+
+// State — CF_PLACEHOLDER_STATE, OnDiskDataSize и логический размер
+// (os.Lstat — метаданные фильтра, тот же источник, что osStore.PlaceholderFacts).
+func (o cloudDriveRepairOps) State(path string) (uint32, int64, int64, error) {
+	state, err := cfapi.PlaceholderStateByPath(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	info, err := cfapi.PlaceholderStandardInfoByPath(path, false)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return state, info.OnDiskDataSize, fi.Size(), nil
+}
+
+// Pin — CfSetPinState(PINNED) по пути (только отремонтированный файл,
+// без рекурсии).
+func (o cloudDriveRepairOps) Pin(path string) error {
+	return cfapi.SetPinStateByPath(path, cfapi.PinStatePinned, cfapi.SetPinFlagNone)
+}
+
+// cloudDriveRepair — подкоманда `repair PATH [--pin]` (change
+// add-clouddrive-repair): ремонт ОДНОГО деградировавшего файла под sync
+// root. Контракт апп↔движок — короткоживущий дочерний процесс: stdout —
+// ровно одна итоговая строка `[progress] repair: …` (path — последний
+// токен, остаток строки, включая пробелы; печатается аргумент PATH
+// посимвольно), диагностика — stderr; коды выхода: ok/skipped — 0,
+// error — 1. Watchdog всего пути изменения (RepairWatchdogTimeout): Repair
+// выполняется в горутине с context.WithTimeout; по истечении срока —
+// строка error code=open_timeout и os.Exit(1) немедленно (выход из
+// процесса прерывает застрявший в фильтре системный вызов — спайк 16.12;
+// funcs горутины убить нельзя, выход процесса намеренный, консьюмер-апп
+// дополнительно убивает child через 60 c). Регистрация sync root не
+// затрагивается; кроме цели не изменяется ничего.
+func cloudDriveRepair(c *cli.Context) error {
+	// Ровно один PATH (спека «repair принимает ровно один путь»): usage и
+	// ненулевой код до любых обращений к файловой системе.
+	setup(c, 1)
+	root := c.String("root")
+	arg := c.Args().Get(0)
+	// PATH — локальный путь файла под корнем (апп передаёт абсолютный путь
+	// под RootPath; относительный — от --root, как у pin). Вне корня НЕ
+	// отказ здесь: итоговую классификацию outside_root делает Repair.
+	path := arg
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	// Каталог состояния: индекс движка — источник identity (inode);
+	// как в cloudDriveStatusPath, --volume-name задаёт дефолт.
+	stateDir := c.String("state-dir")
+	if stateDir == "" && c.String("volume-name") != "" {
+		stateDir = cfprovider.DefaultStateDir(c.String("volume-name"))
+	}
+	ops := cloudDriveRepairOps{root: root, stateDir: stateDir}
+	req := cfprovider.RepairRequest{Path: path, Root: root, Pin: c.Bool("pin")}
+
+	// Watchdog: Repair — чистая логика с ctx; exit — только здесь.
+	ctx, cancel := context.WithTimeout(context.Background(), cfprovider.RepairWatchdogTimeout)
+	defer cancel()
+	done := make(chan cfprovider.RepairResult, 1)
+	go func() {
+		done <- cfprovider.Repair(ctx, ops, req)
+	}()
+	var res cfprovider.RepairResult
+	select {
+	case res = <-done:
+	default:
+		select {
+		case res = <-done:
+		case <-ctx.Done():
+			// Результат мог успеть в самый момент истечения срока —
+			// не теряем его, иначе ок ложный open_timeout.
+			select {
+			case res = <-done:
+			default:
+				res = cfprovider.RepairResult{Verb: "error", Code: "open_timeout"}
+			}
+		}
+	}
+	fmt.Println(res.Line(arg))
+	if res.Verb == "ok" || res.Verb == "skipped" {
+		return nil
+	}
+	return cli.Exit("", 1)
 }
 
 // cloudDriveServe — единственный процесс провайдера на sync root (спека
