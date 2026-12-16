@@ -22,15 +22,17 @@
 2. ops.Lstat: не существует → not_found; каталог → is_directory;
    REPARSE_POINT → skipped reason=placeholder;
    нет RECALL_ON_DATA_ACCESS → not_degraded.
-3. ops.Lookup: нет записи → not_in_index; ожидаемый размер не равен фактическому
-   → size_mismatch (оба размера в Line).
+3. ops.Lookup: нет записи → not_in_index; ожидаемый размер — КОГДА ЗАДАН — не равен
+   фактическому → size_mismatch (оба размера в Line). Production-индекс размера не
+   хранит (journal — только inode→путь), поэтому в проде размерные проверки не
+   срабатывают; контракт полон и покрыт фейками (ревью 16.12).
 4. ops.Convert под watchdog: goroutine + таймер 30 с; при истечении — печать
    `error code=open_timeout` и os.Exit(1) (выход процесса убивает застрявший в
    фильтре syscall — спайк 16.12: CfOpenFileWithOplock и GENERIC_READ на
    деградировавшем файле висят; FILE_READ_ATTRIBUTES проходит).
    Консьюмер (апп) дополнительно убивает child через 60 с.
-5. ops.State: состояние валидно, размер равен size_index, OnDiskDataSize == 0,
-   иначе verify_failed.
+5. ops.State: состояние валидно, OnDiskDataSize == 0 и (когда размер задан) размер
+   равен size_index — иначе verify_failed.
 6. При --pin: ops.Pin, ошибка → pin_failed.
 
 Identity: 8 байт LE inode — тот же формат, что createEntry/makeCreateInfo

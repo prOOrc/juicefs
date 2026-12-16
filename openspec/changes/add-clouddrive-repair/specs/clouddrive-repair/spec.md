@@ -32,17 +32,22 @@ code=is_directory`. Для несуществующей цели — `error code
 - **THEN** итог `error code=not_degraded`, код выхода ненулевой
 
 ### Requirement: identity берётся из индекса движка
-Для деградировавшего файла repair SHALL брать inode и ожидаемый размер из индекса
-движка в `--state-dir` тем же lookup, что использует `status PATH`
-(IndexPathJournal + NewIndex + Index.LookupPath). Identity SHALL строиться как 8 байт
-LE inode (тот же формат, что makeCreateInfo). При отсутствии записи итог —
-`error code=not_in_index`. При несовпадении размера цели с индексом итог —
-`error code=size_mismatch size_index=<n> size_file=<n>`.
+Для деградировавшего файла repair SHALL брать inode из индекса движка в `--state-dir`
+тем же lookup, что использует `status PATH` (IndexPathJournal + NewIndex +
+Index.LookupPath). Индекс хранит только пары inode→путь — ожидаемый размер цели в
+индексе недоступен; production-реализация Lookup SHALL сообщать «размер не задан».
+Identity SHALL строиться как 8 байт LE inode (тот же формат, что makeCreateInfo).
+При отсутствии записи итог — `error code=not_in_index`. Интерфейс RepairOps допускает
+ожидаемый размер: когда он задан, repair SHALL при несовпадении с фактическим
+размером цели давать `error code=size_mismatch size_index=<n> size_file=<n>`, а
+постусловие SHALL включать равенство размера; когда размер не задан, эти проверки
+SHALL пропускаться (размерные проверки покрыты тестами на фейках; в production они
+не срабатывают).
 #### Scenario: нет записи в индексе
 - **WHEN** для PATH нет записи в индексе
 - **THEN** итог `error code=not_in_index`, преобразование не вызывалось
-#### Scenario: размер не совпадает
-- **WHEN** размер цели отличается от ожидаемого
+#### Scenario: размер не совпадает при заданном ожидаемом размере
+- **WHEN** ожидаемый размер задан и размер цели отличается от него
 - **THEN** итог `error code=size_mismatch` с обоими размерами, преобразование не вызывалось
 
 ### Requirement: путь изменения ограничен по времени
@@ -61,17 +66,18 @@ repair SHALL преобразовывать цель в плейсхолдер �
 identity из индекса и обезвоживающим набором флагов (задача-скачок 0.3 фиксирует
 рабочий набор из CF_CONVERT_FLAGS, базовый кандидат Dehydrate|MarkInSync).
 Существующие данные цели SHALL НЕ помечаться валидными. Логический размер файла
-SHALL остаться равным ожидаемому из индекса.
+SHALL не изменяться преобразованием.
 #### Scenario: успешное преобразование
 - **WHEN** преобразование завершено без ошибки
-- **THEN** у цели установлен REPARSE_POINT, логический размер равен size_index,
+- **THEN** у цели установлен REPARSE_POINT, логический размер сохранён,
   OnDiskDataSize равен 0
 
 ### Requirement: результат ok выдаётся только после проверки постусловия
 После преобразования repair SHALL запросить состояние плейсхолдера и стандартную
 информацию (PlaceholderStateByPath / PlaceholderStandardInfoByPath). Итог `ok`
-печатается только если состояние валидно, логический размер равен size_index и
-OnDiskDataSize равен 0; иначе итог — `error code=verify_failed`. Ошибка
+печатается только если состояние валидно, OnDiskDataSize равен 0 и — когда ожидаемый
+размер задан — логический размер равен size_index; иначе итог —
+`error code=verify_failed`. Ошибка
 преобразования даёт `error code=convert_failed`.
 #### Scenario: постусловие не выполнено
 - **WHEN** после преобразования OnDiskDataSize больше 0

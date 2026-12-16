@@ -8,7 +8,9 @@ pkg/cfapi/callbacks.go:66-96; копирование в thunk fetchDataCallback)
 ## Решение
 Точки изменения:
 1. `classifyFetch` (pkg/cfprovider/fetch_lanes.go:117-128) — добавить параметр
-   `explicitHydration bool` и правило. Итоговый порядок:
+   `explicitHydration ...bool` (ВАРИАДИЧЕСКИЙ: существующие ~30 4-арг вызовов в
+   fetch_lanes_test.go должны компилироваться без правок — non-goals) и правило.
+   Итоговый порядок:
    1. `hintedHigh → laneHigh`
    2. `!selfInitiated → laneHigh`
    3. НОВОЕ: `explicitHydration && length <= highLenMax → laneHigh`

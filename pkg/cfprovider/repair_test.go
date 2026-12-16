@@ -115,12 +115,12 @@ func (f *fakeRepairOps) Pin(path string) error {
 // постусловие после convert валидно.
 func newRepairOps() *fakeRepairOps {
 	return &fakeRepairOps{
-		attrs:   repairDegradedAttrs,
-		size:    100,
-		ino:     42,
-		expected: -1,
-		state:    cfapi.PlaceholderStatePlaceholder | cfapi.PlaceholderStateInSync,
-		onDisk:   0,
+		attrs:     repairDegradedAttrs,
+		size:      100,
+		ino:       42,
+		expected:  -1,
+		state:     cfapi.PlaceholderStatePlaceholder | cfapi.PlaceholderStateInSync,
+		onDisk:    0,
 		stateSize: 100,
 	}
 }

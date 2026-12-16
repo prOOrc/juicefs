@@ -1,8 +1,9 @@
 # add-explicit-hydration-high — tasks
 
 ## 1. Классификация
-- [ ] 1.1 pkg/cfprovider/fetch_lanes.go: classifyFetch — сигнатура
-      `classifyFetch(highLenMax, length int64, selfInitiated, hintedHigh, explicitHydration bool) fetchLane`,
+- [ ] 1.1 pkg/cfprovider/fetch_lanes.go: classifyFetch — сигнатура с ВАРИАДИЧЕСКИМ
+      пятым параметром (существующие 4-арг вызовы тестов остаются валидными):
+      `classifyFetch(highLenMax, length int64, selfInitiated, hintedHigh bool, explicitHydration ...bool) fetchLane`,
       новое правило 3 (после hintedHigh и !selfInitiated, до правила длины).
 - [ ] 1.2 pkg/cfprovider/fetch.go:256 (feeder): `explicit := job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0`,
       передать пятым аргументом.
