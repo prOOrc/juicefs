@@ -90,6 +90,17 @@ func validateEventsMaxSubscriptions(maxSubscriptions int) error {
 	return nil
 }
 
+// chunkMaintenanceWarning is the single startup line announcing that the
+// proxy server mode performs no chunk maintenance: this process registers no
+// handlers for the object-store messages 1001 (CompactChunk) and 1000
+// (DeleteSlice), so chunk reads are served from the stored slice list, chunk
+// compaction is skipped and slice deletion is deferred
+// (fix-meta-proxy-fragmented-chunk-read, T014; the senders skip the dispatch
+// in pkg/meta/base.go).
+func chunkMaintenanceWarning() string {
+	return "Chunk compaction is not performed in meta proxy server mode: messages 1001 (CompactChunk) and 1000 (DeleteSlice) are not used here, slice deletion is deferred; fragmented chunk reads stay fragmented"
+}
+
 func cmdMetaProxy() *cli.Command {
 	return &cli.Command{
 		Name:  "meta-proxy",
@@ -271,6 +282,9 @@ func cmdMetaProxy() *cli.Command {
 			loggerProxy.Info("Starting JuiceFS metadata proxy server")
 			loggerProxy.Infof("Metadata backend URL: %s", utils.RemovePassword(metaBackendUrl))
 			loggerProxy.Infof("gRPC address: %s", addr)
+			// Exactly one line at startup (fix-meta-proxy-fragmented-chunk-read,
+			// T014): server mode performs no chunk maintenance.
+			loggerProxy.Warnf("%s", chunkMaintenanceWarning())
 
 			m := meta.NewClient(metaBackendUrl, outboxConfFromContext(c))
 
