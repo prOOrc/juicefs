@@ -136,9 +136,15 @@ func TestRepairClassifyTarget(t *testing.T) {
 	}{
 		{"несуществующая цель — not_found", func(o *fakeRepairOps) { o.lstatErr = os.ErrNotExist }, "error", "not_found", ""},
 		{"каталог — is_directory", func(o *fakeRepairOps) { o.isDir = true }, "error", "is_directory", ""},
-		{"уже плейсхолдер — skipped placeholder, convert не вызывается", func(o *fakeRepairOps) {
-			o.attrs = windows.FILE_ATTRIBUTE_ARCHIVE | windows.FILE_ATTRIBUTE_REPARSE_POINT
+		{"уже плейсхолдер (UNPINNED) — skipped placeholder, convert не вызывается", func(o *fakeRepairOps) {
+			o.attrs = windows.FILE_ATTRIBUTE_ARCHIVE | fileAttrUnpinned
 		}, "skipped", "", "placeholder"},
+		{"уже плейсхолдер (PINNED) — skipped placeholder", func(o *fakeRepairOps) {
+			o.attrs = windows.FILE_ATTRIBUTE_ARCHIVE | fileAttrPinned | windows.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+		}, "skipped", "", "placeholder"},
+		{"REPARSE_POINT в эффективном виде не является признаком — деградировавший", func(o *fakeRepairOps) {
+			o.attrs = windows.FILE_ATTRIBUTE_ARCHIVE | windows.FILE_ATTRIBUTE_REPARSE_POINT | windows.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+		}, "ok", "", ""},
 		{"обычный файл без RECALL_ON_DATA_ACCESS — not_degraded", func(o *fakeRepairOps) {
 			o.attrs = windows.FILE_ATTRIBUTE_ARCHIVE
 		}, "error", "not_degraded", ""},
@@ -151,10 +157,13 @@ func TestRepairClassifyTarget(t *testing.T) {
 			if res.Verb != c.wantVerb || res.Code != c.wantCode || res.Reason != c.wantReason {
 				t.Fatalf("итог = %+v, ожидается verb=%q code=%q reason=%q", res, c.wantVerb, c.wantCode, c.wantReason)
 			}
-			// Классификация ДО изменения: skipped/отказы шага 2 — convert не вызывался.
-			for _, call := range ops.calls {
-				if call == "convert" {
-					t.Fatalf("convert вызван, хотя классификация должна была остановить: %v", ops.calls)
+			// Классификация ДО изменения: skipped/отказы шага 2 — convert не вызывался
+			// (для ok-итога путь как раз доходит до convert).
+			if c.wantVerb != "ok" {
+				for _, call := range ops.calls {
+					if call == "convert" {
+						t.Fatalf("convert вызван, хотя классификация должна была остановить: %v", ops.calls)
+					}
 				}
 			}
 		})

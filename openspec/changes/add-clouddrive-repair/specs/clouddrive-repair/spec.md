@@ -19,16 +19,21 @@ repair SHALL завершаться с `error code=outside_root` и ненуле
 - **THEN** итоговая строка содержит `error code=outside_root`, цель не изменена
 
 ### Requirement: repair классифицирует цель до изменения
-Перед любым изменением repair SHALL определить состояние цели по os.Lstat (атрибуты,
-размер, каталог), не открывая файл. Если атрибут REPARSE_POINT установлен, итог —
-`skipped reason=placeholder` с кодом выхода 0. Если RECALL_ON_DATA_ACCESS не
-установлен, итог — `error code=not_degraded`. Для каталога — `error
+Перед любым изменением repair SHALL определить состояние цели по атрибутам записи
+каталога (GetFileAttributesEx, без открытия файла) в эффективном представлении
+фильтра: биты REPARSE_POINT и OFFLINE в нём не видны (живой факт 16.12: все три API —
+GetFileAttributesEx, FindFirstFile, os.Lstat — дают каталог минус эти биты), поэтому
+признак плейсхолдера — pin-атрибуты PINNED|UNPINNED: движковые плейсхолдеры несут их
+в любом состоянии гидратации, деградация их стирает. Если pin-атрибуты установлены,
+итог — `skipped reason=placeholder` с кодом выхода 0. Если RECALL_ON_DATA_ACCESS не
+установлен, итог — `error code=not_degraded`. RECALL без pin-атрибутов SHALL
+трактоваться как деградировавший (путь ремонта). Для каталога — `error
 code=is_directory`. Для несуществующей цели — `error code=not_found`.
 #### Scenario: уже плейсхолдер
-- **WHEN** у цели установлен REPARSE_POINT
+- **WHEN** у цели установлен UNPINNED или PINNED
 - **THEN** итог `skipped reason=placeholder`, код выхода 0, цель не изменена
 #### Scenario: обычный файл
-- **WHEN** у цели нет ни REPARSE_POINT, ни RECALL_ON_DATA_ACCESS
+- **WHEN** у цели нет ни pin-атрибутов, ни RECALL_ON_DATA_ACCESS
 - **THEN** итог `error code=not_degraded`, код выхода ненулевой
 
 ### Requirement: identity берётся из индекса движка

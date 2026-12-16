@@ -791,17 +791,23 @@ type cloudDriveRepairOps struct {
 	stateDir string
 }
 
-// Lstat — атрибуты/размер/тип цели без открытия файла.
+// Lstat — атрибуты/размер/тип цели БЕЗ открытия файла: GetFileAttributesEx
+// возвращает on-disk представление каталога. os.Lstat здесь НЕ годится: он
+// открывает хендл, и cldflt виртуализирует флаги на открытом представлении —
+// живьём (16.12) здоровый плейсхолдер каталог видит 0x500420
+// (RECALL|UNPINNED|REPARSE_POINT), а os.Lstat — 0x100020 (REPARSE_POINT и
+// RECALL стрипованы), классификация бы сломалась.
 func (o cloudDriveRepairOps) Lstat(path string) (uint32, int64, bool, error) {
-	fi, err := os.Lstat(path)
-	if err != nil {
+	var fd windows.Win32FileAttributeData
+	if err := windows.GetFileAttributesEx(windows.StringToUTF16Ptr(path),
+		windows.GetFileExInfoStandard, (*byte)(unsafe.Pointer(&fd))); err != nil {
 		return 0, 0, false, err
 	}
-	var attrs uint32
-	if wd, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
-		attrs = wd.FileAttributes
-	}
-	return attrs, fi.Size(), fi.IsDir(), nil
+	attrs := fd.FileAttributes
+	return attrs,
+		int64(fd.FileSizeHigh)<<32 | int64(fd.FileSizeLow),
+		attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		nil
 }
 
 // Lookup — inode записи по пути в стиле индекса; ожидаемый размер — «не

@@ -59,6 +59,14 @@ import (
 // системный вызов; консьюмер-апп дополнительно убивает child через 60 c).
 const RepairWatchdogTimeout = 30 * time.Second
 
+// FILE_ATTRIBUTE_PINNED/UNPINNED (cfapi.h, 0x80000/0x100000) — CFAPI-биты,
+// которых нет в x/sys/windows; используются классификацией (в эффективном
+// представлении фильтра REPARSE_POINT не виден — см. шаг 2 Repair).
+const (
+	fileAttrPinned   = 0x00080000
+	fileAttrUnpinned = 0x00100000
+)
+
 // repairConvertFlags — обезвоживающий набор CF_CONVERT_FLAGS ремонта
 // (design.md «Почему обезвоживающее преобразование»): DEHYDRATE|MARK_IN_SYNC
 // — базовый кандидат; рабочий набор фиксирует задача-скачок 0.3 (на
@@ -152,7 +160,14 @@ func Repair(ctx context.Context, ops RepairOps, req RepairRequest) RepairResult 
 	}
 	// 2. Классификация цели ДО изменения (спека «repair классифицирует
 	// цель до изменения»): не существует / каталог / уже плейсхолдер /
-	// не деградировавший.
+	// не деградировавший. Классификация — по pin-битам, НЕ по REPARSE_POINT:
+	// в эффективном представлении фильтра (GetFileAttributesEx/os.Lstat/
+	// FindFirstFile) REPARSE_POINT и OFFLINE НЕ ВИДНЫ — живьём 16.12 все три
+	// API дают «каталог минус 0x400/0x1000» (здоровый плейсхолдер 0x500420
+	// каталога виден как 0x100020). Движковые плейсхолдеры несут UNPINNED/
+	// PINNED в любом состоянии гидратации; деградация plain-with-holes эти
+	// биты стирает (наблюдение 0x401020 каталога), поэтому RECALL без
+	// pin-битов = деградировавший.
 	attrs, size, isDir, err := ops.Lstat(req.Path)
 	if err != nil {
 		logger.Warnf("repair %s: lstat: %v", req.Path, err)
@@ -161,7 +176,7 @@ func Repair(ctx context.Context, ops RepairOps, req RepairRequest) RepairResult 
 	if isDir {
 		return RepairResult{Verb: "error", Code: repairCodeIsDirectory}
 	}
-	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if attrs&(fileAttrPinned|fileAttrUnpinned) != 0 {
 		return RepairResult{Verb: "skipped", Reason: repairReasonPlaceholder}
 	}
 	if attrs&windows.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0 {
