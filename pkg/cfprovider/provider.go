@@ -57,7 +57,19 @@ const DefaultFetchWorkers = 4
 // правды для флага --fetch-watchdog-timeout serve (значение по умолчанию)
 // и New. Переопределяется WithFetchWatchdogTimeout (гидрация объектов
 // крупнее ~100 МБ на медленном backend — таймаут 15 минут на стенде).
+// С change add-fetch-worker-release-antihang (design.md D1/D11) — предел
+// ОТСУТСТВИЯ ПРОГРЕССА после первой передачи фильтру (до неё действует
+// DefaultFetchFirstByteTimeout); по истечении джоба оставляется (abandon).
 const DefaultFetchWatchdogTimeout = 60 * time.Second
+
+// DefaultFetchFirstByteTimeout — дедлайн первого байта fetch-задания по
+// умолчанию (change add-fetch-worker-release-antihang, design.md D1): время
+// с момента старта read-фазы до первого события прогресса (возврат Pread с
+// данными), в течение которого джоба обязана начать передавать данные;
+// по истечении джоба оставляется с причиной first-byte. Единая точка правды
+// для флага --fetch-first-byte-timeout serve и New; переопределяется
+// WithFetchFirstByteTimeout.
+const DefaultFetchFirstByteTimeout = 30 * time.Second
 
 // DefaultFetchAggWindows — глобальный лимит окон агрегации fetch по умолчанию
 // (change add-fetch-aggregator, design.md D5: 8 × 4 МиБ = 32 МиБ памяти,
@@ -159,11 +171,25 @@ type Provider struct {
 	ingestFinalizeBudget time.Duration
 	stopWait             time.Duration
 	// fetchWatchdogTimeout — сторожевой интервал fetch-задания гидрации
-	// (change add-fetch-watchdog-timeout): лимит на весь job до предупреждения
-	// watchdog'а (fetch.go); дефолт DefaultFetchWatchdogTimeout, конфиг —
-	// WithFetchWatchdogTimeout (флаг --fetch-watchdog-timeout serve;
-	// опции — до Start).
+	// (change add-fetch-watchdog-timeout): с change
+	// add-fetch-worker-release-antihang (design.md D1/D11) — предел
+	// отсутствия прогресса после первой передачи фильтру; дефолт
+	// DefaultFetchWatchdogTimeout, конфиг — WithFetchWatchdogTimeout (флаг
+	// --fetch-watchdog-timeout serve; опции — до Start).
 	fetchWatchdogTimeout time.Duration
+	// fetchFirstByteTimeout — дедлайн первого байта fetch-задания (change
+	// add-fetch-worker-release-antihang, design.md D1): предел от старта
+	// read-фазы до первого события прогресса; дефолт
+	// DefaultFetchFirstByteTimeout, конфиг — WithFetchFirstByteTimeout
+	// (флаг --fetch-first-byte-timeout serve; опции — до Start).
+	fetchFirstByteTimeout time.Duration
+	// fetchLive — живые fetch-джобы по FileID (change
+	// add-fetch-worker-release-antihang, design.md D9): счётчик под отдельным
+	// мьютексом (не p.mu — горячий путь каждого выполнения); инкремент в
+	// начале serveFetchJob, декремент в finish() и в ветке уступки; читается
+	// горутиной FETCH-пробы — проба пропускается при живой гидратации файла.
+	fetchLiveMu sync.Mutex
+	fetchLive   map[uint64]int
 	// ingestStuckCnt — задачи, снятые исходом «вызов не вернулся за бюджет»
 	// (диагностика; в строку [progress] не входит — исход редкий, наблюдаем
 	// Warn'ом [ingest_source_stuck] и Warn'ом [ingest_stop_cap]).
@@ -343,47 +369,49 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 	// Hydrate открывает сессии, fetch-воркеры опрашивают (C2).
 	hydration := newHydrationRegistry()
 	return &Provider{
-		root:                 root,
-		volume:               volume,
-		api:                  api,
-		dispatch:             dispatch,
-		backend:              nil,
-		store:                &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
-		local:                osLocalLister{},
-		fetchWorkers:         DefaultFetchWorkers,
-		bufs:                 cfapi.NewBufferPool(DefaultFetchWorkers),
-		hydration:            hydration,
-		istore:               &osStore{},
-		remover:              osRemover{},
-		ingestWorkers:        DefaultIngestWorkers,
-		ingestDelay:          ingestDebounceDelay,
-		ingestRetryDelay:     500 * time.Millisecond,
-		ingestMaxRetryDelay:  30 * time.Second,
-		stateQueryTimeout:    stateQueryTimeout,
-		ingestOpenBudget:     ingestOpenBudget,
-		ingestReadBudget:     ingestReadBudget,
-		ingestFinalizeBudget: ingestFinalizeBudget,
-		stopWait:             ingestStopWait,
-		fetchWatchdogTimeout: DefaultFetchWatchdogTimeout,
-		fetchAggWindows:      DefaultFetchAggWindows,
-		fetchLanesCfg:        defaultFetchLanesConfig(),
-		selfEventUntil:       make(map[string]time.Time),
-		selfMutations:        make(map[string]*selfMutationRecord),
-		selfRenameUntil:      make(map[string]time.Time),
-		blockedUntil:         make(map[string]ingestBlockedEntry),
-		needsResize:          newNeedsResizeRegistry(needsResizeTTL),
-		stuck:                make(map[string]*ingestStuckEntry),
-		clock:                wallClock{},
-		journalRetryBase:     journalRetryBase,
-		journalRetryMax:      journalRetryMax,
-		activeUploads:        make(map[string]*uploadHandle),
-		dirRenameOldLimit:    256,
-		retryDelay:           2 * time.Second,
-		readyCh:              make(chan struct{}),
-		walkRetryDelay:       time.Second,
-		walkRetryMax:         30 * time.Second,
-		walkProgressInterval: 5 * time.Second,
-		walkTouchSince:       walkTouchDisabled,
+		root:                  root,
+		volume:                volume,
+		api:                   api,
+		dispatch:              dispatch,
+		backend:               nil,
+		store:                 &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
+		local:                 osLocalLister{},
+		fetchWorkers:          DefaultFetchWorkers,
+		bufs:                  cfapi.NewBufferPool(DefaultFetchWorkers),
+		hydration:             hydration,
+		istore:                &osStore{},
+		remover:               osRemover{},
+		ingestWorkers:         DefaultIngestWorkers,
+		ingestDelay:           ingestDebounceDelay,
+		ingestRetryDelay:      500 * time.Millisecond,
+		ingestMaxRetryDelay:   30 * time.Second,
+		stateQueryTimeout:     stateQueryTimeout,
+		ingestOpenBudget:      ingestOpenBudget,
+		ingestReadBudget:      ingestReadBudget,
+		ingestFinalizeBudget:  ingestFinalizeBudget,
+		stopWait:              ingestStopWait,
+		fetchWatchdogTimeout:  DefaultFetchWatchdogTimeout,
+		fetchFirstByteTimeout: DefaultFetchFirstByteTimeout,
+		fetchLive:             make(map[uint64]int),
+		fetchAggWindows:       DefaultFetchAggWindows,
+		fetchLanesCfg:         defaultFetchLanesConfig(),
+		selfEventUntil:        make(map[string]time.Time),
+		selfMutations:         make(map[string]*selfMutationRecord),
+		selfRenameUntil:       make(map[string]time.Time),
+		blockedUntil:          make(map[string]ingestBlockedEntry),
+		needsResize:           newNeedsResizeRegistry(needsResizeTTL),
+		stuck:                 make(map[string]*ingestStuckEntry),
+		clock:                 wallClock{},
+		journalRetryBase:      journalRetryBase,
+		journalRetryMax:       journalRetryMax,
+		activeUploads:         make(map[string]*uploadHandle),
+		dirRenameOldLimit:     256,
+		retryDelay:            2 * time.Second,
+		readyCh:               make(chan struct{}),
+		walkRetryDelay:        time.Second,
+		walkRetryMax:          30 * time.Second,
+		walkProgressInterval:  5 * time.Second,
+		walkTouchSince:        walkTouchDisabled,
 	}
 }
 
@@ -452,16 +480,32 @@ func (p *Provider) WithBlockSelfImplicitHydration(on bool) *Provider {
 
 // WithFetchWatchdogTimeout задаёт сторожевой интервал fetch-задания
 // гидрации (change add-fetch-watchdog-timeout, design.md D1; флаг
-// --fetch-watchdog-timeout serve): лимит на весь job, по истечении —
-// предупреждение fetch-watchdog (fetch.go). Неположительные значения (в
-// том числе 0 — «выключено» нет: зависший fetch без прогресса занимал бы
-// слот воркера бессрочно) приводятся к DefaultFetchWatchdogTimeout.
-// Опции вызываются до Start (значение фиксируется до старта воркеров).
+// --fetch-watchdog-timeout serve): с change
+// add-fetch-worker-release-antihang (design.md D1/D11) — предел отсутствия
+// прогресса после первой передачи фильтру, по истечении джоба оставляется
+// (abandon, fetch_run.go). Неположительные значения (в том числе 0 —
+// «выключено» нет: зависший fetch без прогресса занимал бы слот воркера
+// бессрочно) приводятся к DefaultFetchWatchdogTimeout. Опции вызываются до
+// Start (значение фиксируется до старта воркеров).
 func (p *Provider) WithFetchWatchdogTimeout(d time.Duration) *Provider {
 	if d <= 0 {
 		d = DefaultFetchWatchdogTimeout
 	}
 	p.fetchWatchdogTimeout = d
+	return p
+}
+
+// WithFetchFirstByteTimeout задаёт дедлайн первого байта fetch-задания
+// (change add-fetch-worker-release-antihang, design.md D1; флаг
+// --fetch-first-byte-timeout serve): предел от старта read-фазы до первого
+// события прогресса, по истечении джоба оставляется с причиной first-byte.
+// Неположительные значения приводятся к DefaultFetchFirstByteTimeout
+// («выключено» нет). Опции вызываются до Start.
+func (p *Provider) WithFetchFirstByteTimeout(d time.Duration) *Provider {
+	if d <= 0 {
+		d = DefaultFetchFirstByteTimeout
+	}
+	p.fetchFirstByteTimeout = d
 	return p
 }
 

@@ -89,6 +89,37 @@ const HydrationPausedFilename = "hydration-paused"
 // считается failed/done в прогресс-учёте и не пишется терминальной записью.
 var errFetchYielded = errors.New("fetch job yielded back to the low lane")
 
+// Константы backoff файла (change add-fetch-worker-release-antihang,
+// design.md D8): после abandon или отвергнутого фильтром ответа следующие
+// джобы файла удерживаются в полосе — 2 с после первого исхода, удвоение
+// при каждом следующем до потолка 30 с (база взята равной PausePoll —
+// разблокировка запаздывает не больше тика планировщика); запись файла без
+// исходов 10 минут удаляется.
+const (
+	fetchBackoffBase    = 2 * time.Second
+	fetchBackoffMax     = 30 * time.Second
+	fetchBackoffIdleTTL = 10 * time.Minute
+)
+
+// fetchBackoff — пауза файла после неудачных исходов (design.md D8): число
+// исходов в серии (удвоение), срок разблокировки, момент последнего исхода
+// (серии и TTL — по lastFailure).
+type fetchBackoff struct {
+	attempts    int
+	until       time.Time
+	lastFailure time.Time
+}
+
+// fetchOutcome — исход терминала fetch-джобы для backoff файла (design.md
+// D8): успех снимает паузу, abandon и отвергнутый ответ удваивают её.
+type fetchOutcome int
+
+const (
+	fetchOutcomeOK        fetchOutcome = iota // completed
+	fetchOutcomeAbandoned                     // abandon по часам прогресса (D1)
+	fetchOutcomeRejected                      // CfExecute вернул ошибочный HRESULT
+)
+
 // fetchLane — полоса очереди.
 type fetchLane int
 
@@ -166,6 +197,13 @@ type laneJob struct {
 	// pauseYld — уступка по паузе: вне бюджета MaxPreempt и вне yielded
 	// маркера (спека «Пауза LOW-полосы»).
 	pauseYld bool
+	// yieldPending — компенсация уступки при abandon (change
+	// add-fetch-worker-release-antihang, design.md D5): shouldYield
+	// увеличивает yielding одновременно с постановкой флага; yieldBack
+	// снимает флаг (штатный путь), done при живом флаге делает yielding--
+	// (воркер покинул уступить-цикл по abandon — acquire(afterYield=true)
+	// не последует). Симметрия инварианта I3.
+	yieldPending bool
 }
 
 // fetchLanesConfig — параметры полос (design.md, эскиз): собирается в New
@@ -271,17 +309,19 @@ type fetchLanes struct {
 	now     func() time.Time          // часы (time.Now; тесты подставляют фейковые)
 
 	mu          sync.Mutex
-	high, low   list.List     // очереди полос (FIFO, хвост — PushBack)
-	runHigh     int           // выполняемые джобы из HIGH
-	runLow      int           // выполняемые джобы из LOW
-	idle        int           // воркеры, паркующиеся в acquire (свободные)
-	yielding    int           // джобы между решением shouldYield и повторным acquire
-	paused      bool          // пауза LOW-полосы (sentinel-файл)
-	pauseStart  time.Time     // момент постановки на паузу (заморозка aging)
-	lastHighAt  time.Time     // последнее поступление HIGH (окно HighGrace)
-	lastPromoAt time.Time     // последний aging-перенос (не чаще раза в AgeAfter)
-	yieldTotal  int           // накопленные уступки из-за HIGH (yielded маркера)
-	highWaitMax time.Duration // max ожидание незащищённых HIGH до вывода маркера
+	high, low   list.List               // очереди полос (FIFO, хвост — PushBack)
+	running     []*laneJob              // выполняемые джобы (дедупликация, design.md D7; ≤ workers записей, проверка O(workers))
+	runHigh     int                     // выполняемые джобы из HIGH
+	runLow      int                     // выполняемые джобы из LOW
+	idle        int                     // воркеры, паркующиеся в acquire (свободные)
+	yielding    int                     // джобы между решением shouldYield и повторным acquire
+	paused      bool                    // пауза LOW-полосы (sentinel-файл)
+	pauseStart  time.Time               // момент постановки на паузу (заморозка aging)
+	lastHighAt  time.Time               // последнее поступление HIGH (окно HighGrace)
+	lastPromoAt time.Time               // последний aging-перенос (не чаще раза в AgeAfter)
+	yieldTotal  int                     // накопленные уступки из-за HIGH (yielded маркера)
+	highWaitMax time.Duration           // max ожидание незащищённых HIGH до вывода маркера
+	backoff     map[uint64]fetchBackoff // паузы файлов по FileID (design.md D8)
 
 	wake     chan struct{} // сигнал воркерам «состояние могло измениться» (cap 1)
 	stopC    chan struct{} // закрытие — stop()
@@ -308,6 +348,7 @@ func newFetchLanes(cfg fetchLanesConfig, workers int) *fetchLanes {
 		workers:    workers,
 		now:        now,
 		lastHighAt: now(),
+		backoff:    make(map[uint64]fetchBackoff),
 		wake:       make(chan struct{}, 1),
 		stopC:      make(chan struct{}),
 	}
@@ -411,9 +452,13 @@ func (l *fetchLanes) acquire(afterYield bool) (*laneJob, bool) {
 // LOW-слотов. Отменённые ядром джобы выбрасываются при выборке (спека
 // «Отменённые ядром джобы ДОЛЖНЫ выбрасываться при выборке»): воркер не
 // занимается, ответ фильтру не требуется — он сам запросил отмену.
+// popReadyLocked пропускает перекрытые (дедуп, design.md D7) и джобы файлов
+// в паузе (backoff, design.md D8) с оставлением в полосе — выборка берёт
+// первую берущуюся; взятая джоба попадает в running (для дедупа).
 func (l *fetchLanes) pickLocked(now time.Time) *laneJob {
 	if lj := l.popReadyLocked(laneHigh); lj != nil {
 		l.runHigh++
+		l.running = append(l.running, lj)
 		if !lj.protected {
 			// Ожидание незащищённой HIGH — в high_wait маркера (защищённые
 			// — aging-переносы — приоритет и так получили).
@@ -426,20 +471,24 @@ func (l *fetchLanes) pickLocked(now time.Time) *laneJob {
 	if !l.paused && l.low.Len() > 0 && l.runLow < l.workers-l.reserveLocked(now) {
 		if lj := l.popReadyLocked(laneLow); lj != nil {
 			l.runLow++
+			l.running = append(l.running, lj)
 			return lj
 		}
 	}
 	return nil
 }
 
-// popReadyLocked — голова полосы, пропуская отменённые (выброс при
-// выборке); onDrop — снятие с учёта диспетчера (реестр активных заданий
-// не течёт; ответа фильтру нет — kernel сам отменил запрос).
+// popReadyLocked — первая берущаяся джоба полосы: отменённые выбрасываются
+// (выброс при выборке; onDrop — снятие с учёта диспетчера, реестр активных
+// заданий не течёт; ответа фильтру нет — kernel сам отменил запрос),
+// перекрытые выполняемой (design.md D7) и джобы файлов в паузе (design.md
+// D8) ОСТАЮТСЯ в полосе — воркер не занимается.
 func (l *fetchLanes) popReadyLocked(lane fetchLane) *laneJob {
 	q := &l.low
 	if lane == laneHigh {
 		q = &l.high
 	}
+	now := l.now()
 	for e := q.Front(); e != nil; {
 		lj := e.Value.(*laneJob)
 		next := e.Next()
@@ -449,6 +498,10 @@ func (l *fetchLanes) popReadyLocked(lane fetchLane) *laneJob {
 			if l.onDrop != nil {
 				l.onDrop(lj.job)
 			}
+			e = next
+			continue
+		}
+		if l.heldLocked(now, lj.job.FileID) || l.overlapBlockedLocked(lj) {
 			e = next
 			continue
 		}
@@ -474,12 +527,183 @@ func (l *fetchLanes) reserveLocked(now time.Time) int {
 }
 
 // pickableLocked — есть ли работа, которую воркер мог бы взять сейчас
-// (для цепочки сигналов после успешной выборки).
+// (для цепочки сигналов после успешной выборки); согласован с правилами
+// выборки (design.md D7/D8): перекрытые и файлы в паузе не считаются.
 func (l *fetchLanes) pickableLocked(now time.Time) bool {
-	if l.high.Len() > 0 {
+	if l.firstPickableLocked(laneHigh) {
 		return true
 	}
-	return !l.paused && l.low.Len() > 0 && l.runLow < l.workers-l.reserveLocked(now)
+	return !l.paused && l.low.Len() > 0 && l.runLow < l.workers-l.reserveLocked(now) && l.firstPickableLocked(laneLow)
+}
+
+// firstPickableLocked — есть ли в полосе джоба, которую воркер мог бы взять
+// сейчас (не отменена — такие выбрасываются при выборке, не в паузе файла,
+// не перекрыта выполняемой; design.md D7/D8).
+func (l *fetchLanes) firstPickableLocked(lane fetchLane) bool {
+	q := &l.low
+	if lane == laneHigh {
+		q = &l.high
+	}
+	now := l.now()
+	for e := q.Front(); e != nil; e = e.Next() {
+		lj := e.Value.(*laneJob)
+		if lj.job.Cancel.Load() {
+			return true // будет выброшена при выборке — выборка что-то вернёт
+		}
+		if !l.heldLocked(now, lj.job.FileID) && !l.overlapBlockedLocked(lj) {
+			return true
+		}
+	}
+	return false
+}
+
+// pickableHighLocked — первая берущаяся HIGH и число берущихся HIGH
+// (design.md D7: правило дедупликации учитывается в shouldYield —
+// «голова HIGH — первая берущаяся, счёт ждущих HIGH — число берущихся»).
+func (l *fetchLanes) pickableHighLocked(now time.Time) (*laneJob, int) {
+	var first *laneJob
+	n := 0
+	for e := l.high.Front(); e != nil; e = e.Next() {
+		lj := e.Value.(*laneJob)
+		if lj.job.Cancel.Load() || (!l.heldLocked(now, lj.job.FileID) && !l.overlapBlockedLocked(lj)) {
+			if first == nil {
+				first = lj
+			}
+			n++
+		}
+	}
+	return first, n
+}
+
+// fetchSizeClassOf — класс размера для дедупликации (design.md D7):
+// обе джобы одного класса — обе короче окна агрегации (4 МиБ) либо обе
+// не короче.
+func fetchSizeClassOf(length int64) int {
+	if length < fetchAggWindowBytes {
+		return 0 // мелкая
+	}
+	return 1 // гигант
+}
+
+// rangesOverlap — пересечение обязательных диапазонов [off, off+len):
+// пустые диапазоны (len <= 0) не пересекаются ни с чем.
+func rangesOverlap(off1, len1, off2, len2 int64) bool {
+	if len1 <= 0 || len2 <= 0 {
+		return false
+	}
+	return off1 < off2+len2 && off2 < off1+len1
+}
+
+// heldLocked — файл в паузе (design.md D8): джобы файла не берутся до
+// until (остаются в полосе, воркер не занят).
+func (l *fetchLanes) heldLocked(now time.Time, fileID uint64) bool {
+	if fileID == 0 {
+		return false // джобы без FileID (тестовые) паузой не блокируются
+	}
+	b, ok := l.backoff[fileID]
+	if !ok {
+		return false
+	}
+	return now.Before(b.until)
+}
+
+// overlapBlockedLocked — дедупликация (design.md D7): планировщик не берёт
+// ждущую джобу J, пока есть выполняемая R, для которой одновременно: тот же
+// job.FileID (inode — есть у всех колбэчных джоб), пересекаются
+// обязательные диапазоны, одинаковый класс размера (обе короче 4 МиБ либо
+// обе не короче) и R в HIGH либо в той же полосе, что J. HIGH-джоба не ждёт
+// LOW-джобу; мелкая не ждёт гиганта; гигант за гигантом (зомби-цикл
+// re-issue) и мелкая за мелкой — дедуплицируются. Файл без FileID не
+// блокирует (нет идентичности). В legacy FIFO планировщика нет — правило
+// не действует.
+func (l *fetchLanes) overlapBlockedLocked(lj *laneJob) bool {
+	if lj.job.FileID == 0 {
+		return false
+	}
+	for _, r := range l.running {
+		if r == lj {
+			continue
+		}
+		if r.job.FileID != lj.job.FileID {
+			continue
+		}
+		if r.lane != laneHigh && r.lane != lj.lane {
+			continue
+		}
+		if fetchSizeClassOf(r.job.RequiredLength) != fetchSizeClassOf(lj.job.RequiredLength) {
+			continue
+		}
+		if !rangesOverlap(r.job.RequiredOffset, r.job.RequiredLength, lj.job.RequiredOffset, lj.job.RequiredLength) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// runningHasLocked — джоба ещё числится выполняемой (ревью MINOR 3:
+// shouldYield уступает только живого владельца); срез ≤ workers записей —
+// линейный поиск допустим.
+func (l *fetchLanes) runningHasLocked(lj *laneJob) bool {
+	for _, r := range l.running {
+		if r == lj {
+			return true
+		}
+	}
+	return false
+}
+
+// removeRunningLocked — снятие выполняемой джобы с учёта дедупликации
+// (done/yieldBack); срез ≤ workers записей — линейный поиск допустим.
+func (l *fetchLanes) removeRunningLocked(lj *laneJob) {
+	for i, r := range l.running {
+		if r == lj {
+			l.running = append(l.running[:i], l.running[i+1:]...)
+			return
+		}
+	}
+}
+
+// noteOutcome — исход терминала джобы (design.md D8): OK снимает паузу
+// файла; Abandoned/Rejected удваивают её от базы до потолка; запись старше
+// IdleTTL без исходов удаляется. Сигнал на выходе — разблокировка
+// запаздывает не больше тика планировщика (design.md D8: база паузы взята
+// равной PausePoll).
+func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome) {
+	if fileID == 0 {
+		return
+	}
+	now := l.now()
+	l.mu.Lock()
+	switch out {
+	case fetchOutcomeOK:
+		delete(l.backoff, fileID)
+	case fetchOutcomeAbandoned, fetchOutcomeRejected:
+		b, ok := l.backoff[fileID]
+		if !ok || now.Sub(b.lastFailure) > fetchBackoffIdleTTL {
+			b = fetchBackoff{} // новая серия: запись протухла или её не было
+		}
+		b.attempts++
+		d := fetchBackoffBase << (b.attempts - 1)
+		if d > fetchBackoffMax {
+			d = fetchBackoffMax
+		}
+		if d <= 0 {
+			d = fetchBackoffMax // переполнение сдвига — потолок
+		}
+		b.until = now.Add(d)
+		b.lastFailure = now
+		l.backoff[fileID] = b
+	}
+	// TTL: записи без исходов дольше IdleTTL удаляются (рост ограничен
+	// числом файлов с неудачами).
+	for id, e := range l.backoff {
+		if now.Sub(e.lastFailure) > fetchBackoffIdleTTL {
+			delete(l.backoff, id)
+		}
+	}
+	l.mu.Unlock()
+	l.signal()
 }
 
 // shouldYield — запрос уступки обработчиком LOW-джобы между порциями
@@ -489,9 +713,15 @@ func (l *fetchLanes) pickableLocked(now time.Time) bool {
 // останавливать любую выполняемую LOW-джобу («не позже PausePoll плюс одна
 // граница порции ни одна LOW-джоба не выполняется»); паузная уступка не
 // трогает ticket/preempt — защита (бюджет MaxPreempt) сохраняется после
-// снятия паузы. Без паузы — голова HIGH ждёт ≥ PreemptAfter, ждущих HIGH
-// больше, чем свободных воркеров и уже уступающих, джоба не защищена и не
-// исчерпала бюджет MaxPreempt. HIGH-джобы не уступают.
+// снятия паузы. Без паузы — первая берущаяся HIGH ждёт ≥ PreemptAfter,
+// берущихся HIGH больше, чем свободных воркеров и уже уступающих, джоба не
+// защищена и не исчерпала бюджет MaxPreempt. HIGH-джобы не уступают.
+// Оба пути ставят yieldPending одновременно с yielding++ (design.md D5:
+// компенсация в done, если воркер покинул уступить-цикл по abandon).
+// Воркер уже покинул джобу (done после abandon, ревью MINOR 3) — уступать
+// некому: проверка «lj в running» в ТОЙ ЖЕ критической секции, что
+// yielding++ — окно «isAbandoned в хуке прошёл, потом воркер вышел»
+// закрыто (инвариант I3).
 func (l *fetchLanes) shouldYield(lj *laneJob) bool {
 	if lj == nil || lj.lane == laneHigh {
 		return false
@@ -499,6 +729,9 @@ func (l *fetchLanes) shouldYield(lj *laneJob) bool {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.runningHasLocked(lj) {
+		return false
+	}
 	// Пауза: выполняемые LOW уступают на следующей проверке (спека
 	// «Пауза LOW-полосы»); такие уступки НЕ учитываются в MaxPreempt и
 	// действуют в том числе на защищённых (бюджет исчерпан).
@@ -506,6 +739,7 @@ func (l *fetchLanes) shouldYield(lj *laneJob) bool {
 		lj.pauseYld = true
 		lj.ticket = false
 		l.yielding++
+		lj.yieldPending = true
 		return true
 	}
 	if lj.protected {
@@ -516,30 +750,32 @@ func (l *fetchLanes) shouldYield(lj *laneJob) bool {
 	if lj.preempt >= l.cfg.MaxPreempt {
 		return false
 	}
-	head := l.high.Front()
-	if head == nil {
+	hj, waiting := l.pickableHighLocked(now)
+	if hj == nil {
 		return false
 	}
-	hj := head.Value.(*laneJob)
 	if now.Sub(hj.enqAt) < l.cfg.PreemptAfter {
 		return false
 	}
-	// Ждущих HIGH больше, чем свободных воркеров и уже уступающих: иначе
+	// Берущихся HIGH больше, чем свободных воркеров и уже уступающих: иначе
 	// свободные воркеры сами возьмут HIGH (выборка HIGH-first).
-	if l.high.Len() <= l.idle+l.yielding {
+	if waiting <= l.idle+l.yielding {
 		return false
 	}
 	// Билет: ровно одна уступка на одну ждущую HIGH.
 	lj.ticket = true
 	lj.pauseYld = false
 	l.yielding++
+	lj.yieldPending = true
 	return true
 }
 
 // yieldBack — возврат уступившей джобы в хвост LOW (design.md D4, спека:
 // «джоба SHALL вернуться в хвост LOW»); билетная уступка учитывается в
 // yielded маркера и в бюджете MaxPreempt (исчерпание — защита);
-// паузная — вне учёта. Ожидание в полосе начинается заново.
+// паузная — вне учёта. Ожидание в полосе начинается заново. Джоба снята с
+// учёта дедупликации (выполняемой больше не является); флаг yieldPending
+// снят — декремент yielding выполнит acquire(afterYield=true) воркера.
 func (l *fetchLanes) yieldBack(lj *laneJob) {
 	now := l.now()
 	l.mu.Lock()
@@ -548,6 +784,7 @@ func (l *fetchLanes) yieldBack(lj *laneJob) {
 	} else {
 		l.runLow--
 	}
+	l.removeRunningLocked(lj)
 	if lj.ticket {
 		lj.ticket = false
 		l.yieldTotal++
@@ -557,6 +794,7 @@ func (l *fetchLanes) yieldBack(lj *laneJob) {
 		}
 	}
 	lj.pauseYld = false
+	lj.yieldPending = false
 	lj.lane = laneLow
 	lj.enqAt = now
 	l.low.PushBack(lj)
@@ -566,13 +804,24 @@ func (l *fetchLanes) yieldBack(lj *laneJob) {
 
 // done — джоба обслужена до ответа (design.md, хуки): слот освобождён,
 // сигнал — освободившийся слот может открыть LOW для паркующихся
-// воркеров.
+// воркеров. Джоба снимается с учёта дедупликации (design.md D7: после
+// терминала ИЛИ abandon перекрывающаяся ждущая джоба перестаёт
+// блокироваться). Компенсация yielding (design.md D5, инвариант I3):
+// shouldYield успел увеличить yielding, а воркер покинул уступить-цикл по
+// abandon — декремент здесь, acquire(afterYield=true) не последует.
 func (l *fetchLanes) done(lj *laneJob) {
 	l.mu.Lock()
 	if lj.lane == laneHigh {
 		l.runHigh--
 	} else {
 		l.runLow--
+	}
+	l.removeRunningLocked(lj)
+	if lj.yieldPending {
+		lj.yieldPending = false
+		if l.yielding > 0 {
+			l.yielding--
+		}
 	}
 	l.mu.Unlock()
 	l.signal()
@@ -626,7 +875,9 @@ func (l *fetchLanes) setPaused(now time.Time, paused bool) {
 // голодать»): голова, ждавшая не меньше AgeAfter (время паузы не
 // считается — заморозка в setPaused), переносится в хвост HIGH с защитой;
 // не чаще одного переноса за AgeAfter; во время паузы переносы не
-// выполняются.
+// выполняются. Правило дедупликации учитывается (design.md D7): переносится
+// только НЕперекрытая голова — перекрытая голова остаётся в LOW и встанет
+// в HIGH после терминала/abandon выполняемой.
 func (l *fetchLanes) ageTick(now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -638,6 +889,9 @@ func (l *fetchLanes) ageTick(now time.Time) {
 	}
 	head := l.low.Front().Value.(*laneJob)
 	if now.Sub(head.enqAt) < l.cfg.AgeAfter {
+		return
+	}
+	if l.overlapBlockedLocked(head) {
 		return
 	}
 	l.low.Remove(l.low.Front())

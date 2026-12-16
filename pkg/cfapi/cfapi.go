@@ -388,6 +388,39 @@ func openPlaceholderHandle(path string, isDir bool) (syscall.Handle, error) {
 	return syscall.Handle(h), nil
 }
 
+// placeholderQueryOpenMode — режим открытия записи для CfGetPlaceholderInfo
+// (change add-fetch-worker-release-antihang, design.md D9): доступ только на
+// чтение и полный совместный доступ (параллельная гидратация и читатели
+// пользователя не должны получать ERROR_SHARING_VIOLATION от
+// FETCH-пробы/`clouddrive status`); FILE_FLAG_BACKUP_SEMANTICS — только
+// каталогам (файловый хендл с ним фильтр отвергает 0x8007017c — живая
+// диагностика этапа 5, см. openPlaceholderHandle).
+func placeholderQueryOpenMode(isDir bool) (access, shareMode, createFlags uint32) {
+	flags := uint32(0)
+	if isDir {
+		flags = windows.FILE_FLAG_BACKUP_SEMANTICS
+	}
+	return windows.GENERIC_READ,
+		windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
+}
+
+// openPlaceholderQueryHandle открывает запись для STANDARD-запроса
+// (CfGetPlaceholderInfo) в режиме placeholderQueryOpenMode. Для
+// convert/update/revert используется openPlaceholderHandle — у тех операций
+// доступ на запись обязателен, режим не меняется (инвариант I8).
+func openPlaceholderQueryHandle(path string, isDir bool) (syscall.Handle, error) {
+	path16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	access, shareMode, flags := placeholderQueryOpenMode(isDir)
+	h, err := windows.CreateFile(path16, access, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", path, err)
+	}
+	return syscall.Handle(h), nil
+}
+
 // ConvertToPlaceholderByPath — CfConvertToPlaceholder по пути (convert-примитив
 // создания записей, design.md D6.4): открывает хендл сам (одна обёртка для
 // файла и каталога); identity удерживает вызывающий байт-срез на время вызова.
@@ -423,8 +456,12 @@ func UpdatePlaceholderByPath(path string, fsMetadata *CFFileMetadata, updateFlag
 // (CfGetPlaceholderInfo, cfapi.h): OnDiskDataSize/ValidatedDataSize —
 // дегидратированность плейсхолдера; проверка при усыновлении плейсхолдера без
 // индексной записи (краш-окно fallback-дегидратации, design.md D6.4).
+// Хендл — только на чтение с полным совместным доступом
+// (openPlaceholderQueryHandle, change add-fetch-worker-release-antihang,
+// design.md D9): запрос состояния не конкурирует за доступ с параллельной
+// гидратацией и читателями пользователя.
 func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStandardInfo, error) {
-	h, err := openPlaceholderHandle(path, isDir)
+	h, err := openPlaceholderQueryHandle(path, isDir)
 	if err != nil {
 		return nil, err
 	}

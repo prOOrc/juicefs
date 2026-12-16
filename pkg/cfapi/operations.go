@@ -457,3 +457,24 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 	}
 	return nil
 }
+
+// HydrateRangeByPath — CfHydratePlaceholder одного диапазона по пути
+// (change add-fetch-worker-release-antihang, design.md D10; задача 6.1):
+// CfOpenFileWithOplock → CfHydratePlaceholder → закрытие хендла. Примитив
+// пакетной гидрации подкоманды `clouddrive hydrate` (диапазоны 8 МиБ = один
+// FETCH явной гидрации HIGH-полосы, профиль «Скачать сейчас» приложения).
+// Вызывается из CLI-процесса — ВНЕ пула воркеров serve (спека «Изоляция
+// пула гидратации»); блокирует до завершения гидрации диапазона.
+func HydrateRangeByPath(path string, off, length int64) error {
+	var h syscall.Handle
+	if err := CfOpenFileWithOplock(path, OpenFileFlagNone, &h); err != nil {
+		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
+	}
+	defer func() {
+		_ = windows.CloseHandle(windows.Handle(h))
+	}()
+	if err := CfHydratePlaceholder(h, off, length, HydrateFlagNone, 0); err != nil {
+		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): %w", path, off, off+length, err)
+	}
+	return nil
+}

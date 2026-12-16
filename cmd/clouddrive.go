@@ -184,14 +184,28 @@ func cmdCloudDrive() *cli.Command {
 			},
 			&cli.DurationFlag{
 				// Сторожевой интервал fetch-задания (serve, change
-				// add-fetch-watchdog-timeout, design.md D3/D7): лимит на весь
-				// job гидрации до предупреждения fetch-watchdog. На родителе —
+				// add-fetch-watchdog-timeout, design.md D3/D7): с change
+				// add-fetch-worker-release-antihang (design.md D1/D11) —
+				// предел отсутствия прогресса после первой передачи фильтру,
+				// по истечении джоба оставляется (abandon). На родителе —
 				// как все флаги команды (reorderOptions/parent-chain),
 				// значение читает serve-экшен. Единица обязательна (D7):
 				// «15» парсится как 15 наносекунд.
 				Name:  "fetch-watchdog-timeout",
 				Value: cfprovider.DefaultFetchWatchdogTimeout,
-				Usage: "watchdog timeout for a single FETCH_DATA hydration job in serve; a job without a terminal answer within this limit is logged as fetch-watchdog (a unit is REQUIRED, e.g. 15m or 90s — a bare 15 means 15 nanoseconds)",
+				Usage: "no-progress timeout for a single FETCH_DATA hydration job in serve after the first transfer to the filter; a job without progress within this limit is abandoned and answers request-canceled (a unit is REQUIRED, e.g. 15m or 90s — a bare 15 means 15 nanoseconds)",
+			},
+			&cli.DurationFlag{
+				// Дедлайн первого байта fetch-задания (serve, change
+				// add-fetch-worker-release-antihang, design.md D1, задача
+				// 2.2): время с момента старта read-фазы до первого события
+				// прогресса (возврат Pread с данными); по истечении джоба
+				// оставляется тем же механизмом abandon. На родителе — как
+				// все флаги команды; значение читает serve-экшен. Единица
+				// обязательна: «15» парсится как 15 наносекунд.
+				Name:  "fetch-first-byte-timeout",
+				Value: cfprovider.DefaultFetchFirstByteTimeout,
+				Usage: "first-byte deadline for a single FETCH_DATA hydration job in serve: time from the start of the read phase to the first read progress; a job without progress within this limit is abandoned and answers request-canceled (a unit is REQUIRED, e.g. 45s or 2m — a bare 15 means 15 nanoseconds)",
 			},
 			&cli.BoolFlag{
 				// Агрегация мелких FETCH_DATA (serve, change
@@ -265,13 +279,15 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "for serve: subscribe to backend change events (WatchEvents) and apply them live (namespace updates without restart)",
 			},
 			&cli.BoolFlag{
-				// pin/unpin (задача 4.1): CF_SET_PIN_FLAG_RECURSE — состояние
-				// pin на всё поддерево каталога. На родителе (как все флаги
-				// этой команды): reorderOptions в cmd/main.go валидирует
-				// опции против флагов верхнеуровневой команды, значение
-				// читается действием подкоманды через parent-chain.
+				// pin/unpin (задача 4.1) и hydrate (задача 6.4): CF_SET_PIN_
+				// FLAG_RECURSE — состояние pin на всё поддерево каталога;
+				// hydrate --recursive — гидрация всех файлов поддерева.
+				// На родителе (как все флаги этой команды): reorderOptions
+				// в cmd/main.go валидирует опции против флагов
+				// верхнеуровневой команды, значение читается действием
+				// подкоманды через parent-chain.
 				Name:  "recursive",
-				Usage: "for pin/unpin: apply the pin state to the whole directory subtree (CF_SET_PIN_FLAG_RECURSE; recursive pin hydrates the subtree as FETCH_DATA batches to the running serve)",
+				Usage: "for pin/unpin: apply the pin state to the whole directory subtree (CF_SET_PIN_FLAG_RECURSE; recursive pin hydrates the subtree as FETCH_DATA batches to the running serve); for hydrate: hydrate every file of the subtree (a directory without --recursive is rejected with is_directory_without_recursive)",
 			},
 			&cli.BoolFlag{
 				// cleanup (задача 4.4, fix-cfapi-followups A4): уровни
@@ -414,6 +430,16 @@ $ juicefs clouddrive cleanup`,
 				// parent-chain.
 				Usage:  "Repair one degraded file under the sync root (placeholder degraded to a plain file with holes after provider death): converts it back to a dehydrated placeholder using the engine index identity; local data of the target are discarded and the file is downloaded anew on next hydration",
 				Action: cloudDriveRepair,
+			},
+			{
+				Name:      "hydrate",
+				ArgsUsage: "PATH [--recursive]",
+				// Флаг --recursive объявлен на родителе (как --pin):
+				// reorderOptions в cmd/main.go валидирует опции против
+				// флагов верхнеуровневой команды, значение читается через
+				// parent-chain.
+				Usage:  "Hydrate a file or a whole directory subtree of the sync root by 8 MiB ranges with progress markers (explicit CfHydratePlaceholder from this CLI process, outside the serve worker pool; works while serve is running; classification skips already-hydrated files and non-placeholders; batch executor for the app's recursive pin hydration)",
+				Action: cloudDriveHydrate,
 			},
 		},
 	}
@@ -938,6 +964,90 @@ func cloudDriveRepair(c *cli.Context) error {
 	return cli.Exit("", 1)
 }
 
+// cloudDriveHydrateOps — реальные HydrateOps подкоманды `clouddrive hydrate`
+// (change add-fetch-worker-release-antihang, design.md D10, задача 6.4):
+// атрибуты/размер цели — GetFileAttributesEx БЕЗ открытия файла (тот же
+// источник, что cloudDriveRepairOps.Lstat: os.Lstat на плейсхолдере
+// открывает хендл и блокируется на локе фильтра); OnDiskDataSize —
+// STANDARD-запрос (не плейсхолдер — ошибка, классификация даёт skip
+// not_placeholder); диапазоны — cfapi.HydrateRangeByPath из ЭТОГО
+// CLI-процесса (изоляция пула гидратации: вне воркеров serve).
+type cloudDriveHydrateOps struct{}
+
+// Lstat — атрибуты/размер/тип записи БЕЗ открытия файла (GetFileAttributesEx;
+// комментарий cloudDriveRepairOps.Lstat — почему не os.Lstat).
+func (o cloudDriveHydrateOps) Lstat(path string) (uint32, int64, bool, error) {
+	var fd windows.Win32FileAttributeData
+	if err := windows.GetFileAttributesEx(windows.StringToUTF16Ptr(path),
+		windows.GetFileExInfoStandard, (*byte)(unsafe.Pointer(&fd))); err != nil {
+		return 0, 0, false, err
+	}
+	attrs := fd.FileAttributes
+	return attrs,
+		int64(fd.FileSizeHigh)<<32 | int64(fd.FileSizeLow),
+		attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		nil
+}
+
+// OnDisk — OnDiskDataSize плейсхолдера (STANDARD-запрос). Определённое «не
+// плейсхолдер» (cfapi.IsNotAPlaceholder, ERROR_NOT_A_CLOUD_FILE) —
+// сентинел cfprovider.ErrNotAPlaceholder (RunHydrate даёт skip
+// not_placeholder); прочие ошибки (доступ/сбой) — как есть (RunHydrate
+// даёт state=failed и код 1 — ревью MINOR 8, без маскировки).
+func (o cloudDriveHydrateOps) OnDisk(path string) (int64, error) {
+	info, err := cfapi.PlaceholderStandardInfoByPath(path, false)
+	if err != nil {
+		if cfapi.IsNotAPlaceholder(err) {
+			return 0, cfprovider.ErrNotAPlaceholder
+		}
+		return 0, err
+	}
+	return int64(info.OnDiskDataSize), nil
+}
+
+// Range — CfHydratePlaceholder одного диапазона (без serve — CLI-процесс).
+func (o cloudDriveHydrateOps) Range(path string, off, length int64) error {
+	return cfapi.HydrateRangeByPath(path, off, length)
+}
+
+// cloudDriveHydrate — подкоманда `hydrate PATH [--recursive]` (change
+// add-fetch-worker-release-antihang, design.md D10, задача 6.4): пакетная
+// гидрация файла или поддерева диапазонами по 8 МиБ с маркерами прогресса
+// `[progress] hydrate-tree:` в stdout (грамматика — контракт приложения,
+// change аппа add-recursive-pin-hydrate-dehydrate). Образец —
+// cloudDriveRepair: setup(c, 1) (usage и ненулевой код при ином числе
+// аргументов — до любых обращений к файловой системе), путь относительно
+// --root (как у pin), классификация/границы/маркеры/предел отсутствия
+// прогресса — в cfprovider.RunHydrate; код выхода RunHydrate — код
+// выхода команды (0 — все файлы ok/skipped). CfHydratePlaceholder
+// выполняется из этого CLI-процесса — вне пула воркеров serve.
+func cloudDriveHydrate(c *cli.Context) error {
+	// Ровно один PATH (спека «hydrate принимает ровно один путь»).
+	setup(c, 1)
+	root := c.String("root")
+	arg := c.Args().Get(0)
+	// PATH — файл или каталог под корнем (апп передаёт абсолютный путь под
+	// RootPath; относительный — от --root, как у pin). Вне корня НЕ отказ
+	// здесь: итоговую классификацию outside_root делает RunHydrate
+	// (маркер error code=outside_root — контракт приложения).
+	path := arg
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	ops := cloudDriveHydrateOps{}
+	opt := cfprovider.HydrateOptions{
+		Path:      path,
+		Root:      root,
+		Recursive: c.Bool("recursive"),
+		Out:       os.Stdout,
+	}
+	code := cfprovider.RunHydrate(context.Background(), ops, opt)
+	if code != 0 {
+		return cli.Exit("", code)
+	}
+	return nil
+}
+
 // cloudDriveServe — единственный процесс провайдера на sync root (спека
 // «Второй экземпляр»): data path поверх meta+chunk (design.md Integration
 // Points), CfConnectSyncRoot с таблицей callback'ов, наполнение верхнего
@@ -1034,7 +1144,7 @@ func cloudDriveServe(c *cli.Context) error {
 	// изменений и распространение операций в backend (задача 5.6);
 	// --block-self-implicit-hydration включает guard неявной само-гидрации
 	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

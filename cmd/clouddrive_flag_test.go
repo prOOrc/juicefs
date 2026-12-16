@@ -94,3 +94,36 @@ func TestClouddriveBlockSelfImplicitFlagRegistered(t *testing.T) {
 		t.Error("flag must have a usage line")
 	}
 }
+
+// TestFetchFirstByteTimeoutFlagRegistered — спека «Флаг fetch-first-byte-
+// timeout команды clouddrive»: среди флагов команды clouddrive есть
+// DurationFlag --fetch-first-byte-timeout со значением по умолчанию 30
+// секунд (change add-fetch-worker-release-antihang, задача 2.3). Новая
+// функция в существующем файле — существующие функции не правятся.
+func TestFetchFirstByteTimeoutFlagRegistered(t *testing.T) {
+	parent := cmdCloudDrive()
+	var flag cli.Flag
+	for _, f := range parent.Flags {
+		for _, name := range f.Names() {
+			if name == "fetch-first-byte-timeout" {
+				flag = f
+			}
+		}
+	}
+	if flag == nil {
+		t.Fatal("flag --fetch-first-byte-timeout not registered on clouddrive")
+	}
+	df, ok := flag.(*cli.DurationFlag)
+	if !ok {
+		t.Fatalf("flag --fetch-first-byte-timeout is %T, want *cli.DurationFlag", flag)
+	}
+	if df.Value != cfprovider.DefaultFetchFirstByteTimeout {
+		t.Errorf("flag default = %s, want DefaultFetchFirstByteTimeout (%s)", df.Value, cfprovider.DefaultFetchFirstByteTimeout)
+	}
+	if df.Value != 30*time.Second {
+		t.Errorf("flag default = %s, want 30s", df.Value)
+	}
+	if df.Usage == "" {
+		t.Error("flag must have a usage line (a unit is required: 15 without a unit parses as nanoseconds)")
+	}
+}

@@ -1262,13 +1262,14 @@ func TestFetchWatchdogTimeoutValueReachesProvider(t *testing.T) {
 }
 
 // TestFetchWatchdogKillsStalledFetch — спека «Настроенное значение
-// исполняется»: таймаут 50ms на стоящем fetch (блокирующий reader) даёт
-// РОВНО одно предупреждение `fetch-watchdog` по настроенному интервалу.
-// Watchdog предупреждение только логирует (семантика change'ем не менялась):
-// после наблюдения предупреждения тест отпускает reader — handleFetchData
-// завершается обычным путём за ≤5 c. Baseline-подстрока перед вызовом и
-// дельта — паттерн events_stream_test.go:424; таймер — отдельная горутина,
-// предупреждение дожидается Eventually (waitFor). Релиз — в теле теста,
+// исполняется» (переписан change'ом add-fetch-worker-release-antihang,
+// задача 1.5: warn-only → abandon): дедлайн первого байта 50 мс на стоящем
+// fetch (блокирующий reader) — слот воркера свободен не позднее предела
+// + 1 с (совместимый вход возвращает errFetchAbandoned), фильтру передан
+// РОВНО один ответ со статусом отмены на недоставленный остаток, РОВНО одно
+// предупреждение с токеном fetch-first-byte (предел короче сторожевого —
+// причина first-byte) и подстрокой worker released. Отпускание фейка
+// второго ответа не даёт, буфер возвращён в пул. Релиз — в теле теста,
 // страховка — в cleanup (канал не закрывается дважды).
 func TestFetchWatchdogKillsStalledFetch(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
@@ -1286,34 +1287,60 @@ func TestFetchWatchdogKillsStalledFetch(t *testing.T) {
 			close(release)
 		}
 	})
-	p.WithFetchWatchdogTimeout(50 * time.Millisecond)
+	p.WithFetchFirstByteTimeout(50 * time.Millisecond)
 
 	hook := &logCapture{}
 	logger.AddHook(hook)
-	baseline := hook.count("fetch-watchdog")
 
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
-		handleFetchData(context.Background(), p, fetchJob(23, 0, int64(len(data))))
+		done <- handleFetchData(context.Background(), p, fetchJob(23, 0, int64(len(data))))
 	}()
 
-	// Предупреждение по настроенному интервалу, пока fetch стоит в reader.
-	waitFor(t, func() bool { return hook.count("fetch-watchdog")-baseline == 1 })
-
-	// Релиз: job доходит до терминала обычным путём ≤5 c.
-	close(release)
+	// Слот свободен не позднее предела + 1 с: часы истекли, обработчик
+	// ответил отменой и совместимый вход вернулся, пока reader стоит.
+	var err error
 	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handleFetchData не завершился за 5 c после отпускания stalled reader")
+	case err = <-done:
+	case <-time.After(1150 * time.Millisecond):
+		t.Fatal("выполнение не освободилось за предел + 1 c")
 	}
-	if n := hook.count("fetch-watchdog") - baseline; n != 1 {
-		t.Errorf("предупреждений fetch-watchdog = %d, ожидается ровно 1", n)
+	if err != errFetchAbandoned {
+		t.Fatalf("handleFetchData err = %v, ожидается errFetchAbandoned", err)
 	}
+
+	// Ровно один ответ со статусом отмены на недоставленный остаток.
 	calls := store.transferCalls()
-	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess {
-		t.Errorf("после релиза ответов = %d (%+v), ожидается один SUCCESS", len(calls), calls)
+	if len(calls) != 1 || calls[0].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Fatalf("ответов = %d (%+v), ожидается один CANCEL", len(calls), calls)
+	}
+	if calls[0].length != int64(len(data)) || len(calls[0].data) != 0 {
+		t.Errorf("ответ отмены: length=%d data=%d, ожидается запрошенный диапазон без данных", calls[0].length, len(calls[0].data))
+	}
+	// Ровно одно предупреждение: токен fetch-first-byte (предел короче
+	// сторожевого) с подстрокой worker released; токен fetch-watchdog не
+	// пишется — переданный фильтру байт так и не появился.
+	if n := hook.count("fetch-first-byte"); n != 1 {
+		t.Errorf("предупреждений fetch-first-byte = %d, ожидается ровно 1", n)
+	}
+	if n := hook.count("worker released"); n != 1 {
+		t.Errorf("подстрока worker released встречается %d раз, ожидается 1", n)
+	}
+	if n := hook.count("fetch-watchdog"); n != 0 {
+		t.Errorf("предупреждений fetch-watchdog = %d, ожидается 0 (причина first-byte)", n)
+	}
+
+	// Отпускание фейка второго ответа не даёт.
+	close(release)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(store.transferCalls()) != 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(store.transferCalls()); n != 1 {
+		t.Errorf("после отпускания фейка ответов = %d, ожидается по-прежнему 1 (второго ответа нет)", n)
 	}
 	if p.bufs.Busy() != 0 {
 		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
