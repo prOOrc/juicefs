@@ -58,8 +58,12 @@ func ResetStateIfViewChanged(stateDir, view string) (bool, error) {
 	}
 	// Несовпадение или отсутствие маркера. Сброс нужен только при наличии
 	// состояния прежнего видения; чистый запуск — маркер фиксируется без
-	// сброса (и без Warn в вызывающем коде).
-	journals := []string{indexJournalName, opsJournalName, BrokenJournalName}
+	// сброса (и без Warn в вызывающем коде). needsResizeJournalName —
+	// реестр «объявленный размер ≠ размер backend» (change
+	// fix-cfapi-replay-idempotency, design.md, стык с
+	// ResetStateIfViewChanged): пути видозависимы, как у индекса и ops —
+	// файл сбрасывается вместе с остальными (финальное ревью M2).
+	journals := []string{indexJournalName, opsJournalName, BrokenJournalName, needsResizeJournalName}
 	hasState := false
 	for _, name := range journals {
 		if _, err := os.Stat(filepath.Join(stateDir, name)); err == nil {

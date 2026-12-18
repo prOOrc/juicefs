@@ -44,15 +44,18 @@ import (
 
 // diagHook — logCapture с уровнем Debug на время теста: Debug-записи
 // (started/piece/completed/FETCH_CANCEL/REVALIDATE) доходят до хука, уровень
-// восстанавливается cleanup'ом (остальные тесты пакета — при Info).
+// восстанавливается cleanup'ом (остальные тесты пакета — при Info). Уровень
+// меняется/читается АТОМАРНО (SetLevel/GetLevel, финальное интеграционное
+// ревью NIT): прямая запись logger.Level гоняла с вытекшей goroutine
+// FETCH-пробы, читающей уровень логгера (под -race падало).
 func diagHook(t *testing.T) *logCapture {
 	t.Helper()
 	hook := &logCapture{}
 	logger.AddHook(hook)
-	old := logger.Level
-	logger.Level = logrus.DebugLevel
+	old := logger.GetLevel()
+	logger.SetLevel(logrus.DebugLevel)
 	t.Cleanup(func() {
-		logger.Level = old
+		logger.SetLevel(old)
 	})
 	return hook
 }

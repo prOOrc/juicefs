@@ -113,3 +113,84 @@ func TestPlaceholderStandardInfoNoSharingViolation(t *testing.T) {
 		t.Fatalf("STANDARD-запрос получил ERROR_SHARING_VIOLATION (режим открытия не исправлен): %v", err)
 	}
 }
+
+// TestPlaceholderStateByPathAttributesOnly — state-запрос `status PATH` НЕ
+// гидрирует плейсхолдер (дефект стенда 18.12 23:41, M0): PlaceholderStateByPath
+// открывает ФАЙЛ атрибутным доступом placeholderQueryOpenMode —
+// FILE_READ_ATTRIBUTES БЕЗ GENERIC_READ (data-открытие дефидрированного
+// плейсхолдера запускает неявную гидрацию фильтром), полный шаринг, без
+// FILE_FLAG_BACKUP_SEMANTICS; каталог — GENERIC_READ с BACKUP_SEMANTICS
+// (тип записи — os.Lstat, без data-доступа). Хук placeholderQueryCreateFile
+// фиксирует фактический режим открытия через openPlaceholderQueryHandle —
+// тот же путь, что у STANDARD-запроса (один режим на все state-запросы).
+// Семантика результата сохранена: plain-файл — NO_STATES (INVALID → NO_STATES).
+func TestPlaceholderStateByPathAttributesOnly(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "state.bin")
+	if err := os.WriteFile(filePath, []byte("plain state probe"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	dirPath := filepath.Join(dir, "subdir")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	cases := []struct {
+		name      string
+		path      string
+		isFile    bool
+		wantAcc   uint32
+		wantFlags uint32
+	}{
+		{
+			name:      "file: attributes-only, no GENERIC_READ",
+			path:      filePath,
+			isFile:    true,
+			wantAcc:   uint32(windows.FILE_READ_ATTRIBUTES),
+			wantFlags: 0,
+		},
+		{
+			name:      "dir: read + backup semantics",
+			path:      dirPath,
+			wantAcc:   uint32(windows.GENERIC_READ),
+			wantFlags: uint32(windows.FILE_FLAG_BACKUP_SEMANTICS),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAcc, gotShare, gotFlags uint32
+			var calls int
+			prev := placeholderQueryCreateFile
+			placeholderQueryCreateFile = func(name *uint16, access, mode uint32, sa *windows.SecurityAttributes, disposition, flags uint32, template windows.Handle) (windows.Handle, error) {
+				calls++
+				gotAcc, gotShare, gotFlags = access, mode, flags
+				return windows.CreateFile(name, access, mode, sa, disposition, flags, template)
+			}
+			defer func() { placeholderQueryCreateFile = prev }()
+
+			state, err := PlaceholderStateByPath(tc.path)
+			if err != nil {
+				t.Fatalf("PlaceholderStateByPath(%s): %v", tc.path, err)
+			}
+			if calls != 1 {
+				t.Fatalf("открытий = %d, ожидается 1", calls)
+			}
+			if gotAcc != tc.wantAcc {
+				t.Errorf("access = %#x, ожидается %#x", gotAcc, tc.wantAcc)
+			}
+			if tc.isFile && gotAcc&windows.GENERIC_READ != 0 {
+				t.Errorf("файл открыт с GENERIC_READ — data-доступ гидрирует плейсхолдер (дефект 18.12)")
+			}
+			if wantShare := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE); gotShare != wantShare {
+				t.Errorf("shareMode = %#x, ожидается %#x (READ|WRITE|DELETE)", gotShare, wantShare)
+			}
+			if gotFlags != tc.wantFlags {
+				t.Errorf("flags = %#x, ожидается %#x", gotFlags, tc.wantFlags)
+			}
+			// plain-файл: INVALID от CfGetPlaceholderStateFromFileInfo —
+			// NO_STATES, не отказ (семантика результата не менялась).
+			if tc.isFile && state != PlaceholderStateNoStates {
+				t.Errorf("state = %#x, ожидается NO_STATES (plain-файл)", state)
+			}
+		})
+	}
+}

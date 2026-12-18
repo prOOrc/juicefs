@@ -481,6 +481,10 @@ golangci-lint run --build-tags "$TAGS" ./pkg/cfprovider/...
   скане; удаление записи при исчезнувшем источнике только по отметке «создана этой выгрузкой»;
   снятие без удаления операции с квитанцией при исчезнувшем источнике. Follow-up: вынос
   классификации из цикла watcher'а.
+- Follow-up финального интеграционного ревью (worktree fix-cfapi-followups): `status [PATH]`
+  не гидрирует — state-запрос атрибутным доступом (`cfapi.PlaceholderStateByPath` через
+  `placeholderQueryOpenMode`; дефект найден на стенде 18.12 23:41, Risks design.md;
+  `TestPlaceholderStateByPathAttributesOnly` + хук `placeholderQueryCreateFile` в pkg/cfapi).
 
 ## Apply-заметки (исполнитель, 2026-12-18)
 

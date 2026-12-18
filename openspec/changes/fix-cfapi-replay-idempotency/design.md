@@ -450,8 +450,12 @@ if p.uploadPendingOrActive(rel) {        // journal.HasPending(OpUpload, rel) ||
   `checkFreshness`.
 - **`domain-cfapi-events-consumer`**: требований не меняет; инвариант «есть операция
   журнала на P — отложить» начинает действовать и на идущие выгрузки.
-- **`ResetStateIfViewChanged`** (`cmd/clouddrive.go:1099`): `needsresize.journal`
-  удаляется вместе с каталогом состояния — как и остальные файлы.
+- **`ResetStateIfViewChanged`** (`cmd/clouddrive.go:1099`): сброс видения удаляет
+  файлы журналов поимённо (не каталог целиком) — в списке `index.journal`,
+  `ops.journal`, `broken.journal` и `needsresize.journal`: реестр размеров
+  видозависим (пути в координатах видения, как у индекса и ops) и удаляется вместе
+  с остальными (уточнено финальным интеграционным ревью — до него файл в списке
+  сброса отсутствовал; тест `TestResetStateView_WipesNeedsResizeJournal`).
 
 ## Risks / Trade-offs
 

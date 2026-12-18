@@ -3168,3 +3168,263 @@ func TestIngestCancelExistingEntryMultichunkAcksIntent(t *testing.T) {
 		t.Errorf("запись backend = %d байт, ожидается %d", len(got), len(data))
 	}
 }
+
+// TestJournalAckCompactionUnderSharedReader — компакция Ack под открытым
+// read-хендлом читателя дегидратации (финальное интеграционное ревью M1):
+// читатель держит хендл с FILE_SHARE_DELETE (тот же режим, что
+// openOpsJournalShared), Ack переуплотняет журнал. Исход — по эмпирической
+// пробе сборки: если rename поверх файла с FILE_SHARE_DELETE-хендлом
+// допускается — компакция проходит без ошибки и на диске остаётся одна
+// строка; если отказывает (наблюдение ревьюера на этой сборке) — фиксируется
+// retry-поведение писателя: ошибка наверх после бюджета ретраев, память без
+// потери данных, append-хендл переоткрыт, журнал цел (устаревшая строка
+// доигрывается идемпотентным replay при перезагрузке).
+func TestJournalAckCompactionUnderSharedReader(t *testing.T) {
+	dir := t.TempDir()
+	jPath := filepath.Join(dir, opsJournalName)
+	j, err := NewJournal(dir)
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	defer func() { _ = j.Close() }()
+	for _, p := range []string{"/a.txt", "/b.txt"} {
+		if err := j.Add(JournalOp{Type: OpUpload, Path: p}); err != nil {
+			t.Fatalf("Add %s: %v", p, err)
+		}
+	}
+
+	// Проба сборки: rename поверх файла с открытым FILE_SHARE_DELETE-хендлом.
+	probeDir := t.TempDir()
+	target := filepath.Join(probeDir, "target")
+	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+		t.Fatalf("probe write: %v", err)
+	}
+	rh, rerr := windows.CreateFile(windows.StringToUTF16Ptr(target), windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if rerr != nil {
+		t.Fatalf("open probe reader: %v", rerr)
+	}
+	if err := os.WriteFile(filepath.Join(probeDir, "tmp"), []byte("new"), 0o644); err != nil {
+		t.Fatalf("probe write tmp: %v", err)
+	}
+	renamed := os.Rename(filepath.Join(probeDir, "tmp"), target) == nil
+	_ = windows.CloseHandle(rh)
+
+	// Читатель дегидратации держит хендл журнала во время компакции Ack.
+	f, err := openOpsJournalShared(jPath)
+	if err != nil {
+		t.Fatalf("open shared reader: %v", err)
+	}
+	ops := j.Ops()
+	if len(ops) != 2 {
+		t.Fatalf("ops = %d, ожидается 2", len(ops))
+	}
+	aerr := j.Ack(ops[0])
+	if renamed {
+		// Rename под FILE_SHARE_DELETE-хендлом допускается: компакция
+		// проходит, на диске — только оставшаяся операция.
+		if aerr != nil {
+			t.Fatalf("Ack под FILE_SHARE_DELETE-хендлом = %v, ожидается nil", aerr)
+		}
+		content, rerr := os.ReadFile(jPath)
+		if rerr != nil {
+			t.Fatalf("read journal: %v", rerr)
+		}
+		if bytes.Contains(content, []byte("/a.txt")) || !bytes.Contains(content, []byte("/b.txt")) {
+			t.Errorf("файл после компакции не соответствует памяти: %s", content)
+		}
+	} else {
+		// Rename под хендлом отказывает: бюджет ретраев исчерпан — прежнее
+		// поведение (ошибка наверх, reopen); память без потери данных,
+		// append работает.
+		if aerr == nil {
+			t.Fatal("Ack = nil, ожидается ошибка rename (проба показала отказ rename под FILE_SHARE_DELETE)")
+		}
+		if got := j.Len(); got != 1 {
+			t.Fatalf("Len после неудавшейся компакции = %d, ожидается 1 (данные не потеряны)", got)
+		}
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/c.txt"}); err != nil {
+			t.Fatalf("append after failed compaction: %v", err)
+		}
+		content, rerr := os.ReadFile(jPath)
+		if rerr != nil {
+			t.Fatalf("read journal: %v", rerr)
+		}
+		if !bytes.Contains(content, []byte("/c.txt")) {
+			t.Errorf("append после неудавшейся компакции не попал в файл (хендл не переоткрыт): %s", content)
+		}
+	}
+	_ = f.Close()
+	// Журнал цел: переоткрытие загружает оставшиеся операции.
+	if err := j.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	j2, err := NewJournal(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = j2.Close() }()
+	remaining := map[string]bool{}
+	for _, op := range j2.Ops() {
+		remaining[op.Path] = true
+	}
+	if !remaining["/b.txt"] {
+		t.Errorf("/b.txt не загружена после переоткрытия: %v", remaining)
+	}
+}
+
+// TestLoadPendingOpPathsRetriesSharingViolation — читатель журнала повторяет
+// открытие при ошибке совместного доступа Windows (32, финальное ревью M1):
+// файл кратко держит хендл без совместного чтения (компакция писателя,
+// антивирус) — после снятия блокировки открытие проходит (задержка ≥ паузы
+// ретрая — ретрай был); при удержании блокировки бюджет исчерпан —
+// fail-closed: ошибка, не пустой набор.
+func TestLoadPendingOpPathsRetriesSharingViolation(t *testing.T) {
+	dir := t.TempDir()
+	jPath := filepath.Join(dir, opsJournalName)
+	if err := os.WriteFile(jPath, []byte("{\"type\":\"upload\",\"path\":\"/a.txt\",\"ts\":1}\n"), 0o644); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+	path16, err := windows.UTF16PtrFromString(jPath)
+	if err != nil {
+		t.Fatalf("utf16: %v", err)
+	}
+
+	// Блокировка снята через 30 мс: первая попытка отказывает (32),
+	// вторая проходит.
+	h, err := windows.CreateFile(path16, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("open blocker: %v", err)
+	}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_ = windows.CloseHandle(h)
+	}()
+	start := time.Now()
+	pending, err := LoadPendingOpPaths(dir)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("LoadPendingOpPaths после снятия блокировки = %v, ожидается nil", err)
+	}
+	if !pending["/a.txt"] {
+		t.Errorf("ключ /a.txt отсутствует: %v", pending)
+	}
+	if elapsed < 20*time.Millisecond {
+		t.Errorf("открытие прошло за %s, ожидается ≥ 20 мс (ретрай после первой ошибки 32)", elapsed.Truncate(time.Millisecond))
+	}
+
+	// Блокировка держится: бюджет исчерпан — ошибка наверх (fail-closed).
+	h2, err := windows.CreateFile(path16, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("open blocker(2): %v", err)
+	}
+	defer func() { _ = windows.CloseHandle(h2) }()
+	if _, err := LoadPendingOpPaths(dir); err == nil {
+		t.Fatal("LoadPendingOpPaths под блокировкой = nil, ожидается ошибка (fail-closed)")
+	}
+}
+
+// TestJournalDeletePrunesBrokenMark — время жизни метки «битый» (финальное
+// интеграционное ревью D13): успешное удаление записи журналом снимает
+// запись индекса и метку её inode — метка не переживает файл (иначе
+// пересоздание пути под другим inode отказывало бы дегидратации
+// placeholder_broken до рестарта serve).
+func TestJournalDeletePrunesBrokenMark(t *testing.T) {
+	p, backend, _, _, idx, _, _, _ := newJournalTestProvider(t)
+	if p.broken == nil {
+		t.Fatal("реестр меток не подключён")
+	}
+	backend.mu.Lock()
+	backend.files["/gone.bin"] = []byte("data")
+	backend.inodes["/gone.bin"] = 7
+	backend.mu.Unlock()
+	if err := idx.Put(7, "/gone.bin"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	if added, err := p.broken.Mark(brokenTestMark(7, "/gone.bin")); err != nil || !added {
+		t.Fatalf("Mark = %v, %v", added, err)
+	}
+	if _, ok := p.broken.LookupIno(7); !ok {
+		t.Fatal("метка не поставлена (фикстура)")
+	}
+
+	if err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/gone.bin", Ino: 7}); err != nil {
+		t.Fatalf("executeDeleteOp = %v, ожидается nil", err)
+	}
+	if _, ok := idx.Path(7); ok {
+		t.Error("индекс не почищен после удаления")
+	}
+	if _, ok := p.broken.LookupIno(7); ok {
+		t.Error("метка inode 7 пережила удаление записи (prune после delete не вызван)")
+	}
+	if _, ok := p.broken.LookupPath("/gone.bin"); ok {
+		t.Error("метка по пути пережила удаление записи")
+	}
+
+	// Прочие метки живых записей не задеваются.
+	backend.mu.Lock()
+	backend.files["/kept.bin"] = []byte("keep")
+	backend.inodes["/kept.bin"] = 8
+	backend.mu.Unlock()
+	if err := idx.Put(8, "/kept.bin"); err != nil {
+		t.Fatalf("idx.Put(kept): %v", err)
+	}
+	if added, err := p.broken.Mark(brokenTestMark(8, "/kept.bin")); err != nil || !added {
+		t.Fatalf("Mark(kept) = %v, %v", added, err)
+	}
+	if err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/gone2.bin", Ino: 9}); err != nil {
+		t.Fatalf("executeDeleteOp(gone2) = %v, ожидается nil", err)
+	}
+	if _, ok := p.broken.LookupIno(8); !ok {
+		t.Error("метка живой записи 8 снята prune'ом неверно")
+	}
+}
+
+// TestJournalRenameRetryRecoversAfterSharedReader — ретрай rename писателя
+// (финальное интеграционное ревью M1): хендл читателя на журнале блокирует
+// замену КРАТКО (снят через 60 мс) — Ack с компакцией доводится ретраем
+// (бюджет 10×20 мс > 60 мс); без ретрая (прямая os.Rename) Ack возвращал
+// бы ошибку немедленно. Компакция доведена: на диске только оставшаяся
+// операция.
+func TestJournalRenameRetryRecoversAfterSharedReader(t *testing.T) {
+	dir := t.TempDir()
+	jPath := filepath.Join(dir, opsJournalName)
+	j, err := NewJournal(dir)
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	defer func() { _ = j.Close() }()
+	for _, p := range []string{"/a.txt", "/b.txt"} {
+		if err := j.Add(JournalOp{Type: OpUpload, Path: p}); err != nil {
+			t.Fatalf("Add %s: %v", p, err)
+		}
+	}
+
+	// Блокирующий хендл на цели rename (тот же режим, что читатель
+	// дегидратации: любой открытый хендл на этой сборке отказывает rename).
+	h, err := openOpsJournalShared(jPath)
+	if err != nil {
+		t.Fatalf("open blocker: %v", err)
+	}
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		_ = h.Close()
+	}()
+
+	ops := j.Ops()
+	start := time.Now()
+	if aerr := j.Ack(ops[0]); aerr != nil {
+		t.Fatalf("Ack с ретраем = %v, ожидается nil (блокировка снята в бюджете ретрая)", aerr)
+	}
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
+		t.Errorf("Ack прошёл за %s, ожидается ≥ 40 мс (первая попытка отказывает под блокировкой)", elapsed.Truncate(time.Millisecond))
+	}
+	content, rerr := os.ReadFile(jPath)
+	if rerr != nil {
+		t.Fatalf("read journal: %v", rerr)
+	}
+	if bytes.Contains(content, []byte("/a.txt")) || !bytes.Contains(content, []byte("/b.txt")) {
+		t.Errorf("файл после компакции не соответствует памяти: %s", content)
+	}
+}

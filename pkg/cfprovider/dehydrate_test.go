@@ -460,7 +460,8 @@ func gTarget(path string) DehydrateTarget {
 
 // TestLoadPendingOpPaths — задача 2.4: файла нет — пустой набор и файл не
 // создан; оборванная последняя строка пропускается; ключи в нижнем
-// регистре; содержимое файла не изменено (чтение — os.Open, I5).
+// регистре; строки с квитанцией (Flushed) тоже ожидающие; содержимое файла
+// не изменено (чтение — openOpsJournalShared, только чтение, I5).
 func TestLoadPendingOpPaths(t *testing.T) {
 	dir := t.TempDir()
 	pending, err := LoadPendingOpPaths(dir)
@@ -476,6 +477,7 @@ func TestLoadPendingOpPaths(t *testing.T) {
 
 	content := `{"type":"upload","path":"/Docs/Big.psd","ts":1}
 {"type":"delete","path":"/Tmp/x","ts":2}
+{"type":"upload","path":"/Docs/Flushed.psd","size":10,"src_mtime_ns":17,"flushed":true,"ts":3}
 {"type":"upload","path":"/Partial`
 	jPath := filepath.Join(dir, opsJournalName)
 	if werr := os.WriteFile(jPath, []byte(content), 0o644); werr != nil {
@@ -495,8 +497,13 @@ func TestLoadPendingOpPaths(t *testing.T) {
 	if !pending["/tmp/x"] {
 		t.Errorf("ключ /tmp/x отсутствует: %v", pending)
 	}
-	if len(pending) != 2 {
-		t.Errorf("набор = %v, ожидается 2 ключа (обрыв пропущен)", pending)
+	// Строка с квитанцией (Flushed) — тоже ожидающая операция (финализация
+	// не доведена; отфильтрованная метка скрыла бы путь от блокировок).
+	if !pending["/docs/flushed.psd"] {
+		t.Errorf("ключ /docs/flushed.psd (Flushed) отсутствует: %v", pending)
+	}
+	if len(pending) != 3 {
+		t.Errorf("набор = %v, ожидается 3 ключа (обрыв пропущен)", pending)
 	}
 	after, rerr := os.ReadFile(jPath)
 	if rerr != nil {

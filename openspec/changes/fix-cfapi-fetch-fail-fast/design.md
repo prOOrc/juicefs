@@ -1060,6 +1060,33 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
   хвоста делает только реестр, открывшийся после обрыва
   (`closeTruncatedTail`). Follow-up вне этапа: закрытие оборванного хвоста
   в `Sync` реестра записи.
+- [Компакция `ops.journal` под читателем дегидратации отказывает на Windows
+  (стресс ревьюера: 4751/4899 Ack с «Access is denied», и с FILE_SHARE_DELETE, и без)] →
+  двусторонняя защита (финальное интеграционное ревью M1, worktree
+  fix-cfapi-followups): писатель — ретрай rename журнала на 32/5 (до 10×20 мс,
+  `renameJournal` — change fix-cfapi-replay-idempotency); читатель CLI-дегидратации
+  `LoadPendingOpPaths` — CreateFile с FILE_SHARE_DELETE (READ|WRITE|DELETE) и ретрай
+  32/5 (3×20 мс), fail-closed остаётся для настоящего отказа. На сборке стенда rename
+  под FILE_SHARE_DELETE-хендлом стабильно отказывает (проба в
+  `TestJournalAckCompactionUnderSharedReader`) — доводка ретраем в окне между
+  чтениями (`TestJournalRenameRetryRecoversAfterSharedReader`); окончательная неудача —
+  прежнее поведение (serve: Warn + устаревшая строка, идемпотентный replay; CLI:
+  state_dir_unavailable, выход 1).
+- [Метка «битый» переживает удаление файла по пути: после удаления битого (ino 7) и
+  выгрузки одноимённого (ino 8) дегидратация отказывала placeholder_broken до
+  рестарта serve, `status` показывал «chunks missing»] → время жизни метки сужено
+  (финальное ревью D13): `pruneBroken` после успешного удаления журналом и после
+  снятия устаревшей записи identity-гартом (`executeDeleteOp`); CLI-блокер
+  (`cloudDriveDehydrateOps.Blocked`) и строка `Broken:` (`BrokenStatusLine`) сверяют
+  inode метки с записью индекса — метка чужого inode не блокирует и не показывается
+  до снятия prune'ом. Прямые `idx.Delete` вне журнала (применитель событий, ingest)
+  не прогоняют prune в этом заходе: их метки снимаются при следующей постановке
+  метки (`markPlaceholderBroken`) или старте.
+- [Примитив дегидратации: skip `already_dehydrated` раньше блокера (D13)] → цель,
+  классифицированная уже дегидратированной (OnDiskDataSize == 0), отбрасывается
+  классификацией до вызова `Dehydrate` и блокер не консультирует; у такой записи
+  данных на диске нет — риск потери единственной копии отсутствует, поведение
+  сознательное (порядок проверок примитива не менялся; заметка приложению).
 
 ## Migration Plan
 

@@ -61,6 +61,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -81,6 +83,18 @@ const opsJournalName = "ops.journal"
 // (change fix-cfapi-replay-idempotency, задача 1.3/D4): превышение —
 // переуплотнение при завершении прохода replayer'а и при закрытии журнала.
 const journalCompactThreshold = 1024
+
+// Повторы rename журнала на Windows (финальное интеграционное ревью M1):
+// атомарная замена (tmp+rename) отказывает с ERROR_SHARING_VIOLATION (32) /
+// ERROR_ACCESS_DENIED (5), пока файл держит чужой хендл — читатель CLI
+// дегидратации (LoadPendingOpPaths), антивирус. До journalRenameAttempts
+// попыток с паузой journalRenameDelay (суммарный бюджет ~200 мс — окно
+// скана файла читателем); окончательная неудача — прежнее поведение
+// (reopen + ошибка наверх).
+const (
+	journalRenameAttempts = 10
+	journalRenameDelay    = 20 * time.Millisecond
+)
 
 // errUploadInFlight — операция журнала не исполнена, потому что по пути
 // идёт живая выгрузка (change fix-cfapi-replay-idempotency, задача 2.3):
@@ -454,7 +468,8 @@ func (j *Journal) ReplaceUploadWithDelete(fsPath string, ino uint64) error {
 // (снапшот replayer'а); заменённая остаётся в очереди. Переуплотнение —
 // rewrite атомарной заменой (tmp+rename): обрыв на любом шаге сохраняет
 // либо прежнее, либо новое содержимое целиком. Windows: хендл append'а
-// закрывается ДО переименования (открытый хендл блокирует rename).
+// закрывается ДО переименования (открытый хендл блокирует rename); хендл
+// чужого читателя — короткий ретрай renameJournal (финальное ревью M1).
 func (j *Journal) Ack(op *JournalOp) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -584,6 +599,38 @@ func (j *Journal) marshalOpsLocked() (string, error) {
 	return buf.String(), nil
 }
 
+// isWindowsSharingErr — отказ совместного доступа/прав на файле Windows:
+// 32 (ERROR_SHARING_VIOLATION) и 5 (ERROR_ACCESS_DENIED) — транзиентные
+// при чужих открытых хендлах (читатель журнала, антивирус); прочие коды —
+// не повод для повтора.
+func isWindowsSharingErr(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	return errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_ACCESS_DENIED
+}
+
+// renameJournal — os.Rename с коротким ретраем на ошибки совместного
+// доступа Windows (см. journalRenameAttempts): файл под хендлом читателя
+// освобождается за миллисекунды, повтор доводит атомарную замену до
+// успеха. Прочие ошибки и исчерпанный бюджет — отдаём наверх немедленно.
+func renameJournal(oldpath, newpath string) error {
+	var err error
+	for attempt := 1; attempt <= journalRenameAttempts; attempt++ {
+		if err = os.Rename(oldpath, newpath); err == nil {
+			return nil
+		}
+		if !isWindowsSharingErr(err) {
+			return err
+		}
+		if attempt < journalRenameAttempts {
+			time.Sleep(journalRenameDelay)
+		}
+	}
+	return err
+}
+
 // rebuildDiskOpsLocked — синхронизация diskOps с фактическим содержимым
 // файла после успешной перезаписи (mu держится вызывающим); счётчик строк
 // обнуляется.
@@ -629,7 +676,7 @@ func (j *Journal) rewriteLocked() error {
 		reopen()
 		return fmt.Errorf("cfprovider: rewrite journal %s: %w", j.path, err)
 	}
-	if err := os.Rename(tmp, j.path); err != nil {
+	if err := renameJournal(tmp, j.path); err != nil {
 		_ = os.Remove(tmp)
 		reopen()
 		return fmt.Errorf("cfprovider: rename journal %s: %w", j.path, err)
@@ -657,7 +704,7 @@ func (j *Journal) compactOnLoad() error {
 	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("cfprovider: rewrite journal %s: %w", j.path, err)
 	}
-	if err := os.Rename(tmp, j.path); err != nil {
+	if err := renameJournal(tmp, j.path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("cfprovider: rename journal %s: %w", j.path, err)
 	}
@@ -1273,6 +1320,9 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 			if err := p.idx.Delete(op.Ino); err != nil {
 				logger.Warnf("journal delete %s: index: %v", delPath, err)
 			}
+			// Устаревшая запись снята — метки её inode чистятся той же
+			// прогонкой (см. prune после исполнения ниже).
+			p.pruneBroken()
 			return permanentOpErrorf("backend entry %s holds another identity", delPath)
 		}
 	}
@@ -1332,6 +1382,13 @@ func (p *Provider) executeDeleteOp(ctx context.Context, op *JournalOp) error {
 			logger.Warnf("journal delete %s: index prefix: %v", delPath, err)
 		}
 	}
+	// Метка «битый» по удалённой записи снимается вместе с записью индекса
+	// (время жизни метки, финальное интеграционное ревью D13): иначе метка
+	// переживает файл — пересоздание пути под другим inode отказывало бы
+	// дегидратации placeholder_broken до рестарта serve, а status показывал
+	// бы «chunks missing» по живому файлу. Тот же предикат, что при старте
+	// (pruneBroken) и при постановке новой метки (markPlaceholderBroken).
+	p.pruneBroken()
 	return nil
 }
 

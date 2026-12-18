@@ -416,6 +416,13 @@ func placeholderQueryOpenMode(isDir bool) (access, shareMode, createFlags uint32
 		windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
 }
 
+// placeholderQueryCreateFile — CreateFile-обёртка query-хендлов state-запросов
+// (минимальный тест-хук: тесты фиксируют фактический режим открытия
+// PlaceholderStandardInfoByPath/PlaceholderStateByPath — атрибутный доступ
+// для файла; в проде переменная не переопределяется, поведение совпадает с
+// прямым windows.CreateFile).
+var placeholderQueryCreateFile = windows.CreateFile
+
 // openPlaceholderQueryHandle открывает запись для STANDARD-запроса
 // (CfGetPlaceholderInfo) в режиме placeholderQueryOpenMode. Для
 // convert/update/revert используется openPlaceholderHandle — у тех операций
@@ -426,7 +433,7 @@ func openPlaceholderQueryHandle(path string, isDir bool) (syscall.Handle, error)
 		return 0, err
 	}
 	access, shareMode, flags := placeholderQueryOpenMode(isDir)
-	h, err := windows.CreateFile(path16, access, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
+	h, err := placeholderQueryCreateFile(path16, access, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
 	if err != nil {
 		return 0, fmt.Errorf("open %s: %w", path, err)
 	}

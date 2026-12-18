@@ -23,6 +23,8 @@
 // эксклюзивность RunLocalScan, строка итога, восстановление плейсхолдера
 // точечной сверкой. cldapi.dll не вызывается (инвариант «Движок проверяется
 // без CfAPI»).
+//
+// mutate_test_job_number: 25
 package cfprovider
 
 import (
@@ -403,9 +405,10 @@ func TestReconcileLoopDirReconcileRestoresPlaceholder(t *testing.T) {
 	if got, ok := idx.Path(321); !ok || got != "/restore.txt" {
 		t.Errorf("idx.Path(321) = (%q, %v), ожидается /restore.txt", got, ok)
 	}
-	if n := hook.count("[dir_reconcile]"); n < 1 {
-		t.Errorf("строк [dir_reconcile] = %d, ожидается ≥ 1", n)
-	}
+	// Строка [dir_reconcile] пишется ПОСЛЕ populateDirectory (плейсхолдер
+	// создаётся до лога): ждать строку, а не проверять счётчик сразу
+	// (под -race падало 1/5 — финальное интеграционное ревью NIT).
+	waitFor(t, func() bool { return hook.count("[dir_reconcile]") >= 1 })
 	if n := hub.listCallsOf("/"); n > 1 {
 		t.Errorf("листинг / вызван %d раз, ожидается ≤ 1 (коалесцирование запросов)", n)
 	}
@@ -841,4 +844,72 @@ func TestDirReconcileRetryCounterResetsOnSuccess(t *testing.T) {
 	stopProvider(t, p)
 	<-done
 	_ = fstore
+}
+
+// TestLocalScanQueuedUploadsOriginScan — таблица классов локального скана
+// (финальное интеграционное ревью, тесты стыков): каждый класс, который
+// RunLocalScan ставит в очередь выгрузки — suspect (нетрекнутая правка
+// известного in-sync плейсхолдера), out-of-sync (плейсхолдер не in-sync),
+// identityPlain (plain-файл вне индекса с именем вне hub) — несёт
+// origin == originScan (origin задаёт вызывающий, replay 2/2 ревью 1
+// MINOR 4: гвард регресса версии действует только на scan-очереди).
+func TestLocalScanQueuedUploadsOriginScan(t *testing.T) {
+	base := baseTime()
+	cases := []struct {
+		name     string
+		wantPath string
+		setup    func(t *testing.T, p *Provider, fstore *fakeStore)
+	}{
+		{
+			name:     "suspect: untracked local edit",
+			wantPath: "/suspect.bin",
+			setup: func(t *testing.T, p *Provider, fstore *fakeStore) {
+				local := seedPlaceholder(t, p, fstore, "/suspect.bin", 201, 3, base, true, false)
+				fstore.mu.Lock()
+				fstore.standard[local].ModifiedDataSize = 10 // in-sync с грязными байтами
+				fstore.mu.Unlock()
+			},
+		},
+		{
+			name:     "out-of-sync: placeholder not in sync",
+			wantPath: "/outsync.bin",
+			setup: func(t *testing.T, p *Provider, fstore *fakeStore) {
+				seedPlaceholder(t, p, fstore, "/outsync.bin", 202, 4, base, false, false)
+			},
+		},
+		{
+			name:     "identityPlain: plain file, name outside hub",
+			wantPath: "/plain.bin",
+			setup: func(t *testing.T, p *Provider, fstore *fakeStore) {
+				// hub пуст (newRescanTestProvider) — имя вне hub: задача.
+				seedPlainFile(t, p, fstore, "/plain.bin", 5, base)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newRescanTestProvider(t)
+			p.localRescanInterval = 10 * time.Second // без периодических сканов в окне теста
+			fstore := p.store.(*fakeStore)
+			j := withJournal(t, p)
+			db := newIngestDebouncer(time.Millisecond, wallClock{})
+			p.ingestDb = db
+			tc.setup(t, p, fstore)
+
+			if err := p.RunLocalScan(context.Background()); err != nil {
+				t.Fatalf("RunLocalScan: %v", err)
+			}
+			task := recvTask(t, db.reqs)
+			if task.fsPath != tc.wantPath {
+				t.Errorf("fsPath = %q, ожидается %q", task.fsPath, tc.wantPath)
+			}
+			if task.origin != originScan {
+				t.Errorf("origin = %v, ожидается originScan", task.origin)
+			}
+			// Поставлена в очередь коалисера, а не в журнал.
+			if n := j.Len(); n != 0 {
+				t.Errorf("журнал получил %d операций, ожидается 0 (задача в очереди)", n)
+			}
+		})
+	}
 }

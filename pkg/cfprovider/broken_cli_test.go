@@ -224,3 +224,46 @@ func TestBrokenStatusLine(t *testing.T) {
 		t.Fatalf("BrokenStatusLine(ошибка чтения журнала) = %q", got)
 	}
 }
+
+// TestBrokenStatusLineStaleInode — сверка по inode в строке Broken (время
+// жизни метки, финальное интеграционное ревью D13): метка пути с ИНЫМ
+// inode, чем у записи индекса (файл удалён и создан заново), не показывается
+// («no») до снятия метки prune'ом; совпадающий inode — прежний ответ;
+// без журнала индекса — прежний ответ (устаревание не доказано).
+func TestBrokenStatusLineStaleInode(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry: %v", err)
+	}
+	if _, err := w.Mark(brokenCliMark(7, "/f.bin")); err != nil {
+		t.Fatalf("Mark: %v", err)
+	}
+	w.Close()
+
+	// индекс знает путь с другим inode — метка устарела
+	ix, err := NewIndex(dir)
+	if err != nil {
+		t.Fatalf("NewIndex: %v", err)
+	}
+	if err := ix.Put(8, "/f.bin"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	ix.Close()
+	if got := BrokenStatusLine(dir, "/f.bin"); got != "no" {
+		t.Fatalf("BrokenStatusLine(чужой inode) = %q, want \"no\"", got)
+	}
+
+	// совпадающий inode — метка пути видна
+	ix2, err := NewIndex(dir)
+	if err != nil {
+		t.Fatalf("NewIndex(2): %v", err)
+	}
+	if err := ix2.Put(7, "/f.bin"); err != nil {
+		t.Fatalf("Put(2): %v", err)
+	}
+	ix2.Close()
+	if got := BrokenStatusLine(dir, "/f.bin"); got != "chunks missing (since 2026-12-18T10:00:00Z)" {
+		t.Fatalf("BrokenStatusLine(тот же inode) = %q", got)
+	}
+}

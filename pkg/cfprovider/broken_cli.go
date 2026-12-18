@@ -93,7 +93,12 @@ func boolToInt(b bool) int {
 }
 
 // BrokenStatusLine — значение строки `Broken:` команды status: состояние
-// одного пути; stateDir == "" — n/a (каталог состояния не задан).
+// одного пути; stateDir == "" — n/a (каталог состояния не задан). Метка по
+// пути с ИНЫМ inode, чем у записи индекса (файл удалён и создан заново —
+// время жизни метки, финальное интеграционное ревью D13), устарела: путь
+// не показывается битым до снятия метки prune'ом (сверка та же, что в
+// CLI-блокере дегидратации cloudDriveDehydrateOps.Blocked). Недоступный
+// индекс — прежний ответ (метка пути видна: устаревание не доказано).
 func BrokenStatusLine(stateDir, fsPath string) string {
 	if stateDir == "" {
 		return "n/a (pass --state-dir or --volume-name to look up)"
@@ -106,6 +111,12 @@ func BrokenStatusLine(stateDir, fsPath string) string {
 	m, ok := reg.LookupPath(fsPath)
 	if !ok {
 		return "no"
+	}
+	if ix, ierr := OpenIndexReadOnly(stateDir); ierr == nil {
+		defer ix.Close()
+		if cur, ok := ix.LookupPath(fsPath); ok && cur != m.Ino {
+			return "no"
+		}
 	}
 	return fmt.Sprintf("chunks missing (since %s)", m.Since.UTC().Format(time.RFC3339))
 }

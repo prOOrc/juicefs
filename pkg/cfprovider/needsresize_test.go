@@ -33,6 +33,8 @@ import (
 	"time"
 )
 
+// mutate_test_job_number: 23
+
 // TestNeedsResizeRegistryRecordPending — запись появляется у того же ключа
 // и несёт оба размера.
 func TestNeedsResizeRegistryRecordPending(t *testing.T) {

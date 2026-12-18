@@ -760,6 +760,14 @@ func (p *Provider) retireUnconfirmedUpload(ctx context.Context, fsPath string) e
 - [Классификация в цикле watcher'а блокирует до 3 c на событие → переполнения вероятны под
   пачками] → каждое переполнение теперь запрашивает скан; анти-шторм: не чаще
   `localRescanMinInterval`; частота переполнений наблюдаема по `[watcher_overflow]`.
+- [`status [PATH]` гидрировал плейсхолдер (дефект найден на стенде 18.12 23:41)] → исправлено
+  в интеграционной линии: `cfapi.PlaceholderStateByPath` открывает запись атрибутным режимом
+  `placeholderQueryOpenMode` (файлы — FILE_READ_ATTRIBUTES без GENERIC_READ; каталоги —
+  GENERIC_READ|FILE_FLAG_BACKUP_SEMANTICS, тип — os.Lstat), тот же режим, что STANDARD-запрос
+  (один режим на все state-запросы; тест-хук `placeholderQueryCreateFile` фиксирует режим —
+  `TestPlaceholderStateByPathAttributesOnly` в pkg/cfapi). Проба CreateFile
+  (FILE_READ_ATTRIBUTES|FILE_FLAG_OPEN_REPARSE_POINT) гидрации не включает — проверено живьём
+  (10 с, alloc=0).
 
 ## Migration Plan
 

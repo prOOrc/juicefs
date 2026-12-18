@@ -839,13 +839,25 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 	fmt.Printf("Index path: %s\n", indexPath)
 	fmt.Printf("Index:      %s\n", indexLine)
 	fmt.Printf("State:      %s (0x%08x)\n", strings.Join(parts, ", "), state)
-	// Строка Broken (change fix-cfapi-fetch-fail-fast, design.md D11):
-	// состояние метки «битый» записи из журнала broken.journal.
-	fmt.Printf("Broken:     %s\n", cfprovider.BrokenStatusLine(stateDir, indexPath))
-	if hubLine != "" {
-		fmt.Printf("Hub:        %s\n", hubLine)
+	// Хвост вывода (Broken + Hub) — чистый форматтер (финальное интеграционное
+	// ревью: тесты стыков, мутанты хвоста status).
+	for _, line := range cloudDriveStatusTail(cfprovider.BrokenStatusLine(stateDir, indexPath), hubLine) {
+		fmt.Printf("%s\n", line)
 	}
 	return nil
+}
+
+// cloudDriveStatusTail — хвост вывода `status <путь>`: строка Broken
+// (change fix-cfapi-fetch-fail-fast, design.md D11 — состояние метки «битый»
+// записи из журнала broken.journal) и строка Hub (plain-файл sync root,
+// change fix-cfapi-write-meta-create design.md §6 — пустая строка Hub не
+// печатается). Чистая функция — таблица грамматики тестируется напрямую.
+func cloudDriveStatusTail(brokenLine, hubLine string) []string {
+	tail := []string{fmt.Sprintf("Broken:     %s", brokenLine)}
+	if hubLine != "" {
+		tail = append(tail, fmt.Sprintf("Hub:        %s", hubLine))
+	}
+	return tail
 }
 
 // cloudDrivePlainHubLine — строка `Hub:` для plain-файла sync root (change
@@ -1248,6 +1260,13 @@ type cloudDriveDehydrateOps struct {
 // ошибка чтения держит fail-closed между due-вызовами. Ошибка чтения журнала
 // блокирует цель: состояние цели не доказано, ни одна мутация недопустима
 // (Debug с путём цели — Warn об эпизоде ошибки пишет сам реестр, один раз).
+//
+// Сверка по inode (время жизни метки, финальное интеграционное ревью D13):
+// метка по пути с ИНЫМ inode, чем у текущей записи индекса (файл удалён и
+// создан заново — LookupPath реестра возвращает inode метки,
+// o.idx.LookupPath — текущий), устарела — цель НЕ блокируется; serve снимет
+// метку prune'ом после удаления/следующей метки. Индекс nil или записи нет —
+// прежнее поведение (метка пути блокирует: устаревание не доказано).
 func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked bool) {
 	if o.broken != nil { // SyncIfDue на nil-реестре не вызывается (метод разыменовал бы приёмник)
 		if err := o.broken.SyncIfDue(); err != nil {
@@ -1255,7 +1274,19 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
 			return cfprovider.DehydrateCodePlaceholderBroken, true
 		}
 	}
-	return o.broken.Blocked(fsPath) // метод nil-безопасен: ops без реестра — не blocked
+	reason, blocked = o.broken.Blocked(fsPath) // метод nil-безопасен: ops без реестра — не blocked
+	if !blocked || o.idx == nil {
+		return reason, blocked
+	}
+	mark, ok := o.broken.LookupPath(fsPath)
+	if !ok {
+		return reason, blocked
+	}
+	if cur, ok := o.idx.LookupPath(fsPath); ok && cur != mark.Ino {
+		logger.Debugf("dehydrate %s: broken mark is inode %d, index holds %d; stale mark does not block", fsPath, mark.Ino, cur)
+		return "", false
+	}
+	return reason, blocked
 }
 
 // Lstat — атрибуты/размер/mtime/тип записи БЕЗ открытия файла

@@ -422,7 +422,6 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 	// Hydrate открывает сессии, fetch-воркеры опрашивают (C2).
 	hydration := newHydrationRegistry()
 	return &Provider{
-
 		root:                   root,
 		volume:                 volume,
 		api:                    api,

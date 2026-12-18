@@ -253,3 +253,15 @@ write-meta (inode из индекса) действует в retire; «open loca
 задаёт вызывающий (scan-очереди write-meta с originScan); provider.go — finalizeWarned
 + поля write-meta; journal_test.go — тесты обоих change'ов без дублей имён.
 
+## Follow-up финального интеграционного ревью (выполнено в worktree fix-cfapi-followups)
+
+- Ретрай rename при компакции журнала на Windows (32 ERROR_SHARING_VIOLATION /
+  5 ERROR_ACCESS_DENIED, до 10×20 мс, `renameJournal`) — точки `rewriteLocked`/
+  `compactOnLoad`; стресс ревьюера: «Access is denied» под читателем дегидратации
+  (4751/4899 Ack с ошибкой). Читатель (FILE_SHARE_DELETE + ретрай) — tasks.md
+  change fix-cfapi-fetch-fail-fast.
+- Сброс видения (`ResetStateIfViewChanged`) включает `needsresize.journal` —
+  уточнено в design.md; тест `TestResetStateView_WipesNeedsResizeJournal`.
+- Таблица-тест `origin == originScan` для трёх scan-точек `localScanDir` в
+  `walk.go` (suspect / out-of-sync / identityPlain —
+  `TestLocalScanQueuedUploadsOriginScan`): мутанты «origin-поле снято» убиты.

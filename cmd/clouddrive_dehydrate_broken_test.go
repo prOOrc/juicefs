@@ -35,6 +35,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfprovider"
+
 	"github.com/urfave/cli/v2"
 )
 
@@ -322,5 +323,64 @@ func TestClouddriveDehydrateBlockedSyncFailureFailClosed(t *testing.T) {
 	}
 	if reason, blocked := ops.Blocked(marked); !blocked || reason != cfprovider.DehydrateCodePlaceholderBroken {
 		t.Fatalf("метка, дописанная в журнал, не видна после успешного Sync: (%q, %v)", reason, blocked)
+	}
+}
+
+// TestClouddriveDehydrateBlockedStaleInodeNotBlocking — сверка по inode в
+// CLI-блокере (время жизни метки, финальное интеграционное ревью D13):
+// реестр помечает /dir/file.bin (ino 42), индекс знает путь с ДРУГИМ inode
+// (файл удалён и создан заново, ino 43) — метка устарела, цель НЕ
+// блокируется (serve снимет её prune'ом); совпадающий inode блокирует;
+// индекс nil — прежнее поведение: метка пути блокирует (nil-безопасность).
+func TestClouddriveDehydrateBlockedStaleInodeNotBlocking(t *testing.T) {
+	stateDir := t.TempDir()
+	root := t.TempDir()
+	w, err := cfprovider.NewBrokenRegistry(stateDir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry: %v", err)
+	}
+	mark := cfprovider.BrokenMark{Ino: 42, Path: "/dir/file.bin", Reason: cfprovider.BrokenReasonObjectMissing, Since: time.Now()}
+	if _, err := w.Mark(mark); err != nil {
+		t.Fatalf("Mark: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reg, err := cfprovider.LoadBrokenRegistry(stateDir)
+	if err != nil {
+		t.Fatalf("LoadBrokenRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	idx, err := cfprovider.NewIndex(stateDir)
+	if err != nil {
+		t.Fatalf("NewIndex: %v", err)
+	}
+	defer idx.Close()
+	if err := idx.Put(43, "/dir/file.bin"); err != nil {
+		t.Fatalf("Put(43): %v", err)
+	}
+
+	fsPath := cfprovider.DehydrateFsPath(root, filepath.Join(root, "dir", "FILE.bin"))
+	ops := cloudDriveDehydrateOps{root: root, idx: idx, broken: reg}
+	if _, blocked := ops.Blocked(fsPath); blocked {
+		t.Fatal("метка чужого inode (42 vs 43) не должна блокировать цель")
+	}
+
+	// совпадающий inode — блокирует
+	if err := idx.Delete(43); err != nil {
+		t.Fatalf("Delete(43): %v", err)
+	}
+	if err := idx.Put(42, "/dir/file.bin"); err != nil {
+		t.Fatalf("Put(42): %v", err)
+	}
+	if reason, blocked := ops.Blocked(fsPath); !blocked || reason != cfprovider.DehydrateCodePlaceholderBroken {
+		t.Fatalf("ops.Blocked с совпадающим inode = (%q, %v), want (placeholder_broken, true)", reason, blocked)
+	}
+
+	// индекс nil — прежнее поведение: метка пути блокирует (nil-безопасность)
+	plain := cloudDriveDehydrateOps{root: root, broken: reg}
+	if reason, blocked := plain.Blocked(fsPath); !blocked || reason != cfprovider.DehydrateCodePlaceholderBroken {
+		t.Fatalf("ops без idx = (%q, %v), want (placeholder_broken, true)", reason, blocked)
 	}
 }

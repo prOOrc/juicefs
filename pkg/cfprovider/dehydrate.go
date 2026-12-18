@@ -40,7 +40,9 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +51,16 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
+)
+
+// Бюджет открытия журнала операций читателем (финальное интеграционное
+// ревью M1): ошибки совместного доступа Windows (32/5) — файл кратко держит
+// писатель (компакция Ack: tmp+rename) либо антивирус — повтор до
+// opsJournalOpenAttempts с паузой opsJournalOpenDelay; настоящий отказ
+// (нет файла, права, недоступный диск) — ошибка сразу (fail-closed).
+const (
+	opsJournalOpenAttempts = 3
+	opsJournalOpenDelay    = 20 * time.Millisecond
 )
 
 // Бюджеты примитива (design.md D10): дефолт исполнителей и предел
@@ -247,16 +259,49 @@ func dehydrateParentDir(fsPath string) string {
 	return dir
 }
 
+// openOpsJournalShared — хендл чтения журнала операций с ПОЛНЫМ совместным
+// доступом (READ|WRITE|DELETE) через windows.CreateFile (финальное ревью
+// M1): os.Open не даёт FILE_SHARE_DELETE, и rename компакции писателя под
+// таким хендлом отказывает («Access is denied»). Отсутствует файл —
+// (nil, fs.ErrNotExist) — LoadPendingOpPaths отвечает пустым набором.
+// Отказы 32/5 — до opsJournalOpenAttempts попыток с паузой; прочие —
+// ошибка сразу.
+func openOpsJournalShared(path string) (*os.File, error) {
+	var err error
+	for attempt := 1; attempt <= opsJournalOpenAttempts; attempt++ {
+		var h windows.Handle
+		h, err = windows.CreateFile(windows.StringToUTF16Ptr(path),
+			windows.GENERIC_READ,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err == nil {
+			return os.NewFile(uintptr(h), path), nil
+		}
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil, fs.ErrNotExist
+		}
+		if !isWindowsSharingErr(err) {
+			return nil, err
+		}
+		if attempt < opsJournalOpenAttempts {
+			time.Sleep(opsJournalOpenDelay)
+		}
+	}
+	return nil, err
+}
+
 // LoadPendingOpPaths читает журнал операций ops.journal каталога состояния
-// ТОЛЬКО НА ЧТЕНИЕ (design.md B): os.Open (без создания файла и без
-// append-хендла), разбор JournalOp (формат journal.go:83-90), ключ —
+// ТОЛЬКО НА ЧТЕНИЕ (design.md B): без создания файла и без append-хендла —
+// openOpsJournalShared (FILE_SHARE_DELETE: компакция писателя — rename —
+// проходит под открытым read-хендлом; короткий ретрай на 32/5, финальное
+// ревью M1), разбор JournalOp (формат journal.go:83-90), ключ —
 // строки.ToLower(op.Path) (Windows-семантика). Отсутствует файл — пустой
 // набор, nil; оборванная последняя строка пропускается (та же терпимость,
 // что Journal.load, journal.go:161-200 — падение могло оборвать запись).
 // Journal не инстанцируется.
 func LoadPendingOpPaths(stateDir string) (map[string]bool, error) {
 	path := filepath.Join(stateDir, opsJournalName)
-	f, err := os.Open(path)
+	f, err := openOpsJournalShared(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]bool{}, nil

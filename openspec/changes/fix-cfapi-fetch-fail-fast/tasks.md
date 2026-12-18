@@ -453,6 +453,16 @@ design.md D13; номера строк соседнего change — по его
   остальных backend'ах `pkg/object`; код пропуска битых файлов в `clouddrive hydrate`;
   Prometheus-метрики битых плейсхолдеров (design.md, Open Questions).
 
+## Follow-up финального интеграционного ревью (выполнено в worktree fix-cfapi-followups)
+
+- Компакция `ops.journal` × читатель дегидратации: `LoadPendingOpPaths` — CreateFile
+  с FILE_SHARE_DELETE и ретрай 32/5; ретрай rename у писателя журнала — в tasks.md
+  change fix-cfapi-replay-idempotency.
+- Время жизни метки: `pruneBroken` после успешного удаления журналом; CLI-блокер
+  дегидратации и строка `Broken:` в `status` сверяют inode метки с записью индекса.
+- Skip `already_dehydrated` раньше блокера (D13) — записан в Risks design.md; порядок
+  проверок примитива не менялся.
+
 ## Definition of Done
 
 1. Сборка: `CGO_ENABLED=0 go build -tags T .` — зелёная.

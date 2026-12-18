@@ -358,8 +358,9 @@ func RevertPlaceholderByPath(path string, revertFlags uint32) error {
 // PlaceholderStateByPath — CF_PLACEHOLDER_STATE записи sync root по пути
 // (cfapi.h CfGetPlaceholderStateFromFileInfo): атрибуты FileBasicInfo
 // (GetFileInformationByHandleEx) скармливаются функции напрямую, live-хендл
-// после запроса закрывается. Используется ТОЛЬКО `status <путь>` (5.7) —
-// классификация close-уведомлений/watcher-событий переведена на честный
+// после запроса закрывается. Используется ТОЛЬКО `status <путь>` (5.7) и
+// Repair State (add-clouddrive-repair) — классификация
+// close-уведомлений/watcher-событий переведена на честный
 // CF_PLACEHOLDER_STANDARD_INFO (после convert-DEHYDRATE фильтр чистит
 // basic-атрибуты, и эта эвристика возвращает 0 для реального плейсхолдера —
 // живой ретест 27.11). Семантика результата (живая проба этапа 5,
@@ -368,24 +369,33 @@ func RevertPlaceholderByPath(path string, revertFlags uint32) error {
 // трактуется так же, как NO_STATES (0, nil), не отказ. Ошибкой остаётся
 // только реальный отказ API — открытие или GetFileInformationByHandleEx.
 //
-// Открытие GENERIC_READ и запрос атрибутов данных не читают — FETCH_DATA
-// не вызывается; шаринг read+write+delete не мешает параллельной работе
-// пользователя.
+// Открытие — АТРИБУТНЫМ режимом placeholderQueryOpenMode через
+// openPlaceholderQueryHandle (тот же режим, что STANDARD-запрос; один режим
+// на все state-запросы): допущение «GENERIC_READ и запрос атрибутов данных
+// не читают» опровергнуто живьём на стенде (дефект 18.12 23:41) —
+// data-открытие дефидрированного плейсхолдера включает гидрационную
+// семантику фильтра, `clouddrive status PATH` полностью гидратировал
+// холодный плейсхолдер за секунды (тот же класс, что дефект №3 от 18.12,
+// комментарий placeholderQueryOpenMode). ФАЙЛЫ открываются с
+// FILE_READ_ATTRIBUTES — data-доступа у state-запроса нет; каталоги —
+// GENERIC_READ|FILE_FLAG_BACKUP_SEMANTICS (тип записи определяется os.Lstat
+// — метаданные, без открытия), data-семантики у каталогов нет. Шаринг
+// read+write+delete не мешает параллельной работе пользователя.
 func PlaceholderStateByPath(path string) (uint32, error) {
-	path16, err := windows.UTF16PtrFromString(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
-		return cfapiPlaceholderStateInvalid, err
+		return cfapiPlaceholderStateInvalid, fmt.Errorf("lstat %s: %w", path, err)
 	}
-	h, err := windows.CreateFile(path16, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	h, err := openPlaceholderQueryHandle(path, fi.IsDir())
 	if err != nil {
 		return cfapiPlaceholderStateInvalid, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(h)
+		_ = windows.CloseHandle(windows.Handle(h))
 	}()
 	var bi FileBasicInfo // FILE_BASIC_INFO — тот же layout, что CF_FS_METADATA.BasicInfo (structs.go)
 	buf := (*[unsafe.Sizeof(bi)]byte)(unsafe.Pointer(&bi))[:]
-	if err := windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, &buf[0], uint32(len(buf))); err != nil {
+	if err := windows.GetFileInformationByHandleEx(windows.Handle(h), windows.FileBasicInfo, &buf[0], uint32(len(buf))); err != nil {
 		return cfapiPlaceholderStateInvalid, fmt.Errorf("GetFileInformationByHandleEx(%s): %w", path, err)
 	}
 	state := CfGetPlaceholderStateFromFileInfo(buf, FileInfoBasicInfo)
