@@ -115,7 +115,7 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 				continue
 			}
 			logger.Debugf("reconcile %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 			continue
 		}
 		// Имени нет в hub: локальный plain-файл без записи backend
@@ -172,7 +172,8 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 			switch p.classifyScanPlain(rel, false, nil) {
 			case scanPlainUpload:
 				logger.Debugf("reconcile %s: local file without backend entry; upload queued", rel)
-				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+				// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 			default:
 				// Held — единственное достижимое не-Upload решение здесь
 				// (readOnly отсечён на входе reconcileDir): путь ведёт

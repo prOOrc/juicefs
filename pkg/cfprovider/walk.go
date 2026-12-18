@@ -846,7 +846,8 @@ func (p *Provider) localScanDir(ctx context.Context, dir string, names []string,
 					p.events.incCounter(cntSuspectDetected)
 				}
 				logger.Debugf("local scan %s: untracked local edit; upload queued", rel)
-				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+				// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 				if stats != nil {
 					stats.queuedUpload++
 				}
@@ -856,7 +857,8 @@ func (p *Provider) localScanDir(ctx context.Context, dir string, names []string,
 				continue
 			}
 			logger.Debugf("local scan %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 			if stats != nil {
 				stats.queuedUpload++
 			}
@@ -913,7 +915,8 @@ func (p *Provider) localScanDir(ctx context.Context, dir string, names []string,
 				decision = p.classifyScanPlain(rel, inHub, lerr)
 			}
 			if decision == scanPlainUpload {
-				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+				// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 				if stats != nil {
 					stats.queuedUpload++
 				}

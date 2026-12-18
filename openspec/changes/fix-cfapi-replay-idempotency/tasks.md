@@ -13,8 +13,10 @@
   причинам — в DoD не входят.
 - Имена новых тестов совпадают со строками `Verified-by` спеки один в один; менять их
   без правки спеки нельзя.
-- Новые тесты: таблицы по AGENTS.md (Testing), Apache 2.0-заголовок в новых `.go`-файлах,
-  аннотация `// mutate_test_job_number: N` по конвенции AGENTS.md.
+- Новые тесты: таблицы по AGENTS.md (Testing), Apache 2.0-заголовок в новых `.go`-файлах.
+  Аннотация `// mutate_test_job_number: N` в `pkg/cfprovider` НЕ ставится: в соседних
+  тестах пакета её нет — конвенция файла главнее (ревью 1 NIT 19; уточнение к
+  формулировке AGENTS.md).
 - Порядок применения (решение оркестратора 2026-12-18): change реализуется в той же ветке
   ПЕРВЫМ, до `fix-cfapi-write-meta-create`; механизм намерения не зависит от его классификатора
   (привязан к точке `runIngest` до `Create`/`OpenWrite`). Регистрация в индексе,
@@ -242,3 +244,12 @@
   старых `FILE_WRITTEN`, персистентное кольцо дедупликации).
 - `openspec validate fix-cfapi-replay-idempotency`, затем apply и
   `openspec archive fix-cfapi-replay-idempotency --yes` после реализации.
+
+Семантический merge с fix-cfapi-write-meta-create выполнен: executeUploadOp — один
+снимок `snap := *op` (Ops() — копии) + живая копия Pending под j.mu; finalizeFlushedOp
+получает &snap и сохраняет TryLock/errFinalizePending/backoff/Warn-once; правило D5
+write-meta (inode из индекса) действует в retire; «open local: gone» — воркер снимает
+свое намерение ackIntent (чужое остаётся replayer'у, ts-гвард); queueUpload — origin
+задаёт вызывающий (scan-очереди write-meta с originScan); provider.go — finalizeWarned
++ поля write-meta; journal_test.go — тесты обоих change'ов без дублей имён.
+

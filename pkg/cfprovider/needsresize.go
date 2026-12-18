@@ -92,6 +92,7 @@ type needsResizeRegistry struct {
 	path    string
 	file    *os.File
 	disk    map[string]needsResizeLine
+	closed  bool // Close(): append не переоткрывает файл (ревью 2 NIT 11)
 }
 
 func newNeedsResizeRegistry(ttl time.Duration) *needsResizeRegistry {
@@ -106,6 +107,7 @@ func newNeedsResizeRegistry(ttl time.Duration) *needsResizeRegistry {
 func (r *needsResizeRegistry) attachFile(path string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = false // явное подключение возвращает реестр в работу
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("cfprovider: read needsresize journal %s: %w", path, err)
@@ -158,11 +160,19 @@ func (r *needsResizeRegistry) Record(key string, declared, backend int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if e, ok := r.entries[key]; ok && e.Declared == declared && e.Backend == backend {
-		// Та же сигнатура — строка на диске уже есть (идемпотентный Record,
-		// задача 5.1: повтор FETCH того же пути не дублирует строку);
-		// в памяти освежается только срок записи.
+		// Та же сигнатура — НОВАЯ строка не дописывается (идемпотентность,
+		// задача 5.1: в файле одна строка пути), но recorded_at на диске
+		// ОСВЕЖАЕТСЯ rewrite'ом (tmp+rename): иначе после рестарта в окне
+		// гидрации запись отбрасывалась бы как просроченная, хотя была
+		// активна секунду назад, — гвард «эхо откатанной гидрации» терялся
+		// (ревью 2 MINOR 8, D6 «рестарт обрезает полную регистрацию»).
 		e.RecordedAt = r.now()
 		r.entries[key] = e
+		if r.file != nil {
+			if err := r.rewriteLocked(); err != nil {
+				logger.Warnf("needsresize %s: refresh rewrite: %v", key, err)
+			}
+		}
 		return
 	}
 	e := needsResizeEntry{Declared: declared, Backend: backend, RecordedAt: r.now()}
@@ -212,6 +222,7 @@ func (r *needsResizeRegistry) Commit(key string) {
 func (r *needsResizeRegistry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
 	if r.file == nil {
 		return
 	}
@@ -222,12 +233,24 @@ func (r *needsResizeRegistry) Close() {
 }
 
 // appendLocked дописывает строку записи (mu держится вызывающим). Файл не
-// подключён — поведение в памяти (no-op). Повтор с той же сигнатурой
-// (declared/backend) строку не добавляет — то же правило, что у ops.journal
-// (change fix-cfapi-replay-idempotency, задачи 1.1 и 5.1).
+// подключён (path пуст) — поведение в памяти (no-op). Дескриптор потерян
+// (отказ rewrite/rename, ревью 1 MINOR 9) — переоткрытие при следующей
+// записи: иначе регистр молча перестаёт персиститься. Повтор с той же
+// сигнатурой (declared/backend) строку не добавляет — то же правило, что у
+// ops.journal (change fix-cfapi-replay-idempotency, задачи 1.1 и 5.1).
 func (r *needsResizeRegistry) appendLocked(rec needsResizeLine) error {
 	if r.file == nil {
-		return nil
+		if r.closed {
+			return fmt.Errorf("cfprovider: needsresize journal %s is closed", r.path)
+		}
+		if r.path == "" {
+			return nil
+		}
+		f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("cfprovider: reopen needsresize journal %s: %w", r.path, err)
+		}
+		r.file = f
 	}
 	if prev, ok := r.disk[rec.Key]; ok && prev.Declared == rec.Declared && prev.Backend == rec.Backend {
 		return nil

@@ -591,6 +591,16 @@ identityPlain для локального каталога в `reconcileDir` (M6
 `TestReconcileLoopRetriesUnproven`, повторный проход local-only каталога в
 `TestRunLocalScanDescendsLocalOnlyDir`.
 
+Семантический merge с fix-cfapi-replay-idempotency (2/2) выполнен: executeUploadOp —
+один снимок `snap := *op` + живая копия Pending под j.mu для решения retire (нет чтений
+op.Flushed по живому указателю; finalizeFlushedOp получает &snap; clearFinalizePendingWarn
+в ветке «источник исчез»); воркер снимает только СВОЁ намерение на «open local: gone»
+(ackIntent, ts-гвард); все scan-очереди (walk/reconcile) с явным `origin: originScan`;
+fi.IsDir — и Debug-строка, и noopExit("directory-source"); provider.go — поля обоих
+change'ов (rescan*/walkScanWaitBudget/dirReconcile* + finalizeWarned); journal_test.go —
+хвосты обоих без дублей имён; handleLocalRemoved — wm-удаление при REMOVED не менялось,
+replay-очистка clearFinalizePendingWarn сохранена.
+
 Follow-up владельцу (ревью финал, п.7 — код НЕ меняется): маркер «backend тронут» в
 записи `OpUpload` журнала — retire БЕЗ маркера снимает намерение и запрашивает точечную
 сверку каталога, С маркером ставит OpDelete; закрывает residual-риск «исчезновение

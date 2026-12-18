@@ -207,7 +207,7 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		}
 		logger.Debugf("walk fresh: %s: local newer; upload queued", rel)
 		fc.counts.queuedUpload++
-		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel), origin: originScan})
 	case freshBackendNewer:
 		// Backend новее (fix-cfapi-events-v02-semantics 6.1, design.md D6).
 		// Правленная запись (вне in-sync) — конфликтная копия правленной
@@ -267,7 +267,7 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 			}
 			fc.counts.queuedUpload++
 			logger.Debugf("walk fresh: %s: untracked local edit; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel), origin: originScan})
 			return fc
 		}
 		// Незавершённая выгрузка пути (change fix-cfapi-replay-idempotency,

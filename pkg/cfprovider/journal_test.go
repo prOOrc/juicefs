@@ -34,13 +34,17 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/windows"
+
 	"github.com/juicedata/juicefs/pkg/cfapi"
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/sirupsen/logrus"
 )
 
 // TestJournalAddAckReload — базовый контракт журнала: Add с дедупликацией
@@ -1868,6 +1872,60 @@ func TestJournalReplaySourceGoneCleansCreatedEntry(t *testing.T) {
 	}
 }
 
+// TestIngestOpenGoneAckKeepsReplacedRow — семантический merge (правило 2,
+// мутант «ackIntent снимает чужую операцию пути без ts-гварда»): между
+// Intent'ом задачи и выходом «open local: gone» строка заменена на
+// OpDelete (REMOVED → ReplaceUploadWithDelete); ackIntent с ts-гвардом
+// НЕ снимает чужую (новую) строку — OpDelete остаётся replayer'у и
+// удалит запись по inode индекса.
+func TestIngestOpenGoneAckKeepsReplacedRow(t *testing.T) {
+	p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	_ = lister
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/doc.bin"}); err != nil {
+		t.Fatalf("journal add: %v", err)
+	}
+	if err := p.idx.Put(41, "/doc.bin"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/doc.bin"] = []byte("entry content")
+	backend.inodes["/doc.bin"] = 41 // inode совпадает: удаление исполнится
+	backend.mu.Unlock()
+
+	// Хендл открытия: перед отказом симулируем REMOVED-замену строки на
+	// OpDelete (источник удалён в окне задачи); затем — «файл не найден».
+	// Предмет теста — только ts-гвард Ack (строка переживает воркер).
+	local := localJoin(p.root, "/doc.bin")
+	prev := ingestOpenLocal
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		if err := p.journal.ReplaceUploadWithDelete("/doc.bin", 41); err != nil {
+			t.Errorf("ReplaceUploadWithDelete: %v", err)
+		}
+		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+	}
+	defer func() { ingestOpenLocal = prev }()
+	_ = local
+
+	p.runIngest(context.Background(), ingestTask{fsPath: "/doc.bin", local: local, key: "/doc.bin"})
+
+	// OpDelete (чужая/новая строка) пережила выход воркера; ts-гвард Ack
+	// не снял её (мутант «ack по пути/типу без ts» уронит это).
+	del, ok := p.journal.Pending(OpDelete, "/doc.bin")
+	if !ok || del.Ino != 41 {
+		t.Fatalf("OpDelete = %+v, ожидается по inode 41 (строка пережила воркер)", del)
+	}
+	// Исполнение удаления чистит backend по гарту идентичности... здесь
+	// inode совпадает — запись удалена штатно.
+	if err := p.executeJournalOp(context.Background(), j.Ops()[0]); err != nil {
+		t.Fatalf("executeJournalOp(delete) = %v", err)
+	}
+	if n := backend.deletes; n != 1 {
+		t.Errorf("deletes = %d, ожидается 1", n)
+	}
+}
+
 // TestJournalReplaySourceGoneStaleSnapshotSeesReceipt — ревью M2: снимок
 // операции прохода (Flushed=false) устарел, воркер успел подтвердить версию
 // (MarkFlushed) — executeUploadOp перечитывает живую запись под j.mu:
@@ -1951,5 +2009,1162 @@ func TestJournalMarkFlushedAppendFailureRestoresMemory(t *testing.T) {
 	}
 	if op.Flushed || op.Size != 0 {
 		t.Errorf("в памяти квитанция после отказа append: Flushed=%v size=%d, ожидается Flushed=false size=0", op.Flushed, op.Size)
+	}
+}
+
+// --- Ревью 1 (fix-cfapi-replay-idempotency): MAJOR 1 — занят при повторе,
+// --- MAJOR 2/NIT 20 — буквальный «Обрыв выгрузки», NIT 17 — запись
+// --- backend изменилась ---
+
+// TestJournalReplayFlushedOpBusyAtReplay — ревью 1 MAJOR 1 (спека
+// «Квитанция коммита и финализирующий повтор», инвариант I-3, мотивирующий
+// кейс D3): квитанция совпала, но финализация не доведена (файл занят чужим
+// хендлом без FILE_SHARE_DELETE) — повтор НЕ перезаливает данные (в opLog
+// нет open/write/truncate/flush), возвращает транзиентный сентинел
+// (пауза цикла), операция остаётся; после освобождения файла тот же повтор
+// доводит финализацию без записи данных.
+func TestJournalReplayFlushedOpBusyAtReplay(t *testing.T) {
+	p, backend, _, fstore, _, j, log, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/busy-replay.txt"
+	op := flushedOpFixture(t, p, backend, lister, name, data, mt)
+	local := localJoin(p.root, name)
+
+	// Чужой хендл: чтение разрешено (проба и метаданные проходят),
+	// DELETE — нет (os.Remove в финализации занят).
+	path16, err := windows.UTF16PtrFromString(local)
+	if err != nil {
+		t.Fatalf("utf16: %v", err)
+	}
+	h, herr := windows.CreateFile(path16, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if herr != nil {
+		t.Skipf("не удалось взять читающий хендл без DELETE-share (окружение): %v", herr)
+	}
+
+	opsBefore := log.snapshot()
+	convertsBefore := len(fstore.convertCalls())
+	err = p.executeUploadOp(context.Background(), op)
+	if !errors.Is(err, errFinalizePending) {
+		t.Fatalf("executeUploadOp = %v, ожидается errFinalizePending (пауза цикла)", err)
+	}
+	if err := windows.CloseHandle(h); err != nil {
+		t.Fatalf("close holder handle: %v", err)
+	}
+	for _, k := range log.snapshot()[len(opsBefore):] {
+		if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+			t.Errorf("повтор с совпавшей квитанцией записал данные в backend: %q (I-3)", k)
+		}
+	}
+	if got := j.Len(); got != 1 {
+		t.Errorf("Len журнала = %d, ожидается 1 (операция остаётся)", got)
+	}
+	// Недоведённая финализация — Info-маркера НЕТ (ревью 3 NIT: Info только
+	// при доведённой; Debug подавлен уровнем Info).
+	if c := hook.count("journal_upload_noop"); c != 0 {
+		t.Errorf("маркеров journal_upload_noop на занятом проходе = %d, ожидается 0", c)
+	}
+	if n := len(fstore.convertCalls()) - convertsBefore; n != 0 {
+		t.Errorf("конверсий при занятом файле = %d, ожидается 0", n)
+	}
+
+	// Файл освобождён — тот же повтор доводит финализацию БЕЗ записи
+	// данных; операция снимается (Ack — в replayer'е, здесь вручную).
+	if err := p.executeUploadOp(context.Background(), op); err != nil {
+		t.Fatalf("повтор после освобождения = %v, ожидается nil", err)
+	}
+	for _, k := range log.snapshot()[len(opsBefore):] {
+		if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+			t.Errorf("доводка финализации записала данные в backend: %q", k)
+		}
+	}
+	if n := len(fstore.convertCalls()) - convertsBefore; n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1 (замена доведена)", n)
+	}
+	// Доведённая финализация — Info-маркер печатается.
+	if c := hook.count("journal_upload_noop"); c < 1 {
+		t.Errorf("маркеров journal_upload_noop после доведения = %d, ожидается >= 1", c)
+	}
+	// Свежий снапшот: busy-ветка journalAdd обновила Ts операции в памяти.
+	op, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция потеряна после повтора")
+	}
+	if err := j.Ack(op); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if got := j.Len(); got != 0 {
+		t.Errorf("Len журнала = %d, ожидается 0", got)
+	}
+}
+
+// TestJournalReplayInterruptedKeepsOp — ревью 1 MAJOR 2/NIT 20 (спека
+// «Выгрузка новых и изменённых файлов», сценарий «Обрыв выгрузка» в
+// буквальном виде): остановка (отмена ctx replayer'а) после открытия
+// backend-сессии и во время записи — задача возвращает nil, replayer НЕ
+// снимает операцию; в файле журнала ровно одна строка OpUpload, после
+// «перезапуска» (загрузка журнала) она исполняется.
+func TestJournalReplayInterruptedKeepsOp(t *testing.T) {
+	p, backend, _, fstore, _, j, log, clock := newJournalTestProvider(t)
+	local := filepath.Join(p.root, "big.bin")
+	data := patternBytes(12 << 20)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/big.bin"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	wg := make(chan struct{})
+	backend.mu.Lock()
+	backend.writeGate = wg // запись блокируется — выгрузка «в полёте»
+	backend.mu.Unlock()
+
+	cancel := startReplay(t, p)
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return containsKind(log, "create") })
+	// Детерминированная точка остановки (ревью 2 MINOR 2): задача ВНУТРИ
+	// порции записи — чтение завершено, версия не подтверждена, после
+	// снятия gate задача выходит по верхней проверке цикла (nil) БЕЗ
+	// классификации stuck. Ждать create недостаточно: отмена, попавшая в
+	// первое чтение, давала stuck-исход и тест проходил без фикса.
+	waitFor(t, func() bool { return containsOp(log, "write-entered:/big.bin") })
+
+	// Остановка serve в окне выгрузки: ctx replayer'а отменён.
+	cancel()
+	close(wg) // порция доезжает; цикл чтения видит отмену и снимает задачу
+	waitFor(t, func() bool { return containsKind(log, "write") })
+
+	// Операция осталась ровно одной строкой (сценарий «Обрыв выгрузки»);
+	// версия не подтверждена, финализации не было.
+	if got := j.Len(); got != 1 {
+		t.Fatalf("Len журнала = %d, ожидается 1 (остановка не снимает операцию)", got)
+	}
+	if n := countJournalLines(t, j); n != 1 {
+		t.Errorf("строк в файле журнала = %d, ожидается ровно 1", n)
+	}
+	if containsKind(log, "flush") {
+		t.Error("версия подтверждена при отменённом ctx")
+	}
+	if n := len(fstore.convertCalls()); n != 0 {
+		t.Errorf("финализация выполнена при остановке (%d конверсий)", n)
+	}
+	// «Перезапуск»: тот же файл — операция доисполняется до конца.
+	backend.mu.Lock()
+	backend.writeGate = nil
+	backend.mu.Unlock()
+	restartOp, ok := j.Pending(OpUpload, "/big.bin")
+	if !ok {
+		t.Fatal("операция снята остановкой (ожидалось: остаётся в журнале)")
+	}
+	err := p.executeUploadOp(context.Background(), restartOp)
+	if err != nil {
+		t.Fatalf("повтор после перезапуска = %v, ожидается nil", err)
+	}
+	waitFor(t, func() bool { return len(backend.content("/big.bin")) == len(data) })
+	// Доведённая до финализации задача снимает намерение сама (Ack своего
+	// снимка) — журнал пуст.
+	if got := j.Len(); got != 0 {
+		t.Errorf("Len журнала после повтора = %d, ожидается 0", got)
+	}
+}
+
+// TestJournalReplayFlushedOpBackendChanged — ревью 1 NIT 17 (сценарий
+// «Запись backend изменилась»): запись backend отличается от квитанции —
+// обычный путь выгрузки под гвардами источника. Запись КОРОЧЕ (другой
+// клиент усёк) — источник длиннее записи, выгрузка восстанавливает полную
+// версию; запись ДЛИННЕЕ при неизменившемся источнике (mtime = квитанции) —
+// гвард регресса отказывает без записи в backend.
+func TestJournalReplayFlushedOpBackendChanged(t *testing.T) {
+	newLister := func(size int64) *fakeBackend {
+		return &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	}
+	seedEntry := func(lister *fakeBackend, name string, size int64) {
+		lister.dirs["/"] = []BackendEntry{{Name: path.Base(name), Inode: 31, Size: size, MtimeSec: 1700000200, MtimeNsec: 0}}
+	}
+
+	// Кейс 1: запись короче квитанции — выгрузка выполняется.
+	t.Run("backend-shorter-restores", func(t *testing.T) {
+		p, backend, _, fstore, _, j, log, _ := newJournalTestProvider(t)
+		lister := newLister(128)
+		p.backend = lister
+		mt := time.Unix(1700000100, 500)
+		data := patternBytes(256)
+		name := "/backend-shorter.bin"
+		_ = flushedOpFixture(t, p, backend, lister, name, data, mt)
+		seedEntry(lister, name, 128) // чужое усечение записи
+
+		op, ok := j.Pending(OpUpload, name)
+		if !ok {
+			t.Fatal("операция с квитанцией не в журнале")
+		}
+		opsBefore := len(log.snapshot())
+		if err := p.executeUploadOp(context.Background(), op); err != nil {
+			t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+		}
+		if err := j.Ack(op); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+		for _, k := range log.snapshot()[opsBefore:] {
+			if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" {
+				t.Errorf("Create вместо OpenWrite поверх известной записи: %q", k)
+			}
+		}
+		if got := backend.content(name); !bytes.Equal(got, data) {
+			t.Errorf("запись backend = %d байт, ожидается %d (версия восстановлена)", len(got), len(data))
+		}
+		if got := j.Len(); got != 0 {
+			t.Errorf("Len журнала = %d, ожидается 0", got)
+		}
+		_ = fstore
+	})
+
+	// Кейс 2: запись длиннее квитанции, источник не менялся — гвард
+	// регресса отказывает без записи в backend (D5: непричинная задача не
+	// откатывает более длинную чужую версию).
+	t.Run("backend-longer-refused", func(t *testing.T) {
+		p, backend, _, _, _, j, log, _ := newJournalTestProvider(t)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+		lister := newLister(1024)
+		p.backend = lister
+		mt := time.Unix(1700000100, 500)
+		data := patternBytes(256)
+		name := "/backend-longer.bin"
+		_ = flushedOpFixture(t, p, backend, lister, name, data, mt)
+		seedEntry(lister, name, 1024) // чужая более длинная версия
+
+		op, ok := j.Pending(OpUpload, name)
+		if !ok {
+			t.Fatal("операция с квитанцией не в журнале")
+		}
+		opsBefore := len(log.snapshot())
+		if err := p.executeUploadOp(context.Background(), op); err != nil {
+			t.Fatalf("executeUploadOp = %v, ожидается nil (отказ гварда)", err)
+		}
+		if err := j.Ack(op); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+		for _, k := range log.snapshot()[opsBefore:] {
+			if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+				t.Errorf("запись backend тронута при отказе гварда: %q", k)
+			}
+		}
+		if c := hook.count("upload-guard-refused reason=version-regression"); c != 1 {
+			t.Errorf("маркеров version-regression = %d, ожидается 1 (якорь — квитанция)", c)
+		}
+		if got := j.Len(); got != 0 {
+			t.Errorf("Len журнала = %d, ожидается 0 (снята гейтом)", got)
+		}
+	})
+}
+
+// --- Ревью 2: MINOR 1 (backoff/Warn-once/одна попытка), MINOR 3 (якорь),
+// --- MINOR 4 (сайты errFinalizePending), MINOR 5 (владелец пути),
+// --- MINOR 6 (Warn-once unstable), MINOR 8 (needsresize refresh), NIT 11 ---
+
+// stepClock — часы с duration-aware таймерами (ревью 2 MINOR 1): таймер
+// срабатывает, когда продвинутое время ДОСТИГАЕТ срока (в отличие от
+// fakeClock, чей таймер срабатывает от любого advance) — позволяет измерять
+// backoff replayer'а в фейковых секундах.
+type stepClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*stepTimer
+}
+
+type stepTimer struct {
+	c        chan time.Time
+	deadline time.Time
+	fired    bool
+}
+
+func newStepClock(now time.Time) *stepClock { return &stepClock{now: now} }
+
+func (c *stepClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *stepClock) NewTimer(d time.Duration) ingestTimer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &stepTimer{c: make(chan time.Time, 1), deadline: c.now.Add(d)}
+	c.timers = append(c.timers, t)
+	return t
+}
+
+func (c *stepClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	var ready []*stepTimer
+	for _, t := range c.timers {
+		if !t.fired && !now.Before(t.deadline) {
+			t.fired = true
+			ready = append(ready, t)
+		}
+	}
+	c.mu.Unlock()
+	for _, t := range ready {
+		select {
+		case t.c <- now:
+		default:
+		}
+	}
+}
+
+func (t *stepTimer) Fired() <-chan time.Time { return t.c }
+
+func (t *stepTimer) Stop() {}
+
+func (t *stepTimer) Reset(time.Duration) {}
+
+// countingBusyRemover — remover, отвечающий нарушением совместного доступа
+// на путь (симуляция файла, занятого чужим хендлом без FILE_SHARE_DELETE);
+// счётчик вызовов — для проверки «одна попытка на проход» (ревью 2 MINOR 1c)
+// и подсчёта проходов replayer'а (ревью 2 MINOR 1a). Не путать с
+// busyRemover из events_apply_test.go — другая форма инъекции.
+type countingBusyRemover struct {
+	path  string
+	calls atomic.Int64
+}
+
+func (r *countingBusyRemover) Remove(p string) error {
+	if strings.EqualFold(p, r.path) {
+		r.calls.Add(1)
+		return windows.ERROR_SHARING_VIOLATION
+	}
+	return os.Remove(p)
+}
+
+// TestJournalReplayFinalizePendingBackoff — ревью 2 MINOR 1 (a/b/c): занятый
+// файл при финализирующем повторе — задержка replayer'а УДВАИВАЕТСЯ (20
+// фейковых секунд → считанное число проходов, сравнимое с удвоением, а не
+// проход каждую секунду), Warn исхода ровно ОДИН (повторы Debug), удаление
+// занятого файла — одна попытка на проход (без 7,5 с ретраев).
+func TestJournalReplayFinalizePendingBackoff(t *testing.T) {
+	p, backend, _, _, _, j, log, _ := newJournalTestProvider(t)
+	clk := newStepClock(time.Unix(0, 0))
+	p.clock = clk
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/backoff.bin"
+	_ = flushedOpFixture(t, p, backend, lister, name, data, mt)
+	local := localJoin(p.root, name)
+	br := &countingBusyRemover{path: local}
+	p.remover = br
+
+	listCalls0 := int64(lister.listCalls())
+	cancel := startReplay(t, p)
+	defer cancel()
+	// Первый проход — немедленно (очередь непуста, сна до него нет).
+	waitFor(t, func() bool { return int64(lister.listCalls()) > listCalls0 })
+
+	// 20 фейковых секунд шагами по 1 с. Задержка replayer'а удваивается
+	// (1→2→4→8→16 с): проходы на 0,1,3,7,15-й секунде — 5 проходов.
+	// Между шагами — реальная пауза: replayer успевает зарегистрировать
+	// следующий таймер до очередного шага времени.
+	for i := 0; i < 20; i++ {
+		clk.advance(time.Second)
+		time.Sleep(2 * time.Millisecond)
+	}
+	// Последний таймер (16 с) сработал на 16-й секунде; новых проходов до
+	// конца окна не будет — даём горутинам доиграть и снимаем показания.
+	waitFor(t, func() bool { return br.calls.Load() >= 4 })
+	time.Sleep(150 * time.Millisecond)
+
+	lists := int64(lister.listCalls()) - listCalls0
+	removes := br.calls.Load()
+	if lists < 3 || lists > 7 {
+		t.Errorf("проходов (List) за 20 фейковых секунд = %d, ожидается ~5 (удвоение задержки 1→16 с)", lists)
+	}
+	// Одна попытка удаления на проход (без 5 ретраев 7,5 с внутри replayer).
+	if removes < 3 || removes > 7 {
+		t.Errorf("попыток Remove = %d, ожидается ~5 (по одной на проход)", removes)
+	}
+	// Warn исхода — ровно один; повторы — Debug.
+	if n := hook.countWarn("[finalize_pending]"); n != 1 {
+		t.Errorf("Warn [finalize_pending] = %d, ожидается ровно 1 (Warn-once)", n)
+	}
+	if got := j.Len(); got != 1 {
+		t.Errorf("Len журнала = %d, ожидается 1 (операция остаётся)", got)
+	}
+	_ = log
+}
+
+// TestJournalReplayFinalizePendingBackendStatError — ревью 2 MINOR 4 (сайт
+// «транзиентный отказ ibackend.Stat»): квитанция совпала, Stat отказал —
+// НЕТ перезалива (обычный путь поднял бы OpenWrite поверх подтверждённой
+// версии), операция остаётся.
+func TestJournalReplayFinalizePendingBackendStatError(t *testing.T) {
+	p, backend, _, _, _, j, log, _ := newJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/statfail.bin"
+	op := flushedOpFixture(t, p, backend, lister, name, data, mt)
+	// Stat отказывает транзиентно (hub недоступен).
+	p.ibackend = &statFailBackend{fakeIngestBackend: backend, statErr: syscall.EIO}
+
+	opsBefore := len(log.snapshot())
+	err := p.executeUploadOp(context.Background(), op)
+	if !errors.Is(err, errFinalizePending) {
+		t.Fatalf("executeUploadOp = %v, ожидается errFinalizePending", err)
+	}
+	for _, k := range log.snapshot()[opsBefore:] {
+		if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+			t.Errorf("перезалив при отказе Stat (I-3): %q", k)
+		}
+	}
+	if got := j.Len(); got != 1 {
+		t.Errorf("Len журнала = %d, ожидается 1 (операция остаётся)", got)
+	}
+}
+
+// statFailBackend — fakeIngestBackend с отказом Stat (симуляция
+// недоступного hub в момент финализирующего повтора).
+type statFailBackend struct {
+	*fakeIngestBackend
+	statErr syscall.Errno
+}
+
+func (b *statFailBackend) Stat(ctx meta.Context, path string) (uint64, bool, syscall.Errno) {
+	return 0, false, b.statErr
+}
+
+// TestJournalReplayFinalizePendingStateTimeout — ревью 2 MINOR 4 (сайт
+// «таймаут запроса состояния»): квитанция совпала, STANDARD-запрос
+// таймаутится — НЕТ перезалива и НЕТ снятия операции (обычный путь ушёл бы
+// в гейт known-record-timeout, который снял бы операцию с квитанцией).
+func TestJournalReplayFinalizePendingStateTimeout(t *testing.T) {
+	p, backend, store, _, idx, j, log, _ := newJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/statetimeout.bin"
+	op := flushedOpFixture(t, p, backend, lister, name, data, mt)
+	if err := idx.Put(30, name); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	// STANDARD-запрос блокируется до конца теста → boundedSyncState
+	// таймаутится (3 c).
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standardGate = gate
+	store.standardGatePath = localJoin(p.root, name)
+	store.mu.Unlock()
+	defer close(gate)
+
+	opsBefore := len(log.snapshot())
+	err := p.executeUploadOp(context.Background(), op)
+	if !errors.Is(err, errFinalizePending) {
+		t.Fatalf("executeUploadOp = %v, ожидается errFinalizePending", err)
+	}
+	for _, k := range log.snapshot()[opsBefore:] {
+		if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+			t.Errorf("перезалив при таймауте состояния (I-3): %q", k)
+		}
+	}
+	if got := j.Len(); got != 1 {
+		t.Fatalf("Len журнала = %d, ожидается 1 (операция остаётся, не снята гейтом)", got)
+	}
+}
+
+// TestJournalReplayFlushedOpLocalNewerThanReceipt — ревью 2 MINOR 3 (якорь
+// гварда регресса = SrcMtimeNs квитанции): локаль короче записи, mtime
+// локали НОВЕЕ квитанции более чем на допуск, mtime записи позже коммитом —
+// правка пользователя после подтверждённой версии выгружается. Якорь
+// «время коммита записи» отказал бы такую легитимную правку.
+func TestJournalReplayFlushedOpLocalNewerThanReceipt(t *testing.T) {
+	p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/newer-receipt.bin"
+	_ = flushedOpFixture(t, p, backend, lister, name, data, mt)
+	// Квитанция не совпала (источник изменился) — обычный путь с якорем:
+	// локаль усечена до 64 байт, mtime на 10 минут НОВЕЕ квитанции;
+	// запись backend — 1024 байта, скоммичена на 30 минут позже квитанции.
+	newData := patternBytes(64)
+	local := localJoin(p.root, name)
+	if err := os.WriteFile(local, newData, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	newMt := mt.Add(10 * time.Minute)
+	if err := os.Chtimes(local, newMt, newMt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	backend.mu.Lock()
+	backend.inodes[name] = 31
+	backend.mu.Unlock()
+	lister.dirs["/"] = []BackendEntry{{Name: path.Base(name), Inode: 31, Size: 1024, MtimeSec: 1700000100 + 1800, MtimeNsec: 0}}
+
+	op, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция с квитанцией не в журнале")
+	}
+	if err := p.executeUploadOp(context.Background(), op); err != nil {
+		t.Fatalf("executeUploadOp = %v, ожидается nil (правка новее квитанции — выгрузка)", err)
+	}
+	if err := j.Ack(op); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if got := backend.content(name); !bytes.Equal(got, newData) {
+		t.Errorf("запись backend = %d байт, ожидается %d (правка выгружена по якорю-квитанции)", len(got), len(newData))
+	}
+	if c := hook.count("upload-guard-refused reason=version-regression"); c != 0 {
+		t.Errorf("маркер version-regression на правке новее квитанции: %d, ожидается 0", c)
+	}
+	if got := j.Len(); got != 0 {
+		t.Errorf("Len журнала = %d, ожидается 0", got)
+	}
+}
+
+// TestRunIngestConflictCopyExitAcksIntent — ревью 2 MINOR 7: выход
+// conflict-copy (успех) снимает намерение журнала (иначе его снимал бы
+// следующий проход replayer'а перманентным Warn).
+func TestRunIngestConflictCopyExitAcksIntent(t *testing.T) {
+	p, backend, store, fstore, idx, j, _ := notifyJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	const name = "cc-intent.txt"
+	remote, local := gateSuspectSetup(t, p, backend, fstore, idx, store, name, 23, 10, -300*time.Second, 99, 600*time.Second, 10)
+	gatePrimeLister(lister, "/", remote)
+	p.WithEvents(&fakeEventsMeta{}, applyCfg(), EventsHooks{})
+
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/" + name, local: local, key: "/" + name}); err != nil {
+		t.Fatalf("runIngest: %v", err)
+	}
+	// Выход conflict-copy — «ничего делать не надо» по исходному пути:
+	// намерение снято.
+	if got := j.Len(); got != 0 {
+		t.Fatalf("Len журнала = %d, ожидается 0 (намерение снято на выходе conflict-copy)", got)
+	}
+	if j.HasPending(OpDelete, "/"+name) {
+		t.Error("появилась OpDelete — конфликтная копия не должна ставиться в журнал исходного пути")
+	}
+}
+
+// TestIngestOwnerTaskTrackedAndCanceled — ревью 2 MINOR 5: задача,
+// пишущая в backend, зарегистрирована в activeUploads на ВСЁ время записи —
+// REMOVED ставит ей флаг отмены (а не подменяет намерение на OpDelete),
+// задача отменяется без truncate/flush.
+func TestIngestOwnerTaskTrackedAndCanceled(t *testing.T) {
+	p, backend, _, _, _, j, log := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "owner.txt")
+	data := patternBytes(128)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	// Существующая запись backend (Create → EEXIST → OpenWrite) — локаль
+	// остаётся plain, задача доходит до записи.
+	backend.mu.Lock()
+	backend.files["/owner.txt"] = []byte("seed")
+	backend.inodes["/owner.txt"] = 21
+	backend.mu.Unlock()
+	wg := make(chan struct{})
+	backend.mu.Lock()
+	backend.writeGate = wg
+	backend.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(context.Background(), ingestTask{fsPath: "/owner.txt", local: local, key: "/owner.txt"})
+	}()
+	waitFor(t, func() bool { return containsOp(log, "write-entered:/owner.txt") })
+
+	// Задача — владелец пути: зарегистрирована.
+	p.activeMu.Lock()
+	h, tracked := p.activeUploads["/owner.txt"]
+	p.activeMu.Unlock()
+	if !tracked || h == nil {
+		t.Fatal("пишущая задача не зарегистрирована в activeUploads (ревью 2 MINOR 5)")
+	}
+	// REMOVED — флаг отмены, НЕ подмена намерения на OpDelete.
+	p.handleLocalRemoved(local)
+	if !h.cancel.Load() {
+		t.Error("флаг отмены владельца не поставлен REMOVED'ом")
+	}
+	if j.HasPending(OpDelete, "/owner.txt") {
+		t.Error("намерение подменено на OpDelete при активной выгрузке")
+	}
+	close(wg)
+	if err := <-done; err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil (отмена — не ошибка)", err)
+	}
+	if containsKind(log, "truncate") || containsKind(log, "flush") {
+		t.Errorf("версия подтверждена после отмены: %v", log.kinds())
+	}
+	if got := j.Len(); got != 0 {
+		t.Errorf("Len журнала = %d, ожидается 0 (намерение снято: запись существовала до задачи)", got)
+	}
+	// Первая порция успела записаться ДО отмены (задача стояла внутри
+	// Pwrite) — содержимое равно данным задачи; truncate/flush нет.
+	if got := backend.content("/owner.txt"); !bytes.Equal(got, data) {
+		t.Errorf("запись backend = %d байт, ожидается %d (порция до отмены)", len(got), len(data))
+	}
+}
+
+// TestIngestDirectorySourceAcksIntent — ревью 2 NIT 10 (выход fi.IsDir):
+// намерение снято, replayer не снимает его перманентным Warn.
+func TestIngestDirectorySourceAcksIntent(t *testing.T) {
+	p, _, _, _, _, j, _ := notifyJournalTestProvider(t)
+	localDir := filepath.Join(p.root, "dir.txt")
+	if err := os.Mkdir(localDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := p.runIngest(context.Background(), ingestTask{fsPath: "/dir.txt", local: localDir, key: "/dir.txt"}); err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil", err)
+	}
+	if got := j.Len(); got != 0 {
+		t.Fatalf("Len журнала = %d, ожидается 0 (намерение снято на выходе directory-source)", got)
+	}
+}
+
+// TestIngestCancelExistingEntryAcksIntent — ревью 2 NIT 10 (отмена после
+// Create для существовавшей записи): намерение снято (replayer иначе снял
+// бы его перманентным Warn «upload dropped»).
+func TestIngestCancelExistingEntryAcksIntent(t *testing.T) {
+	p, backend, _, _, _, j, log := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "exist-cancel.txt")
+	if err := os.WriteFile(local, patternBytes(64), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/exist-cancel.txt"] = []byte("seed")
+	backend.inodes["/exist-cancel.txt"] = 25
+	backend.writeGate = make(chan struct{})
+	backend.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(ctx, ingestTask{fsPath: "/exist-cancel.txt", local: local, key: "/exist-cancel.txt"})
+	}()
+	waitFor(t, func() bool { return containsOp(log, "write-entered:/exist-cancel.txt") })
+	p.handleLocalRemoved(local)
+	backend.mu.Lock()
+	close(backend.writeGate)
+	backend.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil", err)
+	}
+	if containsKind(log, "flush") || containsKind(log, "truncate") {
+		t.Errorf("версия подтверждена при отмене: %v", log.kinds())
+	}
+	if got := j.Len(); got != 0 {
+		t.Fatalf("Len журнала = %d, ожидается 0 (намерение снято на отмене существовавшей записи)", got)
+	}
+}
+
+// TestNeedsResizeRecordRefreshesDiskTimestamp — ревью 2 MINOR 8: повторная
+// регистрация той же сигнатуры освежает recorded_at НА ДИСКЕ (rewrite
+// tmp+rename, одна строка пути) — после рестарта запись не отбрасывается
+// как просроченная, гвард «эхо откатанной гидрации» живёт.
+func TestNeedsResizeRecordRefreshesDiskTimestamp(t *testing.T) {
+	file := filepath.Join(t.TempDir(), needsResizeJournalName)
+	r := newNeedsResizeRegistry(needsResizeTTL)
+	now := time.Unix(1700000000, 0)
+	r.now = func() time.Time { return now }
+	if err := r.attachFile(file); err != nil {
+		t.Fatalf("attachFile: %v", err)
+	}
+	r.Record("/r.txt", 4, 18)
+	// +59 минут — строка на диске почти просрочена; повтор FETCH той же
+	// сигнатуры освежает срок.
+	now = now.Add(59 * time.Minute)
+	r.Record("/r.txt", 4, 18)
+	r.Close()
+
+	// «Рестарт» на минуту позже освежения (+61 мин от записи строки):
+	// без refresh строка старше TTL и отбрасывается.
+	r2 := newNeedsResizeRegistry(needsResizeTTL)
+	now2 := now.Add(2 * time.Minute)
+	r2.now = func() time.Time { return now2 }
+	if err := r2.attachFile(file); err != nil {
+		t.Fatalf("attachFile (restart): %v", err)
+	}
+	defer r2.Close()
+	if _, ok := r2.Pending("/r.txt"); !ok {
+		t.Fatal("запись отброшена после рестарта — recorded_at на диске не освежён (ревью 2 MINOR 8)")
+	}
+}
+
+// TestNeedsResizeCloseStopsPersistence — ревью 2 NIT 11: после Close()
+// append НЕ переоткрывает файл (запись живёт в памяти); явный attachFile
+// возвращает персистентность.
+func TestNeedsResizeCloseStopsPersistence(t *testing.T) {
+	file := filepath.Join(t.TempDir(), needsResizeJournalName)
+	r := newNeedsResizeRegistry(needsResizeTTL)
+	if err := r.attachFile(file); err != nil {
+		t.Fatalf("attachFile: %v", err)
+	}
+	r.Record("/a.txt", 4, 18)
+	r.Close()
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	r.Record("/b.txt", 1, 2) // после Close — только память
+	if _, ok := r.Pending("/b.txt"); !ok {
+		t.Fatal("запись не живёт в памяти после Close")
+	}
+	after, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read file after Close: %v", err)
+	}
+	if string(before) != string(after) {
+		t.Errorf("файл изменён после Close: %q", string(after))
+	}
+	// Явное подключение возвращает персистентность.
+	if err := r.attachFile(file); err != nil {
+		t.Fatalf("attachFile (reopen): %v", err)
+	}
+	defer r.Close()
+	r.Record("/c.txt", 3, 4)
+	after2, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read file after reopen: %v", err)
+	}
+	if !strings.Contains(string(after2), `"key":"/c.txt"`) {
+		t.Errorf("запись не попала в файл после reopen: %q", string(after2))
+	}
+}
+
+// TestIngestUnstableWriterWarnsOnce — ревью 2 MINOR 6: сброс кулдауна после
+// ВТОРОЙ пробы — каждый повтор занятого файла больше не «первый» исход:
+// Warn [ingest_source_unstable] ровно один на серию повторов.
+func TestIngestUnstableWriterWarnsOnce(t *testing.T) {
+	p, _, _, _, _, _, _ := notifyJournalTestProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	local := filepath.Join(p.root, "warn-once.txt")
+	if err := os.WriteFile(local, patternBytes(64), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	prev := ingestWriterProbe
+	ingestWriterProbe = func(string) error {
+		return windows.ERROR_SHARING_VIOLATION
+	}
+	defer func() { ingestWriterProbe = prev }()
+
+	for pass := 0; pass < 3; pass++ {
+		if pass > 0 {
+			clock.advance(31 * time.Second) // TTL 30 с истекает — гейт пропускает
+		}
+		err := p.runIngest(context.Background(), ingestTask{fsPath: "/warn-once.txt", local: local, key: "/warn-once.txt"})
+		if !errors.Is(err, errSourceUnstable) {
+			t.Fatalf("проход %d: runIngest = %v, ожидается errSourceUnstable", pass, err)
+		}
+	}
+	if n := hook.countWarn("[ingest_source_unstable]"); n != 1 {
+		t.Errorf("Warn [ingest_source_unstable] = %d, ожидается ровно 1 (Warn-once, сброс кулдауна после второй пробы)", n)
+	}
+}
+
+// --- Ревью 3: MINOR 1 (владелец пути перерегистрируется), m15 (очистка
+// --- finalizeWarned), m02d/m14 (TryLock), m12a (мультичанк) ---
+
+// TestIngestOwnerReregisteredAfterPathLock — ревью 3 MINOR 1 (интеграция
+// пробы TestZZProbeOwnerReregistered): две задачи одного пути; задача A
+// стоит в пробе писателя, задача B — в первом запросе состояния
+// (standardGate). Ранний trackUpload B был no-op поверх живой регистрации
+// A; после захвата мьютекса пути B ПЕРЕРЕГИСТРИРУЕТСЯ владельцем
+// (trackUploadOwner, ревью 2 MINOR 5): после выхода A
+// activeUploads[key] != hA; REMOVED ставит флаг отмены владельцу и НЕ
+// подменяет намерение на OpDelete; по завершении обеих задач
+// activeUploads пуст. Мутант m04 (удалён trackUploadOwner) — красный.
+func TestIngestOwnerReregisteredAfterPathLock(t *testing.T) {
+	p, _, store, _, _, j, _ := notifyJournalTestProvider(t)
+	const name = "/owner-reg.txt"
+	local := filepath.Join(p.root, "owner-reg.txt")
+	if err := os.WriteFile(local, patternBytes(256), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	var calls atomic.Int32
+	probeA := make(chan error, 1)
+	probeB := make(chan error, 1)
+	prev := ingestWriterProbe
+	defer func() { ingestWriterProbe = prev }()
+	ingestWriterProbe = func(string) error {
+		if calls.Add(1) == 1 {
+			return <-probeA
+		}
+		return <-probeB
+	}
+	doneA := make(chan error, 1)
+	go func() { doneA <- p.runIngest(context.Background(), ingestTask{fsPath: name, local: local, key: name}) }()
+	waitFor(t, func() bool { return calls.Load() == 1 })
+	p.activeMu.Lock()
+	hA, okA := p.activeUploads[name]
+	p.activeMu.Unlock()
+	if !okA || hA == nil {
+		t.Fatalf("задача A не зарегистрирована, владея путём")
+	}
+	doneB := make(chan error, 1)
+	go func() { doneB <- p.runIngest(context.Background(), ingestTask{fsPath: name, local: local, key: name}) }()
+	gate := make(chan struct{})
+	store.mu.Lock()
+	store.standardGate = gate
+	store.standardGatePath = local
+	store.mu.Unlock()
+	probeA <- windows.ERROR_SHARING_VIOLATION
+	if err := <-doneA; !errors.Is(err, errSourceUnstable) {
+		t.Fatalf("задача A = %v, ожидается errSourceUnstable", err)
+	}
+	// Кулдаун от исхода A (30 с) не должен перекрывать попытку B —
+	// в проде replayer повторил бы после TTL; тест сокращает ожидание.
+	p.ingestBlockedReset(name)
+	registered := false
+	var hB *uploadHandle
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.activeMu.Lock()
+		hB, registered = p.activeUploads[name]
+		p.activeMu.Unlock()
+		if registered && hB != hA {
+			break
+		}
+		registered = false
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !registered {
+		t.Errorf("ожидающая задача B владеет путём, но НЕ зарегистрирована в activeUploads (trackUploadOwner снят?)")
+	}
+	p.handleLocalRemoved(local)
+	replaced := j.HasPending(OpDelete, name)
+	cancelSet := registered && hB.cancel.Load()
+	if registered && !cancelSet {
+		t.Errorf("REMOVED не поставил флаг отмены владельцу пути")
+	}
+	if replaced {
+		t.Errorf("намерение подменено OpDelete при активном владельце пути")
+	}
+	close(gate)
+	// B после снятия gate: в корректном коде видит флаг отмены (поставлен
+	// ДО закрытия gate) и выходит по pre-probe проверке с снятым
+	// намерением — probeB не вызывается (send с таймаутом: под m04 путь
+	// не зарегистрирован, REMOVED подменил намерение на OpDelete и B
+	// доходит до пробы — доставляем violation, чтобы B завершилась).
+	select {
+	case probeB <- windows.ERROR_SHARING_VIOLATION:
+	case <-time.After(2 * time.Second):
+	}
+	errB := <-doneB
+	p.activeMu.Lock()
+	left := len(p.activeUploads)
+	p.activeMu.Unlock()
+	if left != 0 {
+		t.Errorf("утечка activeUploads: len=%d после завершения обеих задач", left)
+	}
+	if errB != nil {
+		t.Errorf("задача B = %v, ожидается nil (отмена до пробы — намерение снято)", errB)
+	}
+}
+
+// TestFinalizePendingWarnOnceThenRefreshAfterCompletion — ревью 3 m15:
+// очистка finalizeWarned при УСПЕШНОЙ доведённой финализации
+// (journal.go: success clear) закреплена — эпизод 1 (занятый файл) Warn 1,
+// эпизод 2 после завершения эпизода 1 (файл освобождён) снова Warn:
+// без success clear эпизод 2 остался бы подавленным (0 Warn).
+func TestFinalizePendingWarnOnceThenRefreshAfterCompletion(t *testing.T) {
+	p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/warn-refresh.bin"
+	op := flushedOpFixture(t, p, backend, lister, name, data, mt)
+	local := localJoin(p.root, name)
+
+	// Эпизод 1: файл занят — Warn поднят.
+	br := &countingBusyRemover{path: local}
+	p.remover = br
+	if err := p.executeUploadOp(context.Background(), op); !errors.Is(err, errFinalizePending) {
+		t.Fatalf("эпизод 1 = %v, ожидается errFinalizePending", err)
+	}
+	if n := hook.countWarn("[finalize_pending]"); n != 1 {
+		t.Fatalf("Warn эпизода 1 = %d, ожидается 1", n)
+	}
+	// Повтор того же эпизода — подавлен (Warn-once).
+	if err := p.executeUploadOp(context.Background(), op); !errors.Is(err, errFinalizePending) {
+		t.Fatalf("повтор эпизода 1 = %v", err)
+	}
+	if n := hook.countWarn("[finalize_pending]"); n != 1 {
+		t.Errorf("Warn после повтора = %d, ожидается 1 (Warn-once)", n)
+	}
+
+	// Файл освобождён — эпизод 1 доведён: success clear снимает состояние.
+	br.calls.Store(0)
+	p.remover = osRemover{}
+	if err := p.executeUploadOp(context.Background(), op); err != nil {
+		t.Fatalf("доведение эпизода 1 = %v, ожидается nil", err)
+	}
+	if err := j.Ack(op); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+
+	// Эпизод 2: снова занятый файл — Warn поднят ЗАНОВО (состояние чисто).
+	if err := j.Add(flushedUploadOp(name, int64(len(data)), mt)); err != nil {
+		t.Fatalf("Add эпизода 2: %v", err)
+	}
+	op2, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция эпизода 2 не в журнале")
+	}
+	p.remover = br
+	if err := p.executeUploadOp(context.Background(), op2); !errors.Is(err, errFinalizePending) {
+		t.Fatalf("эпизод 2 = %v, ожидается errFinalizePending", err)
+	}
+	if n := hook.countWarn("[finalize_pending]"); n != 2 {
+		t.Errorf("Warn эпизода 2 = %d, ожидается 2 (success clear освежил состояние; m15)", n)
+	}
+}
+
+// TestFinalizePendingWarnStateClearedWhenOpLeaves — ревью 3 (очистки на
+// выходах мимо сайтов: локаль исчезла — перманентное снятие в
+// executeUploadOp; REMOVED → ReplaceUploadWithDelete): после ухода операции
+// пути состояние finalizeWarned пусто — новая операция получает свой Warn.
+func TestFinalizePendingWarnStateClearedWhenOpLeaves(t *testing.T) {
+	p, backend, _, _, idx, j, _, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/stale-warn.bin"
+	op := flushedOpFixture(t, p, backend, lister, name, data, mt)
+	local := localJoin(p.root, name)
+	if err := idx.Put(30, name); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	br := &countingBusyRemover{path: local}
+	p.remover = br
+
+	// Эпизод 1: занятый файл — Warn поднят.
+	if err := p.executeUploadOp(context.Background(), op); !errors.Is(err, errFinalizePending) {
+		t.Fatalf("эпизод 1 = %v, ожидается errFinalizePending", err)
+	}
+	if n := hook.countWarn("[finalize_pending]"); n != 1 {
+		t.Fatalf("Warn эпизода 1 = %d, ожидается 1", n)
+	}
+
+	// Локаль исчезла — перманентное снятие в executeUploadOp: состояние
+	// finalizeWarned очищено.
+	if err := os.Remove(local); err != nil {
+		t.Fatalf("remove local: %v", err)
+	}
+	op, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция не в журнале")
+	}
+	if err := p.executeUploadOp(context.Background(), op); !isPermanentOpError(err) {
+		t.Fatalf("executeUploadOp без локали = %v, ожидается перманентное снятие", err)
+	}
+	if err := j.Ack(op); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	p.finalizeWarnMu.Lock()
+	mapLen := len(p.finalizeWarned)
+	p.finalizeWarnMu.Unlock()
+	if mapLen != 0 {
+		t.Errorf("finalizeWarned не очищен после перманентного снятия (len=%d)", mapLen)
+	}
+
+	// Локаль и операция восстановлены, файл снова занят — эпизод 2
+	// получает свой Warn.
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("recreate local: %v", err)
+	}
+	if err := os.Chtimes(local, mt, mt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	if err := j.Add(flushedUploadOp(name, int64(len(data)), mt)); err != nil {
+		t.Fatalf("Add эпизода 2: %v", err)
+	}
+	op2, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция эпизода 2 не в журнале")
+	}
+	if err := p.executeUploadOp(context.Background(), op2); !errors.Is(err, errFinalizePending) {
+		t.Fatalf("эпизод 2 = %v, ожидается errFinalizePending", err)
+	}
+	if n := hook.countWarn("[finalize_pending]"); n != 2 {
+		t.Errorf("Warn эпизода 2 = %d, ожидается 2 (состояние очищено при уходе операции)", n)
+	}
+
+	// REMOVED → ReplaceUploadWithDelete: эпизод закрыт, состояние снова
+	// пусто, намерение заменено на OpDelete.
+	p.handleLocalRemoved(local)
+	if !j.HasPending(OpDelete, name) {
+		t.Fatal("REMOVED не заменил выгрузку на OpDelete")
+	}
+	p.finalizeWarnMu.Lock()
+	mapLen = len(p.finalizeWarned)
+	p.finalizeWarnMu.Unlock()
+	if mapLen != 0 {
+		t.Errorf("finalizeWarned не очищен после ReplaceUploadWithDelete (len=%d)", mapLen)
+	}
+}
+
+// TestJournalReplayFinalizePendingTryLockHeld — ревью 3 m02d/m14: мьютекс
+// пути занят (задача воркера выгружает путь) — финализирующий повтор
+// НЕ блокирует единственного replayer: TryLock возвращает занятость,
+// executeUploadOp немедленно отвечает errFinalizePending (пауза), операции
+// очереди (mkdir) исполняются. Мутант m02d (TryLock → «занято» = обычный
+// путь) — журнал уплотняется до 0; мутант m14 (blocking lock) — replayer
+// стоит >5 с.
+func TestJournalReplayFinalizePendingTryLockHeld(t *testing.T) {
+	p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	name := "/held-lock.bin"
+	op := flushedOpFixture(t, p, backend, lister, name, patternBytes(256), mt)
+	unlock := p.uploadPathLock(name)
+	defer unlock()
+	if err := os.Mkdir(filepath.Join(p.root, "zz-other-dir"), 0o755); err != nil {
+		t.Fatalf("mkdir local: %v", err)
+	}
+	if err := j.Add(JournalOp{Type: OpMkdir, Path: "/zz-other-dir"}); err != nil {
+		t.Fatalf("Add mkdir: %v", err)
+	}
+	cancel := startReplay(t, p)
+	defer cancel()
+	waitFor(t, func() bool { return backend.hasDir("/zz-other-dir") })
+	time.Sleep(100 * time.Millisecond)
+	if got := j.Len(); got != 1 {
+		t.Errorf("Len журнала = %d, ожидается 1 (осталась только удержанная Flushed-операция)", got)
+	}
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- p.executeUploadOp(context.Background(), op) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errFinalizePending) {
+			t.Errorf("executeUploadOp на занятом пути = %v, ожидается errFinalizePending", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("executeUploadOp заблокировался >5 с на занятом мьютексе пути")
+	}
+	_ = start
+}
+
+// gateOffsetBackend — fakeIngestBackend, чья запись порции на offset >=
+// 4 MiB (второй чанк) блокируется до закрытия gate — детерминированная
+// точка «второй чанк в записи» (ревью 3 m12a).
+type gateOffsetBackend struct {
+	*fakeIngestBackend
+	gate        chan struct{}
+	entered     chan struct{}
+	enteredFlag *atomic.Bool
+}
+
+func (b *gateOffsetBackend) wrap(f ingestFile, eno syscall.Errno) (ingestFile, syscall.Errno) {
+	if eno != 0 {
+		return f, eno
+	}
+	return &gateOffsetFile{fakeIngestFile: *f.(*fakeIngestFile), bk: b}, 0
+}
+
+func (b *gateOffsetBackend) Create(ctx meta.Context, p string) (ingestFile, syscall.Errno) {
+	f, eno := b.fakeIngestBackend.Create(ctx, p)
+	return b.wrap(f, eno)
+}
+
+func (b *gateOffsetBackend) OpenWrite(ctx meta.Context, p string) (ingestFile, syscall.Errno) {
+	f, eno := b.fakeIngestBackend.OpenWrite(ctx, p)
+	return b.wrap(f, eno)
+}
+
+type gateOffsetFile struct {
+	fakeIngestFile
+	bk *gateOffsetBackend
+}
+
+func (f *gateOffsetFile) Pwrite(ctx meta.Context, buf []byte, off int64) (int, syscall.Errno) {
+	if off >= 4<<20 {
+		f.bk.enteredFlag.Store(true)
+		select {
+		case f.bk.entered <- struct{}{}:
+		default:
+		}
+		<-f.bk.gate
+	}
+	return f.fakeIngestFile.Pwrite(ctx, buf, off)
+}
+
+// TestIngestCancelExistingEntryMultichunkAcksIntent — ревью 3 m12a:
+// REMOVED в окне записи ВТОРОГО чанка существовавшей записи — задание
+// снимается и намерение снято (ackIntent в цикле чтения).
+func TestIngestCancelExistingEntryMultichunkAcksIntent(t *testing.T) {
+	p, backend, _, _, _, j, log := notifyJournalTestProvider(t)
+	local := filepath.Join(p.root, "multi.txt")
+	data := patternBytes(8 << 20) // два с лишним чанка
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/multi.txt"] = []byte("seed")
+	backend.inodes["/multi.txt"] = 25
+	backend.mu.Unlock()
+	// Детерминированная точка: запись ВТОРОГО чанка (off >= 4 MiB)
+	// блокируется на gate — чанк-1 прошёл, версия не подтверждена.
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var enteredFlag atomic.Bool
+	bk := &gateOffsetBackend{
+		fakeIngestBackend: backend,
+		gate:              gate,
+		entered:           entered,
+		enteredFlag:       &enteredFlag,
+	}
+	p.ibackend = bk
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(context.Background(), ingestTask{fsPath: "/multi.txt", local: local, key: "/multi.txt"})
+	}()
+	waitFor(t, func() bool { return containsOp(log, "open:/multi.txt") })
+	// Create для существующей записи отвечает EEXIST и НЕ логируется;
+	// вход в OpenWrite фиксирует "open:".
+	waitFor(t, enteredFlag.Load)
+
+	// REMOVED в окне записи второго чанка.
+	p.handleLocalRemoved(local)
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil", err)
+	}
+	if containsKind(log, "flush") || containsKind(log, "truncate") {
+		t.Errorf("версия подтверждена при отмене: %v", log.kinds())
+	}
+	if got := j.Len(); got != 0 {
+		t.Fatalf("Len журнала = %d, ожидается 0 (намерение снято на отмене во втором чанке)", got)
+	}
+	// Обе порции успели записаться до отмены — контент донесён полностью
+	// (запись порций не отменяется, отменяется только подтверждение).
+	if got := backend.content("/multi.txt"); !bytes.Equal(got, data) {
+		t.Errorf("запись backend = %d байт, ожидается %d", len(got), len(data))
 	}
 }

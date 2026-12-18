@@ -89,6 +89,17 @@ const journalCompactThreshold = 1024
 // остаётся в журнале до завершения текущей).
 var errUploadInFlight = errors.New("cfprovider: upload of this path is in flight")
 
+// errFinalizePending — квитанция Flushed-операции совпала с источником и
+// записью backend, но финализация в этом проходе не доведена (файл занят при
+// удалении, пересоздание не завершилось, таймаут STANDARD-запроса,
+// транзиентный отказ backend Stat) — change fix-cfapi-replay-idempotency,
+// ревью 1 MAJOR 1: проваливаться в обычный путь runIngest НЕЛЬЗЯ (I-3:
+// перерегистрация подтверждённой версии), replayer паузирует цикл как с
+// errUploadInFlight — операция остаётся, следующий проход повторит ТОЛЬКО
+// финализацию (мотивирующий кейс D3: файл, который пользователь держит
+// открытым, не перезаливается целиком каждый проход).
+var errFinalizePending = errors.New("cfprovider: receipt matches; finalization pending")
+
 // JournalOp — одна операция над backend, ожидающая исполнения. Path —
 // путь записи в стиле fs; NewPath — цель переименования; Ino — inode
 // backend (удаление по inode, задача 6.5); IsDir — тип записи для
@@ -423,6 +434,13 @@ func (j *Journal) ReplaceUploadWithDelete(fsPath string, ino uint64) error {
 	if err := j.appendLocked(op); err != nil {
 		return err
 	}
+	// Строка upload НЕ должна оставаться на диске рядом с OpDelete (ревью 1
+	// NIT 12): после жёсткого останова resurrect-выгрузка исполнилась бы
+	// рядом с удалением. Отказ rewrite — Warn: память консистентна, файл
+	// уплотнится следующей компакцией/загрузкой.
+	if rerr := j.rewriteLocked(); rerr != nil {
+		logger.Warnf("ops journal %s: rewrite after replace %s: %v", j.path, key, rerr)
+	}
 	select {
 	case j.wake <- struct{}{}:
 	default:
@@ -648,14 +666,17 @@ func (j *Journal) compactOnLoad() error {
 }
 
 // Ops — снимок ожидающих операций в порядке добавления (FIFO исполнения:
-// вложенные mkdir — родители раньше детей).
+// вложенные mkdir — родители раньше детей). Возвращаются КОПИИ (ревью 1
+// NIT 13): replayer читает поля снапшота вне мьютекса — живые указатели
+// давали бы гонку с MarkFlushed/заменой записи.
 func (j *Journal) Ops() []*JournalOp {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	out := make([]*JournalOp, 0, len(j.order))
 	for _, key := range j.order {
 		if op, ok := j.ops[key]; ok {
-			out = append(out, op)
+			cp := *op
+			out = append(out, &cp)
 		}
 	}
 	return out
@@ -832,6 +853,7 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 			continue
 		}
 		passFailed := false
+		inFlightOnly := true // только паузные исходы (задержка не удваивается, NIT 18)
 		for _, op := range ops {
 			if ctx.Err() != nil || stopClosed(stop) {
 				return
@@ -843,6 +865,15 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 			switch {
 			case err == nil:
 				logger.Debugf("journal %s %s: executed", op.Type, op.Path)
+				if ctx.Err() != nil || stopClosed(stop) {
+					// Остановка в момент исполнения (ревью 1 MAJOR 2,
+					// спека «Намерение выгрузки в журнале»: при остановке
+					// serve операция остаётся): задача вернула nil из-за
+					// отмены ctx — недоведённая операция НЕ снимается;
+					// цикл завершится проверкой вверху.
+					logger.Debugf("journal %s %s: stop observed; not acknowledged", op.Type, op.Path)
+					continue
+				}
 				if aerr := p.journal.Ack(op); aerr != nil {
 					logger.Warnf("journal ack %s %s: %v", op.Type, op.Path, aerr)
 				}
@@ -854,6 +885,7 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 			case errors.Is(err, errNeedsDecompose):
 				// Дети поставлены перед родителем, родитель в хвосте —
 				// очередь продолжается без бэкофа и без снятия.
+				inFlightOnly = false
 			case errors.Is(err, errUploadInFlight):
 				// По пути идёт живая выгрузка (change
 				// fix-cfapi-replay-idempotency, задача 2.3): вторая задача
@@ -862,8 +894,19 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 				// завершения текущей задачи.
 				passFailed = true
 				logger.Debugf("journal %s %s: upload in flight; cycle paused", op.Type, op.Path)
+			case errors.Is(err, errFinalizePending):
+				// Квитанция совпала, финализация в этом проходе не доведена
+				// (ревью 1 MAJOR 1): данные не перезаливаются (I-3) — операция
+				// остаётся на месте (без ротации в хвост). Задержка УДВАИВАЕТСЯ
+				// до потолка (ревью 2 MINOR 1a: без backoff занятый файл давал
+				// бы проход каждую секунду бесконечно); Warn исхода — один на
+				// операцию на сайте обнаружения (см. finalizeFlushedOp).
+				passFailed = true
+				inFlightOnly = false
+				logger.Debugf("journal %s %s: finalization pending; cycle paused", op.Type, op.Path)
 			default:
 				passFailed = true
+				inFlightOnly = false
 				p.journal.RotateToTail(op.Key())
 				rotations[op.Key()]++
 				if rotations[op.Key()] >= journalMaxRotations {
@@ -871,7 +914,14 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 					skip[op.Key()] = true
 					continue
 				}
-				logger.Warnf("journal %s %s: %v; moved to tail; retrying", op.Type, op.Path, err)
+				// Отмена во время исполнения классифицируется stuck
+				// (read-budget) — Warn «moved to tail» при штатном останове
+				// вводит в заблуждение (ревью 2 NIT 14): гасим в Debug.
+				if ctx.Err() != nil || stopClosed(stop) {
+					logger.Debugf("journal %s %s: %v; stop observed; retry deferred", op.Type, op.Path, err)
+				} else {
+					logger.Warnf("journal %s %s: %v; moved to tail; retrying", op.Type, op.Path, err)
+				}
 			}
 		}
 		// Порог строк между компакциями (change fix-cfapi-replay-idempotency,
@@ -886,9 +936,15 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 			if !p.sleepJournal(ctx, stop, delay) {
 				return
 			}
-			delay *= 2
-			if delay > p.journalRetryMax {
-				delay = p.journalRetryMax
+			// Паузные исходы (идущая выгрузка/недоведённая финализация) не
+			// удваивают задержку — повтор сразу с базовой паузой (ревью 1
+			// NIT 18: выгрузка завершится — операция исполнится на следующем
+			// проходе без ожидания 30 с).
+			if !inFlightOnly {
+				delay *= 2
+				if delay > p.journalRetryMax {
+					delay = p.journalRetryMax
+				}
 			}
 			continue
 		}
@@ -938,8 +994,9 @@ func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 	// → backendPathOf»): legacy-запись журнала с lower-путём известной
 	// записи создала бы lower-двойника в backend; новая (неизвестная
 	// индексу) — регистр записи в журнале verbatim. Ключ задачи — lower.
-	snap := *op // Ops() отдаёт живой указатель — поля решения читаются из
-	// одной копии (ревью финал NIT) и из живой копии Pending под j.mu ниже.
+	snap := *op // стабильный снимок на проход (Ops() отдаёт копии — replay 2/2;
+	// здесь — вторая защита от живых чтений): поля решения читаются из одной
+	// копии (ревью финал NIT) и из живой копии Pending под j.mu ниже.
 	fsPath := p.backendPathOf(snap.Path)
 	local := localJoin(p.root, fsPath)
 	key := strings.ToLower(fsPath)
@@ -953,6 +1010,10 @@ func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 		if !os.IsNotExist(err) {
 			return err
 		}
+		// Операция снята перманентно — эпизод ожидания финализации
+		// завершён (replay 2/2, ревью 2 NIT: иначе новая операция пути
+		// получила бы 0 Warn).
+		p.clearFinalizePendingWarn(strings.ToLower(fsPath))
 		// Живая операция перечитывается под j.mu (change fix-cfapi-write-
 		// meta-create, ревью M2): снимок прохода мог уступить MarkFlushed
 		// воркера (Flushed=false в снапшоте, true в актуальной записи) —
@@ -979,7 +1040,13 @@ func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 			return err
 		}
 		// Квитанция не совпала с источником/записью — обычный путь ниже
-		// (файл или запись изменились после подтверждения).
+		// (файл или запись изменились после подтверждения); якорь mtime
+		// квитанции — для гварда регресса (ревью 1 MINOR 5).
+		task := ingestTask{fsPath: fsPath, local: local, key: key, origin: originReplay}
+		if snap.SrcMtimeNs != 0 { // якорь mtime — из снимка (не живой указатель, ревью финал)
+			task.receiptMtime = time.Unix(0, snap.SrcMtimeNs)
+		}
+		return p.runIngest(ctx, task)
 	}
 	return p.runIngest(ctx, ingestTask{fsPath: fsPath, local: local, key: key, origin: originReplay})
 }
@@ -1030,44 +1097,110 @@ func (p *Provider) retireUnconfirmedUpload(ctx context.Context, fsPath string) e
 // fix-cfapi-replay-idempotency, задача 4.3/D3, Execution Flow 2): размер
 // записи backend, размер и mtime локального файла совпали с квитанцией —
 // Create/OpenWrite/Pwrite/Truncate/Flush не вызываются, выполняется только
-// финализация. true — повтор исполнен (nil — вызывающий Ack'ает; err —
-// транзиентный отказ финализации, replayer повторит); false — квитанция не
-// совпала (обычный путь runIngest).
+// финализация (инвариант I-3). Сериализация с воркером того же пути —
+// uploadPathTryLock БЕЗ ожидания (ревью 2 NIT 12: remove+recreate не должен
+// идти параллельно задаче воркера; мьютекс занят — пауза-проход
+// errFinalizePending, единственный replayer не блокируется на всю выгрузку
+// воркера). Итог:
+//
+//	(true, nil)               — финализация доведена (вызывающий Ack'ает);
+//	(true, errFinalizePending) — квитанция совпала, а финализация в этом
+//	проходе не доведена (файл занят, таймаут состояния, транзиентный Stat,
+//	пересоздание не завершилось) — replayer паузирует цикл С УДВОЕНИЕМ
+//	задержки до потолка (ревью 2 MINOR 1a), операция остаётся, следующий
+//	проход повторит ТОЛЬКО финализацию; Warn исхода — один на операцию
+//	(ревью 2 MINOR 1b), повторы — Debug; удаление занятого файла — ОДНА
+//	попытка без ретраев (ревью 2 MINOR 1c: replayer не держится 7,5 с);
+//	(true, err) — иной отказ финализации (replayer повторит);
+//	(false, nil) — квитанция НЕ совпала (источник или запись изменились) —
+//	обычный путь runIngest под гвардами источника.
 func (p *Provider) finalizeFlushedOp(ctx context.Context, op *JournalOp, fsPath, local string) (bool, error) {
+	key := strings.ToLower(fsPath)
 	be, beErr := p.backendEntryStat(ctx, fsPath)
 	if beErr != nil || be.IsDir || be.Size != op.Size {
+		p.clearFinalizePendingWarn(key) // эпизод завершён — квитанция не совпала
 		return false, nil
 	}
 	fi, lerr := os.Lstat(local)
 	if lerr != nil || fi.Size() != op.Size || fi.ModTime().UnixNano() != op.SrcMtimeNs {
+		p.clearFinalizePendingWarn(key)
 		return false, nil
+	}
+	// Квитанция совпала: дальше — только финализация. Сериализация с
+	// воркером пути БЕЗ ожидания (ревью 2 NIT 12): воркер, стартовавший
+	// между проверкой in-flight и захватом, не должен держать единственного
+	// replayer на всю выгрузку — занято: пауза, следующий проход повторит.
+	if unlock := p.uploadPathTryLock(key); unlock != nil {
+		defer unlock()
+	} else {
+		return true, errFinalizePending
 	}
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
 	ino, isDir, serr := p.ibackend.Stat(mctx, fsPath)
 	if serr != 0 || isDir || ino == 0 {
-		return false, nil
+		// Транзиентный отказ/недоказанная запись backend — повтор прохода;
+		// обычный путь здесь перезаписал бы подтверждённую версию (I-3).
+		p.warnFinalizePendingOnce(key, "backend-stat", serr)
+		return true, errFinalizePending
 	}
 	isPlaceholder, _, _, _, _, qerr := p.boundedSyncState(ctx, local)
 	if qerr != nil {
 		if errors.Is(qerr, errStateQueryTimeout) {
-			// Состояние не доказано (таймаут) — обычный путь (гейты
-			// runIngest обработают таймаут по своим правилам).
-			return false, nil
+			// Состояние не доказано (таймаут): обычный путь ушёл бы в гейт
+			// known-record-timeout, который СНЯЛ бы операцию с квитанцией
+			// (ревью 1 MAJOR 1) — повтор прохода вместо этого.
+			p.warnFinalizePendingOnce(key, "state-timeout", qerr)
+			return true, errFinalizePending
 		}
 		// Определённый ответ «не плейсхолдер» (plain-источник: финализация
 		// оборвана до замены) — финализация replace-after-upload.
 		isPlaceholder = false
 	}
-	logger.Infof("journal upload %s: flushed receipt matches; finalizing without upload [journal_upload_noop]", fsPath)
-	task := ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath), origin: originReplay}
+	task := ingestTask{fsPath: fsPath, local: local, key: key, origin: originReplay, finalizeSingleRemove: true}
 	completed, err := p.finalizeIngest(ctx, task, isPlaceholder, ino, op.Size, time.Unix(0, op.SrcMtimeNs), fi)
 	if err != nil {
 		return true, err
 	}
-	// completed=false (замена не доведена: файл изменён/занят/исчез):
-	// операция с квитанцией остаётся — следующий повтор разберёт по факту.
-	return completed, nil
+	// Маркер journal_upload_noop: Info — только когда финализация ДОведена
+	// (ревью 2 NIT: текст «finalizing without upload» на каждом проходе
+	// недоведённой замены обещал то, чего не было); недоведённая — Debug.
+	if completed {
+		logger.Infof("journal upload %s: flushed receipt matches; finalized without upload [journal_upload_noop]", fsPath)
+		p.clearFinalizePendingWarn(key)
+		return true, nil
+	}
+	logger.Debugf("journal upload %s: flushed receipt matches; finalization not completed yet [journal_upload_noop]", fsPath)
+	// Замена не доведена (файл занят при удалении/пересоздание не
+	// завершилось/изменился в окне): данные в backend подтверждены и
+	// совпадают с квитанцией — перезаливать нельзя (I-3, ревью 1
+	// MAJOR 1); транзиентная пауза, операция остаётся (Warn исхода
+	// уже поднят на сайте обнаружения — remove-busy).
+	return true, errFinalizePending
+}
+
+// warnFinalizePendingOnce — Warn исхода «финализация не доведена» ОДИН раз
+// на операцию (ключ пути), повторы — Debug (ревью 2 MINOR 1b: занятый файл
+// не должен давать Warn + Info каждый проход бесконечно). Состояние
+// снимается, когда финализация доведена или квитанция перестала совпадать.
+func (p *Provider) warnFinalizePendingOnce(key, reason string, cause error) {
+	p.finalizeWarnMu.Lock()
+	warned := p.finalizeWarned[key]
+	p.finalizeWarned[key] = true
+	p.finalizeWarnMu.Unlock()
+	msg := fmt.Sprintf("journal upload %s: finalization pending (reason=%s, detail=%v); will retry [finalize_pending]", key, reason, cause)
+	if warned {
+		logger.Debug(msg)
+	} else {
+		logger.Warn(msg)
+	}
+}
+
+// clearFinalizePendingWarn — конец эпизода ожидания финализации.
+func (p *Provider) clearFinalizePendingWarn(key string) {
+	p.finalizeWarnMu.Lock()
+	delete(p.finalizeWarned, key)
+	p.finalizeWarnMu.Unlock()
 }
 
 // permanentJournalErrno — errno перманентных отказов backend-операций:
