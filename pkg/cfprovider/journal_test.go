@@ -26,9 +26,12 @@
 package cfprovider
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -37,6 +40,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/sirupsen/logrus"
 )
 
 // TestJournalAddAckReload — базовый контракт журнала: Add с дедупликацией
@@ -75,23 +79,25 @@ func TestJournalAddAckReload(t *testing.T) {
 			t.Errorf("Ops[%d].Key = %q, ожидается %q (FIFO)", i, ops[i].Key(), w)
 		}
 	}
-	// Формат строки: JSONL с полями type/path (+ts).
+	// Формат строки: JSONL с полями type/path (+ts). Идемпотентный append
+	// (change fix-cfapi-replay-idempotency, задача 1.1): повтор Add того же
+	// ключа с тем же содержимым строку НЕ добавляет — на диске 4 строки.
 	b, err := os.ReadFile(filepath.Join(dir, opsJournalName))
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	if len(lines) != 5 { // дедупликация — append всё равно пишет новую строку
-		t.Fatalf("строк в файле = %d, ожидается 5 (append до compaction)", len(lines))
+	if len(lines) != 4 {
+		t.Fatalf("строк в файле = %d, ожидается 4 (идемпотентный append: дубль /b.txt не пишется)", len(lines))
 	}
 	if !strings.Contains(lines[0], `"type":"delete"`) || !strings.Contains(lines[0], `"path":"/a.txt"`) || !strings.Contains(lines[0], `"ino":42`) {
 		t.Errorf("первая строка без type/path/ino: %q", lines[0])
 	}
-	if !strings.Contains(lines[4], `"new_path":"/c2"`) || !strings.Contains(lines[4], `"is_dir":true`) {
-		t.Errorf("строка rename без new_path/is_dir: %q", lines[4])
+	if !strings.Contains(lines[3], `"new_path":"/c2"`) || !strings.Contains(lines[3], `"is_dir":true`) {
+		t.Errorf("строка rename без new_path/is_dir: %q", lines[3])
 	}
 
-	// Ack: операция снята, файл переуплотнён (3 строк вместо 5).
+	// Ack: операция снята, файл переуплотнён (3 строк вместо 4).
 	opsSnapshot := j.Ops()
 	if err := j.Ack(opsSnapshot[0]); err != nil {
 		t.Fatalf("Ack: %v", err)
@@ -862,6 +868,522 @@ func TestPermanentJournalErrnoExdev(t *testing.T) {
 	}
 	if permanentJournalErrno(syscall.EIO) {
 		t.Fatal("EIO классифицирован перманентным — недоступный hub должен ретраиться")
+	}
+}
+
+// --- change fix-cfapi-replay-idempotency: идемпотентность журнала на диске,
+// --- намерение выгрузки, финализирующий повтор, гвард регресса ---
+
+// countJournalLines — число строк в файле журнала (помощник тестов
+// идемпотентности на диске, change fix-cfapi-replay-idempotency, группа 1).
+func countJournalLines(t *testing.T, j *Journal) int {
+	t.Helper()
+	b, err := os.ReadFile(j.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatalf("ReadFile %s: %v", j.path, err)
+	}
+	s := strings.TrimRight(string(b), "\n")
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// TestJournalAddDuplicateKeySingleLine — задача 1.1: N (N ≥ 2) вызовов Add
+// с тем же ключом и содержимым дают в файле ОДНУ строку (идемпотентный
+// append, D4) при Len() == 1; изменение содержимого (квитанция) строку
+// дописывает.
+func TestJournalAddDuplicateKeySingleLine(t *testing.T) {
+	j, err := NewJournal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	defer j.Close()
+	op := JournalOp{Type: OpUpload, Path: "/dup.txt"}
+	for i := 0; i < 5; i++ {
+		if err := j.Add(op); err != nil {
+			t.Fatalf("Add #%d: %v", i, err)
+		}
+	}
+	if got := j.Len(); got != 1 {
+		t.Fatalf("Len = %d, ожидается 1", got)
+	}
+	if n := countJournalLines(t, j); n != 1 {
+		t.Errorf("строк в файле = %d, ожидается 1 (повторы того же содержимого не пишутся)", n)
+	}
+	// Изменение содержимого (поля кроме Ts) — строка дописывается.
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/dup.txt", NewPath: "/dup2.txt"}); err != nil {
+		t.Fatalf("Add changed: %v", err)
+	}
+	if n := countJournalLines(t, j); n != 2 {
+		t.Errorf("строк после изменения содержимого = %d, ожидается 2", n)
+	}
+	// Повтор прежнего содержимого: последняя строка ключа на диске — версия
+	// с NewPath, содержимое отличается — строка дописывается (дедупликация
+	// сверяется с ПОСЛЕДНЕЙ строкой ключа, design.md D4).
+	if err := j.Add(op); err != nil {
+		t.Fatalf("Add back: %v", err)
+	}
+	if n := countJournalLines(t, j); n != 3 {
+		t.Errorf("строк после возврата прежнего содержимого = %d, ожидается 3", n)
+	}
+	// И повтор текущего содержимого — снова не пишется.
+	if err := j.Add(op); err != nil {
+		t.Fatalf("Add repeat: %v", err)
+	}
+	if n := countJournalLines(t, j); n != 3 {
+		t.Errorf("строк после повтора текущего содержимого = %d, ожидается 3", n)
+	}
+}
+
+// TestJournalLoadCompactsDuplicates — задача 1.2 (сценарий «Загрузка файла с
+// дублями»): файл с 214 606 строками upload на 290 ключах и битой строкой
+// загружается в 290 операций, после NewJournal в файле 290 строк, в логе
+// маркер journal_load_compact.
+func TestJournalLoadCompactsDuplicates(t *testing.T) {
+	dir := t.TempDir()
+	const keys = 290
+	const lines = 214606
+	keyPaths := make([]string, keys)
+	lineStrs := make([]string, keys)
+	for i := 0; i < keys; i++ {
+		keyPaths[i] = fmt.Sprintf("/k%03d.txt", i)
+		lineStrs[i] = fmt.Sprintf(`{"type":"upload","path":%q,"ts":%d}`, keyPaths[i], i+1)
+	}
+	var sb strings.Builder
+	sb.Grow((lines + 1) * 48)
+	for i := 0; i < lines; i++ {
+		sb.WriteString(lineStrs[i%keys])
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("not-json-at-all\n") // битая строка (обрыв/повреждение)
+	if err := os.WriteFile(filepath.Join(dir, opsJournalName), []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	j, err := NewJournal(dir)
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	defer j.Close()
+
+	if got := j.Len(); got != keys {
+		t.Fatalf("Len = %d, ожидается %d операций", got, keys)
+	}
+	if n := countJournalLines(t, j); n != keys {
+		t.Errorf("строк в файле после загрузки = %d, ожидается %d (компакция при загрузке)", n, keys)
+	}
+	if c := hook.count("journal_load_compact"); c < 1 {
+		t.Errorf("маркеров journal_load_compact = %d, ожидается >= 1", c)
+	}
+	ops := j.Ops()
+	if ops[0].Key() != OpUpload+":"+keyPaths[0] || ops[keys-1].Key() != OpUpload+":"+keyPaths[keys-1] {
+		t.Errorf("порядок операций нарушен: первый %q, последний %q", ops[0].Key(), ops[keys-1].Key())
+	}
+}
+
+// TestJournalCompactThresholdBoundsLines — задача 1.3 (сценарий «Порог
+// строк»): после принудительного превышения порога файл содержит по одной
+// строке на ожидающую операцию (компакция в цикле replayer'а).
+func TestJournalCompactThresholdBoundsLines(t *testing.T) {
+	p, backend, _, _, _, j, _, clock := newJournalTestProvider(t)
+	local1 := filepath.Join(p.root, "thr1.txt")
+	local2 := filepath.Join(p.root, "thr2.txt")
+	for _, lp := range []string{local1, local2} {
+		if err := os.WriteFile(lp, []byte("data"), 0o644); err != nil {
+			t.Fatalf("write local: %v", err)
+		}
+	}
+	backend.mu.Lock()
+	backend.flushErr = syscall.EIO // операции отказывают — остаются ожидающими
+	backend.mu.Unlock()
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/thr1.txt"}); err != nil {
+		t.Fatalf("Add thr1: %v", err)
+	}
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/thr2.txt"}); err != nil {
+		t.Fatalf("Add thr2: %v", err)
+	}
+	// Принудительное превышение порога (строки дописаны «прежде»).
+	j.mu.Lock()
+	j.linesSinceCompact = journalCompactThreshold + 1
+	j.mu.Unlock()
+
+	cancel := startReplay(t, p)
+	defer cancel()
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return j.LinesSinceCompact() == 0 })
+
+	if got := j.Len(); got != 2 {
+		t.Fatalf("Len = %d, ожидается 2 (операции остались ожидающими)", got)
+	}
+	if n := countJournalLines(t, j); n != 2 {
+		t.Errorf("строк в файле = %d, ожидается 2 (по одной на ожидающую операцию)", n)
+	}
+}
+
+// TestJournalReplayFailuresDoNotGrowFile — задача 1.3 (сценарий «N отказов —
+// одна строка»): отказующая операция при N повторах replayer'а даёт одну
+// строку на ключ (идемпотентный append вместо «строка на попытку»);
+// восстановление доводит операции и уплотняет файл до пустого.
+func TestJournalReplayFailuresDoNotGrowFile(t *testing.T) {
+	p, backend, _, _, _, j, _, clock := newJournalTestProvider(t)
+	for _, name := range []string{"/fail1.txt", "/fail2.txt"} {
+		if err := os.WriteFile(filepath.Join(p.root, strings.TrimPrefix(name, "/")), []byte("data"), 0o644); err != nil {
+			t.Fatalf("write local: %v", err)
+		}
+		if err := j.Add(JournalOp{Type: OpUpload, Path: name}); err != nil {
+			t.Fatalf("Add %s: %v", name, err)
+		}
+	}
+	backend.mu.Lock()
+	backend.flushErr = syscall.EIO // hub недоступен: Flush отказывает
+	backend.mu.Unlock()
+
+	cancel := startReplay(t, p)
+	defer cancel()
+	for i := 0; i < 12; i++ {
+		clock.advance(time.Second) // серия проходов replayer'а с отказами
+	}
+	if n := countJournalLines(t, j); n != 2 {
+		t.Errorf("строк в файле после N отказов = %d, ожидается 2 (по одной на ключ)", n)
+	}
+	if got := j.Len(); got != 2 {
+		t.Errorf("Len = %d, ожидается 2", got)
+	}
+
+	// Восстановление: операции исполняются, журнал уплотняется до пустого.
+	backend.mu.Lock()
+	backend.flushErr = 0
+	backend.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		clock.advance(time.Second)
+	}
+	waitFor(t, func() bool { return j.Len() == 0 })
+	if n := countJournalLines(t, j); n != 0 {
+		t.Errorf("строк в файле после восстановления = %d, ожидается 0", n)
+	}
+}
+
+// TestJournalReplaySkipsInFlightUpload — задача 2.3 (сценарий «Replayer и
+// идущая выгрузка»): replayer выбирает OpUpload пути с идущей выгрузкой —
+// вторая задача не запускается (errUploadInFlight — пауза цикла), Warn
+// «moved to tail» и счётчик ротаций не используются, операция остаётся;
+// после завершения выгрузки снимается её же задачей.
+func TestJournalReplaySkipsInFlightUpload(t *testing.T) {
+	p, backend, _, _, _, j, log, clock := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	local := filepath.Join(p.root, "inflight.txt")
+	data := patternBytes(64)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	wg := make(chan struct{})
+	backend.mu.Lock()
+	backend.writeGate = wg // первая запись блокируется — выгрузка «в полёте»
+	backend.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runIngest(context.Background(), ingestTask{fsPath: "/inflight.txt", local: local, key: "/inflight.txt"})
+	}()
+	waitFor(t, func() bool { return containsKind(log, "create") })
+
+	cancel := startReplay(t, p)
+	defer cancel()
+	// Пауза цикла replayer'а логируется Debug'ом (design.md Execution Flow 2)
+	// — тест поднимает уровень логгера для наблюдаемости.
+	prevLevel := logger.Level
+	logger.SetLevel(logrus.DebugLevel)
+	defer logger.SetLevel(prevLevel)
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return hook.count("upload in flight") >= 1 })
+
+	if n := backend.creates; n != 1 {
+		t.Errorf("creates = %d, ожидается 1 (вторая задача выгрузки не запускается)", n)
+	}
+	if got := j.Len(); got != 1 {
+		t.Errorf("Len журнала = %d, ожидается 1 (операция остаётся)", got)
+	}
+	if c := hook.count("moved to tail"); c != 0 {
+		t.Errorf("Warn «moved to tail» = %d, ожидается 0 (errUploadInFlight — пауза без ротаций)", c)
+	}
+
+	// Выгрузка завершается — операция снимается её же задачей.
+	close(wg)
+	if err := <-done; err != nil {
+		t.Fatalf("runIngest = %v, ожидается nil", err)
+	}
+	waitFor(t, func() bool { return j.Len() == 0 })
+	if n := backend.creates; n != 1 {
+		t.Errorf("creates после завершения = %d, ожидается 1 (повторной выгрузки не было)", n)
+	}
+}
+
+// TestJournalReplayShorterStaleSourceRefused — задача 4.1 (сценарий «Replay с
+// коротким устаревшим источником»): повтор журнала с источником короче записи
+// backend и не новее её по mtime снимается без записи в backend; в логе Warn
+// с путём и маркером upload-guard-refused reason=version-regression.
+func TestJournalReplayShorterStaleSourceRefused(t *testing.T) {
+	p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	p.backend = &fakeBackend{dirs: map[string][]BackendEntry{
+		"/": {{Name: "stale.bin", Inode: 21, Size: 1 << 30, MtimeSec: 100, MtimeNsec: 0}},
+	}}
+	local := filepath.Join(p.root, "stale.bin")
+	if err := os.WriteFile(local, patternBytes(1<<26), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	mt := time.Unix(99, 0)
+	if err := os.Chtimes(local, mt, mt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/stale.bin"] = patternBytes(1 << 20)
+	backend.inodes["/stale.bin"] = 21
+	backend.mu.Unlock()
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/stale.bin"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	if err := p.executeUploadOp(context.Background(), j.Ops()[0]); err != nil {
+		t.Fatalf("executeUploadOp = %v, ожидается nil (гвард снимает без отказа)", err)
+	}
+	if got := j.Len(); got != 0 {
+		t.Errorf("Len журнала = %d, ожидается 0 (операция снята с учёта)", got)
+	}
+	if n := backend.creates + backend.opens; n != 0 {
+		t.Errorf("Create/OpenWrite вызваны: %d, ожидается 0 (без записи в backend)", n)
+	}
+	if got := len(backend.content("/stale.bin")); got != 1<<20 {
+		t.Errorf("размер записи backend = %d, ожидается %d (не тронута)", got, 1<<20)
+	}
+	if c := hook.count("upload-guard-refused reason=version-regression"); c != 1 {
+		t.Errorf("маркеров version-regression = %d, ожидается 1", c)
+	}
+	if c := hook.count("/stale.bin"); c < 1 {
+		t.Errorf("путь отсутствует в строке отказа")
+	}
+}
+
+// TestJournalReplayLongerSourceUploads — задача 4.1 (сценарий «Replay
+// достраивает частичную регистрацию»): источник длиннее записи backend —
+// выгрузка выполняется, запись получает размер источника.
+func TestJournalReplayLongerSourceUploads(t *testing.T) {
+	p, backend, _, fstore, _, j, _, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	p.backend = &fakeBackend{dirs: map[string][]BackendEntry{
+		"/": {{Name: "longer.bin", Inode: 22, Size: 1 << 20, MtimeSec: 100, MtimeNsec: 0}},
+	}}
+	local := filepath.Join(p.root, "longer.bin")
+	data := patternBytes(1 << 22)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/longer.bin"] = patternBytes(1 << 20) // частичная регистрация
+	backend.inodes["/longer.bin"] = 22
+	backend.mu.Unlock()
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/longer.bin"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	if err := p.executeUploadOp(context.Background(), j.Ops()[0]); err != nil {
+		t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+	}
+	waitFor(t, func() bool { return j.Len() == 0 })
+	if got := backend.content("/longer.bin"); !bytes.Equal(got, data) {
+		t.Errorf("запись backend = %d байт, ожидается %d (достроена)", len(got), len(data))
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1 (финализация выполнена)", n)
+	}
+	if c := hook.count("version-regression"); c != 0 {
+		t.Errorf("маркер version-regression при длинном источнике: %d, ожидается 0", c)
+	}
+}
+
+// flushedOpFixture — стенд «оборванная финализация»: запись backend с
+// подтверждённым содержимым, локальный файл с метаданными квитанции,
+// операция журнала с квитанцией (Flushed). Возвращает операцию для повтора.
+func flushedOpFixture(t *testing.T, p *Provider, backend *fakeIngestBackend, lister *fakeBackend, name string, data []byte, mt time.Time) *JournalOp {
+	t.Helper()
+	backend.mu.Lock()
+	backend.files[name] = append([]byte(nil), data...)
+	backend.inodes[name] = 30
+	backend.mu.Unlock()
+	base := path.Base(name)
+	dir := path.Dir(name)
+	lister.dirs[dir] = append(lister.dirs[dir], BackendEntry{Name: base, Inode: 30, Size: int64(len(data)), MtimeSec: 1700000100, MtimeNsec: 0})
+	local := localJoin(p.root, name)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	if err := os.Chtimes(local, mt, mt); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	op := flushedUploadOp(name, int64(len(data)), mt)
+	if err := p.journal.Add(op); err != nil {
+		t.Fatalf("Add flushed op: %v", err)
+	}
+	// Снимок с присвоенным Add'ом Ts (гвард Ack сличает ts снапшота).
+	added, ok := p.journal.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("flushed-операция не в журнале")
+	}
+	return added
+}
+
+// TestJournalReplayFlushedOpFinalizesWithoutUpload — задача 4.3 (сценарий
+// «Финализация не завершена до остановки», «Обрыв выгрузки»): replay
+// операции с квитанцией при совпадении источника и записи backend не
+// вызывает Create/OpenWrite/Pwrite/Truncate/Flush — только финализацию;
+// операция снимается с учёта.
+func TestJournalReplayFlushedOpFinalizesWithoutUpload(t *testing.T) {
+	p, backend, _, fstore, _, j, log, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	op := flushedOpFixture(t, p, backend, lister, "/fl.txt", data, mt)
+
+	opsBefore := log.snapshot()
+	convertsBefore := len(fstore.convertCalls())
+	if err := p.executeUploadOp(context.Background(), op); err != nil {
+		t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+	}
+	delta := log.snapshot()[len(opsBefore):]
+	for _, k := range delta {
+		if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+			t.Errorf("обращение записи к backend при финализирующем повторе: %q", k)
+		}
+	}
+	if n := len(fstore.convertCalls()) - convertsBefore; n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1 (финализация выполнена)", n)
+	}
+	if c := hook.count("journal_upload_noop"); c < 1 {
+		t.Errorf("маркеров journal_upload_noop = %d, ожидается >= 1", c)
+	}
+	// Повтор исполнен — операция снимается с учёта.
+	if err := j.Ack(op); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if got := j.Len(); got != 0 {
+		t.Errorf("Len журнала = %d, ожидается 0", got)
+	}
+}
+
+// TestJournalReplaySecondPassNoop — задача 4.3 (сценарий «Второй проход»):
+// повтор операции с квитанцией после завершённой финализации — обращений
+// записи к backend нет, новых строк в журнале нет, маркер
+// journal_upload_noop.
+func TestJournalReplaySecondPassNoop(t *testing.T) {
+	p, backend, store, fstore, _, j, log, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/noop.bin"
+	_ = flushedOpFixture(t, p, backend, lister, name, data, mt)
+	local := localJoin(p.root, name)
+	// Модель фильтра: после завершённой финализации путь — плейсхолдер
+	// in-sync с приведённым объявленным размером.
+	store.setStandard(local, cfapi.InSyncStateInSync)
+	store.setFacts(local, placeholderFacts{Declared: int64(len(data)), InSync: true})
+	fstore.local[local] = true
+
+	// Проход 1: финализирующий повтор завершает финализацию.
+	op, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция с квитанцией не в журнале")
+	}
+	if err := p.executeUploadOp(context.Background(), op); err != nil {
+		t.Fatalf("проход 1: executeUploadOp = %v", err)
+	}
+	if err := j.Ack(op); err != nil {
+		t.Fatalf("проход 1: Ack: %v", err)
+	}
+	if n := len(fstore.convertCalls()); n != 0 {
+		t.Errorf("проход 1: конверсий = %d, ожидается 0 (путь уже плейсхолдер — SetInSync)", n)
+	}
+
+	// Проход 2: операция осталась в журнале (оборван между финализацией и
+	// Ack) — ни одного обращения записи к backend, новых строк нет.
+	if err := j.Add(flushedUploadOp(name, int64(len(data)), mt)); err != nil {
+		t.Fatalf("проход 2: Add: %v", err)
+	}
+	op2, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("проход 2: операция не в журнале")
+	}
+	deltaStart := len(log.snapshot())
+	if err := p.executeUploadOp(context.Background(), op2); err != nil {
+		t.Fatalf("проход 2: executeUploadOp = %v", err)
+	}
+	if err := j.Ack(op2); err != nil {
+		t.Fatalf("проход 2: Ack: %v", err)
+	}
+	for _, k := range log.snapshot()[deltaStart:] {
+		if kind := strings.SplitN(k, ":", 2)[0]; kind == "create" || kind == "open" || kind == "write" || kind == "truncate" || kind == "flush" {
+			t.Errorf("проход 2: обращение записи к backend: %q", k)
+		}
+	}
+	if got := countJournalLines(t, j); got != 0 {
+		t.Errorf("строк в файле после второго прохода = %d, ожидается 0", got)
+	}
+	if c := hook.count("journal_upload_noop"); c < 2 {
+		t.Errorf("маркеров journal_upload_noop = %d, ожидается >= 2 (по одному на проход)", c)
+	}
+}
+
+// TestJournalReplayFlushedOpChangedSourceUploads — задача 4.3 (сценарии
+// «Файл изменён после подтверждения»/«Запись backend изменилась»): квитанция
+// не совпала с источником — обычный путь выгрузки под гвардами (данные
+// пишутся заново).
+func TestJournalReplayFlushedOpChangedSourceUploads(t *testing.T) {
+	p, backend, _, fstore, _, j, _, _ := newJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+	p.backend = lister
+	mt := time.Unix(1700000100, 500)
+	data := patternBytes(256)
+	name := "/changed.bin"
+	_ = flushedOpFixture(t, p, backend, lister, name, data, mt)
+	// Источник изменён после подтверждения: размер отличен от квитанции.
+	newData := patternBytes(512)
+	local := localJoin(p.root, name)
+	if err := os.WriteFile(local, newData, 0o644); err != nil {
+		t.Fatalf("write changed local: %v", err)
+	}
+
+	op, ok := j.Pending(OpUpload, name)
+	if !ok {
+		t.Fatal("операция с квитанцией не в журнале")
+	}
+	if err := p.executeUploadOp(context.Background(), op); err != nil {
+		t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+	}
+	waitFor(t, func() bool { return j.Len() == 0 })
+	if got := backend.content(name); !bytes.Equal(got, newData) {
+		t.Errorf("запись backend = %d байт, ожидается %d (обычный путь выгрузки)", len(got), len(newData))
+	}
+	if n := len(fstore.convertCalls()); n != 1 {
+		t.Errorf("конверсий = %d, ожидается 1", n)
+	}
+	if c := hook.count("journal_upload_noop"); c != 0 {
+		t.Errorf("маркер journal_upload_noop при обычном пути: %d, ожидается 0", c)
 	}
 }
 

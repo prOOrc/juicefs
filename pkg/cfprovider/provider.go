@@ -424,6 +424,25 @@ func (p *Provider) WithJournal(j *Journal) *Provider {
 	return p
 }
 
+// WithNeedsResizeFile подключает файл регистра незакоммиченных FETCH-гидраций
+// (change fix-cfapi-replay-idempotency, задача 5.2/D6; serve вызывает после
+// WithJournal с путём NeedsResizeJournalPath(stateDir)): гвард «эхо откатанной
+// гидрации» восстанавливается при старте и действует после жёсткого
+// рестарта. Отказ подключения — Warn, регистр продолжает работать в памяти
+// (как до change'а). Пустой путь — no-op (режим без каталога состояния).
+func (p *Provider) WithNeedsResizeFile(path string) *Provider {
+	if path == "" {
+		return p
+	}
+	if p.needsResize == nil {
+		p.needsResize = newNeedsResizeRegistry(needsResizeTTL)
+	}
+	if err := p.needsResize.attachFile(path); err != nil {
+		logger.Warnf("needsresize journal %s unavailable; registry stays in memory: %v", path, err)
+	}
+	return p
+}
+
 // WithData подключает data path (design.md Integration Points): fs.FileSystem
 // поверх meta+chunk и индекс плейсхолдеров. Только после этого Start
 // запускает наполнение и маркер готовности; без data path провайдер работает

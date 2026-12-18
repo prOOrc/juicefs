@@ -182,6 +182,44 @@ var errSourceBlocked = errors.New("cfprovider: upload source blocked by another 
 // пути активен. Транзиентный: replayer повторяет.
 var errSourceStuck = errors.New("cfprovider: upload source stuck in a hung call")
 
+// errSourceUnstable — исход «источник нестабилен, версия не подтверждается»
+// (change fix-cfapi-replay-idempotency, задача 3.1/D1, инвариант I-1/I-8):
+// проба «нет писателя» отказала до или после чтения либо размер/mtime
+// источника изменились за время чтения. Truncate/Flush не вызываются —
+// частичная версия не подтверждается; OpUpload остаётся в журнале (одна
+// строка — идемпотентный append), кулдаун пути как у errSourceBlocked.
+// Транзиентный: после закрытия дескриптора писателя выгрузку запускает
+// watcher-событие либо replayer.
+var errSourceUnstable = errors.New("cfprovider: upload source unstable; version not confirmed")
+
+// ingestWriterProbe — точка подмены пробы «нет писателя» (change
+// fix-cfapi-replay-idempotency, задача 3.1): прод — probeNoWriter (реальное
+// открытие GENERIC_READ|FILE_SHARE_READ); тесты подменяют (отказ пробы до и
+// после чтения). Тесты одного пакета идут последовательно — подмена с
+// восстановлением через defer.
+var ingestWriterProbe = probeNoWriter
+
+// probeNoWriter — реальная проба «источник не открыт на запись» (design.md
+// D1, инвариант I-8): CreateFile(GENERIC_READ, FILE_SHARE_READ,
+// OPEN_EXISTING) с немедленным закрытием. Нарушение совместного доступа —
+// кто-то держит файл открытым на запись (наша доля не даёт FILE_SHARE_WRITE):
+// ошибка класса isSharingViolation. Открытие на чтение без совместного
+// чтения (экзотика) — тот же класс исхода: отложенная выгрузка, не отказ.
+func probeNoWriter(path string) error {
+	p16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p16, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err
+	}
+	if err := windows.CloseHandle(h); err != nil {
+		logger.Debugf("ingest %s: writer probe close handle: %v", path, err)
+	}
+	return nil
+}
+
 // ingestFile — открытый на запись файл backend: минимальная поверхность
 // *fs.File, нужная выгрузке. Реальная реализация — *fs.File
 // (fs.Create / fs.Open с vfs.MODE_MASK_W); подменная — в тестах.
@@ -384,11 +422,41 @@ func (wallClock) Now() time.Time { return time.Now() }
 
 func (wallClock) NewTimer(d time.Duration) ingestTimer { return newWallTimer(d) }
 
+// ingestOrigin — происхождение задачи выгрузки (change
+// fix-cfapi-replay-idempotency, задача 2.1/D5): события закрытия/записи
+// пользователя (originEvent — причинно позже зарегистрированной версии,
+// гвард регресса не действует), сверка при старте и walk (originScan) и
+// повтор журнала (originReplay) — непричинные задачи с гвардом регресса.
+// Нулевое значение — originEvent: существующие точки создания задач
+// (classifyNotifyClose, watcher) поведения не меняют.
+type ingestOrigin int
+
+const (
+	originEvent ingestOrigin = iota
+	originScan
+	originReplay
+)
+
+// String — происхождение задачи для строк лога (гвард регресса).
+func (o ingestOrigin) String() string {
+	switch o {
+	case originEvent:
+		return "event"
+	case originScan:
+		return "scan"
+	case originReplay:
+		return "replay"
+	default:
+		return "unknown"
+	}
+}
+
 // ingestTask — задание выгрузки: путь записи (стиль fs) и локальный путь.
 type ingestTask struct {
-	fsPath string // "/a/b"
-	local  string // <root>\a\b
-	key    string // ключ коалисинга — fsPath в нижнем регистре (Windows-семантика)
+	fsPath string       // "/a/b"
+	local  string       // <root>\a\b
+	key    string       // ключ коалисинга — fsPath в нижнем регистре (Windows-семантика)
+	origin ingestOrigin // кто поставил задачу (D5: гвард регресса для непричинных)
 }
 
 // uploadHandle — ручка активной выгрузки для отмены (задача 6.5, design.md
@@ -449,6 +517,22 @@ func (p *Provider) untrackUpload(key string, h *uploadHandle) {
 		delete(p.activeUploads, key)
 	}
 	p.activeMu.Unlock()
+}
+
+// uploadPendingOrActive — по пути ожидает в журнале выгрузка (OpUpload) или
+// идёт живая выгрузка (change fix-cfapi-replay-idempotency, задача 6.1/D7):
+// доказательство незавершённой выгрузки для гварда walk (дегидратация при
+// «backend новее» отложена до её завершения — данные, которых нет в backend,
+// остаются на локали ровно в этом случае). rel — путь в стиле fs; сравнение
+// регистра — как ключи журнала и activeUploads (lower, Windows-семантика).
+func (p *Provider) uploadPendingOrActive(rel string) bool {
+	if p.journal != nil && p.journal.HasPending(OpUpload, rel) {
+		return true
+	}
+	p.activeMu.Lock()
+	_, active := p.activeUploads[strings.ToLower(rel)]
+	p.activeMu.Unlock()
+	return active
 }
 
 // ingestBlockedEntry — запись кулдауна заблокированного источника (change
@@ -657,6 +741,27 @@ func (p *Provider) blockedSourceOutcome(task ingestTask, attempts int, reason er
 	return errSourceBlocked
 }
 
+// unstableSourceOutcome — общий хвост исхода «источник нестабилен» (change
+// fix-cfapi-replay-idempotency, задача 3.1, инварианты I-1/I-8): морфология
+// blockedSourceOutcome — кулдаун пути (первый исход — базовый TTL, повторный
+// — удвоение до потолка; attempted — исход с реальной пробой: гейт кулдауна
+// идёт с attempts=0), журнальная запись OpUpload (идемпотентный append —
+// файл с постоянно открытым дескриптором остаётся одной строкой, I-6) и
+// одна строка лога с различимым маркером [ingest_source_unstable] и reason
+// (writer|grew|mtime|stat — нормативные причины сценариев спеки). Возврат —
+// errSourceUnstable: транзиентный исход (replayer повторяет).
+func (p *Provider) unstableSourceOutcome(task ingestTask, attempts int, reason string, cause error) error {
+	ttl, first, grew := p.ingestBlockedMark(task.key, attempts > 0)
+	msg := fmt.Sprintf("ingest %s: source unstable (attempts=%d, reason=%s, detail=%v); version not confirmed; upload queued in journal, cooldown %s [ingest_source_unstable]", task.fsPath, attempts, reason, cause, ttl.Truncate(time.Second))
+	if first || grew {
+		logger.Warn(msg)
+	} else {
+		logger.Debug(msg)
+	}
+	p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
+	return errSourceUnstable
+}
+
 // stuckSourceOutcome — общий хвост исхода «вызов не вернулся за бюджет»
 // (change cfapi-ingest-read-deadline): морфология blockedSourceOutcome —
 // кулдаун пути (первый исход — базовый TTL, повторный — удвоение до потолка;
@@ -745,9 +850,18 @@ func (p *Provider) handleLocalRemoved(localPath string) {
 }
 
 // journalAdd — nil-безопасная запись операции в журнал провайдера (журнал
-// может отсутствовать: режим без каталога состояния, часть тестов).
+// может отсутствовать: режим без каталога состояния, часть тестов). Квитанция
+// подтверждённой выгрузки (Flushed) не затирается голой операцией: повторный
+// исход той же задачи (занят/остановка) обязан сохранить признак Flushed —
+// повтор по журналу остаётся финализирующим (change
+// fix-cfapi-replay-idempotency, D3; несовпадение квитанции с источником
+// разбирает финализирующий повтор / обычный путь).
 func (p *Provider) journalAdd(op JournalOp) {
 	if p.journal == nil {
+		return
+	}
+	if cur, ok := p.journal.Pending(op.Type, op.Path); ok && cur.Flushed && !op.Flushed {
+		logger.Debugf("journal %s %s: flushed receipt kept; bare op suppressed", op.Type, op.Path)
 		return
 	}
 	if err := p.journal.Add(op); err != nil {
@@ -757,8 +871,11 @@ func (p *Provider) journalAdd(op JournalOp) {
 
 // queueUpload ставит задание выгрузки в коалисер пула; пул ещё не поднят
 // (верхний уровень до маркера) либо очередь полна — задание в журнал
-// (replayer исполнит его с пулом; дедупликация по ключу).
+// (replayer исполнит его с пулом; дедупликация по ключу). Задачи сверки
+// (walk, reconcileDir, RunLocalScan) — originScan (change
+// fix-cfapi-replay-idempotency, задача 2.1/D5: непричинная — гвард регресса).
 func (p *Provider) queueUpload(task ingestTask) {
+	task.origin = originScan
 	p.ingestMu.Lock()
 	db := p.ingestDb
 	p.ingestMu.Unlock()
@@ -2782,11 +2899,49 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	p.progress.ingestActive.Add(1)
 	defer p.progress.ingestActive.Add(-1)
 	started := time.Now()
-	unlock := p.uploadPathLock(task.key)
-	defer unlock()
+	// Регистрация активной выгрузки ДО захвата мьютекса пути (change
+	// fix-cfapi-replay-idempotency, задача 2.1/D2): replayer видит идущую
+	// выгрузку (errUploadInFlight), не блокируясь на мьютексе; снятие с
+	// учёта — ПОСЛЕ освобождения мьютекса (defer-LIFO).
 	h := &uploadHandle{}
 	p.trackUpload(task.key, h)
+	unlock := p.uploadPathLock(task.key)
 	defer p.untrackUpload(task.key, h)
+	defer unlock()
+	// Намерение выгрузки (change fix-cfapi-replay-idempotency, задача
+	// 2.2/D2, инвариант I-2): write-ahead — OpUpload пути в журнале до
+	// первого байта в backend; снимается (Ack снимка) на успехе финализации
+	// и на всех выходах «ничего делать не надо», остаётся при любом отказе и
+	// исходах stuck/blocked/unstable — оборванная выгрузка переживает
+	// жёсткий останов и завершается replayer'ом. Гейты in-sync/known с этого
+	// момента видят операцию (journalHolds применителя накрывает все идущие
+	// выгрузки, I-5).
+	var intent *JournalOp
+	if p.journal != nil {
+		in, ierr := p.journal.Intent(JournalOp{Type: OpUpload, Path: task.fsPath})
+		if ierr != nil {
+			logger.Warnf("ingest %s: journal intent: %v", task.fsPath, ierr)
+		} else {
+			intent = in
+		}
+	}
+	// ackIntent — снятие намерения на выходах без задачи (см. Execution Flow 1
+	// design.md); noopExit — та же точка с маркером journal_upload_noop для
+	// повторов (задача завершилась без записи в backend по гейту или гварду).
+	ackIntent := func() {
+		if intent == nil {
+			return
+		}
+		if aerr := p.journal.Ack(intent); aerr != nil {
+			logger.Warnf("ingest %s: journal ack intent: %v", task.fsPath, aerr)
+		}
+	}
+	noopExit := func(reason string) {
+		if task.origin == originReplay {
+			logger.Infof("journal upload %s: no-op (%s) [journal_upload_noop]", task.fsPath, reason)
+		}
+		ackIntent()
+	}
 	// Повторная классификация на момент обработки: за задержку коалисинга
 	// состояние могло измениться (выгружено параллельным заданием, сверткой,
 	// файл удалён/переименован пользователем) — тот же честный
@@ -2822,6 +2977,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			// plain → upload + Warn. Префикс лога различим от F-08.2.
 			if _, known := p.idx.LookupPath(task.fsPath); known {
 				logger.Warnf("ingest %s: state query timed out on reclassification; known record; task dropped (no upload)", task.fsPath)
+				noopExit("known-record-timeout")
 				return nil
 			}
 			// Гейт stale_readopt (change fix-cfapi-stale-readopt): неизвестная
@@ -2833,6 +2989,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			// (U19), повторного зависания быть не должно.
 			if _, isPhAttr, aerr := p.store.StateOf(task.local); aerr == nil && isPhAttr {
 				logger.Warnf("ingest %s: state query timed out on reclassification; stale dehydrated placeholder; upload forbidden [stale_readopt]", task.fsPath)
+				noopExit("stale-readopt")
 				return nil
 			}
 			logger.Warnf("ingest %s: state query timed out on reclassification; unknown record -> uploading as new file", task.fsPath)
@@ -2879,9 +3036,11 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			// с Warn-маркером (повтор — следующее событие/рестарт).
 			if suspect {
 				logger.Warnf("ingest %s: suspect state; gate error: %v; skipped [suspect_arbitrated] verdict=unknown outcome=skipped-no-evidence", task.fsPath, g.err)
+				noopExit("suspect-no-evidence")
 				return nil
 			}
 			logger.Debugf("ingest %s: already in sync, skipped (gate error: %v)", task.fsPath, g.err)
+			noopExit("insync-gate-error")
 			return nil
 		case g.diverged:
 			logger.Infof("ingest %s: in-sync placeholder diverged from backend; local=%d backend=%d [insync_size_mismatch_gate]", task.fsPath, g.localSize, g.backendSize)
@@ -2944,6 +3103,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			// не подозрение (modified=0) при равных/чужих/неопределённых
 			// версиях — прежний пропуск без мутаций
 			logger.Debugf("ingest %s: already in sync, skipped", task.fsPath)
+			noopExit("insync-skip")
 			return nil
 		}
 	}
@@ -3029,6 +3189,14 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Debugf("ingest %s: canceled (local file removed), version not confirmed", task.fsPath)
 		return nil
 	}
+	// Проба «нет писателя» до чтения (change fix-cfapi-replay-idempotency,
+	// задачи 3.1/3.2, инвариант I-8): источник держат открытым на запись —
+	// содержимое не читается и Create/OpenWrite не вызываются, выгрузка
+	// откладывается до закрытия дескриптора (норма «после закрытия
+	// последнего дескриптора»).
+	if perr := ingestWriterProbe(task.local); perr != nil {
+		return p.unstableSourceOutcome(task, 1, "writer", perr)
+	}
 	// Гвард размера перед выгрузкой (change cfapi-fetch-hydration-commitment,
 	// design.md): эхо откатанной FETCH-гидрации — локальный файл усечён до
 	// объявленного размера S_p, бэкенд несёт гидрированную версию S_b. Отказ
@@ -3052,8 +3220,9 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			logger.Infof("ingest %s: hydration echo refused: local=%d backend=%d declared=%d upload-guard-refused reason=hydration-echo", task.fsPath, size, be.Size, pending.Declared)
 			p.repairAfterGuardRefusal(task, be)
 			// Завершение задачи без повтора — по образцу отказа гейта in-sync
-			// выше (голый return nil): задание в журнал не пишется (выгрузки
-			// не было, бэкенд не тронут), повтор — следующий close/рестарт.
+			// выше: задание в журнал не пишется (выгрузки не было, бэкенд не
+			// тронут), повтор — следующий close/рестарт; намерение снято.
+			noopExit("hydration-echo")
 			return nil
 		}
 	}
@@ -3062,12 +3231,36 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		// ни выгрузки, ни записи в индекс, ни createEntry/финализации, ни
 		// окна подавления self-event. Запись остаётся в индексе: дубли-задачи
 		// гейтятся, удаление файла пользователем остаётся известным.
+		noopExit("known-unchanged")
 		return nil
+	}
+	// Гвард регресса версии (change fix-cfapi-replay-idempotency, задача
+	// 4.1/D5, инвариант I-4): НЕпричинная задача (повтор журнала, сверка) не
+	// заменяет запись backend источником, который короче записи и не новее её
+	// по mtime более чем на допуск сверки. Задачи от событий пользователя
+	// (originEvent) работают как прежде — усечение файла пользователем
+	// обязано уезжать. Ошибка или отсутствие записи backend — прежние
+	// правила (задача продолжается).
+	if task.origin != originEvent {
+		be, beErr := p.backendEntryStat(ctx, task.fsPath)
+		if beErr == nil && !be.IsDir {
+			beMtime := time.Unix(be.MtimeSec, int64(be.MtimeNsec))
+			if be.Size > size && !fi.ModTime().After(beMtime.Add(freshMtimeSlack)) {
+				logger.Warnf("ingest %s: version regression refused (origin=%s): source size=%d mtime=%s vs backend size=%d mtime=%s upload-guard-refused reason=version-regression", task.fsPath, task.origin, size, fi.ModTime().Format(time.RFC3339Nano), be.Size, beMtime.Format(time.RFC3339Nano))
+				noopExit("version-regression")
+				return nil
+			}
+		}
 	}
 
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
 
+	// createdHere — запись создана этой задачей (Create, не OpenWrite):
+	// отмена удалением до подтверждения ставит удаление по inode созданной
+	// записи (change fix-cfapi-replay-idempotency, задача 2.4/D9 — иначе
+	// пустая запись с зарегистрированным префиксом осталась бы «призраком»).
+	createdHere := false
 	f, errno := p.ibackend.Create(mctx, task.fsPath)
 	if errno != 0 {
 		if errno != syscall.EEXIST {
@@ -3083,6 +3276,8 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 			p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
 			return errno
 		}
+	} else {
+		createdHere = true
 	}
 	defer func() {
 		if errno := f.Close(mctx); errno != 0 {
@@ -3101,13 +3296,24 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		}
 		if h.cancel.Load() {
 			// Удаление в окне выгрузки до Flush (задача 6.5): версия не
-			// подтверждена — задание снимается без журнала. Донесение
-			// удаления существовавшей версии: NOTIFY_FILE_DELETED для
-			// плейсхолдера либо — для незавершённой выгрузки нового файла,
-			// где NOTIFY_DELETE фильтр не доставляет вовсе, — ветка
-			// CLOSE_COMPLETION с флагом Deleted (handleCloseCompletionDeleted;
-			// прежний комментарий обещал NOTIFY_FILE_DELETED во всех случаях,
-			// задача 2.5 change cfapi-close-completion-deleted).
+			// подтверждена. Запись, созданная этой задачей (Create вернул
+			// успех), подлежит удалению по inode — иначе пустая запись с
+			// зарегистрированным префиксом осталась бы «призраком» (change
+			// fix-cfapi-replay-idempotency, задача 2.4/D9); исполнение
+			// верифицирует identity (executeDeleteOp). Для записи,
+			// существовавшей до задачи, ничего не ставится: удаление
+			// известного плейсхолдера идёт штатным путём
+			// NOTIFY_FILE_DELETED / CLOSE_COMPLETION с флагом Deleted
+			// (handleCloseCompletionDeleted, задача 2.5 change
+			// cfapi-close-completion-deleted).
+			if createdHere {
+				if derr := p.journal.ReplaceUploadWithDelete(task.fsPath, uint64(f.Inode())); derr != nil {
+					logger.Warnf("ingest %s: journal replace upload with delete: %v", task.fsPath, derr)
+				} else {
+					logger.Infof("ingest %s: canceled (local file removed before flush); created entry queued for delete by inode %d", task.fsPath, uint64(f.Inode()))
+				}
+				return nil
+			}
 			logger.Infof("ingest %s: canceled (local file removed before flush)", task.fsPath)
 			return nil
 		}
@@ -3144,28 +3350,58 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
 		return rerr
 	}
-	// Снимок гвардии финализации (design B-(i), change
-	// cfapi-ingest-sync-guard): Stat по ОТКРЫТОМУ хендлу сразу после
-	// последнего прочитанного байта — до Truncate/Flush. Identity/размер/
-	// mtime снимка — эталон для сверки пути при финализации (os.Open
+	// Снимок после чтения (design B-(i), change cfapi-ingest-sync-guard +
+	// fix-cfapi-replay-idempotency задача 3.2): Stat по ОТКРЫТОМУ хендлу
+	// сразу после последнего прочитанного байта — до Truncate/Flush. Один
+	// снимок служит двум гвардиям: квитанции полноты (сверка size/mtime с
+	// открытием, инвариант I-1) и сверки пути при финализации (os.Open
 	// допускает параллельную запись — FILE_SHARE_WRITE; файл не
 	// переоткрывается, новые режимы ожидания F-08.1 не создаются).
-	snapFi, snapErr := srcOf.Stat()
+	fi2, snapErr := srcOf.Stat()
 	if snapErr != nil {
 		// Stat по открытому хендлу в штатных сценариях не отказывает; без
-		// снимка гвардии не с чем сверять — финализация ведёт себя как до
-		// change'а (Warn для трассировки).
-		logger.Warnf("ingest %s: finalization snapshot: %v; guard skipped", task.fsPath, snapErr)
-		snapFi = nil
+		// снимка квитанция полноты не доказана (I-1: подтверждение только
+		// при равных size/mtime на открытии и после чтения) — исход
+		// unstable, версия не подтверждается.
+		return p.unstableSourceOutcome(task, 1, "stat", snapErr)
 	}
 	if h.cancel.Load() {
 		// Удаление в окне выгрузки до подтверждения (задача 6.5): версия не
-		// подтверждена — задание снимается без журнала.
+		// подтверждена; созданная задачей запись — удаление по inode
+		// (задача 2.4/D9, см. ветку отмены в цикле чтения).
+		if createdHere {
+			if derr := p.journal.ReplaceUploadWithDelete(task.fsPath, uint64(f.Inode())); derr != nil {
+				logger.Warnf("ingest %s: journal replace upload with delete: %v", task.fsPath, derr)
+			} else {
+				logger.Infof("ingest %s: canceled (local file removed before flush); created entry queued for delete by inode %d", task.fsPath, uint64(f.Inode()))
+			}
+			return nil
+		}
 		logger.Infof("ingest %s: canceled (local file removed before flush)", task.fsPath)
 		return nil
 	}
-	if errno := f.Truncate(mctx, uint64(size)); errno != 0 {
-		logger.Warnf("ingest %s: truncate backend to %d: %v; skipped", task.fsPath, size, errno)
+	// Квитанция полноты источника (change fix-cfapi-replay-idempotency,
+	// задача 3.2, инвариант I-1): подтверждение версии только при
+	// прочитанном ровно размере на открытии, равных size/mtime по
+	// дескриптору до и после чтения и второй успешной пробе «нет писателя».
+	// Иначе — закрыть backend-сессию без Truncate/Flush (defer): частичная
+	// версия не подтверждается, операция остаётся в журнале.
+	if fi2.Size() != size || !fi2.ModTime().Equal(fi.ModTime()) {
+		reason := "grew"
+		if fi2.Size() == size {
+			reason = "mtime"
+		}
+		return p.unstableSourceOutcome(task, 1, reason, fmt.Errorf("size %d -> %d, mtime %v -> %v", size, fi2.Size(), fi.ModTime(), fi2.ModTime()))
+	}
+	if perr := ingestWriterProbe(task.local); perr != nil {
+		return p.unstableSourceOutcome(task, 1, "writer", perr)
+	}
+	// Truncate по числу ПРОЧИТАННЫХ байтов (change
+	// fix-cfapi-replay-idempotency, задача 3.2: Truncate по размеру на
+	// открытии оставлял бы в backend хвост при выросшем источнике; здесь
+	// off == size — квитанция выше это доказала).
+	if errno := f.Truncate(mctx, uint64(off)); errno != 0 {
+		logger.Warnf("ingest %s: truncate backend to %d: %v; skipped", task.fsPath, off, errno)
 		p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
 		return errno
 	}
@@ -3177,12 +3413,22 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
 		return errno
 	}
+	// Квитанция коммита (change fix-cfapi-replay-idempotency, задача 4.3/D3):
+	// операция журнала получает размер и mtime источника подтверждённой
+	// версии и признак Flushed — повтор (оборванная финализация) станет
+	// финализирующим, без перезаписи байтов и перерегистрации слайсов (I-3).
+	if p.journal != nil {
+		if merr := p.journal.MarkFlushed(task.fsPath, off, fi.ModTime().UnixNano()); merr != nil {
+			logger.Warnf("ingest %s: journal mark flushed: %v", task.fsPath, merr)
+		}
+	}
 	// Версия подтверждена (flushed): далее удаление локальной записи — уже
 	// не «отмена», а удаление подтверждённой версии (журнал по inode).
 	if h.cancel.Load() {
 		ino := uint64(f.Inode())
 		logger.Infof("ingest %s: upload confirmed, local file deleted by user; delete queued by inode %d", task.fsPath, ino)
 		p.journalAdd(JournalOp{Type: OpDelete, Path: task.fsPath, Ino: ino})
+		ackIntent() // намерение исполнено — версия подтверждена, удаление отдельная операция
 		return nil
 	}
 	// Локальный хендл закрывается ДО финализации: пересоздание начинается
@@ -3194,17 +3440,35 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 		logger.Debugf("ingest %s: close local: %v", task.fsPath, err)
 	}
 	srcClosed = true
-	if err := p.finalizeIngest(ctx, task, isPlaceholder, f, size, fi.ModTime(), snapFi); err != nil {
+	completed, err := p.finalizeIngest(ctx, task, isPlaceholder, uint64(f.Inode()), off, fi.ModTime(), fi2)
+	if err != nil {
 		if errors.Is(err, errSourceStuck) {
 			// Исход «зависло» на финализации (change
 			// cfapi-ingest-read-deadline): задача-отказ — хвост (idx.Put,
 			// счётчики, финальный лог) не выполнен внутри finalizeIngest;
-			// журнал и кулдаун — как у прочих stuck-исходов.
+			// журнал и кулдаун — как у прочих stuck-исходов; намерение с
+			// квитанцией остаётся — повтор завершит финализацию по квитанции.
 			return p.stuckSourceOutcome(task, 1, err)
 		}
 		return err
 	}
-	logger.Debugf("ingest done: %s bytes=%d dur=%s", task.fsPath, size, time.Since(started).Truncate(time.Microsecond))
+	if completed {
+		// Финализация доведена — намерение снято (I-2: после задачи операции
+		// пути в журнале нет; рестарт нейтрален, инвариант I-7).
+		ackIntent()
+		logger.Debugf("ingest done: %s bytes=%d dur=%s", task.fsPath, off, time.Since(started).Truncate(time.Microsecond))
+		return nil
+	}
+	// Финализация не доведена до конца (локальная запись изменена/заменена/
+	// исчезла при финализации, занята при удалении либо пересоздание не
+	// завершилось): квитанция коммита (MarkFlushed) уже в журнале — намерение
+	// ОСТАЁТСЯ (решение оркестратора 2026-12-18 по ходу реализации; Execution
+	// Flow 1: снятие — только успех финализации и выходы «ничего делать не
+	// надо»). Повтора «при следующем close» может не быть (имени на диске
+	// нет либо файл занят) — завершение за replayer'ом: финализирующий
+	// повтор по квитанции (задача 4.3) не пишет данные, второй проход —
+	// no-op (инварианты I-2, I-3).
+	logger.Debugf("ingest %s: uploaded %d bytes; finalization incomplete; receipt kept in journal", task.fsPath, off)
 	return nil
 }
 
@@ -3249,14 +3513,17 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 // GetFileAttributesEx-ветка + loadFileId), и парой path-stat'ов замену
 // файла не детектировать вовсе. Снимок от os.Stat недопустим и в тестах.
 //
-// Возврат ошибки — только исход stuck «зависло» (change
-// cfapi-ingest-read-deadline): блокирующий вызов финализации (SetInSync либо
-// цепочка recreateUploaded → createEntry → Convert) не вернулся за бюджет
-// ingestFinalizeBudget; задача-отказ с повторной выгрузкой (Q1): хвост
-// (idx.Put, счётчик успешных, финальный лог) не выполняется. Прочие отказы —
-// как раньше: Warn и nil (задание снимается, повтор — следующий close).
-func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceholder bool, f ingestFile, size int64, mtime time.Time, snap os.FileInfo) error {
-	ino := uint64(f.Inode())
+// Возврат: (completed, err). completed — локальная запись доведена до
+// конечного состояния (плейсхолдер in-sync либо пересозданный плейсхолдер):
+// runIngest снимает намерение журнала только при completed (change
+// fix-cfapi-replay-idempotency: при незавершённой финализации квитанция
+// остаётся — повтор по журналу завершает замену финализирующим повтором).
+// Ошибка — только исход stuck «зависло» (change cfapi-ingest-read-deadline):
+// блокирующий вызов финализации (SetInSync либо цепочка recreateUploaded →
+// createEntry → Convert) не вернулся за бюджет ingestFinalizeBudget;
+// задача-отказ, хвост (idx.Put, счётчик успешных, финальный лог) не
+// выполняется. Прочие отказы — как раньше: Warn и (false, nil).
+func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceholder bool, ino uint64, size int64, mtime time.Time, snap os.FileInfo) (bool, error) {
 	if snap != nil {
 		cur, gerr := os.Stat(task.local)
 		switch {
@@ -3264,13 +3531,13 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			// Не изменился с конца чтения — финализация как раньше.
 		case gerr == nil && os.SameFile(snap, cur):
 			logger.Warnf("ingest %s: local file changed during upload (size %d -> %d, mtime %v -> %v); keeping dirty, finalization skipped (next close re-uploads)", task.fsPath, snap.Size(), cur.Size(), snap.ModTime(), cur.ModTime())
-			return nil
+			return false, nil
 		case gerr == nil:
 			// Заменён другим файлом (identity отличается; размер/mtime могут
 			// совпасть) — не in sync, путь не пересоздаётся; преемник идёт
 			// своими событиями.
 			logger.Warnf("ingest %s: local file replaced during upload (identity changed); keeping dirty, finalization skipped", task.fsPath)
-			return nil
+			return false, nil
 		case os.IsNotExist(gerr):
 			// Исчез до финализации (delete-pending входит: Windows-probe
 			// change cfapi-close-completion-deleted — os.Stat отвечает
@@ -3282,13 +3549,13 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			// раньше ветки replace-after-upload.
 			logger.Infof("ingest %s: upload confirmed, local file gone before finalization; delete queued by inode %d", task.fsPath, ino)
 			p.journalAdd(JournalOp{Type: OpDelete, Path: task.fsPath, Ino: ino})
-			return nil
+			return false, nil
 		default:
 			// Стат-ошибка вне класса not-exist (доступ и т.п.) — состояние
 			// файла неизвестно: ни in sync, ни удаления (файл может быть
 			// жив); повтор — следующий close.
 			logger.Warnf("ingest %s: stat local before finalization: %v; keeping dirty, finalization skipped", task.fsPath, gerr)
-			return nil
+			return false, nil
 		}
 	}
 	if isPlaceholder {
@@ -3297,10 +3564,10 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 				// Зависло (change cfapi-ingest-read-deadline): задача-отказ,
 				// хвост не выполняется; Warn с фазой уже записан в
 				// setInSyncBounded.
-				return err
+				return false, err
 			}
 			logger.Warnf("ingest %s: mark in sync: %v (content uploaded; state pending)", task.fsPath, err)
-			return nil
+			return false, nil
 		}
 		// Приведение объявленного размера (fix origin E12, change
 		// cfapi-fetch-hydration-commitment D9): ветка без пересоздания
@@ -3326,10 +3593,13 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 		// REMOVED; завершение — фактическим исходом цепочки
 		// remove+recreate (placedID = inode backend выгруженного).
 		p.markSelfMutation(task.fsPath, 0, 1)
-		if !p.removeUploadedLocal(ctx, task, ino) {
-			// удаления не было (файл исчез/занят/остановка) — эхо не прийдёт
+		if !p.removeUploadedLocal(ctx, task, ino, size, mtime) {
+			// удаления не было (файл исчез/занят/остановка) — эхо не прийдёт;
+			// финализация не завершена: квитанция остаётся в журнале,
+			// повтор по журналу завершит замену (change
+			// fix-cfapi-replay-idempotency, решение оркестратора 2026-12-18).
 			p.settleSelfMutation(task.fsPath, false, 0, false)
-			return nil
+			return false, nil
 		}
 		// Цепочка пересоздания под бюджетом финализации (change
 		// cfapi-ingest-read-deadline, Q4): Convert — syscall той же природы,
@@ -3360,18 +3630,18 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 			// Удаление состоялось, размещение — нет (имя занято: наш
 			// плейсхолдер усыновляется либо чужой файл остаётся).
 			p.settleSelfMutation(task.fsPath, true, 0, false)
-			return nil
+			return false, nil
 		default:
 			// Удаление состоялось, размещение не завершилось (зависло/отказ).
 			p.settleSelfMutation(task.fsPath, true, 0, false)
 			if errors.Is(rerr, errSourceStuck) {
 				// Зависло (change cfapi-ingest-read-deadline): задача-отказ,
 				// счётчик отказов пересоздания не трогается (не его класс).
-				return rerr
+				return false, rerr
 			}
 			p.ingestFailed.Add(1)
 			logger.Warnf("ingest %s: recreate placeholder: %v (content uploaded; will retry on next close/restart)", task.fsPath, rerr)
-			return nil
+			return false, nil
 		}
 	}
 	if prev, ok := p.idx.Path(ino); !ok || prev != task.fsPath {
@@ -3385,18 +3655,20 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 	p.progress.ingestDone.Add(1)
 	p.progress.ingestBytes.Add(size)
 	logger.Infof("ingest %s: uploaded %d bytes, in sync", task.fsPath, size)
-	return nil
+	return true, nil
 }
 
 // removeUploadedLocal удаляет локальный файл после подтверждённого Flush
 // (U18-α replace-after-upload). Занятость (пользователь переоткрыл файл —
 // хендл без FILE_SHARE_DELETE) — повтор с нарастающей паузой
 // ingestRetryDelay → ingestMaxRetryDelay, до ingestRemoveAttempts попыток;
-// исчерпание — Warn, задание снимается, в журнал ставится выгрузка
-// (задача 6.3/D9: replayer повторит и завершит замену; контент выгружен).
-// Файл, исчезнувший до удаления (пользователь удалил подтверждённую
+// исчерпание — Warn, задание снимается, в журнал ставится выгрузка С
+// КВИТАНЦИЕЙ (size/mtime источника подтверждённой версии: replayer сделает
+// только финализацию, без перезаписи байтов — change
+// fix-cfapi-replay-idempotency, D3; намерение задачи остаётся). Файл,
+// исчезнувший до удаления (пользователь удалил подтверждённую
 // версию, задача 6.5), — журнал: удаление по inode; пересоздавать нечего.
-func (p *Provider) removeUploadedLocal(ctx context.Context, task ingestTask, ino uint64) bool {
+func (p *Provider) removeUploadedLocal(ctx context.Context, task ingestTask, ino uint64, size int64, mtime time.Time) bool {
 	delay := p.ingestRetryDelay
 	for attempt := 1; ; attempt++ {
 		err := p.remover.Remove(task.local)
@@ -3410,13 +3682,13 @@ func (p *Provider) removeUploadedLocal(ctx context.Context, task ingestTask, ino
 		}
 		if attempt >= ingestRemoveAttempts || !isSharingViolation(err) {
 			logger.Warnf("ingest %s: pending (file busy), content uploaded, will retry on next close/restart: %v", task.fsPath, err)
-			p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
+			p.journalAdd(flushedUploadOp(task.fsPath, size, mtime))
 			return false
 		}
 		logger.Debugf("ingest %s: local file busy after upload (attempt %d): %v; retrying in %s", task.fsPath, attempt, err, delay)
 		if !sleepCtx(ctx, p.stopChan(), delay) {
 			logger.Infof("ingest %s: stopped while local file busy after upload (content in backend; will retry on next close/restart)", task.fsPath)
-			p.journalAdd(JournalOp{Type: OpUpload, Path: task.fsPath})
+			p.journalAdd(flushedUploadOp(task.fsPath, size, mtime))
 			return false
 		}
 		delay *= 2
@@ -3424,6 +3696,14 @@ func (p *Provider) removeUploadedLocal(ctx context.Context, task ingestTask, ino
 			delay = p.ingestMaxRetryDelay
 		}
 	}
+}
+
+// flushedUploadOp — форма журнальной записи выгрузки с квитанцией коммита
+// (change fix-cfapi-replay-idempotency, D3): повтор такой операции
+// финализирующий (без Create/OpenWrite/Pwrite/Truncate/Flush), пока
+// источник и запись backend совпадают с квитанцией.
+func flushedUploadOp(fsPath string, size int64, mtime time.Time) JournalOp {
+	return JournalOp{Type: OpUpload, Path: fsPath, Size: size, SrcMtimeNs: mtime.UnixNano(), Flushed: true}
 }
 
 // recreateUploaded пересоздаёт выгруженный файл плейсхолдером

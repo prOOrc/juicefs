@@ -76,22 +76,50 @@ const (
 // opsJournalName — файл журнала операций в каталоге состояния.
 const opsJournalName = "ops.journal"
 
+// journalCompactThreshold — порог дописанных строк между компакциями
+// (change fix-cfapi-replay-idempotency, задача 1.3/D4): превышение —
+// переуплотнение при завершении прохода replayer'а и при закрытии журнала.
+const journalCompactThreshold = 1024
+
+// errUploadInFlight — операция журнала не исполнена, потому что по пути
+// идёт живая выгрузка (change fix-cfapi-replay-idempotency, задача 2.3):
+// replayer обрабатывает его как паузу цикла (без Warn «moved to tail» и без
+// счётчика ротаций — вторая задача выгрузки пути не запускается, операция
+// остаётся в журнале до завершения текущей).
+var errUploadInFlight = errors.New("cfprovider: upload of this path is in flight")
+
 // JournalOp — одна операция над backend, ожидающая исполнения. Path —
 // путь записи в стиле fs; NewPath — цель переименования; Ino — inode
 // backend (удаление по inode, задача 6.5); IsDir — тип записи для
-// удаления (Unlink/Rmdir); Ts — unix-nano добавления.
+// удаления (Unlink/Rmdir); Ts — unix-nano добавления. Size/SrcMtimeNs/
+// Flushed — квитанция коммита выгрузки (change fix-cfapi-replay-idempotency,
+// design.md D3): размер и mtime источника подтверждённой версии и признак
+// подтверждения; строка без этих полей (omitempty) читается как операция
+// без квитанции и исполняется прежним путём.
 type JournalOp struct {
-	Type    string `json:"type"`
-	Path    string `json:"path"`
-	NewPath string `json:"new_path,omitempty"`
-	Ino     uint64 `json:"ino,omitempty"`
-	IsDir   bool   `json:"is_dir,omitempty"`
-	Ts      int64  `json:"ts"`
+	Type       string `json:"type"`
+	Path       string `json:"path"`
+	NewPath    string `json:"new_path,omitempty"`
+	Ino        uint64 `json:"ino,omitempty"`
+	IsDir      bool   `json:"is_dir,omitempty"`
+	Size       int64  `json:"size,omitempty"`
+	SrcMtimeNs int64  `json:"src_mtime_ns,omitempty"`
+	Flushed    bool   `json:"flushed,omitempty"`
+	Ts         int64  `json:"ts"`
 }
 
 // Key — ключ дедупликации: тип + путь в нижнем регистре (Windows-семантика).
 func (op JournalOp) Key() string {
 	return op.Type + ":" + strings.ToLower(op.Path)
+}
+
+// sameJournalPayload — содержимое операций совпадает (все поля, кроме Ts:
+// повторная запись того же ключа с тем же содержимым не дописывает строку,
+// change fix-cfapi-replay-idempotency, задача 1.1/D4).
+func sameJournalPayload(a, b JournalOp) bool {
+	return a.Type == b.Type && a.Path == b.Path && a.NewPath == b.NewPath &&
+		a.Ino == b.Ino && a.IsDir == b.IsDir &&
+		a.Size == b.Size && a.SrcMtimeNs == b.SrcMtimeNs && a.Flushed == b.Flushed
 }
 
 // opPermanentError — перманентный отказ операции: повтор не изменит исход,
@@ -120,21 +148,30 @@ var errNeedsDecompose = errors.New("cfprovider: directory not empty; children en
 // Journal — журнал невыполненных операций: карты в памяти (дедупликация и
 // порядок) + append-файл JSONL. Все методы потокобезопасны (Add — из любых
 // источников: notify-обработчики, выгрузка, reconcile; Ack — из replayer'а).
+// diskOps — последняя строка ключа, фактически записанная на диск
+// (change fix-cfapi-replay-idempotency, задача 1.1: идемпотентный append —
+// повторная запись того же ключа с тем же содержимым строку не добавляет);
+// linesSinceCompact — дописанных строк с прошлой компакции (задача 1.3).
 type Journal struct {
-	mu     sync.Mutex
-	path   string
-	file   *os.File
-	ops    map[string]*JournalOp
-	order  []string // ключи в порядке добавления (FIFO исполнения)
-	wake   chan struct{}
-	closed bool  // Close(): appendLocked не переоткрывает файл после явного закрытия
-	lastTs int64 // монотонность ts (гвард Ack; wall-clock на Windows дискретен)
+	mu                sync.Mutex
+	path              string
+	file              *os.File
+	ops               map[string]*JournalOp
+	diskOps           map[string]*JournalOp
+	order             []string // ключи в порядке добавления (FIFO исполнения)
+	wake              chan struct{}
+	closed            bool  // Close(): appendLocked не переоткрывает файл после явного закрытия
+	lastTs            int64 // монотонность ts (гвард Ack; wall-clock на Windows дискретен)
+	linesSinceCompact int
 }
 
 // NewJournal открывает (создаёт) каталог состояния и журнал операций,
 // загружает накопленные записи (перезапуск serve: отложенные операции
 // исполняются после восстановления hub — спека «Отложенные операции при
-// недоступном hub»).
+// недоступном hub»). Файл с дублями (больше строк, чем различных ключей)
+// компактируется ДО открытия дескриптора append (change
+// fix-cfapi-replay-idempotency, задача 1.2/D4: 214 606 строк на 290 путей
+// → 290 строк); отказ компакции — Warn, работа продолжается.
 func NewJournal(stateDir string) (*Journal, error) {
 	if stateDir == "" {
 		return nil, fmt.Errorf("cfprovider: state directory is empty")
@@ -143,9 +180,22 @@ func NewJournal(stateDir string) (*Journal, error) {
 		return nil, fmt.Errorf("cfprovider: create state dir %s: %w", stateDir, err)
 	}
 	jPath := filepath.Join(stateDir, opsJournalName)
-	j := &Journal{path: jPath, ops: make(map[string]*JournalOp), wake: make(chan struct{}, 1)}
-	if err := j.load(); err != nil {
+	j := &Journal{
+		path:    jPath,
+		ops:     make(map[string]*JournalOp),
+		diskOps: make(map[string]*JournalOp),
+		wake:    make(chan struct{}, 1),
+	}
+	linesRead, err := j.load()
+	if err != nil {
 		return nil, err
+	}
+	if linesRead > len(j.ops) {
+		if cerr := j.compactOnLoad(); cerr != nil {
+			logger.Warnf("ops journal %s: compaction on load failed, continuing with duplicates: %v", jPath, cerr)
+		} else {
+			logger.Infof("ops journal %s compacted on load: %d lines -> %d operation(s) [journal_load_compact]", jPath, linesRead, len(j.ops))
+		}
 	}
 	f, err := os.OpenFile(jPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -157,14 +207,15 @@ func NewJournal(stateDir string) (*Journal, error) {
 
 // load читает журнал: валидные JSONL-строки в карту с сохранением порядка,
 // обрезанные/битые пропускаются с предупреждением (падение могло оборвать
-// последнюю строку).
-func (j *Journal) load() error {
+// последнюю строку). Возвращает число ПРОЧИТАННЫХ строк (включая битые) —
+// NewJournal компактирует файл, если строк больше, чем различных ключей.
+func (j *Journal) load() (int, error) {
 	f, err := os.Open(j.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("cfprovider: open journal %s: %w", j.path, err)
+		return 0, fmt.Errorf("cfprovider: open journal %s: %w", j.path, err)
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
@@ -189,14 +240,16 @@ func (j *Journal) load() error {
 			j.order = append(j.order, key)
 		}
 		j.ops[key] = &op
+		cp := op
+		j.diskOps[key] = &cp
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("cfprovider: scan journal %s: %w", j.path, err)
+		return line, fmt.Errorf("cfprovider: scan journal %s: %w", j.path, err)
 	}
 	if len(j.ops) > 0 {
 		logger.Infof("ops journal %s loaded: %d pending operation(s)", j.path, len(j.ops))
 	}
-	return nil
+	return line, nil
 }
 
 // bumpTsLocked — монотонный ts записи (mu держится вызывающим): wall-clock
@@ -231,6 +284,101 @@ func (j *Journal) Add(op JournalOp) error {
 	default:
 	}
 	return nil
+}
+
+// Intent — снимок операции-намерения (change fix-cfapi-replay-idempotency,
+// задача 2.2/D2, write-ahead выгрузки): если операция ключа уже ожидает —
+// возвращается её снимок БЕЗ записи (квитанция MarkFlushed не затирается);
+// иначе операция добавляется (Add) и возвращается её снимок. Ошибка append'а
+// возвращается вызывающему вместе с nil-снимком: операция в памяти есть и
+// будет исполнена/снята replayer'ом, но Ack своего снимка задача не сделает.
+func (j *Journal) Intent(op JournalOp) (*JournalOp, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	key := op.Key()
+	if cur, ok := j.ops[key]; ok {
+		cp := *cur
+		return &cp, nil
+	}
+	op.Ts = j.bumpTsLocked()
+	if _, ok := j.ops[key]; !ok {
+		j.order = append(j.order, key)
+	}
+	j.ops[key] = &op
+	if err := j.appendLocked(op); err != nil {
+		return nil, err
+	}
+	select {
+	case j.wake <- struct{}{}:
+	default:
+	}
+	cp := op
+	return &cp, nil
+}
+
+// Pending — снимок ожидающей операции типа opType по пути fsPath (гардам и
+// финализирующему повтору: решения по содержимому операции — квитанция,
+// inode — принимаются по зафиксированному снимку).
+func (j *Journal) Pending(opType, fsPath string) (*JournalOp, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	op, ok := j.ops[opType+":"+strings.ToLower(fsPath)]
+	if !ok {
+		return nil, false
+	}
+	cp := *op
+	return &cp, true
+}
+
+// MarkFlushed — квитанция коммита выгрузки (change
+// fix-cfapi-replay-idempotency, задача 4.2/D3): содержимое ожидающей
+// операции дополняется размером и mtime источника подтверждённой версии и
+// признаком Flushed; Ts сохраняется (гвард Ack replayer'а не срабатывает —
+// обновление своей операции под мьютексом пути не подмена), строка
+// дописывается (содержимое изменилось — идемпотентный append её пишет).
+// Операции нет — no-op (Ack успел раньше).
+func (j *Journal) MarkFlushed(fsPath string, size, srcMtimeNs int64) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	key := OpUpload + ":" + strings.ToLower(fsPath)
+	cur, ok := j.ops[key]
+	if !ok {
+		return nil
+	}
+	if cur.Flushed && cur.Size == size && cur.SrcMtimeNs == srcMtimeNs {
+		return nil // квитанция уже записана (повтор MarkFlushed той же версии)
+	}
+	cur.Size = size
+	cur.SrcMtimeNs = srcMtimeNs
+	cur.Flushed = true
+	return j.appendLocked(*cur)
+}
+
+// LinesSinceCompact — число строк, дописанных с прошлой компакции
+// (change fix-cfapi-replay-idempotency, задача 1.3: порог replayer'а).
+func (j *Journal) LinesSinceCompact() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.linesSinceCompact
+}
+
+// CompactIfDirty переуплотняет журнал, если с прошлой компакции дописаны
+// строки (change fix-cfapi-replay-idempotency, задача 1.3): порог
+// replayer'а (runJournalReplay) и закрытие журнала (Close). Чистый журнал —
+// no-op без переименований.
+func (j *Journal) CompactIfDirty() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.compactIfDirtyLocked()
+}
+
+// compactIfDirtyLocked — тело CompactIfDirty (mu держится вызывающим;
+// Close вызывает под своим мьютексом — sync.Mutex не реентерабелен).
+func (j *Journal) compactIfDirtyLocked() error {
+	if j.linesSinceCompact == 0 {
+		return nil
+	}
+	return j.rewriteLocked()
 }
 
 // ReplaceUploadWithDelete заменяет ожидающую выгрузку пути удалением
@@ -351,7 +499,11 @@ func (j *Journal) RotateToTail(key string) {
 
 // appendLocked дописывает строку операции (mu держится вызывающим). Хендл
 // отсутствует (отказ compaction) — попытка переоткрытия при следующей записи
-// (fix-1.3); после явного Close записи не переоткрывают файл.
+// (fix-1.3); после явного Close записи не переоткрывают файл. Идемпотентность
+// (change fix-cfapi-replay-idempotency, задача 1.1/D4): строка с тем же
+// ключом и тем же содержимым (все поля, кроме Ts) уже на диске — дубль
+// не пишется; фактически дописанная строка учитывается счётчиком
+// linesSinceCompact.
 func (j *Journal) appendLocked(op JournalOp) error {
 	if j.closed {
 		return nil // закрытый журнал (тесты логики) — только память
@@ -364,6 +516,10 @@ func (j *Journal) appendLocked(op JournalOp) error {
 		j.file = f
 		logger.Infof("ops journal %s reopened after compaction failure", j.path)
 	}
+	key := op.Key()
+	if prev, ok := j.diskOps[key]; ok && sameJournalPayload(*prev, op) {
+		return nil // идентичная строка уже на диске — дубль не пишется
+	}
 	b, err := json.Marshal(op)
 	if err != nil {
 		return fmt.Errorf("cfprovider: marshal journal op: %w", err)
@@ -371,18 +527,18 @@ func (j *Journal) appendLocked(op JournalOp) error {
 	if _, err := j.file.Write(append(b, '\n')); err != nil {
 		return fmt.Errorf("cfprovider: append journal %s: %w", j.path, err)
 	}
+	cp := op
+	if j.diskOps == nil {
+		j.diskOps = make(map[string]*JournalOp)
+	}
+	j.diskOps[key] = &cp
+	j.linesSinceCompact++
 	return nil
 }
 
-// rewriteLocked переуплотняет журнал (mu держится вызывающим). Хендл append'а
-// закрывается до rename и открывается заново после: Windows не даёт
-// переименовать файл с открытым хендлом. Отказ на любом шаге — попытка
-// переоткрытия (append'ы продолжатся с места; порядок восстановится при
-// следующей перезагрузке журнала).
-func (j *Journal) rewriteLocked() error {
-	if j.file == nil {
-		return nil
-	}
+// marshalOpsLocked — содержимое файла: одна строка на ключ, порядок order
+// (mu держится вызывающим).
+func (j *Journal) marshalOpsLocked() (string, error) {
 	var buf strings.Builder
 	for _, key := range j.order {
 		op, ok := j.ops[key]
@@ -391,10 +547,41 @@ func (j *Journal) rewriteLocked() error {
 		}
 		b, err := json.Marshal(*op)
 		if err != nil {
-			return fmt.Errorf("cfprovider: marshal journal op: %w", err)
+			return "", fmt.Errorf("cfprovider: marshal journal op: %w", err)
 		}
 		buf.Write(b)
 		buf.WriteByte('\n')
+	}
+	return buf.String(), nil
+}
+
+// rebuildDiskOpsLocked — синхронизация diskOps с фактическим содержимым
+// файла после успешной перезаписи (mu держится вызывающим); счётчик строк
+// обнуляется.
+func (j *Journal) rebuildDiskOpsLocked() {
+	disk := make(map[string]*JournalOp, len(j.ops))
+	for key, op := range j.ops {
+		cp := *op
+		disk[key] = &cp
+	}
+	j.diskOps = disk
+	j.linesSinceCompact = 0
+}
+
+// rewriteLocked переуплотняет журнал (mu держится вызывающим). Хендл append'а
+// закрывается до rename и открывается заново после: Windows не даёт
+// переименовать файл с открытым хендлом. Отказ на любом шаге — попытка
+// переоткрытия (append'ы продолжатся с места; порядок восстановится при
+// следующей перезагрузке журнала); diskOps обновляется только после
+// успешного rename (файл на диске уже новый — пропуск строк по устаревшему
+// diskOps недопустим).
+func (j *Journal) rewriteLocked() error {
+	if j.file == nil {
+		return nil
+	}
+	content, err := j.marshalOpsLocked()
+	if err != nil {
+		return err
 	}
 	if err := j.file.Close(); err != nil {
 		logger.Warnf("close journal %s for compaction: %v", j.path, err)
@@ -409,7 +596,7 @@ func (j *Journal) rewriteLocked() error {
 		j.file = f
 	}
 	tmp := j.path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(buf.String()), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
 		reopen()
 		return fmt.Errorf("cfprovider: rewrite journal %s: %w", j.path, err)
 	}
@@ -418,11 +605,34 @@ func (j *Journal) rewriteLocked() error {
 		reopen()
 		return fmt.Errorf("cfprovider: rename journal %s: %w", j.path, err)
 	}
+	j.rebuildDiskOpsLocked()
 	f, err := os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return fmt.Errorf("cfprovider: reopen journal %s: %w", j.path, err)
 	}
 	j.file = f
+	return nil
+}
+
+// compactOnLoad — схлопывание дублей при загрузке (change
+// fix-cfapi-replay-idempotency, задача 1.2/D4): одна строка на ключ (порядок
+// order, содержимое — последняя строка ключа), tmp+rename ДО открытия
+// дескриптора append. Вызывается из NewJournal до публикации журнала —
+// горутин ещё нет, мьютекс не нужен.
+func (j *Journal) compactOnLoad() error {
+	content, err := j.marshalOpsLocked()
+	if err != nil {
+		return err
+	}
+	tmp := j.path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("cfprovider: rewrite journal %s: %w", j.path, err)
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("cfprovider: rename journal %s: %w", j.path, err)
+	}
+	j.rebuildDiskOpsLocked()
 	return nil
 }
 
@@ -514,11 +724,17 @@ func (j *Journal) HasOpsUnder(prefix string) bool {
 	return false
 }
 
-// Close закрывает журнал.
+// Close закрывает журнал. Перед закрытием дескриптора журнал компактируется,
+// если с прошлой компакции дописывались строки (change
+// fix-cfapi-replay-idempotency, задача 1.3: на диске остаётся по одной
+// строке на ожидающую операцию); отказ — Warn, закрытие продолжается.
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.closed = true
+	if err := j.compactIfDirtyLocked(); err != nil {
+		logger.Warnf("ops journal %s: compact on close: %v", j.path, err)
+	}
 	if j.file == nil {
 		return nil
 	}
@@ -627,6 +843,14 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 			case errors.Is(err, errNeedsDecompose):
 				// Дети поставлены перед родителем, родитель в хвосте —
 				// очередь продолжается без бэкофа и без снятия.
+			case errors.Is(err, errUploadInFlight):
+				// По пути идёт живая выгрузка (change
+				// fix-cfapi-replay-idempotency, задача 2.3): вторая задача
+				// не запускается — пауза цикла без Warn «moved to tail» и
+				// без счётчика ротаций; операция остаётся на месте до
+				// завершения текущей задачи.
+				passFailed = true
+				logger.Debugf("journal %s %s: upload in flight; cycle paused", op.Type, op.Path)
 			default:
 				passFailed = true
 				p.journal.RotateToTail(op.Key())
@@ -637,6 +861,14 @@ func (p *Provider) runJournalReplay(ctx context.Context, stop chan struct{}) {
 					continue
 				}
 				logger.Warnf("journal %s %s: %v; moved to tail; retrying", op.Type, op.Path, err)
+			}
+		}
+		// Порог строк между компакциями (change fix-cfapi-replay-idempotency,
+		// задача 1.3/D4): превышение — переуплотнение после каждого прохода
+		// (I-6: строк не больше, чем ожидающих операций, плюс порог).
+		if p.journal.LinesSinceCompact() > journalCompactThreshold {
+			if cerr := p.journal.CompactIfDirty(); cerr != nil {
+				logger.Warnf("journal replay: compact: %v", cerr)
 			}
 		}
 		if passFailed {
@@ -675,10 +907,14 @@ func (p *Provider) executeJournalOp(ctx context.Context, op *JournalOp) error {
 }
 
 // executeUploadOp — повтор выгрузки: тот же runIngest (классификация и
-// финализация те же); неуспех внутри runIngest обновляет запись журнала
-// (дедупликация по ключу). Локальный файл исчез — выгрузить нечего:
-// перманентное снятие (защиту подтверждённой версии делает
-// ReplaceUploadWithDelete на событии REMOVED, задача 6.5).
+// финализация те же, originReplay — гвард регресса версии действует);
+// неуспех внутри runIngest обновляет запись журнала (дедупликация по ключу).
+// Локальный файл исчез — выгрузить нечего: перманентное снятие (защиту
+// подтверждённой версии делает ReplaceUploadWithDelete на событии REMOVED,
+// задача 6.5). По пути идёт живая выгрузка — errUploadInFlight (задача 2.3:
+// replayer паузирует цикл). Операция с квитанцией (Flushed) и совпадающими
+// метаданными источника/записи — финализирующий повтор: данные не пишутся,
+// только финализация (change fix-cfapi-replay-idempotency, задача 4.3/D3).
 func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 	// Путь backend — канонизация по индексу (change
 	// fix-cfapi-backend-path-case, таблица Execution Flow «Upload известного
@@ -693,7 +929,66 @@ func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 		}
 		return err
 	}
-	return p.runIngest(ctx, ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath)})
+	key := strings.ToLower(fsPath)
+	p.activeMu.Lock()
+	_, inFlight := p.activeUploads[key]
+	p.activeMu.Unlock()
+	if inFlight {
+		return errUploadInFlight
+	}
+	if op.Flushed {
+		done, err := p.finalizeFlushedOp(ctx, op, fsPath, local)
+		if done || err != nil {
+			return err
+		}
+		// Квитанция не совпала с источником/записью — обычный путь ниже
+		// (файл или запись изменились после подтверждения).
+	}
+	return p.runIngest(ctx, ingestTask{fsPath: fsPath, local: local, key: key, origin: originReplay})
+}
+
+// finalizeFlushedOp — финализирующий повтор операции с квитанцией (change
+// fix-cfapi-replay-idempotency, задача 4.3/D3, Execution Flow 2): размер
+// записи backend, размер и mtime локального файла совпали с квитанцией —
+// Create/OpenWrite/Pwrite/Truncate/Flush не вызываются, выполняется только
+// финализация. true — повтор исполнен (nil — вызывающий Ack'ает; err —
+// транзиентный отказ финализации, replayer повторит); false — квитанция не
+// совпала (обычный путь runIngest).
+func (p *Provider) finalizeFlushedOp(ctx context.Context, op *JournalOp, fsPath, local string) (bool, error) {
+	be, beErr := p.backendEntryStat(ctx, fsPath)
+	if beErr != nil || be.IsDir || be.Size != op.Size {
+		return false, nil
+	}
+	fi, lerr := os.Lstat(local)
+	if lerr != nil || fi.Size() != op.Size || fi.ModTime().UnixNano() != op.SrcMtimeNs {
+		return false, nil
+	}
+	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	defer mctx.Cancel()
+	ino, isDir, serr := p.ibackend.Stat(mctx, fsPath)
+	if serr != 0 || isDir || ino == 0 {
+		return false, nil
+	}
+	isPlaceholder, _, _, _, _, qerr := p.boundedSyncState(ctx, local)
+	if qerr != nil {
+		if errors.Is(qerr, errStateQueryTimeout) {
+			// Состояние не доказано (таймаут) — обычный путь (гейты
+			// runIngest обработают таймаут по своим правилам).
+			return false, nil
+		}
+		// Определённый ответ «не плейсхолдер» (plain-источник: финализация
+		// оборвана до замены) — финализация replace-after-upload.
+		isPlaceholder = false
+	}
+	logger.Infof("journal upload %s: flushed receipt matches; finalizing without upload [journal_upload_noop]", fsPath)
+	task := ingestTask{fsPath: fsPath, local: local, key: strings.ToLower(fsPath), origin: originReplay}
+	completed, err := p.finalizeIngest(ctx, task, isPlaceholder, ino, op.Size, time.Unix(0, op.SrcMtimeNs), fi)
+	if err != nil {
+		return true, err
+	}
+	// completed=false (замена не доведена: файл изменён/занят/исчез):
+	// операция с квитанцией остаётся — следующий повтор разберёт по факту.
+	return completed, nil
 }
 
 // permanentJournalErrno — errno перманентных отказов backend-операций:
