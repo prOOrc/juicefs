@@ -3382,6 +3382,10 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 	// Финализация доведена до in-sync (change add-progress-markers): done и
 	// выгруженные байты — контент подтверждён Flush выше; все отказные ветки
 	// выше вернулись, не доходя сюда. failed — существующий p.ingestFailed.
+	// Снятие метки «битый» свидетельством смены данных (change
+	// fix-cfapi-fetch-fail-fast, design.md D9): выгруженная версия заменила
+	// данные inode.
+	p.noteUploadSynced(ino)
 	p.progress.ingestDone.Add(1)
 	p.progress.ingestBytes.Add(size)
 	logger.Infof("ingest %s: uploaded %d bytes, in sync", task.fsPath, size)
@@ -3748,3 +3752,7 @@ func (p *Provider) startIngestPool(ctx context.Context, d *cfapi.Dispatcher) {
 	// с нарастающей паузой, в том числе накопленных до запуска.
 	p.startJournalReplay(ctx, stop)
 }
+
+// noteUploadSynced — выгруженная версия заменила данные inode: метка
+// «битый» снимается (change fix-cfapi-fetch-fail-fast, design.md D9).
+func (p *Provider) noteUploadSynced(ino uint64) { p.clearBrokenMark(ino, "ingest") }

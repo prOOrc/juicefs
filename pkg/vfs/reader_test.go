@@ -19,6 +19,7 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -385,4 +386,133 @@ func TestReaderWaitForIORechecksRefreshedSlice(t *testing.T) {
 	require.Zero(t, err)
 	require.Equal(t, 2*readerTestSize, n)
 	require.Equal(t, append(bytes.Repeat([]byte{'b'}, readerTestSize), bytes.Repeat([]byte{'c'}, readerTestSize)...), buf)
+}
+
+// A proven missing object must finish the read after exactly one store call,
+// keeping the typed cause for ReadCause().
+func TestReaderMissingObjectFailsWithoutRetries(t *testing.T) {
+	var calls atomic.Int32
+	m := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}
+	store := &readerTestStore{read: func(p *chunk.Page, _ int) (int, error) {
+		calls.Add(1)
+		return 0, &object.NotFoundError{Key: "chunks/0/0/1_0_4096", Status: 404, Err: errors.New("NoSuchKey")}
+	}}
+	f, _ := newReaderTestFile(t, m, store, readerTestSize)
+	buf := make([]byte, readerTestSize)
+	done := make(chan struct{})
+	var n int
+	var err syscall.Errno
+	go func() {
+		n, err = f.Read(meta.Background(), 0, buf)
+		close(done)
+	}()
+	awaitReaderTest(t, done)
+	require.Equal(t, syscall.EIO, err)
+	require.Zero(t, n)
+	cause := f.ReadCause()
+	require.True(t, errors.Is(cause, utils.ErrObjectNotFound), "ReadCause() = %v, want a typed not-found cause", cause)
+	require.Equal(t, int32(1), calls.Load(), "typed not-found must do exactly one ReadAt")
+}
+
+// Errors without the not-found type still go through the full retry ladder.
+func TestReaderTransientErrorStillRetries(t *testing.T) {
+	var calls atomic.Int32
+	m := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}
+	store := &readerTestStore{read: func(p *chunk.Page, _ int) (int, error) {
+		calls.Add(1)
+		return 0, errors.New("storage unavailable")
+	}}
+	f, _ := newReaderTestFile(t, m, store, readerTestSize)
+	buf := make([]byte, readerTestSize)
+	done := make(chan struct{})
+	var n int
+	var err syscall.Errno
+	go func() {
+		n, err = f.Read(meta.Background(), 0, buf)
+		close(done)
+	}()
+	awaitReaderTest(t, done)
+	require.Equal(t, syscall.EIO, err)
+	require.Zero(t, n)
+	require.Equal(t, int32(4), calls.Load(), "maxRetries+1 attempts expected")
+	require.Nil(t, f.ReadCause(), "untyped error must not set a cause")
+}
+
+// readerSiblingStore: the first ReadAt call answers with a proven missing
+// object, the second blocks until its context is cancelled.
+type readerSiblingStore struct {
+	chunk.ChunkStore
+	calls    atomic.Int32
+	sibling  chan struct{} // closed when the blocking ReadAt started
+	mu       sync.Mutex
+	ctxErr   error
+	returned chan struct{}
+}
+
+func (s *readerSiblingStore) NewReader(uint64, int) chunk.Reader { return s }
+
+func (s *readerSiblingStore) NewReaderWithKey(uint64, int, []byte) chunk.Reader { return s }
+
+func (s *readerSiblingStore) ReadAt(ctx context.Context, _ *chunk.Page, _ int) (int, error) {
+	if s.calls.Add(1) == 1 {
+		return 0, &object.NotFoundError{Key: "chunks/0/0/1_0_4096", Status: 404, Err: errors.New("NoSuchKey")}
+	}
+	close(s.sibling)
+	select {
+	case <-ctx.Done():
+		s.mu.Lock()
+		s.ctxErr = ctx.Err()
+		s.mu.Unlock()
+		close(s.returned)
+		return 0, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return 0, errors.New("sibling was not aborted")
+	}
+}
+
+// A typed not-found error from one slice must abort the sibling slice waiting
+// for data of the same block: the read finishes with EIO and the typed cause
+// while the sibling is released by cancellation, not by data.
+func TestReaderMissingObjectAbortsSiblingSlices(t *testing.T) {
+	m := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) {
+		return []meta.Slice{
+			{Id: 1, Size: readerTestSize / 2, Len: readerTestSize / 2},
+			{Id: 2, Size: readerTestSize / 2, Len: readerTestSize / 2},
+		}, 0
+	}}
+	store := &readerSiblingStore{
+		sibling:  make(chan struct{}),
+		returned: make(chan struct{}),
+	}
+	f, _ := newReaderTestFile(t, m, store, readerTestSize)
+	buf := make([]byte, readerTestSize)
+	done := make(chan struct{})
+	var n int
+	var err syscall.Errno
+	go func() {
+		n, err = f.Read(meta.Background(), 0, buf)
+		close(done)
+	}()
+	select {
+	case <-store.sibling:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sibling ReadAt did not start")
+	}
+	awaitReaderTest(t, done)
+	require.Equal(t, syscall.EIO, err)
+	require.Zero(t, n)
+	cause := f.ReadCause()
+	require.True(t, errors.Is(cause, utils.ErrObjectNotFound), "ReadCause() = %v, want a typed not-found cause", cause)
+	// the sibling was released by the abort of the proven missing object
+	select {
+	case <-store.returned:
+	case <-time.After(time.Second):
+		t.Fatal("sibling ReadAt did not return after the read finished")
+	}
+	store.mu.Lock()
+	serr := store.ctxErr
+	store.mu.Unlock()
+	if !errors.Is(serr, context.Canceled) {
+		t.Fatalf("sibling context error = %v, want context.Canceled", serr)
+	}
 }

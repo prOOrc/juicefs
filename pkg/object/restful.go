@@ -350,6 +350,9 @@ func (s *RestfulStorage) Get(ctx context.Context, key string, off, limit int64, 
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		err = parseError(resp)
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, notFound(key, resp.StatusCode, http.StatusText(resp.StatusCode), err)
+		}
 		return nil, err
 	}
 	if err = checkGetStatus(resp.StatusCode, len(headers) > 0); err != nil {

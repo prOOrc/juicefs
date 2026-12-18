@@ -61,6 +61,19 @@ type fetchDiag struct {
 	cancel    atomic.Bool // CANCEL_FETCH_DATA дошёл до джобы (filter-cancel)
 	watchdog  atomic.Bool // fetch-watchdog сработал до терминала
 	readErr   error       // ошибка чтения/открытия/резолва (failed/deadline/shutdown)
+	// missing — доказанное отсутствие объекта (change
+	// fix-cfapi-fetch-fail-fast, design.md D5): ошибка Pread или ReadCause
+	// файла, удовлетворяющая utils.ErrObjectNotFound; пишется только
+	// горутиной воркера.
+	missing error
+	// broken — метка «битый» файла задания (design.md D6): мгновенный отказ
+	// по реестру; заполняется fetchBroken до read-фазы.
+	broken *BrokenMark
+	// fsPath — fs-путь файла (openFetchFile при успехе): Path метки.
+	fsPath string
+	// quietTerminal — терминальная FETCH_JOB мгновенного отказа без чтения
+	// (design.md D10): на Debug, если окно Warn этого inode ещё не истекло.
+	quietTerminal bool
 	// yielded — уступка полосы (change add-fetch-priority-lanes, задача
 	// 2.2): readFetchPortioned остановился до ответа ядру по решению
 	// планировщика; пишет только горутина воркера.
@@ -112,6 +125,12 @@ func fetchCauseOf(diag *fetchDiag) string {
 	}
 	if diag.watchdog.Load() {
 		return "watchdog"
+	}
+	// change fix-cfapi-fetch-fail-fast (design.md D10): отказ по метке и
+	// терминал обнаружения получают cause=broken; причина watchdog
+	// оставленной джобы сохраняется (проверка выше).
+	if diag.broken != nil || diag.missing != nil {
+		return "broken"
 	}
 	return "other"
 }
@@ -186,9 +205,12 @@ func fetchJobText(job *cfapi.FetchDataJob, initiator, session, phase string, dia
 
 // logFetchJob — эмит FETCH_JOB-записи (design.md D5): started/piece/
 // completed/restarted — Debug (с проверкой уровня до форматирования);
-// canceled/failed и неудачный HRESULT CfExecute — Warn.
+// canceled/failed и неудачный HRESULT CfExecute — Warn. Исключение (change
+// fix-cfapi-fetch-fail-fast, design.md D10): терминальная запись мгновенного
+// отказа по метке (diag.quietTerminal) — на Debug, если окно Warn этого
+// inode ещё не истекло.
 func (p *Provider) logFetchJob(job *cfapi.FetchDataJob, phase string, diag *fetchDiag, term *fetchTerm, now time.Time) {
-	warn := phase == "canceled" || phase == "failed" || (term != nil && term.hrFail)
+	warn := (phase == "canceled" || phase == "failed" || (term != nil && term.hrFail)) && !diag.quietTerminal
 	if !warn && !logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
@@ -228,6 +250,31 @@ func fetchCancelRejectedText(job *cfapi.FetchDataJob, cause string, term *fetchT
 	return fmt.Sprintf("FETCH_CANCEL_REJECTED fileID=%d xfer=%s off=%d len=%d cause=%s class=cancel-response-rejected status=%#x respLen=%d hresult=%#x",
 		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength,
 		cause, uint32(term.status), term.respLen, term.hresult)
+}
+
+// --- FETCH_BROKEN (change fix-cfapi-fetch-fail-fast, design.md D10) ---
+
+// fetchBrokenMarkedText — Warn-запись постановки метки «битый» (ровно один
+// раз на inode — при первой постановке).
+func fetchBrokenMarkedText(job *cfapi.FetchDataJob, m BrokenMark) string {
+	return fmt.Sprintf("FETCH_BROKEN fileID=%d path=%s: data object missing (reason=%s detail=%q): placeholder marked broken",
+		job.FileID, m.Path, m.Reason, m.Detail)
+}
+
+// fetchBrokenRefusedText — запись мгновенного отказа по метке: Warn в окне
+// brokenRefusalLogInterval на inode, прочие — Debug.
+func fetchBrokenRefusedText(job *cfapi.FetchDataJob, m BrokenMark) string {
+	return fmt.Sprintf("FETCH_BROKEN fileID=%d path=%s: instant refusal (since=%s reason=%s)",
+		job.FileID, m.Path, m.Since.UTC().Format(time.RFC3339), m.Reason)
+}
+
+// truncateRunes — усечение по рунам до limit с «…» на конце.
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit]) + "…"
 }
 
 // revalidateText — чистая сборка текста REVALIDATE (design.md D7): шаги

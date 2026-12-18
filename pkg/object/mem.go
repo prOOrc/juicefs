@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -84,7 +85,7 @@ func (m *memStore) Get(ctx context.Context, key string, off, limit int64, getter
 	}
 	d, ok := m.objects[key]
 	if !ok {
-		return nil, errors.New("not exists")
+		return nil, notFound(key, http.StatusNotFound, "", errors.New("not exists"))
 	}
 	if off > int64(len(d.data)) {
 		off = int64(len(d.data))

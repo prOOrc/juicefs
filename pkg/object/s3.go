@@ -24,11 +24,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -40,6 +42,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithymiddleware "github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/pkg/errors"
 )
@@ -135,6 +138,16 @@ func (s *s3client) Get(ctx context.Context, key string, off, limit int64, getter
 		if errors.As(err, &re) {
 			attrs.SetRequestID(re.ServiceRequestID())
 		}
+		// Actual 404 error code goes to Warn: s3.ResponseError in this SDK
+		// version carries no status, hence the HTTPStatusCode ability.
+		var hs interface{ HTTPStatusCode() int }
+		if errors.As(err, &hs) && hs.HTTPStatusCode() == http.StatusNotFound {
+			_, proven := s3MissingCode(err)
+			logS3NotFound(key, hs.HTTPStatusCode(), err, proven)
+		}
+		if code, ok := s3MissingCode(err); ok {
+			return nil, notFound(key, http.StatusNotFound, code, err)
+		}
 		return nil, err
 	}
 	if reqID, ok := middleware.GetRequestIDMetadata(resp.ResultMetadata); ok {
@@ -148,6 +161,67 @@ func (s *s3client) Get(ctx context.Context, key string, off, limit int64, getter
 	}
 	attrs.SetStorageClass(string(resp.StorageClass))
 	return resp.Body, nil
+}
+
+// s3MissingCodes — коды ошибки API S3, доказывающие отсутствие объекта (оба
+// носителя — типизированный *types.NoSuchKey и GenericAPIError — реализуют
+// smithy.APIError). Для S3-совместимого хранилища, отвечающего иначе (например,
+// NotFound), перечень расширяется одной строкой — единственная точка изменения.
+// NoSuchBucket и 404 с чужим или пустым кодом доказательством не считаются.
+var s3MissingCodes = []string{"NoSuchKey"}
+
+// s3XMLErrorBody — ошибка SDK несёт HTTP-ответ в формате S3-XML
+// (Content-Type application/xml). Прокси и неверные endpoint'ы отвечают
+// HTML/пустым телом, из которого SDK выводит код из HTTP-статуса — тот же
+// NotFound, что у S3 с <Code>NotFound</Code>: без этой проверки расширение
+// перечня сделало бы любой не-S3 404 «доказанным отсутствием».
+func s3XMLErrorBody(err error) bool {
+	var re interface{ HTTPResponse() *smithyhttp.Response }
+	if !errors.As(err, &re) {
+		return false
+	}
+	resp := re.HTTPResponse()
+	if resp == nil || resp.Response == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "xml")
+}
+
+// s3MissingCode — доказанный ответ S3 «объекта нет»: код ошибки API из
+// перечня s3MissingCodes при S3-XML теле ошибки.
+func s3MissingCode(err error) (string, bool) {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return "", false
+	}
+	if !s3XMLErrorBody(err) {
+		return "", false
+	}
+	for _, code := range s3MissingCodes {
+		if strings.EqualFold(apiErr.ErrorCode(), code) {
+			return apiErr.ErrorCode(), true
+		}
+	}
+	return "", false
+}
+
+// s3NotFoundLogged — коды ответов 404, уже отмеченные маркером S3_GET_NOT_FOUND
+// (один раз на код за процесс: лестница ретраев даёт десятки ответов 404).
+var s3NotFoundLogged sync.Map // string → struct{}
+
+// logS3NotFound — Warn-маркер фактического кода ответа 404 object-клиента:
+// единственное место, где код SDK виден на уровне INFO+ (app-управляемый движок
+// пишет INFO+; текст ошибки SDK в fetch.go:1182 — Debug). xml — тело ошибки
+// в формате S3-XML; proven — код в перечне s3MissingCodes при xml-теле.
+func logS3NotFound(key string, status int, err error, proven bool) {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return
+	}
+	if _, loaded := s3NotFoundLogged.LoadOrStore(apiErr.ErrorCode(), struct{}{}); loaded {
+		return
+	}
+	logger.Warnf("S3_GET_NOT_FOUND key=%s status=%d code=%q xml=%t proven=%t", key, status, apiErr.ErrorCode(), s3XMLErrorBody(err), proven)
 }
 
 func (s *s3client) Put(ctx context.Context, key string, in io.Reader, getters ...AttrGetter) error {
