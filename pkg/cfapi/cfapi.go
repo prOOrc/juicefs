@@ -471,7 +471,9 @@ func UpdatePlaceholderByPath(path string, fsMetadata *CFFileMetadata, updateFlag
 // Хендл — только на чтение с полным совместным доступом
 // (openPlaceholderQueryHandle, change add-fetch-worker-release-antihang,
 // design.md D9): запрос состояния не конкурирует за доступ с параллельной
-// гидратацией и читателями пользователя.
+// гидратацией и читателями пользователя. Тело чтения буфера — в
+// PlaceholderStandardInfoByHandle (одно на by-path/by-handle, design.md
+// add-cfapi-dehydrate-primitive).
 func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStandardInfo, error) {
 	h, err := openPlaceholderQueryHandle(path, isDir)
 	if err != nil {
@@ -480,19 +482,7 @@ func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStand
 	defer func() {
 		_ = windows.CloseHandle(windows.Handle(h))
 	}()
-	// Запас после хвостового FileIdentity[1] (cfapi.h:1013-1014): у записей
-	// с непустой identity API пишет её целиком и при буфере ровно sizeof
-	// структуры возвращает ERROR_MORE_DATA 0x800700EA (живой кейс 27.11 —
-	// `clouddrive status` после выгрузки). Буфер и структура — ОДНА память:
-	// результат — указатель на голову буфера (срез `make` не бэкит структуру —
-	// регресс 27.11: классификатор видел нулевой InSyncState на всех записях
-	// и ставил каждую в перевыгрузку).
-	buf := make([]byte, unsafe.Sizeof(CFPlaceholderStandardInfo{})+4<<10)
-	var returned uint32
-	if err := CfGetPlaceholderInfo(h, PlaceholderInfoStandard, buf, &returned); err != nil {
-		return nil, err
-	}
-	return (*CFPlaceholderStandardInfo)(unsafe.Pointer(&buf[0])), nil
+	return PlaceholderStandardInfoByHandle(h)
 }
 
 // StandardStateDescriptions — словесное состояние STANDARD-записи для отчёта

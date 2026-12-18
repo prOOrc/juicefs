@@ -461,6 +461,16 @@ $ juicefs clouddrive cleanup`,
 				Usage:  "Report placeholders marked broken (data objects proven missing in the object storage; the engine answers hydration instantly) and clear the marks with --clear (works without serve)",
 				Action: cloudDriveBroken,
 			},
+			{
+				Name:      "dehydrate",
+				ArgsUsage: "META-URL PATH [--recursive]",
+				// Флаг --recursive объявлен на родителе (как --pin):
+				// reorderOptions в cmd/main.go валидирует опции против
+				// флагов верхнеуровневой команды, значение читается через
+				// parent-chain.
+				Usage:  "Dehydrate a file or a whole directory subtree of the sync root with progress markers (safety gates prove the backend holds the full version before any mutation: filter attestation on an exclusive handle for placeholders, strict backend entry equality for degraded records; refuses fail-closed without mutations; reads the engine state directory read-only; batch executor for the app's dehydrate)",
+				Action: cloudDriveDehydrate,
+			},
 		},
 	}
 }
@@ -1159,6 +1169,212 @@ func cloudDriveBroken(c *cli.Context) error {
 	}
 	if code != 0 {
 		return cli.Exit("", code)
+	}
+	return nil
+}
+
+// errDehydrateRunFinished — маркер: RunDehydrate завершил прогон и напечатал
+// свои строки (включая итог); код выхода зафиксирован. Отличает нормальный
+// ненулевой исход прогона от отказа сборки стека (hub_unavailable).
+var errDehydrateRunFinished = errors.New("dehydrate run finished")
+
+// cloudDriveDehydrateOps — реальные DehydrateOps подкоманды `clouddrive
+// dehydrate` (change add-cfapi-dehydrate-primitive, design.md Integration
+// Points): атрибуты/размер/mtime — GetFileAttributesEx БЕЗ открытия файла
+// (тот же источник, что cloudDriveRepairOps.Lstat; FILE_READ_ATTRIBUTES
+// проходит и на деградировавшей записи); STANDARD-запросы —
+// cfapi.StandardInfoOfPath (определённое «не плейсхолдер» — (nil,false,nil));
+// индекс и журнал операций движка — read-only (OpenIndexReadOnly /
+// LoadPendingOpPaths, инвариант I5); листинг backend — тот же стек, что
+// ls/hash (NewBackendFS); гейт — cfapi.OpenDehydrateGate
+// (EXCLUSIVE|WRITE_ACCESS, design.md D2); конвертация деградировавших —
+// ConvertToPlaceholderByPath (как Repair, design.md D7).
+type cloudDriveDehydrateOps struct {
+	root    string
+	idx     *cfprovider.Index     // OpenIndexReadOnly — только чтение
+	pending map[string]bool       // LoadPendingOpPaths — только чтение
+	backend *cfprovider.BackendFS // cfprovider.NewBackendFS(stack.fsys)
+}
+
+// Lstat — атрибуты/размер/mtime/тип записи БЕЗ открытия файла
+// (GetFileAttributesEx; комментарий cloudDriveRepairOps.Lstat — почему не
+// os.Lstat; mtime — из LastWriteTime для строгого сравнения с backend).
+func (o cloudDriveDehydrateOps) Lstat(path string) (uint32, int64, time.Time, bool, error) {
+	var fd windows.Win32FileAttributeData
+	if err := windows.GetFileAttributesEx(windows.StringToUTF16Ptr(path),
+		windows.GetFileExInfoStandard, (*byte)(unsafe.Pointer(&fd))); err != nil {
+		return 0, 0, time.Time{}, false, err
+	}
+	attrs := fd.FileAttributes
+	return attrs,
+		int64(fd.FileSizeHigh)<<32 | int64(fd.FileSizeLow),
+		time.Unix(0, fd.LastWriteTime.Nanoseconds()),
+		attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		nil
+}
+
+// StandardInfo — CF_PLACEHOLDER_STANDARD_INFO по пути с определённым
+// ответом «не плейсхолдер» (cfapi.StandardInfoOfPath).
+func (o cloudDriveDehydrateOps) StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, bool, error) {
+	return cfapi.StandardInfoOfPath(path)
+}
+
+// LookupIndex — inode и канонический путь (стиль fs) записи индекса (тот же
+// lookup, что `status PATH` и cloudDriveRepairOps.Lookup; пересчёт пути —
+// общий cfprovider.DehydrateFsPath); ok == false — записи нет, err — индекс
+// недоступен.
+func (o cloudDriveDehydrateOps) LookupIndex(path string) (uint64, string, bool, error) {
+	if o.idx == nil {
+		return 0, "", false, errors.New("state directory is not set (pass --state-dir or --volume-name); identity source unavailable")
+	}
+	indexPath := cfprovider.DehydrateFsPath(o.root, path)
+	ino, ok := o.idx.LookupPath(indexPath)
+	if !ok {
+		return 0, "", false, nil
+	}
+	fsPath, ok := o.idx.Path(ino)
+	if !ok {
+		return 0, "", false, nil
+	}
+	return ino, fsPath, true, nil
+}
+
+// HasPendingOp — ожидающая операция по пути в журнале (in-memory карта из
+// LoadPendingOpPaths; файловых операций не порождает).
+func (o cloudDriveDehydrateOps) HasPendingOp(fsPath string) bool {
+	_, ok := o.pending[strings.ToLower(fsPath)]
+	return ok
+}
+
+// BackendList — листинг каталога backend (тот же стек, что ls/hash).
+func (o cloudDriveDehydrateOps) BackendList(ctx context.Context, dir string) ([]cfprovider.BackendEntry, error) {
+	return o.backend.List(ctx, dir)
+}
+
+// OpenGate — эксклюзивный oplock-хендл цели (cfapi.OpenDehydrateGate,
+// EXCLUSIVE|WRITE_ACCESS — design.md D2).
+func (o cloudDriveDehydrateOps) OpenGate(path string) (cfprovider.DehydrateGate, error) {
+	h, err := cfapi.OpenDehydrateGate(path)
+	if err != nil {
+		return nil, err
+	}
+	return &cloudDriveDehydrateGate{h: h}, nil
+}
+
+// Convert — CfConvertToPlaceholder по пути (isDir=false: каталоги отклонены
+// классификацией; как cloudDriveRepairOps.Convert).
+func (o cloudDriveDehydrateOps) Convert(path string, identity []byte, flags uint32) error {
+	return cfapi.ConvertToPlaceholderByPath(path, false, identity, flags)
+}
+
+// cloudDriveDehydrateGate — DehydrateGate над хендлом cfapi.OpenDehydrateGate
+// (design.md Integration Points): все чтения состояния, снятие pin и
+// обновление — на одном хендле, пока он держится (TOCTOU-защита design.md D2).
+type cloudDriveDehydrateGate struct{ h syscall.Handle }
+
+// Snapshot — STANDARD-запрос на хендле гейта (решающие значения).
+func (g *cloudDriveDehydrateGate) Snapshot() (*cfapi.CFPlaceholderStandardInfo, error) {
+	return cfapi.PlaceholderStandardInfoByHandle(g.h)
+}
+
+// SetUnpinned — CfSetPinState(UNPINNED) на хендле гейта (без рекурсии —
+// только цель).
+func (g *cloudDriveDehydrateGate) SetUnpinned() error {
+	return cfapi.CfSetPinState(g.h, cfapi.PinStateUnpinned, cfapi.SetPinFlagNone, 0)
+}
+
+// UpdateDehydrate — CfUpdatePlaceholder с флагами DEHYDRATE|MARK_IN_SYNC
+// (design.md D3: единственная комбинация, доказанная на стенде из чужого
+// процесса; MARK_IN_SYNC не «присваивает» синхронность — гейты уже доказали).
+func (g *cloudDriveDehydrateGate) UpdateDehydrate() error {
+	return cfapi.UpdatePlaceholderDehydrate(g.h, cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
+}
+
+// Close — закрыть хендл гейта.
+func (g *cloudDriveDehydrateGate) Close() {
+	if g.h == 0 {
+		return
+	}
+	_ = windows.CloseHandle(windows.Handle(g.h))
+	g.h = 0
+}
+
+// cloudDriveDehydrate — подкоманда `dehydrate META-URL PATH [--recursive]`
+// (change add-cfapi-dehydrate-primitive, design.md D8): пакетная дегидратация
+// файла или поддерева sync root с маркерами `[progress] dehydrate-tree:` в
+// stdout (грамматика — контракт приложения). Образец — cloudDriveHydrate/
+// cloudDriveRepair: setup(c, 2) (usage и ненулевой код при ином числе
+// аргументов — до любых обращений к файловой системе), PATH относительно
+// --root. Состояние движка — read-only (индекс + журнал операций); стек
+// hub — как у ls/hash, ОДНА попытка до первой мутации (fail-closed):
+// недоступный hub — error code=hub_unavailable, причина в stderr, ни одна
+// цель не мутируется. Код выхода RunDehydrate — код выхода команды.
+func cloudDriveDehydrate(c *cli.Context) error {
+	// Ровно два аргумента: META-URL и PATH (спека «принимает META-URL и
+	// ровно один путь и ограничен корнем»).
+	setup(c, 2)
+	root := c.String("root")
+	arg := c.Args().Get(1)
+	// PATH — файл или каталог под корнем (апп передаёт абсолютный путь под
+	// RootPath; относительный — от --root, как у pin/hydrate). Вне корня НЕ
+	// отказ здесь: итоговую классификацию outside_root делает RunDehydrate
+	// (маркер error code=outside_root — контракт приложения).
+	path := arg
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	// Каталог состояния: индекс и журнал операций движка — источники
+	// read-only (инвариант I5); --volume-name задаёт дефолт, как у serve.
+	stateDir := c.String("state-dir")
+	if stateDir == "" && c.String("volume-name") != "" {
+		stateDir = cfprovider.DefaultStateDir(c.String("volume-name"))
+	}
+	if stateDir == "" {
+		fmt.Println(cfprovider.DehydrateFatal("no_state_dir", path))
+		return cli.Exit("", 1)
+	}
+	idx, err := cfprovider.OpenIndexReadOnly(stateDir)
+	if err != nil {
+		logger.Warnf("open index %s read-only: %v", stateDir, err)
+		fmt.Println(cfprovider.DehydrateFatal("state_dir_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	defer func() {
+		_ = idx.Close()
+	}()
+	pending, err := cfprovider.LoadPendingOpPaths(stateDir)
+	if err != nil {
+		logger.Warnf("load pending ops from %s: %v", stateDir, err)
+		fmt.Println(cfprovider.DehydrateFatal("state_dir_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	// Стек как у ls/hash (design.md D8): одна попытка, до первой мутации.
+	var exitCode int
+	stackErr := withCloudDriveStack(c, func(stack *cloudDriveStack) error {
+		ops := cloudDriveDehydrateOps{root: root, idx: idx, pending: pending, backend: cfprovider.NewBackendFS(stack.fsys)}
+		opt := cfprovider.DehydrateOptions{
+			Path:      path,
+			Root:      root,
+			Recursive: c.Bool("recursive"),
+			Out:       os.Stdout,
+		}
+		exitCode = cfprovider.RunDehydrate(context.Background(), ops, opt)
+		if exitCode != 0 {
+			return errDehydrateRunFinished
+		}
+		return nil
+	})
+	if stackErr != nil {
+		if errors.Is(stackErr, errDehydrateRunFinished) {
+			// Прогон завершён, строки исходов напечатаны: код — по числу
+			// неудач (спека «dehydrate завершается с кодом по числу неудач»).
+			return cli.Exit("", exitCode)
+		}
+		// hub недоступен (design.md D8): причина — в stderr, ни одна цель
+		// не мутируется.
+		fmt.Fprintln(os.Stderr, stackErr)
+		fmt.Println(cfprovider.DehydrateFatal("hub_unavailable", path))
+		return cli.Exit("", 1)
 	}
 	return nil
 }
