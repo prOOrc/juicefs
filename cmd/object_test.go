@@ -235,3 +235,13 @@ func TestJFS(t *testing.T) {
 	testFileSystem(t, jstore)
 	testFileSystem(t, object.WithPrefix(jstore, "unittest/"))
 }
+
+func TestDefaultChunkConfFitsObjectConnMaxLifetime(t *testing.T) {
+	conf := getDefaultChunkConf(&meta.Format{BlockSize: 4096})
+	if object.ConnMaxLifetime < 4*conf.PutTimeout {
+		t.Fatalf("object.ConnMaxLifetime %v < 4*PutTimeout %v", object.ConnMaxLifetime, 4*conf.PutTimeout)
+	}
+	if object.ConnMaxLifetime < 4*conf.GetTimeout {
+		t.Fatalf("object.ConnMaxLifetime %v < 4*GetTimeout %v", object.ConnMaxLifetime, 4*conf.GetTimeout)
+	}
+}
