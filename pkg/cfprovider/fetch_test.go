@@ -52,12 +52,18 @@ func patternBytes(n int) []byte {
 
 // fakeFetchFile — подменный открытый файл: данные в памяти, хук после
 // чтения (установка job.Cancel между порциями), настраиваемая ошибка.
+// cause — типизированная причина отказного чтения (change
+// fix-cfapi-fetch-fail-fast, задача 5.2): ReadCause повторяет способность
+// *fs.File — доказанное отсутствие объекта доходит до fetchMissingCause.
 type fakeFetchFile struct {
 	data    []byte
 	onRead  func(call int, off int64)
 	readErr error
+	cause   error
 	calls   int
 }
+
+func (f *fakeFetchFile) ReadCause() error { return f.cause }
 
 func (f *fakeFetchFile) Pread(ctx meta.Context, b []byte, off int64) (int, error) {
 	f.calls++

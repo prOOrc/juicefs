@@ -59,7 +59,7 @@ func ResetStateIfViewChanged(stateDir, view string) (bool, error) {
 	// Несовпадение или отсутствие маркера. Сброс нужен только при наличии
 	// состояния прежнего видения; чистый запуск — маркер фиксируется без
 	// сброса (и без Warn в вызывающем коде).
-	journals := []string{indexJournalName, opsJournalName}
+	journals := []string{indexJournalName, opsJournalName, BrokenJournalName}
 	hasState := false
 	for _, name := range journals {
 		if _, err := os.Stat(filepath.Join(stateDir, name)); err == nil {

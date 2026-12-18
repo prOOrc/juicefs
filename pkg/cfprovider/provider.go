@@ -227,6 +227,12 @@ type Provider struct {
 	dirRenamePending  []string // FIFO OLD_NAME-событий (пары по смежности с NEW)
 	dirRenameOldLimit int
 
+	// Реестр битых плейсхолдеров (change fix-cfapi-fetch-fail-fast,
+	// design.md D8/D12): broken — метки «битый»; в New — реестр в памяти
+	// без файла (тесты не проверяют nil), serve заменяет его опцией
+	// WithBrokenRegistry до Start на реестр с журналом broken.journal.
+	broken *BrokenRegistry
+
 	// Кулдаун заблокированных источников выгрузки (change
 	// cfapi-ingest-open-budget): после исхода «источник занят» повторные
 	// задачи пути не делают ни одного вызова открытия до истечения срока
@@ -406,6 +412,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		journalRetryMax:       journalRetryMax,
 		activeUploads:         make(map[string]*uploadHandle),
 		dirRenameOldLimit:     256,
+		broken:                newBrokenRegistryMemory(),
 		retryDelay:            2 * time.Second,
 		readyCh:               make(chan struct{}),
 		walkRetryDelay:        time.Second,
@@ -421,6 +428,15 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 // (режим диагностики/тестов этапа 5).
 func (p *Provider) WithJournal(j *Journal) *Provider {
 	p.journal = j
+	return p
+}
+
+// WithBrokenRegistry подключает реестр битых плейсхолдеров с журналом
+// broken.journal (change fix-cfapi-fetch-fail-fast, design.md D12; serve
+// создаёт его в каталоге состояния рядом с индексом). Без реестра с файлом
+// метки живут в памяти процесса и теряются при рестарте (режим тестов).
+func (p *Provider) WithBrokenRegistry(r *BrokenRegistry) *Provider {
+	p.broken = r
 	return p
 }
 
@@ -724,6 +740,13 @@ func (p *Provider) Start(ctx context.Context) error {
 		p.bufs = cfapi.NewBufferPool(p.fetchWorkers)
 	}
 	if p.hasDataPath() {
+		// Реестр битых плейсхолдеров (change fix-cfapi-fetch-fail-fast,
+		// design.md D6): сироты (inode исчез из индекса) снимаются при
+		// старте ДО строки загрузки — число в ней живое.
+		p.pruneBroken()
+		if n := p.broken.Len(); n > 0 {
+			logger.Infof("broken placeholders loaded: %d", n)
+		}
 		p.wg.Add(2)
 		go func() {
 			defer p.wg.Done()

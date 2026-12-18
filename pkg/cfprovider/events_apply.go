@@ -840,6 +840,10 @@ func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, 
 		return fmt.Errorf("update: %w", uerr)
 	}
 	logRevalidateStep(entry.Inode, "update", entry.Size, nil)
+	// Снятие метки «битый» свидетельством смены данных (change
+	// fix-cfapi-fetch-fail-fast, design.md D9): плейсхолдер обновлён до
+	// новой серверной версии — данные объекта заменены.
+	p.clearBrokenMark(entry.Inode, "revalidate")
 	p.settleSelfMutation(rel, false, entry.Inode, true)
 	if pinned {
 		if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {

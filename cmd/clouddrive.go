@@ -316,6 +316,15 @@ func cmdCloudDrive() *cli.Command {
 				Name:  "pin",
 				Usage: "for repair: pin the file after successful repair (subsequent hydration requires a running `clouddrive serve`)",
 			},
+			&cli.BoolFlag{
+				// broken (change fix-cfapi-fetch-fail-fast): снять метки
+				// «битый» — все или заданного PATH. На родителе — как --pin:
+				// reorderOptions в cmd/main.go валидирует опции против
+				// флагов верхнеуровневой команды, значение читается через
+				// parent-chain действием подкоманды broken.
+				Name:  "clear",
+				Usage: "for broken: clear the broken-placeholder marks (all marks, or the mark of the given PATH)",
+			},
 		}, nodeSTSFlags()...),
 		Description: `
 Manage a Windows Cloud Files API (CfAPI) sync root backed by a JuiceFS volume.
@@ -440,6 +449,17 @@ $ juicefs clouddrive cleanup`,
 				// parent-chain.
 				Usage:  "Hydrate a file or a whole directory subtree of the sync root by 8 MiB ranges with progress markers (explicit CfHydratePlaceholder from this CLI process, outside the serve worker pool; works while serve is running; classification skips already-hydrated files and non-placeholders; batch executor for the app's recursive pin hydration)",
 				Action: cloudDriveHydrate,
+			},
+			{
+				Name:      "broken",
+				ArgsUsage: "[PATH] [--clear]",
+				// Флаг --clear объявлен на родителе (как --pin/--recursive).
+				// Отчёт не меняет каталог состояния и всегда завершается
+				// кодом 0 (в том числе для битой записи) — broken PATH
+				// используется как предпроверка перед --clear (capability
+				// clouddrive-broken).
+				Usage:  "Report placeholders marked broken (data objects proven missing in the object storage; the engine answers hydration instantly) and clear the marks with --clear (works without serve)",
+				Action: cloudDriveBroken,
 			},
 		},
 	}
@@ -799,6 +819,9 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 	fmt.Printf("Index path: %s\n", indexPath)
 	fmt.Printf("Index:      %s\n", indexLine)
 	fmt.Printf("State:      %s (0x%08x)\n", strings.Join(parts, ", "), state)
+	// Строка Broken (change fix-cfapi-fetch-fail-fast, design.md D11):
+	// состояние метки «битый» записи из журнала broken.journal.
+	fmt.Printf("Broken:     %s\n", cfprovider.BrokenStatusLine(stateDir, indexPath))
 	return nil
 }
 
@@ -1048,6 +1071,98 @@ func cloudDriveHydrate(c *cli.Context) error {
 	return nil
 }
 
+// cloudDriveBroken — подкоманда broken (change fix-cfapi-fetch-fail-fast,
+// design.md D11): отчёт меток «битый» без изменения состояния; --clear снимает
+// метки надгробиями (подахватывается работающим serve через SyncIfDue).
+// Логика — в pkg/cfprovider (RunBrokenReport/RunBrokenClear/BrokenStatusLine),
+// здесь — тонкая обвязка по образцу status/repair/hydrate.
+func cloudDriveBroken(c *cli.Context) error {
+	// Не более одного PATH (capability clouddrive-broken): usage и ненулевой
+	// код, без обращений к файловой системе (собственная проверка вместо
+	// setup0 — чтобы действие было тестируемо без os.Exit).
+	if c.Args().Len() > 1 {
+		fmt.Printf("ERROR: This command accept at most 1 arguments but got %+v\n", c.Args().Slice())
+		fmt.Printf("USAGE:\n   juicefs %s [command options] %s\n", c.Command.Name, c.Command.ArgsUsage)
+		return cli.Exit("", 1)
+	}
+	setup0(c, 0, 1)
+	root := c.String("root")
+	arg := c.Args().Get(0)
+	// Каталог состояния: журнал меток — как у status/repair, --volume-name
+	// задаёт дефолт.
+	stateDir := c.String("state-dir")
+	if stateDir == "" && c.String("volume-name") != "" {
+		stateDir = cfprovider.DefaultStateDir(c.String("volume-name"))
+	}
+	indexPath := ""
+	if arg != "" {
+		// PATH — локальный путь файла под корнем (относительный — от --root).
+		// Вне корня — error code=outside_root и ненулевой код.
+		path, err := cloudDriveResolveLocalPath(root, arg)
+		if err != nil {
+			fmt.Printf("error code=outside_root path=%s\n", arg)
+			return cli.Exit("", 1)
+		}
+		// Fs-путь — в стиле индекса плейсхолдеров, как в cloudDriveStatusPath.
+		indexPath = "/"
+		if rel, rerr := filepath.Rel(root, path); rerr == nil && rel != "." {
+			indexPath = "/" + filepath.ToSlash(rel)
+		}
+	}
+	// Подсчёт меток — через реестр только на чтение (отсутствующий журнал
+	// означает ноль меток, файл не создаётся).
+	lreg, err := cfprovider.LoadBrokenRegistry(stateDir)
+	if err != nil {
+		fmt.Printf("error code=state_dir\n")
+		return cli.Exit("", 1)
+	}
+	marks := lreg.Len()
+	if cerr := lreg.Close(); cerr != nil {
+		logger.Warnf("close broken registry: %v", cerr)
+	}
+	if c.Bool("clear") {
+		// Снятие (design D11): при нуле меток — итог marks=0 без открытия
+		// журнала на append; надгробия дописываются реестром на append.
+		if marks == 0 {
+			if indexPath == "" {
+				fmt.Printf("cleared all marks=0\n")
+			} else {
+				fmt.Printf("cleared path=%s marks=0\n", indexPath)
+			}
+			return nil
+		}
+		reg, err := cfprovider.NewBrokenRegistry(stateDir)
+		if err != nil {
+			fmt.Printf("error code=state_dir\n")
+			return cli.Exit("", 1)
+		}
+		defer func() {
+			if cerr := reg.Close(); cerr != nil {
+				logger.Warnf("close broken registry: %v", cerr)
+			}
+		}()
+		code, err := cfprovider.RunBrokenClear(reg, indexPath, os.Stdout)
+		if err != nil {
+			fmt.Printf("error code=state_dir\n")
+			return cli.Exit("", 1)
+		}
+		if code != 0 {
+			return cli.Exit("", code)
+		}
+		return nil
+	}
+	// Отчёт — только чтение.
+	code, err := cfprovider.RunBrokenReport(lreg, indexPath, os.Stdout)
+	if err != nil {
+		fmt.Printf("error code=state_dir\n")
+		return cli.Exit("", 1)
+	}
+	if code != 0 {
+		return cli.Exit("", code)
+	}
+	return nil
+}
+
 // cloudDriveServe — единственный процесс провайдера на sync root (спека
 // «Второй экземпляр»): data path поверх meta+chunk (design.md Integration
 // Points), CfConnectSyncRoot с таблицей callback'ов, наполнение верхнего
@@ -1134,6 +1249,20 @@ func cloudDriveServe(c *cli.Context) error {
 		}
 	}()
 
+	// Реестр битых плейсхолдеров (change fix-cfapi-fetch-fail-fast,
+	// design.md D12): broken.journal в каталоге состояния — метки переживают
+	// рестарт; CLI broken --clear дописывает надгробия в тот же журнал,
+	// провайдер подхватывает их SyncIfDue.
+	broken, err := cfprovider.NewBrokenRegistry(stateDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := broken.Close(); err != nil {
+			logger.Warnf("close broken registry: %v", err)
+		}
+	}()
+
 	// Реальный диспетчер очередей: заглушка-логгер (dispatch=nil) не
 	// обслуживает FETCH_PLACEHOLDERS — перечисление каталогов детьми
 	// повисло бы до таймаута фильтра. Пул гидратации — --hydration-workers
@@ -1144,7 +1273,7 @@ func cloudDriveServe(c *cli.Context) error {
 	// изменений и распространение операций в backend (задача 5.6);
 	// --block-self-implicit-hydration включает guard неявной само-гидрации
 	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithBrokenRegistry(broken).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

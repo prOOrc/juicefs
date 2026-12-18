@@ -18,6 +18,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sort"
@@ -71,6 +72,10 @@ type FileReader interface {
 	GetLength() uint64
 	Close(ctx meta.Context)
 }
+
+// ReadErrorCause — необязательная способность FileReader: типизированная причина
+// последнего отказного чтения (nil — errno не имеет доказанной причины).
+type ReadErrorCause interface{ ReadCause() error }
 
 type DataReader interface {
 	// Open returns a FileReader for the file; attr carries the transient FEK
@@ -215,10 +220,11 @@ func (s *sliceReader) run() {
 	s.pageUsed = true
 	f.Unlock()
 	defer p.Release()
-	var n int
 
-	ctx := context.WithValue(s.ctx, meta.CtxKey("inode"), inode) // Output inode in log for debugging
-	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize, f)
+	rctx, abort := context.WithCancel(s.ctx) // s.ctx — контекст этого слайса (newSlice)
+	defer abort()
+	ctx := context.WithValue(rctx, meta.CtxKey("inode"), inode) // Output inode in log for debugging
+	n, rerr := f.r.Read(ctx, abort, p, slices, (uint32(s.block.off))%meta.ChunkSize, f)
 
 	f.Lock()
 	if s.state != BUSY || f.shouldStop() {
@@ -233,6 +239,12 @@ func (s *sliceReader) run() {
 	} else {
 		s.currentPos = 0 // start again from beginning
 		err = syscall.EIO
+		if rerr != nil && errors.Is(rerr, utils.ErrObjectNotFound) {
+			// Proven missing object: retrying is pointless — exactly one
+			// store read; the cause is kept for ReadCause().
+			f.cause = rerr
+			s.done(err, 0)
+		}
 		f.tried++
 		_ = f.r.m.InvalidateChunkCache(meta.Background(), inode, indx)
 		if f.tried > f.r.maxRetries {
@@ -299,6 +311,7 @@ type fileReader struct {
 	inode    Ino
 	length   uint64
 	err      syscall.Errno
+	cause    error
 	tried    uint32
 	sessions [readSessions]session
 	slices   *sliceReader
@@ -325,6 +338,14 @@ func (f *fileReader) GetLength() uint64 {
 	f.Lock()
 	defer f.Unlock()
 	return f.length
+}
+
+// ReadCause returns the typed cause of the last failed read (see
+// ReadErrorCause); nil — the errno has no proven cause.
+func (f *fileReader) ReadCause() error {
+	f.Lock()
+	defer f.Unlock()
+	return f.cause
 }
 
 // setFEK installs a freshly resolved FEK after the replay re-Open (design
@@ -924,9 +945,9 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
 	return nil
 }
 
-func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32, f *fileReader) int {
+func (r *dataReader) Read(ctx context.Context, abort func(), page *chunk.Page, slices []meta.Slice, offset uint32, f *fileReader) (int, error) {
 	if len(slices) > 16 {
-		return r.readManySlices(ctx, page, slices, offset, f)
+		return r.readManySlices(ctx, abort, page, slices, offset, f)
 	}
 	read := 0
 	var pos uint32
@@ -955,17 +976,26 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
 	// wait for all goroutine to return, otherwise they may access invalid memory
 	for waits > 0 {
 		if e := <-errs; e != nil {
-			err = e
+			// A proven missing object wins: it aborts the sibling slices'
+			// wait and is not overwritten by later errors.
+			if errors.Is(e, utils.ErrObjectNotFound) {
+				err = e
+				if abort != nil {
+					abort()
+				}
+			} else if err == nil {
+				err = e
+			}
 		}
 		waits--
 	}
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	return read
+	return read, nil
 }
 
-func (r *dataReader) readManySlices(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32, f *fileReader) int {
+func (r *dataReader) readManySlices(ctx context.Context, abort func(), page *chunk.Page, slices []meta.Slice, offset uint32, f *fileReader) (int, error) {
 	read := 0
 	var pos uint32
 	var err error
@@ -987,7 +1017,14 @@ SLICES:
 				case e := <-errs:
 					waits--
 					if e != nil {
-						err = e
+						if errors.Is(e, utils.ErrObjectNotFound) {
+							err = e
+							if abort != nil {
+								abort()
+							}
+						} else if err == nil {
+							err = e
+						}
 						break SLICES
 					}
 				}
@@ -1007,16 +1044,23 @@ SLICES:
 	// wait for all jobs done, otherwise they may access invalid memory
 	for waits > 0 {
 		if e := <-errs; e != nil {
-			err = e
+			if errors.Is(e, utils.ErrObjectNotFound) {
+				err = e
+				if abort != nil {
+					abort()
+				}
+			} else if err == nil {
+				err = e
+			}
 		}
 		waits--
 	}
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	for read < size {
 		buf[read] = 0
 		read++
 	}
-	return read
+	return read, nil
 }
