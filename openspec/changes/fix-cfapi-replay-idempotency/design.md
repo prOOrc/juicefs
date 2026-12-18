@@ -99,9 +99,12 @@
   (готовая либо добавленная), `(*Journal).Pending(opType, fsPath string) (*JournalOp, bool)`,
   `(*Journal).MarkFlushed(fsPath string, size, srcMtimeNs int64) error`,
   `(*Journal).CompactIfDirty() error`, `(*Journal).LinesSinceCompact() int`;
-  константа `journalCompactThreshold`; сентинел `errUploadInFlight`.
+  константа `journalCompactThreshold`; сентинелы `errUploadInFlight` и
+  `errFinalizePending` (ревью 1 MAJOR 1: квитанция совпала, финализация не доведена —
+  пауза цикла, данные не перезаливаются).
 - `ingest.go`: тип `ingestOrigin` с константами `originEvent`, `originScan`,
-  `originReplay`; поле `ingestTask.origin`; сентинел `errSourceUnstable`; переменная
+  `originReplay`; поля `ingestTask.origin` и `ingestTask.receiptMtime` (якорь
+  гварда регресса, ревью 1 MINOR 5); сентинел `errSourceUnstable`; переменная
   уровня пакета `ingestWriterProbe` (прод — `probeNoWriter`, подмена в тестах); метод
   `(*Provider).uploadPendingOrActive(rel string) bool`.
 - `needsresize.go`, `provider.go`: константа `needsResizeJournalName`,
@@ -128,6 +131,9 @@ runIngest(ctx, task)
   boundedSyncState → гейты in-sync / таймаут / not-a-cloud-file   // как раньше, ingest.go:2797-2949
   гейты кулдауна и реестра зависших вызовов                         // ingest.go:2955-2965
   src, fi := openLocalSharedRead(...)         // ingest.go:2972
+  // отмена ctx во время чтения классифицируется stuck (read-budget), но
+  // ошибочные строки «бюджет превышен»/«moved to tail» и счётчик зависших
+  // при штатном останове гасятся (ревью 2 NIT 14); классификация не меняется
   probeNoWriter(src)  → отказ: исход source-unstable (reason=writer), WITHOUT Create/OpenWrite
   needsResize-гвард                                                          // ingest.go:3043-3059
   skipKnownUnchanged                                                         // ingest.go:3060
@@ -167,18 +173,32 @@ executeUploadOp(ctx, op)
   if op.Flushed:                                                  // финализирующий повтор
       be := backendEntryStat(fsPath); fi := Lstat(local)
       if be.Size == op.Size && fi.Size == op.Size && fi.ModTime().UnixNano() == op.SrcMtimeNs:
-          ino := ibackend.Stat(fsPath)
-          isPlaceholder := boundedSyncState(local)
-          finalizeIngest(ctx, task{origin: originReplay}, isPlaceholder, ino, op.Size, mtime(op.SrcMtimeNs), fi)
-          return nil                                              // успех → Ack
-      // иначе — обычный путь ниже (файл или запись изменились)
+          uploadPathTryLock(key) — занято → errFinalizePending    // пауза без блокировки replayer'а (ревью 2 NIT 12)
+          ino := ibackend.Stat(fsPath) — транзиентный отказ → errFinalizePending
+          isPlaceholder := boundedSyncState(local) — таймаут → errFinalizePending
+          finalizeIngest(..., finalizeSingleRemove) — занятое удаление: ОДНА попытка (ревью 2 MINOR 1c)
+          доведена        → return nil                            // успех → Ack
+          НЕ доведена     → return errFinalizePending             // файл занят/изменился: пауза цикла, НЕ обычный путь (I-3)
+          // (ревью 1 MAJOR 1: провал в runIngest перезаливал бы данные
+          //  каждый проход replayer'а для файла под открытым писателем)
+      // иначе — обычный путь ниже (файл или запись изменились;
+      // якорь гварда регресса — SrcMtimeNs квитанции, MINOR 5)
   runIngest(ctx, ingestTask{fsPath, local, key, origin: originReplay})
 ```
 
-`runJournalReplay` (`journal.go:591-657`): ветка `errors.Is(err, errUploadInFlight)` —
-`passFailed = true` (пауза цикла), лог Debug, без `RotateToTail`-Warn и без роста
-`rotations`. Когда задача выгрузки завершилась без записи в backend по гейту или гварду,
-пишется одна строка `journal upload <path>: no-op (<reason>) [journal_upload_noop]`.
+`runJournalReplay`: ветка `errors.Is(err, errUploadInFlight)` — `passFailed = true`
+(пауза цикла, задержка не удваивается — ревью 1 NIT 18: выгрузка воркера завершится),
+лог Debug, без `RotateToTail`-Warn и без роста `rotations`. Ветка
+`errors.Is(err, errFinalizePending)` — `passFailed = true` С УДВОЕНИЕМ задержки до
+потолка 30 с (ревью 2 MINOR 1a: без backoff занятый файл давал бы проход каждую
+секунду бесконечно); Warn исхода — ОДИН на операцию на сайте обнаружения
+(`warnFinalizePendingOnce`, reason = backend-stat / state-timeout / remove-busy,
+ревью 2 MINOR 1b; недоведённая замена Warn'ит на сайте remove-busy), повторы — Debug. Успешное исполнение снимается `Ack` ТОЛЬКО при живом цикле: если
+`ctx.Err() != nil || stopClosed(stop)` в момент снятия — операция остаётся
+(спека «Намерение выгрузки в журнале»: при остановке serve операция остаётся;
+ревью 1 MAJOR 2). Когда задача выгрузки завершилась без записи в backend по гейту
+или гварду, пишется одна строка `journal upload <path>: no-op (<reason>)
+[journal_upload_noop]`.
 
 Второй проход: после финализации операция снята; если строка осталась (оборван между
 финализацией и `Ack`), replay видит `Flushed`-операцию, локальный плейсхолдер in-sync с
@@ -246,8 +266,12 @@ if p.uploadPendingOrActive(rel) {        // journal.HasPending(OpUpload, rel) ||
   - файл с постоянно открытым дескриптором остаётся одной строкой `OpUpload` в журнале
     (I-2, I-6) и виден в прогресс-маркере `[progress] ingest:` — `queued` включает
     `journal.Len()` (`progress.go:108-117`, формат `:137`);
-  - по закрытию дескриптора такой файл выгружается первым же повтором replayer'а
-    (пауза цикла ≤ 30 с, `journal.go:532-535`).
+  - маркер `ingest_source_unstable` — Warn на ПЕРВОМ исходе, Debug на повторных
+    (ревью 1 MINOR 11: файл с постоянно открытым дескриптором не шумит каждым
+    повтором);
+  - кулдаун пути для этого исхода — фиксированные 30 с без удвоения (ревью 1
+    MINOR 11): повторная проба идёт каждые ~30 с, и по закрытию дескриптора файл
+    выгружается первым же повтором replayer'а (пауза цикла ≤ 30 с, `journal.go:532-535`).
 
 ## Decisions & Rationale
 
@@ -292,7 +316,11 @@ if p.uploadPendingOrActive(rel) {        // journal.HasPending(OpUpload, rel) ||
   `StopForce`: событие уже было.
 - **Порядок `trackUpload` до `uploadPathLock`** нужен, чтобы replayer видел идущую
   выгрузку, не блокируясь на мьютексе пути; флаг отмены, выставленный до захвата
-  мьютекса, читается задачей после открытия источника (`ingest.go:3026`).
+  мьютекса, читается задачей после открытия источника (`ingest.go:3026`). Живая
+  регистрация ранним trackUpload НЕ затирается; задача, захватившая мьютекс пути,
+  ПЕРЕРЕГИСТРИРУЕТСЯ владельцем (`trackUploadOwner`, ревью 2 MINOR 5): REMOVED в любой
+  момент её работы ставит флаг отмены (а не подменяет намерение на OpDelete), replayer
+  видит in-flight.
 
 ### D3. Квитанция коммита в самой операции журнала
 
@@ -335,6 +363,14 @@ if p.uploadPendingOrActive(rel) {        // journal.HasPending(OpUpload, rel) ||
   могут читать источник, уступающий регистрации (частичная запись, откат гидратации).
 - **Альтернатива «гвард на все задачи»** ломает легитимные случаи (восстановление старого
   короткого файла с сохранённым mtime поверх более длинной записи) — отклонена.
+- **Якорь mtime (ревью 1 MINOR 5).** Отказ сравнивает mtime источника не с временем
+  коммита записи (оно = mtime источника + коалесер 2 с + время выгрузки — в первые
+  секунды после коммита гвард захватывал бы легитимные усечения и был «липким» на
+  проходах walk), а с точным якорем: для повтора `Flushed`-операции — `SrcMtimeNs`
+  квитанции (mtime источника подтверждённой версии: пользовательская правка новее
+  подтверждённой проходит всегда); для прочих непричинных задач (без квитанции) —
+  время коммита записи, приближение принято как ограничение (D5, тот же порядок
+  риска, что «отказ для старого короткого файла» — снят повторным сохранением).
 - Источник длиннее записи — выгрузка разрешена всегда: иначе частичная регистрация
   оборванной выгрузки никогда не достраивается.
 - **Принято оркестратором (2026-12-18):** гвард действует только для непричинных задач
@@ -360,7 +396,12 @@ if p.uploadPendingOrActive(rel) {        // journal.HasPending(OpUpload, rel) ||
 - **Альтернатива «stateless-гвард: локаль короче записи на in-sync плейсхолдере —
   отказ»** блокирует легитимное усечение (решение Q2/Q6 change
   `cfapi-fetch-hydration-commitment`), — отклонена.
-- TTL прежний: `needsResizeTTL` = 1 час от `RecordedAt`.
+- TTL прежний: `needsResizeTTL` = 1 час от `RecordedAt`. Повторная регистрация той же
+  сигнатуры (declared/backend) освежает `recorded_at` НА ДИСКЕ rewrite'ом (tmp+rename,
+  одна строка пути сохраняется — ревью 2 MINOR 8): без этого рестарт в окне гидрации
+  отбрасывал бы активную запись как просроченную (путь «рестарт обрезает полную
+  регистрацию», D6). После `Close()` append файл не переоткрывает (ревью 2 NIT 11);
+  явный `attachFile` возвращает персистентность.
 
 ### D7. Walk: доказательство незавершённой выгрузки вместо правила «локаль длиннее»
 

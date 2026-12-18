@@ -676,14 +676,14 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 					p.events.incCounter(cntSuspectDetected)
 				}
 				logger.Debugf("local scan %s: untracked local edit; upload queued", rel)
-				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 				continue
 			}
 			if isPh && inSync {
 				continue
 			}
 			logger.Debugf("local scan %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 			continue
 		}
 		// Нет записи индекса: решает идентичность STANDARD-записи (как
@@ -714,7 +714,7 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 			// запись исчезла между перечислением и статом — нечего сверять
 		case identityPlain:
 			logger.Debugf("local scan %s: local file without placeholder; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 		default:
 			logger.Warnf("local scan %s: %s record; conflict, skipped", rel, kind)
 		}

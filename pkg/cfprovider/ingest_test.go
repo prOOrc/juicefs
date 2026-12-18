@@ -296,6 +296,7 @@ func (f *fakeIngestFile) Pwrite(ctx meta.Context, b []byte, off int64) (int, sys
 	gate := f.b.writeGate
 	f.b.mu.Unlock()
 	if gate != nil {
+		f.b.log.add("write-entered:" + f.path) // маркер входа в блокирующую запись
 		<-gate
 	}
 	f.b.mu.Lock()
@@ -2800,19 +2801,30 @@ func containsKind(l *opLog, kind string) bool {
 	return false
 }
 
+// containsOp — проверка наличия ПОЛНОЙ строки операции (с аргументами):
+// маркеры вида write-entered:<path> видом не различаются (ревью 2 MINOR 2).
+func containsOp(l *opLog, op string) bool {
+	for _, k := range l.snapshot() {
+		if k == op {
+			return true
+		}
+	}
+	return false
+}
+
 // noopCtx — meta.Context для подменного backend (им не используется).
 func noopCtx() meta.Context {
 	return meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), 0, nil)
 }
 
-// TestCancelBeforeFlushNoJournal — REMOVED в окне выгрузки ДО подтверждения
+// TestCancelBeforeFlushQueuesDeleteForCreatedEntry — REMOVED в окне выгрузки ДО подтверждения
 // Flush (блокировка первой записи, порции по 16 байт): версия не
 // подтверждена — задания выгрузки пути в журнале нет; запись, СОЗДАННАЯ
 // этой задачей (Create вернул успех), ставится на удаление по inode —
 // иначе пустая запись с зарегистрированным префиксом осталась бы «призраком»
 // (change fix-cfapi-replay-idempotency, задача 2.4/D9). Удаление существовавшей
 // до задачи версии донесёт NOTIFY_FILE_DELETED (плейсхолдер).
-func TestCancelBeforeFlushNoJournal(t *testing.T) {
+func TestCancelBeforeFlushQueuesDeleteForCreatedEntry(t *testing.T) {
 	p, backend, _, fstore, _, j, log := notifyJournalTestProvider(t)
 	local := filepath.Join(p.root, "precancel.txt")
 	if err := os.WriteFile(local, patternBytes(64), 0o644); err != nil {
@@ -6873,11 +6885,15 @@ func TestRunIngestCancelAfterCreateQueuesDelete(t *testing.T) {
 	}
 
 	// Повтор удаления: чужая запись (другой inode по пути) не трогается.
+	// Содержимое чужой записи задаётся ЯВНО (ревью 1 MAJOR 3): задача могла
+	// увидеть флаг отмены до первой порции — запись создана пустой; какие
+	// байты в ней есть, не должно зависеть от гонки.
 	if err := os.Remove(local); err != nil {
 		t.Fatalf("remove local: %v", err)
 	}
 	backend.mu.Lock()
-	backend.inodes["/cancel-create.txt"] = createdIno + 100 // чужая запись
+	backend.files["/cancel-create.txt"] = []byte("foreign partial data") // чужая запись с содержимым
+	backend.inodes["/cancel-create.txt"] = createdIno + 100              // чужой inode
 	backend.mu.Unlock()
 	err := p.executeDeleteOp(context.Background(), ops[0])
 	if !isPermanentOpError(err) {
@@ -7216,5 +7232,83 @@ func TestRunIngestOriginRegressionGuardTable(t *testing.T) {
 				t.Errorf("Len журнала = %d, ожидается 0", got)
 			}
 		})
+	}
+}
+
+// TestIngestReadFailureJournalsOp — ревью 1 MINOR 8 (спека «Ошибка чтения
+// источника» в буквальном виде): проба «нет писателя» проходит, а ЧТЕНИЕ
+// источника отказывает (диапазонная блокировка байтов через LockFile —
+// чтение чужого диапазона отвечает ERROR_LOCK_VIOLATION): исход —
+// транзиентная ошибка чтения, OpUpload в журнале, Create/OpenWrite не
+// вызывались (порция не доезжает до backend).
+func TestIngestReadFailureJournalsOp(t *testing.T) {
+	p, backend, _, _, _, j, log := notifyJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	local := filepath.Join(p.root, "locked-range.txt")
+	data := patternBytes(256)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	path16, err := windows.UTF16PtrFromString(local)
+	if err != nil {
+		t.Fatalf("utf16: %v", err)
+	}
+	// Локодержатель: блокируем весь файл — чтение из ДРУГОГО хендла
+	// отказывает (проба GENERIC_READ|FILE_SHARE_READ проходит: share
+	// локодержателя разрешает чтение).
+	h, herr := windows.CreateFile(path16, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if herr != nil {
+		t.Skipf("не удалось взять читающий хендл (окружение): %v", herr)
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	// LockFileEx, флаги LOCKFILE_EXCLUSIVE_LOCK (2) без
+	// LOCKFILE_FAIL_IMMEDIATELY — блокирует горутину до захвата, как
+	// LockFile; эксклюзивная блокировка диапазона [0, 2 ГБ).
+	const lockfileExclusiveLock = 2
+	if lerr := windows.LockFileEx(h, lockfileExclusiveLock, 0, 0x7FFFFFFF, 0, &windows.Overlapped{}); lerr != nil {
+		t.Skipf("не удалось заблокировать диапазон (окружение): %v", lerr)
+	}
+	defer func() { _ = windows.UnlockFileEx(h, 0, 0x7FFFFFFF, 0, &windows.Overlapped{}) }()
+
+	// Хендл задачи — отдельное открытие (share READ|WRITE совместим с
+	// локодержателем; os.Open здесь же прошёл бы, нужна независимая ручка).
+	var opens atomic.Int64
+	prev := ingestOpenLocal
+	defer func() { ingestOpenLocal = prev }()
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		opens.Add(1)
+		h2, oerr := windows.CreateFile(path16, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if oerr != nil {
+			return nil, oerr
+		}
+		return os.NewFile(uintptr(h2), name), nil
+	}
+
+	err = p.runIngest(context.Background(), ingestTask{fsPath: "/locked-range.txt", local: local, key: "/locked-range.txt"})
+	if err == nil || errors.Is(err, errSourceBlocked) || errors.Is(err, errSourceStuck) || errors.Is(err, errSourceUnstable) {
+		t.Fatalf("runIngest = %v, ожидается отказ чтения источника", err)
+	}
+	if n := opens.Load(); n != 1 {
+		t.Errorf("вызовов открытия = %d, ожидается 1 (отказ чтения — не отказ открытия)", n)
+	}
+	if got := j.Len(); got != 1 {
+		t.Errorf("Len журнала = %d, ожидается 1 (OpUpload после отказа чтения)", got)
+	}
+	if !j.HasPending(OpUpload, "/locked-range.txt") {
+		t.Error("HasPending(OpUpload) ложен после отказа чтения")
+	}
+	// Create до цикла чтения — штатный порядок runIngest: пустая запись
+	// создаётся, но ДАННЫЕ не пишутся (write/truncate/flush отсутствуют).
+	for _, k := range log.kinds() {
+		if k == "write" || k == "truncate" || k == "flush" {
+			t.Errorf("данные записаны в backend при отказе чтения: %v", log.kinds())
+		}
+	}
+	if got := backend.content("/locked-range.txt"); len(got) != 0 {
+		t.Errorf("в backend записаны данные (%d байт), ожидается пустая запись", len(got))
+	}
+	if c := hook.count("ingest_source_unstable"); c != 0 {
+		t.Errorf("маркер unstable на отказе чтения: %d, ожидается 0 (проба прошла)", c)
 	}
 }

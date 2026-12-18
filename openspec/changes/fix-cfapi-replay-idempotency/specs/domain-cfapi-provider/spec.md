@@ -122,8 +122,10 @@ mtime источника подтверждённой версии и призн
 - **THEN** выполняется обычный путь выгрузки под гвардами источника
 
 Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpFinalizesWithoutUpload [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpBusyAtReplay [НОВЫЙ ТЕСТ — сценарий «Финализация не завершена до остановки»: файл занят при повторе — пауза цикла без перезалива]
 Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySecondPassNoop [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpChangedSourceUploads [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpBackendChanged [НОВЫЙ ТЕСТ — сценарий «Запись backend изменилась»: короче — достраивается, длиннее — гвард регресса]
 
 ### Requirement: Запрет регресса версии для непричинных задач выгрузки
 
@@ -277,6 +279,7 @@ Verified-by: pkg/cfprovider/journal_test.go::TestJournalCompactThresholdBoundsLi
 
 Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayUploadOffline
 Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpFinalizesWithoutUpload [НОВЫЙ ТЕСТ — сценарий «Обрыв выгрузки», остановка после подтверждённого Flush]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayInterruptedKeepsOp [НОВЫЙ ТЕСТ — сценарий «Обрыв выгрузки», остановка во время записи: операция остаётся, ровно одна строка]
 Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySecondPassNoop [НОВЫЙ ТЕСТ — сценарий «Рестарт после завершённой выгрузки»]
 
 ### Requirement: Сверка при старте

@@ -1035,7 +1035,7 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 						p.events.incCounter(cntSuspectDetected)
 					}
 					logger.Infof("walk adopt: %s: untracked local edit; upload queued, dehydrate skipped", rel)
-					p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+					p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel), origin: originScan})
 				}
 			}
 		}
