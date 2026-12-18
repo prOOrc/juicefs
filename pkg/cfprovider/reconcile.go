@@ -119,9 +119,12 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 			continue
 		}
 		// Имени нет в hub: локальный plain-файл без записи backend
-		// (потерянные события watcher'а) — выгрузка; плейсхолдер без записи
-		// backend — при выключенной подписке stale (U16) — не трогаем, при
-		// включённой — кандидат в призраки (design.md D15, задача 7.1).
+		// (потерянные события watcher'а) — выгрузка по правилу
+		// classifyScanPlain (change fix-cfapi-write-meta-create, design.md
+		// §1: листинг не нужен — факт «имени нет» уже дан записями каталога,
+		// журнал/идущая выгрузка удерживают путь без задачи); плейсхолдер без
+		// записи backend — при выключенной подписке stale (U16) — не трогаем,
+		// при включённой — кандидат в призраки (design.md D15, задача 7.1).
 		isPh, inSync, _, err := p.standardOnce(local)
 		if err == nil && isPh {
 			if !inSync {
@@ -143,9 +146,39 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 			p.removeGhost(ctx, rel, local)
 			continue
 		}
+		// Тип записи — store.StatOf (os.Lstat): каталоги-ссылки и junction
+		// (name-surrogate reparse point, IsDir() == false у Lstat) не
+		// спускаются (change fix-cfapi-write-meta-create, Non-goals).
+		if _, _, isDir, serr := p.store.StatOf(local); serr == nil && isDir {
+			// Локальный каталог без записи индекса (change
+			// fix-cfapi-write-meta-create, D2): усыновление или создание в
+			// backend — ТОЛЬКО для plain-каталога (ревью M6): тот же гейт
+			// идентичности, что localScanDir — свой плейсхолдер-каталог
+			// отсутствует в hub по своим причинам (усыновления stale —
+			// classifyOccupied по требованию «Walk восстанавливает
+			// stale-записи движковой эры»), недоказанная идентичность
+			// (отказ STANDARD-запроса) в propagateDirCreate не попадает.
+			info, isPh, ierr := p.store.StandardInfoOf(local)
+			if kind, _ := localScanIdentity(info, isPh, ierr); kind == identityPlain {
+				if p.scanLocalOnlyDir(ctx, rel, nil) {
+					p.scanLocalSubtree(ctx, rel)
+				}
+			} else {
+				logger.Debugf("reconcile %s: %s directory; skipped", rel, kind)
+			}
+			continue
+		}
 		if fi, serr := os.Stat(local); serr == nil && !fi.IsDir() {
-			logger.Debugf("reconcile %s: local file without backend entry; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			switch p.classifyScanPlain(rel, false, nil) {
+			case scanPlainUpload:
+				logger.Debugf("reconcile %s: local file without backend entry; upload queued", rel)
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			default:
+				// Held — единственное достижимое не-Upload решение здесь
+				// (readOnly отсечён на входе reconcileDir): путь ведёт
+				// replayer или воркер — без задачи.
+				logger.Debugf("reconcile %s: plain file; journal or active upload holds the path; skipped [scan_plain_held]", rel)
+			}
 		}
 	}
 	// (б) очередь удаления: записи индекса каталога без локального файла.
@@ -162,6 +195,13 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 		}
 		if p.journal != nil && p.journal.HasPending(OpDelete, ie.Path) {
 			continue // повтор уже ведёт replayer
+		}
+		if p.uploadPendingOrActive(ie.Path) {
+			// Идёт выгрузка пути (ревью M9): в окне remove+recreate
+			// финализации имя на диске временно отсутствует — удаление
+			// только что выгруженной записи не ставится (разберёт её
+			// собственная финализация либо replayer).
+			continue
 		}
 		logger.Infof("reconcile %s: index entry missing on disk; delete queued", ie.Path)
 		p.journalAdd(JournalOp{Type: OpDelete, Path: ie.Path, Ino: ie.Ino})
