@@ -395,12 +395,24 @@ func openPlaceholderHandle(path string, isDir bool) (syscall.Handle, error) {
 // FETCH-пробы/`clouddrive status`); FILE_FLAG_BACKUP_SEMANTICS — только
 // каталогам (файловый хендл с ним фильтр отвергает 0x8007017c — живая
 // диагностика этапа 5, см. openPlaceholderHandle).
+// fix-cfapi-stale-readopt: ФАЙЛЫ открываются с FILE_READ_ATTRIBUTES вместо
+// GENERIC_READ — data-доступ к дефидрированному плейсхолдеру включает
+// гидрационную семантику фильтра: без CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_
+// HYDRATION open провайдера запускает неявную гидрацию (самовызов из
+// fetch-пайплайна — pinnedSizeOf), с флагом — open блокируется до явной
+// гидрации, которая для state-запроса не придёт (живой кейс 18.12: 10
+// горутин fetch-джобов висели в CreateFile минутами, hydrate-tree —
+// code=stall). Запрос состояния не читает данные — атрибутного доступа
+// достаточно; каталогам GENERIC_READ оставлен (data-семантики у каталогов
+// нет, а BACKUP_SEMANTICS-хендл и так требуется).
 func placeholderQueryOpenMode(isDir bool) (access, shareMode, createFlags uint32) {
 	flags := uint32(0)
 	if isDir {
 		flags = windows.FILE_FLAG_BACKUP_SEMANTICS
+		return windows.GENERIC_READ,
+			windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
 	}
-	return windows.GENERIC_READ,
+	return windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
 }
 

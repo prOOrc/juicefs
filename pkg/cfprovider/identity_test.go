@@ -149,6 +149,7 @@ func TestClassifyOccupiedIdentityFirst(t *testing.T) {
 		wantAdopted   int
 		wantConflicts int
 		wantUpdates   int // дегидратация при усыновлении — только при положительном атрибутном флаге
+		wantCreated   int // recreate stale-плейсхолдера (fix-cfapi-stale-readopt)
 	}{
 		{
 			// U20: атрибуты очищены фильтром (StateOf «не плейсхолдер»), но
@@ -197,10 +198,30 @@ func TestClassifyOccupiedIdentityFirst(t *testing.T) {
 			wantConflicts: 1,
 		},
 		{
-			name: "foreign conflicts without mutations",
+			// stale_readopt: наш 8-байтный формат, инод уплыл (hub пересоздал
+			// запись), источник атрибут-положительный (дефидрирован) —
+			// recreate: локальный плейсхолдер пересоздан из hub-записи,
+			// пара (hub-инод, путь) в индексе.
+			name: "foreign drifted dehydrated recreates",
 			store: func(localPath string) placeholderStore {
 				return &fakeStore{
 					local: map[string]bool{localPath: true},
+					standard: map[string]*cfapi.CFPlaceholderStandardInfo{
+						localPath: fakeStdInfoWithIdentity(ino + 1),
+					},
+				}
+			},
+			wantInIndex: true,
+			wantCreated: 1,
+		},
+		{
+			// stale_readopt: атрибут-отрицательная запись (гидратированный
+			// полный файл или чистый класс U20) — защита локального контента:
+			// прежний конфликт без мутаций.
+			name: "foreign attr-negative conflicts without mutations",
+			store: func(localPath string) placeholderStore {
+				return &fakeStore{
+					localClean: map[string]bool{localPath: true},
 					standard: map[string]*cfapi.CFPlaceholderStandardInfo{
 						localPath: fakeStdInfoWithIdentity(ino + 1),
 					},
@@ -241,6 +262,9 @@ func TestClassifyOccupiedIdentityFirst(t *testing.T) {
 			}
 			if res.conflicts != tc.wantConflicts {
 				t.Errorf("conflicts = %d, ожидается %d", res.conflicts, tc.wantConflicts)
+			}
+			if res.createdFiles != tc.wantCreated {
+				t.Errorf("createdFiles = %d, ожидается %d (recreate stale-плейсхолдера)", res.createdFiles, tc.wantCreated)
 			}
 			if fs, ok := p.store.(interface{ updateCalls() []updateCall }); ok {
 				if n := len(fs.updateCalls()); n != tc.wantUpdates {
