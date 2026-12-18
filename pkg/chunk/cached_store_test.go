@@ -632,3 +632,22 @@ func TestReadAtNeverReportsSuccessWithUnfilledBuffer(t *testing.T) {
 	t.Logf("reads: ok=%d failed=%d CORRUPT=%d", ok.Load(), failed.Load(), bad.Load())
 	require.Zero(t, bad.Load(), "ReadAt reported success but delivered another block's bytes")
 }
+
+func TestRequestTimeoutsFitObjectConnMaxLifetime(t *testing.T) {
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	_ = os.RemoveAll(defaultConf.CacheDir)
+	conf := defaultConf
+	conf.GetTimeout = 0
+	conf.PutTimeout = 0
+	store := NewCachedStore(mem, conf, nil)
+	cs := store.(*cachedStore)
+	if cs.conf.PutTimeout <= 0 || cs.conf.GetTimeout <= 0 {
+		t.Fatalf("defaults not applied: PutTimeout=%v GetTimeout=%v, expect 60s each", cs.conf.PutTimeout, cs.conf.GetTimeout)
+	}
+	if object.ConnMaxLifetime < 4*cs.conf.PutTimeout {
+		t.Fatalf("object.ConnMaxLifetime %v < 4*PutTimeout %v", object.ConnMaxLifetime, 4*cs.conf.PutTimeout)
+	}
+	if object.ConnMaxLifetime < 4*cs.conf.GetTimeout {
+		t.Fatalf("object.ConnMaxLifetime %v < 4*GetTimeout %v", object.ConnMaxLifetime, 4*cs.conf.GetTimeout)
+	}
+}
