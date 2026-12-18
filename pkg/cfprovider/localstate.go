@@ -26,6 +26,8 @@
 package cfprovider
 
 import (
+	"time"
+
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
@@ -40,6 +42,11 @@ type localPlaceholderState struct {
 	identity identityKind
 	pinned   bool
 	inSync   bool
+	// modified — CF_PLACEHOLDER_STANDARD_INFO.ModifiedDataSize того же
+	// ответа (носитель подозрения «нетрекнутая локальная правка», change
+	// cfapi-offline-edit-startup-reconcile): значим только при
+	// доказанном own/in-sync, как pin/in-sync.
+	modified int64
 	err      error
 }
 
@@ -50,8 +57,9 @@ type localPlaceholderState struct {
 // версиях — сравнение версии идёт до этого метода).
 func (p *Provider) localPlaceholderState(localPath string, inode uint64) localPlaceholderState {
 	info, isPh, err := p.store.StandardInfoOf(localPath)
+	kind, _, _ := classifyIdentityInfo(info, isPh, err, inode)
 	st := localPlaceholderState{
-		identity: classifyIdentityInfo(info, isPh, err, inode),
+		identity: kind,
 		err:      err,
 	}
 	if err != nil || !isPh || info == nil {
@@ -59,22 +67,33 @@ func (p *Provider) localPlaceholderState(localPath string, inode uint64) localPl
 	}
 	st.pinned = info.PinState == cfapi.PinStatePinned
 	st.inSync = info.InSyncState == cfapi.InSyncStateInSync
+	st.modified = info.ModifiedDataSize
 	return st
 }
 
 // freshAssess — исход оценки assessFreshness: вердикт сравнения версии
 // (freshness.go compareVersion) и локальное состояние записи для выбора
-// действия — identity (own/plain/foreign/unknown), pin и in-sync. stateErr —
+// действия — identity (own/plain/foreign/unknown), pin и in-sync.
+// size/mtime — локальные StatOf-значения вердикта (mtime нужен имени
+// конфликтной копии правленной записи — design.md D2). stateErr —
 // ошибка STANDARD-запроса (identity == identityUnknown); она НЕ уходит в
 // error-возврат (тот — только ошибка StatOf, прежний fc.statErr), чтобы
 // вызывающий различал «запись не статится» и «состояние недоказано».
 type freshAssess struct {
 	verdict  freshVerdict
 	isDir    bool
+	size     int64
+	mtime    time.Time
 	identity identityKind
 	pinned   bool
 	inSync   bool
-	stateErr error
+	// modifiedDataSize — носитель подозрения «нетрекнутая локальная правка»
+	// (change cfapi-offline-edit-startup-reconcile): ModifiedDataSize из
+	// ТОГО ЖЕ STANDARD-ответа, что identity/pin/in-sync (дополнительного
+	// I/O нет); значим только при вердиктах STANDARD-ветки (при equal
+	// STANDARD-запроса нет — идемпотентность тёплого рестарта).
+	modifiedDataSize int64
+	stateErr         error
 }
 
 // assessFreshness — оценка записи перед выбором действия (design.md D3:
@@ -96,6 +115,8 @@ func (p *Provider) assessFreshness(e BackendEntry, rel, localPath string) (fresh
 		a.isDir = true
 		return a, nil
 	}
+	a.size = size
+	a.mtime = mtime
 	a.verdict = compareVersion(size, mtime, e)
 	if a.verdict == freshEqual {
 		return a, nil
@@ -104,6 +125,7 @@ func (p *Provider) assessFreshness(e BackendEntry, rel, localPath string) (fresh
 	a.identity = st.identity
 	a.pinned = st.pinned
 	a.inSync = st.inSync
+	a.modifiedDataSize = st.modified
 	a.stateErr = st.err
 	return a, nil
 }

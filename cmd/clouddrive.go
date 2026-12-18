@@ -182,6 +182,84 @@ func cmdCloudDrive() *cli.Command {
 				Value: cfprovider.DefaultFetchWorkers,
 				Usage: "number of hydration workers for serve (FETCH_DATA pool size; parallel reads beyond the pool wait in the queue)",
 			},
+			&cli.DurationFlag{
+				// Сторожевой интервал fetch-задания (serve, change
+				// add-fetch-watchdog-timeout, design.md D3/D7): с change
+				// add-fetch-worker-release-antihang (design.md D1/D11) —
+				// предел отсутствия прогресса после первой передачи фильтру,
+				// по истечении джоба оставляется (abandon). На родителе —
+				// как все флаги команды (reorderOptions/parent-chain),
+				// значение читает serve-экшен. Единица обязательна (D7):
+				// «15» парсится как 15 наносекунд.
+				Name:  "fetch-watchdog-timeout",
+				Value: cfprovider.DefaultFetchWatchdogTimeout,
+				Usage: "no-progress timeout for a single FETCH_DATA hydration job in serve after the first transfer to the filter; a job without progress within this limit is abandoned and answers request-canceled (a unit is REQUIRED, e.g. 15m or 90s — a bare 15 means 15 nanoseconds)",
+			},
+			&cli.DurationFlag{
+				// Дедлайн первого байта fetch-задания (serve, change
+				// add-fetch-worker-release-antihang, design.md D1, задача
+				// 2.2): время с момента старта read-фазы до первого события
+				// прогресса (возврат Pread с данными); по истечении джоба
+				// оставляется тем же механизмом abandon. На родителе — как
+				// все флаги команды; значение читает serve-экшен. Единица
+				// обязательна: «15» парсится как 15 наносекунд.
+				Name:  "fetch-first-byte-timeout",
+				Value: cfprovider.DefaultFetchFirstByteTimeout,
+				Usage: "first-byte deadline for a single FETCH_DATA hydration job in serve: time from the start of the read phase to the first read progress; a job without progress within this limit is abandoned and answers request-canceled (a unit is REQUIRED, e.g. 45s or 2m — a bare 15 means 15 nanoseconds)",
+			},
+			&cli.BoolFlag{
+				// Агрегация мелких FETCH_DATA (serve, change
+				// add-fetch-aggregator, design.md D8): пер-файловые окна 4 МиБ
+				// с read-ahead — 4КБ-джобы непрогретых плейсхолдеров
+				// отвечаются из буфера вместо полного цикла open+probe+ACK
+				// на каждую (cldflt 26300 дробит самочтение до ~12 КиБ/с).
+				// По умолчанию выключена — прежний монолит без изменений
+				// (приёмка A/B на одном билде OFF/ON; перевод дефолта в ON —
+				// отдельное решение владельца после цифр стенда). На родителе —
+				// как все флаги команды (reorderOptions/parent-chain).
+				// Deployment-билд владельца 15.12: Value true — см. coord
+				// 2026-12-15-2205 (A/B цифры), флаг --fetch-aggregate=false
+				// остаётся откатом без пересборки.
+				Name:  "fetch-aggregate",
+				Usage: "for serve: aggregate small FETCH_DATA jobs into per-file 4 MiB windows with read-ahead (deployment default on; --fetch-aggregate=false reverts)",
+				Value: true,
+			},
+			&cli.IntFlag{
+				// Глобальный лимит окон агрегации (serve, change
+				// add-fetch-aggregator, design.md D5): 8 × 4 МиБ = 32 МиБ
+				// памяти на буферы; минимум 4. С вытеснением LRU и TTL 60 с.
+				Name:  "fetch-agg-windows",
+				Value: cfprovider.DefaultFetchAggWindows,
+				Usage: "global limit of fetch aggregation windows in serve (each window buffers 4 MiB of RAM; minimum 4; evicted LRU when exceeded)",
+			},
+			&cli.BoolFlag{
+				// Полосы приоритетов FETCH_DATA (serve, change add-fetch-
+				// priority-lanes, design.md D1–D8): планировщик HIGH/LOW
+				// между очередью диспетчера и воркерами — интерактивное
+				// чтение не стоит за фоновыми батчами гидрации (гиганты
+				// движка уступают между порциями; aging против голодания
+				// LOW; пауза LOW-полосы файлом <state-dir>\hydration-paused
+				// — управление из аппа, Change B add-hydration-queue-
+				// control). По умолчанию включены (GO владельца 16.12 —
+				// приоритизация очереди и управление ею); --fetch-lanes=false
+				// возвращает прежний FIFO без изменений конфигурации.
+				Name:  "fetch-lanes",
+				Usage: "for serve: dispatch FETCH_DATA through HIGH/LOW priority lanes (interactive first, engine giants yield between portions, low-lane pause via the hydration-paused file in the state dir; --fetch-lanes=false reverts to plain FIFO)",
+				Value: true,
+			},
+			&cli.BoolFlag{
+				// Guard неявной само-гидрации (serve, change
+				// add-explicit-self-hydration, design.md C5): CF_CONNECT_FLAG_
+				// BLOCK_SELF_IMPLICIT_HYDRATION (0x8) — фильтр блокирует
+				// НЕЯВНУЮ гидратацию плейсхолдеров чтениями самого провайдера
+				// (явная CfHydratePlaceholder потока гидратации не
+				// затрагивается). По умолчанию выключен — прежнее поведение;
+				// перевод дефолта в ON — отдельный change после стенд-гейта.
+				// На родителе — как все флаги команды
+				// (reorderOptions/parent-chain), значение читает serve-экшен.
+				Name:  "block-self-implicit-hydration",
+				Usage: "for serve: ask the filter to block implicit self-hydration of placeholders by provider reads (CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION); the engine's explicit CfHydratePlaceholder is not affected (default off)",
+			},
 			&cli.BoolFlag{
 				// Режим без записи (serve, спека «Режим без записи», задача
 				// 5.6): close-уведомления игнорируются — локальные изменения
@@ -201,13 +279,15 @@ func cmdCloudDrive() *cli.Command {
 				Usage: "for serve: subscribe to backend change events (WatchEvents) and apply them live (namespace updates without restart)",
 			},
 			&cli.BoolFlag{
-				// pin/unpin (задача 4.1): CF_SET_PIN_FLAG_RECURSE — состояние
-				// pin на всё поддерево каталога. На родителе (как все флаги
-				// этой команды): reorderOptions в cmd/main.go валидирует
-				// опции против флагов верхнеуровневой команды, значение
-				// читается действием подкоманды через parent-chain.
+				// pin/unpin (задача 4.1) и hydrate (задача 6.4): CF_SET_PIN_
+				// FLAG_RECURSE — состояние pin на всё поддерево каталога;
+				// hydrate --recursive — гидрация всех файлов поддерева.
+				// На родителе (как все флаги этой команды): reorderOptions
+				// в cmd/main.go валидирует опции против флагов
+				// верхнеуровневой команды, значение читается действием
+				// подкоманды через parent-chain.
 				Name:  "recursive",
-				Usage: "for pin/unpin: apply the pin state to the whole directory subtree (CF_SET_PIN_FLAG_RECURSE; recursive pin hydrates the subtree as FETCH_DATA batches to the running serve)",
+				Usage: "for pin/unpin: apply the pin state to the whole directory subtree (CF_SET_PIN_FLAG_RECURSE; recursive pin hydrates the subtree as FETCH_DATA batches to the running serve); for hydrate: hydrate every file of the subtree (a directory without --recursive is rejected with is_directory_without_recursive)",
 			},
 			&cli.BoolFlag{
 				// cleanup (задача 4.4, fix-cfapi-followups A4): уровни
@@ -226,6 +306,15 @@ func cmdCloudDrive() *cli.Command {
 				// Path-scoping как у unregister (задача 9.6): только ключи
 				// данного корня.
 				Usage: "for cleanup (with --apply): additionally unregister the sync root and clean only the Explorer registry keys pointing to this sync root before reverting",
+			},
+			&cli.BoolFlag{
+				// repair (change add-clouddrive-repair): закрепить
+				// отремонтированный файл (PINNED) после успешного
+				// преобразования. На родителе — как все флаги команды
+				// (reorderOptions/parent-chain); значение читает действие
+				// подкоманды repair.
+				Name:  "pin",
+				Usage: "for repair: pin the file after successful repair (subsequent hydration requires a running `clouddrive serve`)",
 			},
 		}, nodeSTSFlags()...),
 		Description: `
@@ -250,6 +339,10 @@ $ juicefs clouddrive ls grpc://meta-proxy:9900?tls=1 /docs
 
 # SHA-256 of a backend file (relative to --subdir when set)
 $ juicefs clouddrive hash grpc://meta-proxy:9900?tls=1 /docs/report.pdf
+
+# Delete a backend file or an empty directory (exact-case match; no recursion;
+# each PATH is processed independently, rc=0 only if every PATH was removed)
+$ juicefs clouddrive rm grpc://meta-proxy:9900?tls=1 /docs/tmp-dir /docs/old.txt
 
 # Pin a placeholder (downloads its content; requires a running serve)
 $ juicefs clouddrive pin docs/report.pdf
@@ -306,6 +399,12 @@ $ juicefs clouddrive cleanup`,
 				Action:    cloudDriveHash,
 			},
 			{
+				Name:      "rm",
+				ArgsUsage: "META-URL PATH [PATH...]",
+				Usage:     "Delete a backend file or an empty directory (exact-case name match, no recursion; paths relative to --subdir when set)",
+				Action:    cloudDriveRm,
+			},
+			{
 				Name:      "pin",
 				ArgsUsage: "PATH",
 				Usage:     "Pin a file or directory in the sync root: the filter hydrates its content via FETCH_DATA to a running serve (requires running serve for hydration)",
@@ -321,6 +420,26 @@ $ juicefs clouddrive cleanup`,
 				Name:   "cleanup",
 				Usage:  "Analyze orphaned placeholders in the sync root (dry-run report by default; refuse mutations behind --apply levels)",
 				Action: cloudDriveCleanup,
+			},
+			{
+				Name:      "repair",
+				ArgsUsage: "PATH [--pin]",
+				// Флаг --pin объявлен на родителе (как --recursive/--apply):
+				// reorderOptions в cmd/main.go валидирует опции против
+				// флагов верхнеуровневой команды, значение читается через
+				// parent-chain.
+				Usage:  "Repair one degraded file under the sync root (placeholder degraded to a plain file with holes after provider death): converts it back to a dehydrated placeholder using the engine index identity; local data of the target are discarded and the file is downloaded anew on next hydration",
+				Action: cloudDriveRepair,
+			},
+			{
+				Name:      "hydrate",
+				ArgsUsage: "PATH [--recursive]",
+				// Флаг --recursive объявлен на родителе (как --pin):
+				// reorderOptions в cmd/main.go валидирует опции против
+				// флагов верхнеуровневой команды, значение читается через
+				// parent-chain.
+				Usage:  "Hydrate a file or a whole directory subtree of the sync root by 8 MiB ranges with progress markers (explicit CfHydratePlaceholder from this CLI process, outside the serve worker pool; works while serve is running; classification skips already-hydrated files and non-placeholders; batch executor for the app's recursive pin hydration)",
+				Action: cloudDriveHydrate,
 			},
 		},
 	}
@@ -683,6 +802,252 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 	return nil
 }
 
+// cloudDriveRepairOps — реальные RepairOps для CLI (change
+// add-clouddrive-repair, design.md): атрибуты и размер цели — os.Lstat
+// (Sys() как *syscall.Win32FileAttributeData, как в osStore.StateOf;
+// FILE_READ_ATTRIBUTES проходит на деградировавшем файле — спайк 16.12);
+// identity — индекс движка в каталоге состояния (тот же lookup, что
+// `status PATH`: IndexPathJournal + NewIndex + Index.LookupPath, путь в
+// стиле индекса "/a/b"); преобразование/постусловие/pin — cfapi ByPath-
+// обёртки (CfSetPinState/CfConvertToPlaceholder допустимы из любого
+// процесса с доступом к записи — изоляция design.md D3 ограничивает только
+// пул воркеров провайдера).
+type cloudDriveRepairOps struct {
+	root     string
+	stateDir string
+}
+
+// Lstat — атрибуты/размер/тип цели БЕЗ открытия файла: GetFileAttributesEx
+// возвращает on-disk представление каталога. os.Lstat здесь НЕ годится: он
+// открывает хендл, и cldflt виртуализирует флаги на открытом представлении —
+// живьём (16.12) здоровый плейсхолдер каталог видит 0x500420
+// (RECALL|UNPINNED|REPARSE_POINT), а os.Lstat — 0x100020 (REPARSE_POINT и
+// RECALL стрипованы), классификация бы сломалась.
+func (o cloudDriveRepairOps) Lstat(path string) (uint32, int64, bool, error) {
+	var fd windows.Win32FileAttributeData
+	if err := windows.GetFileAttributesEx(windows.StringToUTF16Ptr(path),
+		windows.GetFileExInfoStandard, (*byte)(unsafe.Pointer(&fd))); err != nil {
+		return 0, 0, false, err
+	}
+	attrs := fd.FileAttributes
+	return attrs,
+		int64(fd.FileSizeHigh)<<32 | int64(fd.FileSizeLow),
+		attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		nil
+}
+
+// Lookup — inode записи по пути в стиле индекса; ожидаемый размер — «не
+// задан» (-1): журнал индекса движка (placeholders.journal) хранит только
+// пары inode→путь, размера в индексе нет — размерные проверки
+// size_mismatch/verify в production не выполняются (контракт RepairOps
+// полон, покрытие — repair_test.go; отклонение от design.md «ожидаемый
+// размер — из индекса» зафиксировано в отчёте change'а).
+func (o cloudDriveRepairOps) Lookup(path string) (uint64, int64, error) {
+	if o.stateDir == "" {
+		return 0, 0, errors.New("state directory is not set (pass --state-dir or --volume-name); identity source unavailable")
+	}
+	journal := cfprovider.IndexPathJournal(o.stateDir)
+	if _, err := os.Stat(journal); err != nil {
+		return 0, 0, fmt.Errorf("index journal %s: %w", journal, err)
+	}
+	idx, err := cfprovider.NewIndex(o.stateDir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open index %s: %w", o.stateDir, err)
+	}
+	defer func() {
+		_ = idx.Close()
+	}()
+	// Путь в стиле индекса плейсхолдеров ("/a/b"), как в cloudDriveStatusPath.
+	indexPath := "/"
+	if rel, rerr := filepath.Rel(o.root, path); rerr == nil && rel != "." {
+		indexPath = "/" + filepath.ToSlash(rel)
+	}
+	ino, ok := idx.LookupPath(indexPath)
+	if !ok {
+		return 0, 0, fmt.Errorf("no index record for %s", indexPath)
+	}
+	return ino, -1, nil
+}
+
+// Convert — CfConvertToPlaceholder по пути (isDir=false: каталоги
+// отклонены классификацией).
+func (o cloudDriveRepairOps) Convert(path string, identity []byte, flags uint32) error {
+	return cfapi.ConvertToPlaceholderByPath(path, false, identity, flags)
+}
+
+// State — CF_PLACEHOLDER_STATE, OnDiskDataSize и логический размер
+// (os.Lstat — метаданные фильтра, тот же источник, что osStore.PlaceholderFacts).
+func (o cloudDriveRepairOps) State(path string) (uint32, int64, int64, error) {
+	state, err := cfapi.PlaceholderStateByPath(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	info, err := cfapi.PlaceholderStandardInfoByPath(path, false)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return state, info.OnDiskDataSize, fi.Size(), nil
+}
+
+// Pin — CfSetPinState(PINNED) по пути (только отремонтированный файл,
+// без рекурсии).
+func (o cloudDriveRepairOps) Pin(path string) error {
+	return cfapi.SetPinStateByPath(path, cfapi.PinStatePinned, cfapi.SetPinFlagNone)
+}
+
+// cloudDriveRepair — подкоманда `repair PATH [--pin]` (change
+// add-clouddrive-repair): ремонт ОДНОГО деградировавшего файла под sync
+// root. Контракт апп↔движок — короткоживущий дочерний процесс: stdout —
+// ровно одна итоговая строка `[progress] repair: …` (path — последний
+// токен, остаток строки, включая пробелы; печатается аргумент PATH
+// посимвольно), диагностика — stderr; коды выхода: ok/skipped — 0,
+// error — 1. Watchdog всего пути изменения (RepairWatchdogTimeout): Repair
+// выполняется в горутине с context.WithTimeout; по истечении срока —
+// строка error code=open_timeout и os.Exit(1) немедленно (выход из
+// процесса прерывает застрявший в фильтре системный вызов — спайк 16.12;
+// funcs горутины убить нельзя, выход процесса намеренный, консьюмер-апп
+// дополнительно убивает child через 60 c). Регистрация sync root не
+// затрагивается; кроме цели не изменяется ничего.
+func cloudDriveRepair(c *cli.Context) error {
+	// Ровно один PATH (спека «repair принимает ровно один путь»): usage и
+	// ненулевой код до любых обращений к файловой системе.
+	setup(c, 1)
+	root := c.String("root")
+	arg := c.Args().Get(0)
+	// PATH — локальный путь файла под корнем (апп передаёт абсолютный путь
+	// под RootPath; относительный — от --root, как у pin). Вне корня НЕ
+	// отказ здесь: итоговую классификацию outside_root делает Repair.
+	path := arg
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	// Каталог состояния: индекс движка — источник identity (inode);
+	// как в cloudDriveStatusPath, --volume-name задаёт дефолт.
+	stateDir := c.String("state-dir")
+	if stateDir == "" && c.String("volume-name") != "" {
+		stateDir = cfprovider.DefaultStateDir(c.String("volume-name"))
+	}
+	ops := cloudDriveRepairOps{root: root, stateDir: stateDir}
+	req := cfprovider.RepairRequest{Path: path, Root: root, Pin: c.Bool("pin")}
+
+	// Watchdog: Repair — чистая логика с ctx; exit — только здесь.
+	ctx, cancel := context.WithTimeout(context.Background(), cfprovider.RepairWatchdogTimeout)
+	defer cancel()
+	done := make(chan cfprovider.RepairResult, 1)
+	go func() {
+		done <- cfprovider.Repair(ctx, ops, req)
+	}()
+	var res cfprovider.RepairResult
+	select {
+	case res = <-done:
+	default:
+		select {
+		case res = <-done:
+		case <-ctx.Done():
+			// Результат мог успеть в самый момент истечения срока —
+			// не теряем его, иначе ок ложный open_timeout.
+			select {
+			case res = <-done:
+			default:
+				res = cfprovider.RepairResult{Verb: "error", Code: "open_timeout"}
+			}
+		}
+	}
+	fmt.Println(res.Line(arg))
+	if res.Verb == "ok" || res.Verb == "skipped" {
+		return nil
+	}
+	return cli.Exit("", 1)
+}
+
+// cloudDriveHydrateOps — реальные HydrateOps подкоманды `clouddrive hydrate`
+// (change add-fetch-worker-release-antihang, design.md D10, задача 6.4):
+// атрибуты/размер цели — GetFileAttributesEx БЕЗ открытия файла (тот же
+// источник, что cloudDriveRepairOps.Lstat: os.Lstat на плейсхолдере
+// открывает хендл и блокируется на локе фильтра); OnDiskDataSize —
+// STANDARD-запрос (не плейсхолдер — ошибка, классификация даёт skip
+// not_placeholder); диапазоны — cfapi.HydrateRangeByPath из ЭТОГО
+// CLI-процесса (изоляция пула гидратации: вне воркеров serve).
+type cloudDriveHydrateOps struct{}
+
+// Lstat — атрибуты/размер/тип записи БЕЗ открытия файла (GetFileAttributesEx;
+// комментарий cloudDriveRepairOps.Lstat — почему не os.Lstat).
+func (o cloudDriveHydrateOps) Lstat(path string) (uint32, int64, bool, error) {
+	var fd windows.Win32FileAttributeData
+	if err := windows.GetFileAttributesEx(windows.StringToUTF16Ptr(path),
+		windows.GetFileExInfoStandard, (*byte)(unsafe.Pointer(&fd))); err != nil {
+		return 0, 0, false, err
+	}
+	attrs := fd.FileAttributes
+	return attrs,
+		int64(fd.FileSizeHigh)<<32 | int64(fd.FileSizeLow),
+		attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		nil
+}
+
+// OnDisk — OnDiskDataSize плейсхолдера (STANDARD-запрос). Определённое «не
+// плейсхолдер» (cfapi.IsNotAPlaceholder, ERROR_NOT_A_CLOUD_FILE) —
+// сентинел cfprovider.ErrNotAPlaceholder (RunHydrate даёт skip
+// not_placeholder); прочие ошибки (доступ/сбой) — как есть (RunHydrate
+// даёт state=failed и код 1 — ревью MINOR 8, без маскировки).
+func (o cloudDriveHydrateOps) OnDisk(path string) (int64, error) {
+	info, err := cfapi.PlaceholderStandardInfoByPath(path, false)
+	if err != nil {
+		if cfapi.IsNotAPlaceholder(err) {
+			return 0, cfprovider.ErrNotAPlaceholder
+		}
+		return 0, err
+	}
+	return int64(info.OnDiskDataSize), nil
+}
+
+// Range — CfHydratePlaceholder одного диапазона (без serve — CLI-процесс).
+func (o cloudDriveHydrateOps) Range(path string, off, length int64) error {
+	return cfapi.HydrateRangeByPath(path, off, length)
+}
+
+// cloudDriveHydrate — подкоманда `hydrate PATH [--recursive]` (change
+// add-fetch-worker-release-antihang, design.md D10, задача 6.4): пакетная
+// гидрация файла или поддерева диапазонами по 8 МиБ с маркерами прогресса
+// `[progress] hydrate-tree:` в stdout (грамматика — контракт приложения,
+// change аппа add-recursive-pin-hydrate-dehydrate). Образец —
+// cloudDriveRepair: setup(c, 1) (usage и ненулевой код при ином числе
+// аргументов — до любых обращений к файловой системе), путь относительно
+// --root (как у pin), классификация/границы/маркеры/предел отсутствия
+// прогресса — в cfprovider.RunHydrate; код выхода RunHydrate — код
+// выхода команды (0 — все файлы ok/skipped). CfHydratePlaceholder
+// выполняется из этого CLI-процесса — вне пула воркеров serve.
+func cloudDriveHydrate(c *cli.Context) error {
+	// Ровно один PATH (спека «hydrate принимает ровно один путь»).
+	setup(c, 1)
+	root := c.String("root")
+	arg := c.Args().Get(0)
+	// PATH — файл или каталог под корнем (апп передаёт абсолютный путь под
+	// RootPath; относительный — от --root, как у pin). Вне корня НЕ отказ
+	// здесь: итоговую классификацию outside_root делает RunHydrate
+	// (маркер error code=outside_root — контракт приложения).
+	path := arg
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	ops := cloudDriveHydrateOps{}
+	opt := cfprovider.HydrateOptions{
+		Path:      path,
+		Root:      root,
+		Recursive: c.Bool("recursive"),
+		Out:       os.Stdout,
+	}
+	code := cfprovider.RunHydrate(context.Background(), ops, opt)
+	if code != 0 {
+		return cli.Exit("", code)
+	}
+	return nil
+}
+
 // cloudDriveServe — единственный процесс провайдера на sync root (спека
 // «Второй экземпляр»): data path поверх meta+chunk (design.md Integration
 // Points), CfConnectSyncRoot с таблицей callback'ов, наполнение верхнего
@@ -747,6 +1112,18 @@ func cloudDriveServe(c *cli.Context) error {
 			logger.Warnf("close index journal: %v", err)
 		}
 	}()
+
+	// One-shot приведение регистра индекса к регистру backend (change
+	// fix-cfapi-backend-path-case, задача 4.1): полевые state-dir'ы несут
+	// byIno с lower-путями (окно дефекта fsPathOf) — до journal replay,
+	// сверки и наблюдателей (design.md D5, слот строго после NewIndex).
+	// Один листинг на известный каталог, однократно (маркер
+	// index-case-repair.done в state-dir). Сбой/офлайн — ERROR без маркера,
+	// повтор при следующем старте; serve не блокируется.
+	if repaired, err := cfprovider.RepairIndexCase(ctx, cfprovider.NewBackendFS(stack.fsys), idx, stateDir); err != nil {
+		logger.Errorf("index case repair: %v (repaired=%d; will retry on next start)", repaired, err)
+	}
+
 	journal, err := cfprovider.NewJournal(stateDir)
 	if err != nil {
 		return err
@@ -760,9 +1137,14 @@ func cloudDriveServe(c *cli.Context) error {
 	// Реальный диспетчер очередей: заглушка-логгер (dispatch=nil) не
 	// обслуживает FETCH_PLACEHOLDERS — перечисление каталогов детьми
 	// повисло бы до таймаута фильтра. Пул гидратации — --hydration-workers
-	// (этап 3, замер M2); --read-only отключает выгрузку локальных
-	// изменений и распространение операций в backend (задача 5.6).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithReadOnly(c.Bool("read-only"))
+	// (этап 3, замер M2); --fetch-lanes включает полосы приоритетов
+	// (change add-fetch-priority-lanes, дефолт ON: sentinel паузы LOW-полосы
+	// — <state-dir>\hydration-paused, design.md D5 — тем же способом, каким
+	// state-dir доступен serve); --read-only отключает выгрузку локальных
+	// изменений и распространение операций в backend (задача 5.6);
+	// --block-self-implicit-hydration включает guard неявной само-гидрации
+	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.
@@ -1181,6 +1563,143 @@ func cloudDriveHash(c *cli.Context) error {
 		}
 		fmt.Printf("%x  %s\n", digest.Sum(nil), p)
 		return nil
+	})
+}
+
+// clouddriveRmResult — исход одного PATH верба rm (design.md Code contract):
+// Path — нормализованный путь как напечатан; Errno — 0 = удалено, иначе errno
+// отказа (EINVAL = «неверный путь», lookup для него не выполнялся — design D4).
+type clouddriveRmResult struct {
+	Path  string
+	Errno syscall.Errno
+}
+
+// parseClouddriveRmArgs — валидация аргументов rm до сборки стека: META-URL и
+// хотя бы один PATH (design Execution Flow 2). Повторы PATH не схлопываются
+// (design D7).
+func parseClouddriveRmArgs(args []string) (string, []string, error) {
+	if len(args) == 0 || args[0] == "" {
+		return "", nil, errors.New("META-URL is required, e.g. grpc://host:9900?tls=1")
+	}
+	paths := args[1:]
+	if len(paths) == 0 {
+		return "", nil, errors.New("at least one PATH is required: juicefs clouddrive rm META-URL PATH [PATH...]")
+	}
+	return args[0], paths, nil
+}
+
+// clouddriveRmValidatePath — rejection до lookup и нормализации (design D4):
+// путь с сегментом ".." или обозначающий корень ("/", ".", пустой аргумент,
+// формы из одних "."-сегментов) — EINVAL; лексическое сворачивание ".." у
+// корня реанкорило бы путь внутрь subdir (normalizeFsPath НЕ делает Clean).
+func clouddriveRmValidatePath(p string) syscall.Errno {
+	trimmed := strings.TrimSpace(filepath.ToSlash(p))
+	realSegments := 0
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return syscall.EINVAL
+		}
+		if seg != "" && seg != "." {
+			realSegments++
+		}
+	}
+	if realSegments == 0 {
+		return syscall.EINVAL
+	}
+	return 0
+}
+
+// clouddriveRmPaths — per-path обработка в порядке аргументов (design
+// Execution Flow 5, инвариант I5): «неверный путь» — rejection без lookup;
+// иначе normalizeFsPath и один fs.Delete (файл — Unlink, директория — Rmdir
+// только пустой; design D1). Отказ записывается, цикл продолжается.
+func clouddriveRmPaths(ctx meta.Context, fsys *fs.FileSystem, paths []string) []clouddriveRmResult {
+	results := make([]clouddriveRmResult, 0, len(paths))
+	for _, p := range paths {
+		display := normalizeFsPath(p)
+		if errno := clouddriveRmValidatePath(p); errno != 0 {
+			results = append(results, clouddriveRmResult{Path: display, Errno: errno})
+			continue
+		}
+		results = append(results, clouddriveRmResult{
+			Path:  display,
+			Errno: fsys.Delete(ctx, display),
+		})
+	}
+	return results
+}
+
+// clouddriveRmExitCode — 0 только когда удалён каждый PATH, иначе 1
+// (design D3; CLI-консистентность с Deletion ENOENT Observability).
+func clouddriveRmExitCode(results []clouddriveRmResult) int {
+	for _, res := range results {
+		if res.Errno != 0 {
+			return 1
+		}
+	}
+	return 0
+}
+
+// clouddriveRmReason — причина отказа для строки stderr. Имена errno:
+// на Windows syscall.Errno.Error() отдаёт текст Win32, а операторские
+// ожидания (tasks секция 6) оперируют ENOENT/ENOTEMPTY.
+func clouddriveRmReason(errno syscall.Errno) string {
+	switch errno {
+	case syscall.ENOENT:
+		return "ENOENT"
+	case syscall.ENOTEMPTY:
+		return "ENOTEMPTY"
+	case syscall.EACCES:
+		return "EACCES"
+	case syscall.EPERM:
+		return "EPERM"
+	case syscall.EISDIR:
+		return "EISDIR"
+	case syscall.ENOTDIR:
+		return "ENOTDIR"
+	case syscall.EINVAL:
+		return "invalid path"
+	case syscall.EIO:
+		return "EIO"
+	default:
+		return errno.Error()
+	}
+}
+
+// cloudDriveRm — верб rm (change add-clouddrive-rm): точнорегистровое
+// удаление файла или ПУСТОЙ директории на мета-уровне тем же стеком, что
+// ls/hash, без маунта и без доступа к данным объектов. Без рекурсии (I3),
+// без trash-оверрайда (I4), per-path независимость (I5), ENOENT видим (I6).
+func cloudDriveRm(c *cli.Context) error {
+	// Минимум META-URL + один PATH, максимум не ограничен (per-path список);
+	// отказ количества — usage-ошибка setup0 (rc=1) до сборки стека.
+	setup0(c, 2, 0)
+	_, paths, err := parseClouddriveRmArgs(c.Args().Slice())
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("ERROR: %s", err), 1)
+	}
+	return withCloudDriveStack(c, func(stack *cloudDriveStack) error {
+		// Контекст meta — как в hash: uid/gid процесса, права доступа
+		// backend применяются честно (design.md, Execution Flow 4).
+		mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+		defer mctx.Cancel()
+		results := clouddriveRmPaths(mctx, stack.fsys, paths)
+		removed := 0
+		for _, res := range results {
+			if res.Errno == 0 {
+				fmt.Printf("%s: removed\n", res.Path)
+				removed++
+			} else {
+				fmt.Fprintf(os.Stderr, "%s: %s\n", res.Path, clouddriveRmReason(res.Errno))
+			}
+		}
+		summary := fmt.Sprintf("%d of %d removed", removed, len(results))
+		if clouddriveRmExitCode(results) == 0 {
+			fmt.Println(summary)
+			return nil
+		}
+		fmt.Fprintln(os.Stderr, summary)
+		return cli.Exit("", 1)
 	})
 }
 

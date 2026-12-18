@@ -29,7 +29,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -155,11 +157,11 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 }
 
-// TestFetchHydrationHappyPath — спека «Содержимое совпадает с backend» и
-// «Ровно один ответ на задание»: чтение 10 MiB идёт порциями не больше
-// fetchBlock (3 вызова Pread), данные байт-в-байт совпадают с backend,
-// ответ TRANSFER_DATA ровно один, буфер возвращён в пул, задание снято
-// с учёта. Второе задание с ненулевым offset читает середину файла.
+// TestFetchHydrationHappyPath — спека «Содержимое совпадает с backend»:
+// чтение 10 MiB (> P) идёт ПОРЦИОННО (итерация 3б: 2 порции 8+2 МиБ,
+// немедленный TransferData каждой), данные байт-в-байт совпадают с backend,
+// буфер возвращён в пул, задание снято с учёта. Второе задание с ненулевым
+// offset (3 MiB ≤ P) читает середину файла монолитом — ровно один ответ.
 func TestFetchHydrationHappyPath(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(10 << 20)
@@ -172,24 +174,29 @@ func TestFetchHydrationHappyPath(t *testing.T) {
 	handleFetchData(context.Background(), p, job)
 
 	calls := store.transferCalls()
-	if len(calls) != 1 {
-		t.Fatalf("ответов TRANSFER_DATA = %d, ожидается ровно 1", len(calls))
+	// 10 MiB > P — порционная доставка: 8 + 2 МиБ, финального CfExecute нет.
+	if len(calls) != 2 {
+		t.Fatalf("ответов TRANSFER_DATA = %d, ожидается 2 (порции 8+2 МиБ)", len(calls))
 	}
-	c := calls[0]
-	if c.status != cfapi.StatusSuccess {
-		t.Errorf("status = %#x, ожидается SUCCESS", uint32(c.status))
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess {
+			t.Errorf("порция %d: status = %#x, ожидается SUCCESS", i, uint32(c.status))
+		}
+		if c.transferKey != job.TransferKey || c.requestKey != job.RequestKey {
+			t.Errorf("порция %d: ключи ответа не совпали с заданием", i)
+		}
+		if c.length > hydrationPortion {
+			t.Errorf("порция %d: length=%d > P=%d", i, c.length, hydrationPortion)
+		}
 	}
-	if c.transferKey != job.TransferKey || c.requestKey != job.RequestKey {
-		t.Error("ключи ответа не совпали с заданием")
+	if calls[0].offset != 0 || calls[0].length != hydrationPortion || !bytes.Equal(calls[0].data, data[:hydrationPortion]) {
+		t.Error("порция 1 не совпала с backend (offset/данные)")
 	}
-	if c.length != int64(len(data)) {
-		t.Errorf("length = %d, ожидается %d", c.length, len(data))
+	if calls[1].offset != hydrationPortion || calls[1].length != int64(len(data))-hydrationPortion || !bytes.Equal(calls[1].data, data[hydrationPortion:]) {
+		t.Error("порция 2 не совпала с backend (offset/данные)")
 	}
-	if !bytes.Equal(c.data, data) {
-		t.Error("данные ответа не совпали с backend (byte-for-byte)")
-	}
-	if f := backend.file(); f == nil || f.calls != 3 {
-		t.Errorf("вызовов Pread = %d, ожидается 3 (10 MiB / 4 MiB fetchBlock)", backend.file().calls)
+	if f := backend.file(); f == nil || f.calls != 2 {
+		t.Errorf("вызовов Pread = %d, ожидается 2 (по порции ≤ P)", backend.file().calls)
 	}
 	if backend.opens() != 1 {
 		t.Errorf("открытий файла = %d, ожидается 1", backend.opens())
@@ -206,10 +213,10 @@ func TestFetchHydrationHappyPath(t *testing.T) {
 	jobMid := fetchJob(7, 5<<20, 3<<20)
 	handleFetchData(context.Background(), p, jobMid)
 	calls = store.transferCalls()
-	if len(calls) != 2 {
-		t.Fatalf("после второго задания ответов = %d, ожидается 2", len(calls))
+	if len(calls) != 3 {
+		t.Fatalf("после второго задания ответов = %d, ожидается 3 (2 порции + монолит середины)", len(calls))
 	}
-	c = calls[1]
+	c := calls[2]
 	if c.status != cfapi.StatusSuccess || c.offset != 5<<20 || c.length != 3<<20 {
 		t.Errorf("второй ответ: status=%#x offset=%d length=%d", uint32(c.status), c.offset, c.length)
 	}
@@ -249,8 +256,9 @@ func TestFetchCancelBeforeStart(t *testing.T) {
 }
 
 // TestFetchCancelMidRead — спека «Прерванное чтение» (задача 3.3): отмена
-// во время чтения останавливает цикл между порциями, ответ — статус отмены,
-// буфер возвращён в пул.
+// во время чтения останавливает цикл между порциями; порционная доставка
+// (итерация 3б: 10 MiB > P) сохраняет УЖЕ доставленные порции, ответ отмены
+// покрывает только остаток; буфер возвращён в пул.
 func TestFetchCancelMidRead(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(10 << 20) // 3 порции: 4 + 4 + 2 MiB
@@ -264,7 +272,8 @@ func TestFetchCancelMidRead(t *testing.T) {
 		f.onRead = func(call int, off int64) {
 			if call == 1 {
 				// Отмена приходит во время первой порции: воркер увидит флаг
-				// перед второй (проверка между порциями).
+				// перед второй (проверка между порциями); порция 1 уже
+				// доставлена — ответ отмены покроет только остаток.
 				job.Cancel.Store(true)
 			}
 		}
@@ -274,19 +283,25 @@ func TestFetchCancelMidRead(t *testing.T) {
 	handleFetchData(context.Background(), p, job)
 
 	calls := store.transferCalls()
-	if len(calls) != 1 {
-		t.Fatalf("ответов = %d, ожидается 1", len(calls))
+	if len(calls) != 2 {
+		t.Fatalf("ответов = %d, ожидается 2 (порция 1 доставлена + ответ отмены на остаток)", len(calls))
 	}
-	if calls[0].status != cfapi.StatusCloudFileRequestCanceled {
-		t.Errorf("status = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[0].status))
+	if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion {
+		t.Errorf("порция 1: status=%#x offset=%d length=%d, ожидается SUCCESS [0, 8 МиБ)", uint32(calls[0].status), calls[0].offset, calls[0].length)
 	}
-	// Отмена несёт запрошенный диапазон без данных (Length=0 фильтр
-	// отвергает — см. handleFetchData).
-	if calls[0].length != int64(10<<20) {
-		t.Errorf("ответ отмены несёт length=%d, ожидается RequiredLength=10MiB", calls[0].length)
+	if calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Errorf("status = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[1].status))
+	}
+	// Отмена покрывает ТОЛЬКО остаток (доставленные порции не перекрываются,
+	// I4): offset=8 МиБ, length=2 МиБ, без данных.
+	if calls[1].offset != hydrationPortion || calls[1].length != int64(10<<20)-hydrationPortion {
+		t.Errorf("ответ отмены: offset=%d length=%d, ожидается остаток [8 МиБ, 10 МиБ)", calls[1].offset, calls[1].length)
+	}
+	if len(calls[1].data) != 0 {
+		t.Errorf("ответ отмены несёт данные: %d байт", len(calls[1].data))
 	}
 	if f := backend.file(); f.calls != 1 {
-		t.Errorf("вызовов Pread = %d, ожидается 1 (отмена между порциями)", f.calls)
+		t.Errorf("вызовов Pread = %d, ожидается 1 (отмена между порциями, остаток не читался)", f.calls)
 	}
 	if p.bufs.Busy() != 0 {
 		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
@@ -653,5 +668,840 @@ func TestFetchPoolViaStartStop(t *testing.T) {
 	waitFor(t, func() bool { return len(store.transferCalls()) == 2 })
 	if err := p.Stop(); err != nil {
 		t.Fatalf("повторный Stop: %v", err)
+	}
+}
+
+// --- FETCH-проба и регистр needsResize (change
+// --- cfapi-fetch-hydration-commitment, задачи 3.3).
+
+// newFetchProbeProvider — провайдер FETCH-пробы: istore (fakeIngestStore),
+// листер backend (fakeBackend) и fetchBackend с данными файла; PROBE_PATH —
+// локальный путь плейсхолдера для job.Path.
+func newFetchProbeProvider(t *testing.T, rootEntries []BackendEntry) (*Provider, *fakeFetchBackend, *fakeStore, *fakeIngestStore, *Index) {
+	t.Helper()
+	p, fbackend, store, idx, _ := newFetchTestProvider(t)
+	p.istore = newFakeIngestStore(&opLog{})
+	p.backend = &fakeBackend{dirs: map[string][]BackendEntry{"/": rootEntries}}
+	return p, fbackend, store, p.istore.(*fakeIngestStore), idx
+}
+
+// TestFetchProbeEqualSizesNoRegistry — горячий путь (D7): размеры равны —
+// регистр пуст, маркеров нет, передача данных как раньше. Проба асинхронна
+// (change cfapi-delete-fetch-terminal, задача 2.1) — тест дожидается её
+// финального маркера, прежде чем судить об отсутствии записи.
+func TestFetchProbeEqualSizesNoRegistry(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: int64(len(data)), InSync: true})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	// Проба асинхронна — дожидаемся её листинга backend (после него вердикт
+	// «равные размеры» вынесен, состояние регистра финально); Debug-маркеры
+	// фаз на уровне Info-логгера не выдаются.
+	lister := p.backend.(*fakeBackend)
+	waitFor(t, func() bool { return lister.listCalls() >= 1 })
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан при равных размерах")
+	}
+	if n := hook.count("fetch-mismatch"); n != 0 {
+		t.Errorf("маркер fetch-mismatch на горячем пути: %d", n)
+	}
+	if n := hook.count("fetch-probe-failed"); n != 0 {
+		t.Errorf("маркер fetch-probe-failed на горячем пути: %d", n)
+	}
+}
+
+// TestFetchProbeMismatchInSyncRecords — спека «In-sync плейсхолдер, размеры
+// расходятся»: запись (S_p, S_b) в регистре появляется асинхронно после
+// передачи данных (change cfapi-delete-fetch-terminal, задача 2.1), маркер
+// fetch-mismatch, данные переданы.
+func TestFetchProbeMismatchInSyncRecords(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: true})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/file.bin")
+		return ok
+	})
+	e, _ := p.needsResize.Pending("/file.bin")
+	if e.Declared != 4 || e.Backend != int64(len(data)) {
+		t.Errorf("запись = (%d, %d), ожидается (4, %d)", e.Declared, e.Backend, len(data))
+	}
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 })
+}
+
+// TestFetchProbeMismatchModifiedNoRecord — спека «Плейсхолдер с правкой
+// пользователя»: не in-sync — регистр не изменяется, данные идут как раньше.
+func TestFetchProbeMismatchModifiedNoRecord(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: false})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	if len(store.transferCalls()) != 1 {
+		t.Fatalf("передача не состоялась: %d ответов", len(store.transferCalls()))
+	}
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 }) // проба добежала
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан на не in-sync плейсхолдере (D2)")
+	}
+}
+
+// TestFetchProbeErrorStillTransfers — спека «Ошибка чтения состояния на
+// FETCH» и F2 (задача 3.3): асинхронная проба при ошибке не кладёт запись
+// в регистр; fetch-probe-failed, передача идёт.
+func TestFetchProbeErrorStillTransfers(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.mu.Lock()
+	facts.factsErr = errFake("fake: state query failed")
+	facts.mu.Unlock()
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена отказом пробы: %+v", calls)
+	}
+	waitFor(t, func() bool { return hook.count("fetch-probe-failed") == 1 }) // проба добежала до отказа
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан при отказавшей пробе (F2)")
+	}
+}
+
+// TestFetchProbeKeyMatchesIngestTask — R8: ключ записи регистра совпадает
+// с ключом задачи ingest (та же нормализация lower fsPath) — иначе регистр
+// пуст для гвара/коммита. Запись появляется асинхронно — тест дожидается.
+func TestFetchProbeKeyMatchesIngestTask(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, _, facts, idx := newFetchProbeProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: true})
+
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	// Задача ingest строится от fsPath (стиль индекса) с key = lower fsPath —
+	// ровно то, чем проба адресует регистр.
+	fsPath := p.fsPathOf(job.Path)
+	task := ingestTask{fsPath: fsPath, key: strings.ToLower(fsPath)}
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending(task.key)
+		return ok
+	})
+}
+
+// --- T-серия (change cfapi-delete-fetch-terminal, задачи 3.1–3.2): ---
+// --- инвариант порядка «TransferData раньше пробы».                ---
+
+// callOrder — упорядоченный журнал вызовов store/istore/lister для
+// инварианта порядка T-серии: ответ фильтру (TransferData) обязан
+// состояться раньше первого обращения пробы к фактам плейсхолдера
+// (PlaceholderFacts/StandardInfo) и к листеру backend (спека «Проба на
+// гидрируемом пути»: запрос состояния не выполняется синхронно в
+// callback-горутине до передачи ответа фильтру).
+type callOrder struct {
+	mu    sync.Mutex
+	items []string
+}
+
+func (o *callOrder) add(item string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.items = append(o.items, item)
+}
+
+// firstIndex — индекс первого вызова метки (-1 — не было).
+func (o *callOrder) firstIndex(item string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i, v := range o.items {
+		if v == item {
+			return i
+		}
+	}
+	return -1
+}
+
+// count — число вызовов метки.
+func (o *callOrder) count(item string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	n := 0
+	for _, v := range o.items {
+		if v == item {
+			n++
+		}
+	}
+	return n
+}
+
+// snapshot — копия журнала (диагностика отказов).
+func (o *callOrder) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.items...)
+}
+
+// orderStore — обёртка fakeStore: TransferData журналируется в callOrder
+// (точка отсчёта инварианта — терминальный ответ фильтру).
+type orderStore struct {
+	*fakeStore
+	order *callOrder
+}
+
+func (s *orderStore) TransferData(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, status cfapi.NTStatus, offset, length int64, buf []byte) error {
+	s.order.add("transfer")
+	return s.fakeStore.TransferData(conn, transferKey, requestKey, status, offset, length, buf)
+}
+
+// orderIngestStore — обёртка fakeIngestStore: запросы фактов/STANDARD
+// журналируются в callOrder; gate (если задан) блокирует PlaceholderFacts —
+// симуляция блокирующего I/O по гидрируемому пути (F1: ответ фильтру
+// не ждёт пробу).
+type orderIngestStore struct {
+	*fakeIngestStore
+	order *callOrder
+	gate  chan struct{}
+}
+
+func (s *orderIngestStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	s.order.add("facts")
+	if s.gate != nil {
+		<-s.gate // проба «зависла» на I/O гидрируемого пути
+	}
+	return s.fakeIngestStore.PlaceholderFacts(path)
+}
+
+func (s *orderIngestStore) StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, error) {
+	s.order.add("standard-info")
+	return s.fakeIngestStore.StandardInfo(path)
+}
+
+// orderBackend — обёртка fakeBackend: List журналируется (вторая половина
+// пробы — свежий листинг каталога backend).
+type orderBackend struct {
+	*fakeBackend
+	order *callOrder
+}
+
+func (b *orderBackend) List(ctx context.Context, dir string) ([]BackendEntry, error) {
+	b.order.add("backend-list")
+	return b.fakeBackend.List(ctx, dir)
+}
+
+// newFetchOrderProvider — провайдер T-серии: как newFetchProbeProvider, но
+// store/istore/lister обёрнуты журналом порядка callOrder (обёртки
+// прозрачны — setFacts/transferCalls работают как у оригиналов).
+func newFetchOrderProvider(t *testing.T, rootEntries []BackendEntry) (*Provider, *fakeFetchBackend, *orderStore, *orderIngestStore, *callOrder, *Index) {
+	t.Helper()
+	p, fbackend, store, idx, _ := newFetchTestProvider(t)
+	order := &callOrder{}
+	fstore := newFakeIngestStore(&opLog{})
+	ostore := &orderStore{fakeStore: store, order: order}
+	istore := &orderIngestStore{fakeIngestStore: fstore, order: order}
+	lister := &orderBackend{fakeBackend: &fakeBackend{dirs: map[string][]BackendEntry{"/": rootEntries}}, order: order}
+	p.store = ostore
+	p.istore = istore
+	p.backend = lister
+	return p, fbackend, ostore, istore, order, idx
+}
+
+// fetchOrderMismatchScenario — общий сценарий T-серии: in-sync плейсхолдер
+// с объявленным размером 4 против backend-записи 18 байт, данные в
+// fetchBackend, путь в индексе.
+func fetchOrderMismatchScenario(t *testing.T) (*Provider, *fakeFetchBackend, *orderStore, *orderIngestStore, *callOrder, string) {
+	t.Helper()
+	data := patternBytes(18)
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: true})
+	return p, fbackend, store, facts, order, filepath.Join(p.root, "file.bin")
+}
+
+// assertTransferBeforeProbe — инвариант порядка: в журнале TransferData
+// стоит раньше первого обращения пробы к фактам и к листеру backend.
+// Дожидается, пока проба добежит до фактов и листинга (иначе сравнение
+// позиций бессмысленно).
+func assertTransferBeforeProbe(t *testing.T, order *callOrder) {
+	t.Helper()
+	waitFor(t, func() bool { return order.firstIndex("facts") >= 0 })
+	waitFor(t, func() bool { return order.firstIndex("backend-list") >= 0 })
+	if ti, fi := order.firstIndex("transfer"), order.firstIndex("facts"); ti >= fi {
+		t.Errorf("проба в пути ответа: facts@%d не позже transfer@%d (журнал: %v)", fi, ti, order.snapshot())
+	}
+	if ti, bi := order.firstIndex("transfer"), order.firstIndex("backend-list"); ti >= bi {
+		t.Errorf("листинг в пути ответа: backend-list@%d не позже transfer@%d", bi, ti)
+	}
+}
+
+// TestFetchOrderTransferBeforeProbeMismatch — T-A (инвариант порядка,
+// задача 3.2; in-sync с расхождением): ответ фильтру (TransferData)
+// фиксируется раньше первого обращения пробы к фактам плейсхолдера и
+// листеру backend; Complete снял задание с учёта к моменту возврата
+// обработчика (не ждёт пробу); запись регистра (4, 18) появляется
+// асинхронно, маркер fetch-mismatch — один.
+func TestFetchOrderTransferBeforeProbeMismatch(t *testing.T) {
+	data := patternBytes(18)
+	p, _, store, _, order, local := fetchOrderMismatchScenario(t)
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = local
+	handleFetchData(context.Background(), p, job)
+
+	// Ответ фильтру терминален: ровно один TransferData с данными байт-в-байт,
+	// задание снято с учёта (Complete до пробы).
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	if d := p.dispatch.(*cfapi.Dispatcher); d.ActiveFetch() != 0 {
+		t.Errorf("задание не снято с учёта к моменту возврата обработчика: ActiveFetch = %d", d.ActiveFetch())
+	}
+	if order.firstIndex("transfer") != 0 {
+		t.Fatalf("первым вызовом обязан быть TransferData, журнал: %v", order.snapshot())
+	}
+	assertTransferBeforeProbe(t, order)
+
+	// Регистр: запись появляется асинхронно после передачи (спека
+	// «In-sync плейсхолдер, размеры расходятся», поверх ремонта 2.1).
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/file.bin")
+		return ok
+	})
+	if e, _ := p.needsResize.Pending("/file.bin"); e.Declared != 4 || e.Backend != int64(len(data)) {
+		t.Errorf("запись = (%d, %d), ожидается (4, %d)", e.Declared, e.Backend, len(data))
+	}
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 })
+}
+
+// TestFetchOrderEqualSizesNoRegistry — T-B (спека «Размеры совпадают —
+// горячий путь без изменений»): ответ как раньше; проба добегает и не
+// трогает регистр.
+func TestFetchOrderEqualSizesNoRegistry(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: int64(len(data)), InSync: true})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача нарушена пробой: %+v", calls)
+	}
+	assertTransferBeforeProbe(t, order) // дожидается и листинга пробы
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан при равных размерах")
+	}
+	if n := hook.count("fetch-mismatch"); n != 0 {
+		t.Errorf("маркер fetch-mismatch на горячем пути: %d", n)
+	}
+}
+
+// TestFetchOrderNotInSyncNoRegistry — T-C (спека «Плейсхолдер с правкой
+// пользователя»): не in-sync — ответ как раньше, регистр не изменяется.
+func TestFetchOrderNotInSyncNoRegistry(t *testing.T) {
+	data := patternBytes(18)
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "file.bin", Inode: 7, Size: int64(len(data))}})
+	fbackend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "file.bin"), placeholderFacts{Declared: 4, InSync: false})
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = filepath.Join(p.root, "file.bin")
+	handleFetchData(context.Background(), p, job)
+
+	if len(store.transferCalls()) != 1 {
+		t.Fatalf("передача не состоялась: %d ответов", len(store.transferCalls()))
+	}
+	assertTransferBeforeProbe(t, order)
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 }) // проба добежала до вердикта
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Error("регистр записан на не in-sync плейсхолдере (D2)")
+	}
+}
+
+// TestFetchProbeAsyncTerminalWithoutClose — F1 (задача 3.3; delete-переход
+// без close): проба блокирована на I/O гидрируемого пути (gate в фактах),
+// но обработчик терминален без неё — ответ фильтру передан, задание снято
+// с учёта; после выпуска gate проба добегает и пишет регистр.
+func TestFetchProbeAsyncTerminalWithoutClose(t *testing.T) {
+	data := patternBytes(18)
+	p, _, store, facts, order, local := fetchOrderMismatchScenario(t)
+	gate := make(chan struct{})
+	facts.gate = gate
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	job := fetchJob(7, 0, int64(len(data)))
+	job.Path = local
+	handleFetchData(context.Background(), p, job)
+
+	// Терминал при заблокированной пробе: ответ передан, Complete снял.
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || !bytes.Equal(calls[0].data, data) {
+		t.Fatalf("передача не состоялась при блокированной пробе: %+v", calls)
+	}
+	if d := p.dispatch.(*cfapi.Dispatcher); d.ActiveFetch() != 0 {
+		t.Errorf("Complete ждёт пробу: ActiveFetch = %d при блокированном facts", d.ActiveFetch())
+	}
+	// Проба вошла в блокирующий I/O — записи в регистре ещё нет и быть
+	// не может (gate держит её до выпуска).
+	waitFor(t, func() bool { return order.firstIndex("facts") >= 0 })
+	if _, ok := p.needsResize.Pending("/file.bin"); ok {
+		t.Fatal("регистр записан до завершения блокированной пробы (ответ ждал пробу)")
+	}
+	// Выпуск gate: проба добегает — регистр и маркер появляются.
+	close(gate)
+	waitFor(t, func() bool {
+		_, ok := p.needsResize.Pending("/file.bin")
+		return ok
+	})
+	waitFor(t, func() bool { return hook.count("fetch-mismatch") == 1 })
+}
+
+// TestFetchPoolTearDownNoActiveSessions — F3 (инвариант TearDown, задача
+// 3.3): очередь FETCH, разобранная пулом при включённой асинхронной пробе,
+// после остановки не оставляет открытых FETCH-сессий (ActiveFetch == 0) и
+// утечек горутин (тест дожидается завершения пробных горутин по числу
+// обращений к фактам).
+func TestFetchPoolTearDownNoActiveSessions(t *testing.T) {
+	p, fbackend, store, facts, order, idx := newFetchOrderProvider(t, []BackendEntry{{Name: "t.bin", Inode: 7, Size: 18}})
+	data := patternBytes(18)
+	fbackend.files["/t.bin"] = data
+	if err := idx.Put(7, "/t.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	facts.setFacts(filepath.Join(p.root, "t.bin"), placeholderFacts{Declared: 4, InSync: true})
+	d := p.dispatch.(*cfapi.Dispatcher)
+
+	baseline := runtime.NumGoroutine()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	const workers = 2
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			p.fetchWorker(context.Background(), d, stop)
+		}()
+	}
+	const jobs = 4
+	for i := 0; i < jobs; i++ {
+		job := fetchJob(7, 0, int64(len(data)))
+		job.Path = filepath.Join(p.root, "t.bin")
+		job.RequestKey = cfapi.RequestKey(2000 + i) // уникальные пары ключей
+		if err := d.OnFetchData(job); err != nil {
+			t.Fatalf("OnFetchData(%d): %v", i, err)
+		}
+	}
+	waitFor(t, func() bool { return len(store.transferCalls()) == jobs })
+	close(stop)
+	wg.Wait()
+
+	// Инвариант TearDown: нет открытых FETCH-сессий.
+	if d.ActiveFetch() != 0 {
+		t.Errorf("ActiveFetch = %d, ожидается 0 (нет открытых сессий)", d.ActiveFetch())
+	}
+	// Пробные горутины добегают (по одной на задание) — утечки нет.
+	waitFor(t, func() bool { return order.count("facts") == jobs })
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > baseline {
+		t.Errorf("утечка горутин: было %d, стало %d", baseline, n)
+	}
+}
+
+// --- Fetch-watchdog (change add-fetch-watchdog-timeout, задачи 2.1–2.4): ---
+// --- дефолт, нормализация сеттера, срабатывание на настроенном значении. ---
+
+// stalledFetchFile — обёртка fetchFile: Pread блокируется до закрытия
+// release (или отмены ctx) — симуляция «backend не отдаёт данные» (fake
+// fetch_test.go этого не умеет: reader оборачивается, design.md Testing).
+type stalledFetchFile struct {
+	fetchFile
+	release chan struct{}
+}
+
+func (f *stalledFetchFile) Pread(ctx meta.Context, b []byte, off int64) (int, error) {
+	select {
+	case <-f.release:
+		return f.fetchFile.Pread(ctx, b, off)
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// stalledFetchBackend — обёртка fetchBackend: каждый открытый файл
+// заворачивается в stalledFetchFile с общим каналом релиза.
+type stalledFetchBackend struct {
+	inner   fetchBackend
+	release chan struct{}
+}
+
+func (b *stalledFetchBackend) Open(ctx meta.Context, path string) (fetchFile, syscall.Errno) {
+	f, errno := b.inner.Open(ctx, path)
+	if errno != 0 {
+		return nil, errno
+	}
+	return &stalledFetchFile{fetchFile: f, release: b.release}, 0
+}
+
+// TestNewUsesDefaultFetchWatchdogTimeout — провайдер из New без опции несёт
+// дефолт (спека «Дефолт без использования опции», инвариант I1): поле
+// читается напрямую (тесты in-package).
+func TestNewUsesDefaultFetchWatchdogTimeout(t *testing.T) {
+	p, _, _, _, _ := newFetchTestProvider(t)
+	if p.fetchWatchdogTimeout != DefaultFetchWatchdogTimeout {
+		t.Errorf("fetchWatchdogTimeout = %s, ожидается дефолт %s", p.fetchWatchdogTimeout, DefaultFetchWatchdogTimeout)
+	}
+}
+
+// TestWithFetchWatchdogTimeout — таблица сеттера (спека «Неположительные
+// значения выбирают дефолт», design.md D1): 0 и отрицательные — дефолт
+// (режима «выключено» нет, ошибки нет), положительные принимаются как есть.
+func TestWithFetchWatchdogTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"zero falls back to default", 0, DefaultFetchWatchdogTimeout},
+		{"negative falls back to default", -time.Second, DefaultFetchWatchdogTimeout},
+		{"90s accepted", 90 * time.Second, 90 * time.Second},
+		{"15m accepted", 15 * time.Minute, 15 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _, _, _ := newFetchTestProvider(t)
+			p.WithFetchWatchdogTimeout(tc.in)
+			if p.fetchWatchdogTimeout != tc.want {
+				t.Errorf("WithFetchWatchdogTimeout(%s): fetchWatchdogTimeout = %s, ожидается %s", tc.in, p.fetchWatchdogTimeout, tc.want)
+			}
+		})
+	}
+}
+
+// TestFetchWatchdogTimeoutValueReachesProvider — настроенное значение доходит
+// до поля провайдера (доступ in-package; исполнение настроенного значения на
+// живом fetch — TestFetchWatchdogKillsStalledFetch).
+func TestFetchWatchdogTimeoutValueReachesProvider(t *testing.T) {
+	p, _, _, _, _ := newFetchTestProvider(t)
+	p.WithFetchWatchdogTimeout(90 * time.Millisecond)
+	if p.fetchWatchdogTimeout != 90*time.Millisecond {
+		t.Errorf("fetchWatchdogTimeout = %s, ожидается 90ms (значение опции не дошло до провайдера)", p.fetchWatchdogTimeout)
+	}
+}
+
+// TestFetchWatchdogKillsStalledFetch — спека «Настроенное значение
+// исполняется» (переписан change'ом add-fetch-worker-release-antihang,
+// задача 1.5: warn-only → abandon): дедлайн первого байта 50 мс на стоящем
+// fetch (блокирующий reader) — слот воркера свободен не позднее предела
+// + 1 с (совместимый вход возвращает errFetchAbandoned), фильтру передан
+// РОВНО один ответ со статусом отмены на недоставленный остаток, РОВНО одно
+// предупреждение с токеном fetch-first-byte (предел короче сторожевого —
+// причина first-byte) и подстрокой worker released. Отпускание фейка
+// второго ответа не даёт, буфер возвращён в пул. Релиз — в теле теста,
+// страховка — в cleanup (канал не закрывается дважды).
+func TestFetchWatchdogKillsStalledFetch(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(1 << 20)
+	backend.files["/stalled.bin"] = data
+	if err := idx.Put(23, "/stalled.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	release := make(chan struct{})
+	p.fbackend = &stalledFetchBackend{inner: backend, release: release}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	p.WithFetchFirstByteTimeout(50 * time.Millisecond)
+
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- handleFetchData(context.Background(), p, fetchJob(23, 0, int64(len(data))))
+	}()
+
+	// Слот свободен не позднее предела + 1 с: часы истекли, обработчик
+	// ответил отменой и совместимый вход вернулся, пока reader стоит.
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(1150 * time.Millisecond):
+		t.Fatal("выполнение не освободилось за предел + 1 c")
+	}
+	if err != errFetchAbandoned {
+		t.Fatalf("handleFetchData err = %v, ожидается errFetchAbandoned", err)
+	}
+
+	// Ровно один ответ со статусом отмены на недоставленный остаток.
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Fatalf("ответов = %d (%+v), ожидается один CANCEL", len(calls), calls)
+	}
+	if calls[0].length != int64(len(data)) || len(calls[0].data) != 0 {
+		t.Errorf("ответ отмены: length=%d data=%d, ожидается запрошенный диапазон без данных", calls[0].length, len(calls[0].data))
+	}
+	// Ровно одно предупреждение: токен fetch-first-byte (предел короче
+	// сторожевого) с подстрокой worker released; токен fetch-watchdog не
+	// пишется — переданный фильтру байт так и не появился.
+	if n := hook.count("fetch-first-byte"); n != 1 {
+		t.Errorf("предупреждений fetch-first-byte = %d, ожидается ровно 1", n)
+	}
+	if n := hook.count("worker released"); n != 1 {
+		t.Errorf("подстрока worker released встречается %d раз, ожидается 1", n)
+	}
+	if n := hook.count("fetch-watchdog"); n != 0 {
+		t.Errorf("предупреждений fetch-watchdog = %d, ожидается 0 (причина first-byte)", n)
+	}
+
+	// Отпускание фейка второго ответа не даёт.
+	close(release)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(store.transferCalls()) != 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(store.transferCalls()); n != 1 {
+		t.Errorf("после отпускания фейка ответов = %d, ожидается по-прежнему 1 (второго ответа нет)", n)
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
+	}
+}
+
+// --- Гигантские несессионные джобы порциями (итерация 3б, change ---
+// --- add-fetch-aggregator: батчи mount-progress pass len=61-78 МиБ)  ---
+
+// TestFetchGiantJobPortioned — спека «Гигантская джоба доставляется
+// порциями»: несессионная джоба 20 МиБ (> P) доставляется порциями ≤ P
+// немедленным TransferData (финального CfExecute при полном успехе нет),
+// склейка порций байт-в-байт равна диапазону джобы; отмена посреди чтения —
+// доставленные порции целы, ответ отмены покрывает только остаток.
+func TestFetchGiantJobPortioned(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const giant = 20 << 20
+	data := patternBytes(giant)
+	backend.files["/giant.bin"] = data
+	if err := idx.Put(30, "/giant.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+
+	// Полный успех: 3 порции 8+8+4 МиБ.
+	handleFetchData(context.Background(), p, fetchJob(30, 0, giant))
+	calls := store.transferCalls()
+	if len(calls) < 2 {
+		t.Fatalf("ответов = %d, ожидается ≥ 2 (порционная доставка гиганта)", len(calls))
+	}
+	if len(calls) != 3 {
+		t.Fatalf("ответов = %d, ожидается 3 (20 МиБ / порция 8 МиБ)", len(calls))
+	}
+	off := int64(0)
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess {
+			t.Errorf("порция %d: status = %#x, ожидается SUCCESS", i, uint32(c.status))
+		}
+		if c.offset != off {
+			t.Errorf("порция %d: offset=%d, ожидается %d (непрерывность без пропусков/перекрытий)", i, c.offset, off)
+		}
+		if c.length > hydrationPortion {
+			t.Errorf("порция %d: length=%d > P=%d", i, c.length, hydrationPortion)
+		}
+		if !bytes.Equal(c.data, data[off:off+c.length]) {
+			t.Errorf("порция %d: данные не совпали с backend", i)
+		}
+		off += c.length
+	}
+	if off != giant {
+		t.Errorf("сумма порций = %d, ожидается %d", off, giant)
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
+	}
+	if d := p.dispatch.(*cfapi.Dispatcher); d.ActiveFetch() != 0 {
+		t.Errorf("задание не снято с учёта: ActiveFetch = %d", d.ActiveFetch())
+	}
+
+	// Отмена посреди чтения (во время первой порции): порция 1 доставлена,
+	// ответ отмены покрывает только остаток [P, 20 МиБ).
+	p2, backend2, store2, idx2, _ := newFetchTestProvider(t)
+	backend2.files["/giant2.bin"] = data
+	if err := idx2.Put(31, "/giant2.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	job := fetchJob(31, 0, giant)
+	backend2.mu.Lock()
+	backend2.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if call == 1 {
+				// Отмена во время первой порции: воркер увидит флаг перед
+				// второй (проверка между порциями); порция 1 уже доставлена.
+				job.Cancel.Store(true)
+			}
+		}
+	}
+	backend2.mu.Unlock()
+
+	handleFetchData(context.Background(), p2, job)
+
+	calls = store2.transferCalls()
+	if len(calls) != 2 {
+		t.Fatalf("ответов = %d, ожидается 2 (порция 1 + ответ отмены на остаток)", len(calls))
+	}
+	if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion || !bytes.Equal(calls[0].data, data[:hydrationPortion]) {
+		t.Errorf("порция 1: status=%#x offset=%d length=%d", uint32(calls[0].status), calls[0].offset, calls[0].length)
+	}
+	if calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Errorf("статус ответа = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[1].status))
+	}
+	if calls[1].offset != hydrationPortion || calls[1].length != giant-hydrationPortion || len(calls[1].data) != 0 {
+		t.Errorf("ответ отмены: offset=%d length=%d data=%d, ожидается остаток [P, 20 МиБ) без данных",
+			calls[1].offset, calls[1].length, len(calls[1].data))
+	}
+	if p2.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p2.bufs.Busy())
+	}
+}
+
+// TestFetchGiantJobSlowBackend — спека «Медленный бэкенд — порции выходят
+// до завершения чтения»: чтение второй порции гигантской джобы стоит на
+// гейте («медленный бэкенд»), а первая порция УЖЕ доставлена TransferData —
+// практический таймаут фильтра сбрасывается каждой порцией (монолит
+// read-all-then-answer на просадке клинился с потерей всех байтов).
+func TestFetchGiantJobSlowBackend(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const giant = 20 << 20
+	data := patternBytes(giant)
+	backend.files["/slow.bin"] = data
+	if err := idx.Put(32, "/slow.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	gate := make(chan struct{})
+	backend.mu.Lock()
+	backend.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if off >= hydrationPortion {
+				<-gate // вторая порция стоит на «медленном бэкенде»
+			}
+		}
+	}
+	backend.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleFetchData(context.Background(), p, fetchJob(32, 0, giant))
+	}()
+
+	// Первая порция доставлена, ПОКА вторая ещё читается (гейт держится —
+	// полное чтение не завершено).
+	waitFor(t, func() bool { return len(store.transferCalls()) == 1 })
+	c := store.transferCalls()[0]
+	if c.status != cfapi.StatusSuccess || c.offset != 0 || c.length != hydrationPortion {
+		t.Fatalf("первая порция: status=%#x offset=%d length=%d, ожидается SUCCESS [0, 8 МиБ)", uint32(c.status), c.offset, c.length)
+	}
+	if !bytes.Equal(c.data, data[:hydrationPortion]) {
+		t.Error("первая порция: данные не совпали с backend")
+	}
+
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("джоба не завершилась за 5 c после отпускания гейта")
+	}
+	calls := store.transferCalls()
+	if len(calls) != 3 {
+		t.Fatalf("ответов = %d, ожидается 3 (8+8+4 МиБ порциями)", len(calls))
+	}
+	off := int64(0)
+	for i, c := range calls {
+		if c.status != cfapi.StatusSuccess || c.offset != off || !bytes.Equal(c.data, data[off:off+c.length]) {
+			t.Errorf("порция %d: status=%#x offset=%d (ожидается %d)", i, uint32(c.status), c.offset, off)
+		}
+		off += c.length
+	}
+	if off != giant {
+		t.Errorf("сумма порций = %d, ожидается %d", off, giant)
+	}
+	if p.bufs.Busy() != 0 {
+		t.Errorf("буфер не возвращён в пул: Busy = %d", p.bufs.Busy())
 	}
 }

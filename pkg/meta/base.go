@@ -53,6 +53,11 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+
+	// fix-meta-proxy-fragmented-chunk-read (review minor 1): bound for the
+	// deferredDelWarned seen-id set — cleared when reached, so the
+	// deferred-deletion warning fires at most once per id per cycle.
+	deferredDelWarnedMax = 1 << 20
 )
 
 var (
@@ -304,6 +309,13 @@ type baseMeta struct {
 	reloadCb     []func(*Format) error
 	reloadFailed []func(*Format) error // only accessed by the refresh goroutine
 	umounting    bool
+
+	// fix-meta-proxy-fragmented-chunk-read: slice ids whose deferred-deletion
+	// warning was already logged (server mode has no 1000 handler), so the
+	// warning fires at most once per id per engine lifetime. The set is
+	// bounded (review minor 1): cleared at deferredDelWarnedMax entries.
+	deferredDelWarnedMu sync.Mutex
+	deferredDelWarned   map[uint64]struct{}
 
 	// FR-VER-1: policy for deleting crypto metadata. nil → deletable (current
 	// behavior). Future versioning will install a reference-count check here;
@@ -745,6 +757,36 @@ func (r *baseMeta) OnMsg(mtype uint32, cb MsgCallback) {
 	r.msgCallbacks.callbacks[mtype] = cb
 }
 
+// hasMsgCallback reports whether a handler for mid is registered in this
+// process. Processes without one (the meta proxy server mode) cannot perform
+// the delegated object-store work, so senders must not dispatch the message
+// at all (fix-meta-proxy-fragmented-chunk-read).
+func (r *baseMeta) hasMsgCallback(mid uint32) bool {
+	r.msgCallbacks.Lock()
+	defer r.msgCallbacks.Unlock()
+	_, ok := r.msgCallbacks.callbacks[mid]
+	return ok
+}
+
+// unsupportedMessageError is the newMsg dispatch failure for a message id
+// with no handler registered in this process (fix-meta-proxy-fragmented-chunk-read,
+// T010). Checkable via errors.As / isUnsupportedMessage; the text stays
+// byte-for-byte the pre-change format string.
+type unsupportedMessageError struct {
+	mid uint32
+}
+
+func (e *unsupportedMessageError) Error() string {
+	return fmt.Sprintf("message %d is not supported", e.mid)
+}
+
+// isUnsupportedMessage reports whether err came from a newMsg dispatch with
+// no handler registered for the message id.
+func isUnsupportedMessage(err error) bool {
+	var u *unsupportedMessageError
+	return errors.As(err, &u)
+}
+
 func (r *baseMeta) newMsg(mid uint32, args ...interface{}) error {
 	r.msgCallbacks.Lock()
 	cb, ok := r.msgCallbacks.callbacks[mid]
@@ -752,7 +794,7 @@ func (r *baseMeta) newMsg(mid uint32, args ...interface{}) error {
 	if ok {
 		return cb(args...)
 	}
-	return fmt.Errorf("message %d is not supported", mid)
+	return &unsupportedMessageError{mid: mid}
 }
 
 var ErrNotFormatted = errors.New("database is not formatted, please run `juicefs format ...` first")
@@ -2876,7 +2918,21 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	return nil
 }
 
+// canonicalSubdir normalizes the engine root string into the canonical form
+// published as JuiceFsEvent.Subdir (fix-events-volume-coordinates): leading
+// slash, no trailing slash; "" (volume root) and "/" both normalize to "".
+func canonicalSubdir(subdir string) string {
+	if subdir == "" {
+		return ""
+	}
+	if p := path.Clean("/" + subdir); p != "/" {
+		return p
+	}
+	return ""
+}
+
 func (m *baseMeta) Chroot(ctx Context, subdir string) syscall.Errno {
+	orig := subdir
 	for subdir != "" {
 		ps := strings.SplitN(subdir, "/", 2)
 		if ps[0] != "" {
@@ -2899,6 +2955,9 @@ func (m *baseMeta) Chroot(ctx Context, subdir string) syscall.Errno {
 		}
 		subdir = ps[1]
 	}
+	// conf.Subdir is the canonical string form of m.root: both fields are
+	// written by this single successful Chroot (fix-events-volume-coordinates).
+	m.conf.Subdir = canonicalSubdir(orig)
 	return 0
 }
 
@@ -2977,6 +3036,17 @@ var compactionsSkipped = prometheus.NewCounter(prometheus.CounterOpts{
 })
 
 func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) {
+	if !m.hasMsgCallback(CompactChunk) {
+		// Server mode (the meta proxy, or any process without a 1001
+		// handler): dispatching would only fail with "message 1001 is not
+		// supported" and burn a slice id plus an FEK resolve per attempt.
+		// The read is served from the stored slice list as-is; the chunk
+		// stays fragmented until server-side compaction lands
+		// (enable-meta-proxy-native-compaction). Callers (Read/Write/Compact)
+		// never rely on the slice count shrinking, so returning here is safe
+		// (fix-meta-proxy-fragmented-chunk-read, T011).
+		return
+	}
 	// avoid too many or duplicated compaction
 	k := uint64(inode) + (uint64(indx) << 40)
 	m.Lock()
@@ -3201,12 +3271,45 @@ func (m *baseMeta) deleteSlice_(id uint64, size uint32) {
 		return
 	}
 	if err := m.newMsg(DeleteSlice, id, size); err != nil {
+		if isUnsupportedMessage(err) {
+			// Server mode: no 1000 handler in this process — deletion is
+			// deferred, the slice, its data blocks and its ref-count entry
+			// stay in place, and the caller-side operation is unaffected
+			// (fix-meta-proxy-fragmented-chunk-read, T013). Other errors keep
+			// the pre-change per-call warning.
+			m.warnDeferredDelete(id, size)
+			return
+		}
 		logger.Warnf("Delete data blocks of slice %d (%d bytes): %s", id, size, err)
 		return
 	}
 	if err := m.en.doDeleteSlice(id, size); err != nil {
 		logger.Errorf("Delete meta entry of slice %d (%d bytes): %s", id, size, err)
 	}
+}
+
+// warnDeferredDelete logs the deferred-deletion warning at most once per
+// slice id per engine lifetime (fix-meta-proxy-fragmented-chunk-read).
+// The seen-id set is bounded (review minor 1): cleared at
+// deferredDelWarnedMax entries, so an id may be re-warned at most once
+// per cycle.
+func (m *baseMeta) warnDeferredDelete(id uint64, size uint32) {
+	m.deferredDelWarnedMu.Lock()
+	if m.deferredDelWarned == nil {
+		m.deferredDelWarned = make(map[uint64]struct{})
+	}
+	if len(m.deferredDelWarned) >= deferredDelWarnedMax {
+		m.deferredDelWarned = make(map[uint64]struct{})
+	}
+	_, warned := m.deferredDelWarned[id]
+	if !warned {
+		m.deferredDelWarned[id] = struct{}{}
+	}
+	m.deferredDelWarnedMu.Unlock()
+	if warned {
+		return
+	}
+	logger.Warnf("Deletion of slice %d (%d bytes) is deferred: this process has no DeleteSlice (1000) handler, the slice and its data blocks stay in place", id, size)
 }
 
 func (m *baseMeta) deleteSlice(id uint64, size uint32) {

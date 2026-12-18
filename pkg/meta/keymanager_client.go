@@ -95,6 +95,17 @@ func (c *platformKeyManager) Close() error {
 	return c.conn.Close()
 }
 
+// ResolveS3GatewayCredentials resolves a gateway access key (ADR-005) for
+// the snapshot service auth. The method sits on the concrete type on
+// purpose — it is NOT part of the KeyManagerClient interface, so the
+// interface's existing implementations keep compiling; the snapshot resolver
+// picks it up through a narrow interface assertion. The variadic call options
+// match the generated client's signature — the assertion
+// (meta.gatewayCredentialRPC) fails without them.
+func (c *platformKeyManager) ResolveS3GatewayCredentials(ctx context.Context, req *kmpb.ResolveS3GatewayCredentialsRequest, opts ...grpc.CallOption) (*kmpb.ResolveS3GatewayCredentialsResponse, error) {
+	return c.client.ResolveS3GatewayCredentials(ctx, req, opts...)
+}
+
 // NewKeyManagerClient creates a gRPC client for the KeyManager service.
 // For production, use TLS via --keymanager-tls-cert, --keymanager-tls-key, and
 // --keymanager-tls-ca flags (same pattern as the authz client).

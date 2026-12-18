@@ -29,11 +29,13 @@ package cfprovider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -295,6 +297,161 @@ func TestRunLocalScanQueuesPlainAndOutOfSync(t *testing.T) {
 	}
 }
 
+// TestLocalScanQueuesUploadKeyedByPath — спека «Ключ задания выгрузки»,
+// сценарий «Одноимённые записи в локальной сверке»: plain-файл a/doc.txt и
+// плейсхолдер вне in-sync b/doc.txt — два задания с ключами полного
+// относительного пути (не именем записи): одноимённые записи разных
+// каталогов коалесером не схлопываются.
+func TestLocalScanQueuesUploadKeyedByPath(t *testing.T) {
+	root := t.TempDir()
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	store := newFakeStore()
+	p, _ := newTestProvider(t, root, backend, store)
+	// Каталоги a и b — own с записями индекса: BFS локальной сверки
+	// спускается в них.
+	seedDir(t, p, store, "/a", 101)
+	seedDir(t, p, store, "/b", 102)
+	// plain-файл без плейсхолдера и записи индекса (реальный диск + модель).
+	plain := filepath.Join(root, "a", "doc.txt")
+	if err := os.WriteFile(plain, []byte("user data"), 0o644); err != nil {
+		t.Fatalf("write plain: %v", err)
+	}
+	store.localReal[plain] = true
+	// own-плейсхолдер вне in-sync.
+	seedPlaceholder(t, p, store, "/b/doc.txt", 201, 5, baseTime(), false, false)
+	// Перехват заданий: коалисер без воркера (queueUpload кладёт в reqs).
+	db := newIngestDebouncer(time.Millisecond, wallClock{})
+	p.ingestDb = db
+
+	if err := p.RunLocalScan(context.Background()); err != nil {
+		t.Fatalf("RunLocalScan: %v", err)
+	}
+	var keys []string
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-db.reqs:
+			keys = append(keys, got.key)
+		default:
+			t.Fatalf("перехвачено %d заданий выгрузки, ожидается 2", len(keys))
+		}
+	}
+	sort.Strings(keys)
+	if keys[0] != "/a/doc.txt" || keys[1] != "/b/doc.txt" {
+		t.Errorf("ключи заданий = %v, ожидается [/a/doc.txt /b/doc.txt]", keys)
+	}
+	select {
+	case got := <-db.reqs:
+		t.Errorf("лишнее задание в очереди: %+v", got)
+	default:
+	}
+}
+
+// TestRunLocalScanSuspectQueuesUpload — S12 (спека «Локальный скан при
+// старте», change cfapi-offline-edit-startup-reconcile, H3): известный
+// in-sync плейсхолдер с признаком (офлайн-правка при выключенном serve) —
+// задача выгрузки БЕЗ запросов к hub; известный in-sync без признака —
+// прежний молчаливый пропуск (журнал пуст).
+func TestRunLocalScanSuspectQueuesUpload(t *testing.T) {
+	root := t.TempDir()
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	store := newFakeStore()
+	p, _ := newTestProvider(t, root, backend, store)
+	j := withJournal(t, p)
+	e := withEvents(t, p)
+
+	// known in-sync с признаком — задача выгрузки.
+	suspectLocal := seedPlaceholder(t, p, store, "/suspect.bin", 203, 5, baseTime(), true, false)
+	store.setModified(t, suspectLocal, 7)
+	// known in-sync без признака — пропуск.
+	seedPlaceholder(t, p, store, "/clean.bin", 204, 6, baseTime(), true, false)
+
+	if err := p.RunLocalScan(context.Background()); err != nil {
+		t.Fatalf("RunLocalScan: %v", err)
+	}
+	if n := backend.listCalls(); n != 0 {
+		t.Errorf("RunLocalScan запросил листинг hub %d раз, ожидается 0", n)
+	}
+	if !j.HasPending(OpUpload, "/suspect.bin") {
+		t.Error("задача выгрузки для подозрения не поставлена")
+	}
+	if j.HasPending(OpUpload, "/clean.bin") {
+		t.Error("in-sync без признака поставлен в очередь выгрузки")
+	}
+	if c := e.counter(cntSuspectDetected); c != 1 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 1", c)
+	}
+}
+
+// hookLocalLister — localLister с вызовом хука перед перечислением каталога
+// (синхронизация: применитель мутирует путь, пока скан идёт — тест
+// TestLocalScanSkipsTouchedEntries).
+type hookLocalLister struct {
+	inner localLister
+	hook  func(localDir string)
+}
+
+func (h hookLocalLister) ListNames(localDir string) ([]string, error) {
+	if h.hook != nil {
+		h.hook(localDir)
+	}
+	return h.inner.ListNames(localDir)
+}
+
+// TestLocalScanSkipsTouchedEntries — спека «Локальная часть сверки» /
+// «Мутация в работе» (fix-cfapi-events-echo-identity D4, задача 3.2): во
+// время RunLocalScan применитель прошёл мутацию удаления (касание до
+// мутации) по записи, чей файл уже снят, а индекс ещё нет — очередь
+// удаления пуста, счётчик пропусков увеличен, как в полном обходе.
+func TestLocalScanSkipsTouchedEntries(t *testing.T) {
+	root := t.TempDir()
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	store := newFakeStore()
+	p, idx := newTestProvider(t, root, backend, store)
+	j := withJournal(t, p)
+	e := withEvents(t, p)
+
+	// Запись индекса без файла на диске: без журнала касаний очередь
+	// удаления сверки взяла бы её. STANDARD-состояние — own вне in-sync:
+	// FILE_DELETED применителя завершится постановкой выгрузки переживания
+	// (change cfapi-surviving-edit — правка побеждает; индекс останется),
+	// но путь будет записан в журнал касаний ДО мутации (touch до
+	// dispatch, D3).
+	if err := idx.Put(310, "/gone-during-scan.bin"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	local := localJoin(root, "gone-during-scan.bin")
+	info := fakeStdInfoWithIdentity(310)
+	info.InSyncState = cfapi.InSyncStateNotInSync
+	store.mu.Lock()
+	store.local[local] = true
+	store.standard[local] = info
+	store.mu.Unlock()
+
+	// Применитель применяет FILE_DELETED во время скана (инъекция перед
+	// перечислением корня — до обхода очереди удаления).
+	p.local = hookLocalLister{inner: p.local, hook: func(localDir string) {
+		if localDir == root {
+			ev := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/gone-during-scan.bin", 310, 0, 0)
+			if v := applyOne(e, ev); v != verdictApplied {
+				t.Errorf("FILE_DELETED во время скана = %v, ожидается applied (выгрузка переживания поставлена)", v)
+			}
+		}
+	}}
+
+	if err := p.RunLocalScan(context.Background()); err != nil {
+		t.Fatalf("RunLocalScan: %v", err)
+	}
+	if j.HasPending(OpDelete, "/gone-during-scan.bin") {
+		t.Error("очередь удаления поставила запись, мутированную применителем во время скана")
+	}
+	if _, ok := idx.Path(310); !ok {
+		t.Error("запись индекса снята (ожидался skip применителя)")
+	}
+	if c := e.counter(cntWalkSkippedTouched); c == 0 {
+		t.Error("счётчик пропусков walk_skipped_touched не увеличен")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Задача 7.1: журнал касаний (design.md D15).
 // ---------------------------------------------------------------------------
@@ -493,10 +650,13 @@ func TestWalkTouchLogOverflowRestartsWalk(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestWalkLocalNewerInSyncNoJournalSkipsUpload — спека «Устаревший листинг
-// не вызывает выгрузку»: при включённой подписке walk видит own-плейсхолдер
-// in-sync без операций журнала с mtime новее записи листинга — очередь
-// выгрузки не изменилась, счётчик stale_listing увеличен; с операцией
-// журнала на пути предохранитель неактивен — выгрузка ставится.
+// не вызывает выгрузку» (D-relax, change insync-size-mismatch-gate §4):
+// при включённой подписке walk видит own-плейсхолдер in-sync без операций
+// журнала с mtime новее записи листинга — состояние направляется на
+// воркер-верификацию (задача выгрузки поставлена, счётчик stale_listing
+// увеличен как диагностика; выгрузку отсечёт гейт in-sync-skip воркера на
+// свежем List — имя теста сохранено по ссылке SoT Verified-by); с операцией
+// журнала на пути предохранитель неактивен — выгрузка ставится как прежде.
 func TestWalkLocalNewerInSyncNoJournalSkipsUpload(t *testing.T) {
 	newCase := func(t *testing.T) (*Provider, *fakeStore, *walkRecordingBackend, *Journal, *Events) {
 		t.Helper()
@@ -510,14 +670,15 @@ func TestWalkLocalNewerInSyncNoJournalSkipsUpload(t *testing.T) {
 		e := withEvents(t, p)
 		return p, store, backend, j, e
 	}
-	// (а) без операций журнала: выгрузка не ставится, stale_listing++.
+	// (а) без операций журнала: D-relax — постановка на воркер-верификацию,
+	// stale_listing++ (диагностика; безопасность — гейт воркера).
 	p, store, _, j, e := newCase(t)
 	seedPlaceholder(t, p, store, "/a.bin", 501, 5, baseTime(), true, false)
 	if err := p.RunWalk(context.Background()); err != nil {
 		t.Fatalf("RunWalk: %v", err)
 	}
-	if j.HasPending(OpUpload, "/a.bin") {
-		t.Error("устаревший листинг вызвал выгрузку in-sync плейсхолдера без операций журнала")
+	if !j.HasPending(OpUpload, "/a.bin") {
+		t.Error("устаревший листинг не направлен на воркер-верификацию (задача выгрузки не поставлена)")
 	}
 	if c := e.counter(cntStaleListing); c != 1 {
 		t.Errorf("счётчик stale_listing = %d, ожидается 1", c)
@@ -553,7 +714,6 @@ func TestWalkRemovesGhostPlaceholders(t *testing.T) {
 	backend := newRecordingBackend(map[string][]BackendEntry{
 		"/g":    {}, // призраки отсутствуют в листингах своих каталогов
 		"/goo":  {},
-		"/gpin": {},
 		"/gjrn": {},
 	})
 	store := newFakeStore()
@@ -567,9 +727,6 @@ func TestWalkRemovesGhostPlaceholders(t *testing.T) {
 	// Вне in-sync — не трогается.
 	mkdirPlaceholder(t, root, "/goo")
 	stale := seedPlaceholder(t, p, store, "/goo/stale.bin", 602, 4, baseTime(), false, false)
-	// Pinned — не трогается.
-	mkdirPlaceholder(t, root, "/gpin")
-	pinned := seedPlaceholder(t, p, store, "/gpin/pinned.bin", 603, 4, baseTime(), true, true)
 	// С операцией журнала на пути — не трогается (исполняется replayer'ом).
 	mkdirPlaceholder(t, root, "/gjrn")
 	jrned := seedPlaceholder(t, p, store, "/gjrn/jrn.bin", 604, 4, baseTime(), true, false)
@@ -578,11 +735,12 @@ func TestWalkRemovesGhostPlaceholders(t *testing.T) {
 	}
 
 	// Полный обход этих каталогов (успешные листинги — спека «Призрак
-	// удаляется полным обходом»).
+	// удаляется полным обходом»; pinned-призрак — отдельный тест
+	// TestWalkRemovesPinnedGhost).
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		p.walkCore(context.Background(), WalkReasonScheduled24h, []string{"/g", "/goo", "/gpin", "/gjrn"})
+		p.walkCore(context.Background(), WalkReasonScheduled24h, []string{"/g", "/goo", "/gjrn"})
 	}()
 	select {
 	case <-done:
@@ -599,7 +757,7 @@ func TestWalkRemovesGhostPlaceholders(t *testing.T) {
 		name string
 		path string
 		ino  uint64
-	}{{"out-of-sync", stale, 602}, {"pinned", pinned, 603}, {"journaled", jrned, 604}} {
+	}{{"out-of-sync", stale, 602}, {"journaled", jrned, 604}} {
 		if _, err := os.Stat(tc.path); err != nil {
 			t.Errorf("%s плейсхолдер удалён: %v", tc.name, err)
 		}
@@ -642,13 +800,39 @@ func TestWalkRemovesGhostPlaceholders(t *testing.T) {
 	}
 }
 
+// TestWalkRemovesPinnedGhost — дельта «Призрак удаляется полным обходом» и
+// спека «Pinned не блокирует» (6.2, гейт Q6 снят владельцем 07.12, решение
+// B0 v0.2 № 3): pinned own-плейсхолдер in-sync, отсутствующий в листинге
+// своего каталога, удаляется полным обходом вместе с записью индекса.
+func TestWalkRemovesPinnedGhost(t *testing.T) {
+	root := t.TempDir()
+	backend := newRecordingBackend(map[string][]BackendEntry{
+		"/gpin": {}, // записи нет в листинге каталога
+	})
+	store := newFakeStore()
+	p, idx := newWalkTestProvider(t, root, backend, store, fakeLocal{store})
+	withJournal(t, p)
+	withEvents(t, p)
+
+	mkdirPlaceholder(t, root, "/gpin")
+	pinned := seedPlaceholder(t, p, store, "/gpin/pinned.bin", 620, 4, baseTime(), true, true)
+	runWalkOnce(t, p, []string{"/gpin"})
+	if _, err := os.Stat(pinned); !os.IsNotExist(err) {
+		t.Fatalf("pinned-призрак не удалён с диска: %v", err)
+	}
+	if _, ok := idx.Path(620); ok {
+		t.Error("запись индекса pinned-призрака не удалена")
+	}
+}
+
 // ---------------------------------------------------------------------------
-// Задача 8.1: планировщик обходов (design.md D16/D17, спеки «Окно пик-часов»,
-// «Повторная синхронизация», «Периодический reconciliation-walk», «Смена
-// поколения полномочий», «Режим без записи»). Часы подписчика инъектируются
-// полем Events.now — реальные часы (10 мин лимита, 24ч периода, пик-окно) в
-// тестах не спятся: расписание проверяется по pendingWalk, исполнение
-// таймеров — укороченными интервалами конфига.
+// Задача 8.1: планировщик обходов (design.md D16/D17, спеки «Повторная
+// синхронизация», «Периодический reconciliation-walk», «Смена поколения
+// полномочий», «Режим без записи»). Часы подписчика инъектируются полем
+// Events.now — реальные часы (10 мин лимита, 24ч периода) в тестах не спятся:
+// расписание проверяется по pendingWalk, исполнение таймеров — укороченными
+// интервалами конфига. Окно пик-часов снято (fix-cfapi-events-v02-semantics,
+// решение владельца № 8) — прежние тесты окна удалены.
 // ---------------------------------------------------------------------------
 
 // schedWeek — фиксированные моменты тестов расписания (декабрь 2026:
@@ -674,46 +858,12 @@ func newSchedStream(t *testing.T, meta EventsMeta, hooks EventsHooks, cfg Events
 	return p.Events(), p, store
 }
 
-// TestEventsPeakWindowUTC — спека «Окно пик-часов»: UTC независимо от
-// локальной зоны, пн–пт, 06:00:00 ≤ s < 10:00:00; границы (06:00:00
-// включена, 10:00:00 — нет) и выходные. Моменты строятся в зоне UTC+3 —
-// решение не зависит от локальных полей времени.
-func TestEventsPeakWindowUTC(t *testing.T) {
-	e := &Events{cfg: DefaultEventsConfig()}
-	zone := time.FixedZone("test", 3*3600)
-	at := func(day, hh, mm, ss int) time.Time {
-		return schedWeek(day, hh, mm, ss).In(zone)
-	}
-	cases := []struct {
-		name string
-		t    time.Time
-		want bool
-	}{
-		{"внутри окна, вторник 08:30", at(1, 8, 30, 0), true},
-		{"граница начала включена, вторник 06:00:00", at(1, 6, 0, 0), true},
-		{"секунда до окна, 05:59:59", at(1, 5, 59, 59), false},
-		{"последняя секунда окна, 09:59:59", at(1, 9, 59, 59), true},
-		{"граница конца не включена, 10:00:00", at(1, 10, 0, 0), false},
-		{"утро до окна", at(1, 4, 0, 0), false},
-		{"вечер после окна", at(1, 20, 0, 0), false},
-		{"суббота в часы окна", at(5, 8, 30, 0), false},
-		{"воскресенье в часы окна", at(6, 6, 30, 0), false},
-		{"понедельник внутри", at(7, 6, 0, 1), true},
-		{"пятница внутри", at(4, 9, 0, 0), true},
-	}
-	for _, tc := range cases {
-		if got := e.inPeakWindow(tc.t); got != tc.want {
-			t.Errorf("%s (%s UTC): inPeakWindow = %v, ожидается %v", tc.name, tc.t.UTC(), got, tc.want)
-		}
-	}
-}
-
 // TestEventsResyncRateLimited — спека «Лимит частоты»: полный обход
 // завершился 9 минут назад → обход запланирован ровно через 1 минуту (без
-// джиттера, peak_deferred=false), хук не вызван; лимит истёк (11 минут) —
-// обход исполнен немедленно и синхронно.
+// джиттера), хук не вызван; лимит истёк (11 минут) — обход исполнен
+// немедленно и синхронно.
 func TestEventsResyncRateLimited(t *testing.T) {
-	now := schedWeek(7, 20, 0, 0) // понедельник 20:00 UTC — вне окна
+	now := schedWeek(7, 20, 0, 0) // понедельник 20:00 UTC
 	walks := &walkRecorder{}
 	e := newStreamEvents(t, &fakeStreamMeta{}, EventsHooks{Walk: walks.hook}, shortStreamCfg())
 	t.Cleanup(e.wsStop)
@@ -726,9 +876,9 @@ func TestEventsResyncRateLimited(t *testing.T) {
 	if err := e.requestWalk(context.Background(), NeedFullWalk, WalkReasonCursorExpired); !errors.Is(err, errWalkDeferred) {
 		t.Fatalf("requestWalk = %v, ожидается errWalkDeferred", err)
 	}
-	reason, at, peak, ok := e.pendingWalk()
-	if !ok || reason != WalkReasonCursorExpired || peak {
-		t.Fatalf("pendingWalk = (%s, %s, peak=%v, %v), ожидается cursor-expired вне окна", reason, at, peak, ok)
+	reason, at, ok := e.pendingWalk()
+	if !ok || reason != WalkReasonCursorExpired {
+		t.Fatalf("pendingWalk = (%s, %s, %v), ожидается cursor-expired", reason, at, ok)
 	}
 	if want := now.Add(time.Minute); !at.Equal(want) {
 		t.Fatalf("scheduled_at = %s, ожидается ровно %s (конец лимита, без джиттера)", at, want)
@@ -750,7 +900,7 @@ func TestEventsResyncRateLimited(t *testing.T) {
 		t.Fatalf("хук Walk = %+v, ожидается один NeedFullWalk/cursor-expired", calls)
 	}
 	// Слот после исполнения держит перезаведённый reconcile (executeWalk).
-	if reason2, _, _, ok := e.pendingWalk(); !ok || reason2 != WalkReasonScheduled24h {
+	if reason2, _, ok := e.pendingWalk(); !ok || reason2 != WalkReasonScheduled24h {
 		t.Errorf("после немедленного исполнения слот = (%s, %v), ожидается scheduled-24h", reason2, ok)
 	}
 }
@@ -771,9 +921,9 @@ func TestEventsReconcileScheduledEvery24h(t *testing.T) {
 	if err := e.executeWalk(context.Background(), NeedFullWalk, WalkReasonStartup); err != nil {
 		t.Fatalf("executeWalk: %v", err)
 	}
-	reason, at, peak, ok := e.pendingWalk()
-	if !ok || reason != WalkReasonScheduled24h || peak {
-		t.Fatalf("pendingWalk = (%s, %s, peak=%v, %v), ожидается scheduled-24h", reason, at, peak, ok)
+	reason, at, ok := e.pendingWalk()
+	if !ok || reason != WalkReasonScheduled24h {
+		t.Fatalf("pendingWalk = (%s, %s, %v), ожидается scheduled-24h", reason, at, ok)
 	}
 	lo := now.Add(24 * time.Hour)
 	if at.Before(lo) || at.After(lo.Add(30*time.Minute)) {
@@ -791,14 +941,16 @@ func TestEventsReconcileScheduledEvery24h(t *testing.T) {
 	}
 }
 
-// TestEventsReconcileDeferredByPeakHours — спека «Попадание в окно» и
-// «Обход уже идёт»: обход, завершившийся в четверг 09:30:00 UTC, планирует
-// следующий на пятницу 10:00:00–10:30:00 UTC (24ч+джиттер попало в окно —
-// перенос на конец окна того же дня); сработавший таймер при ErrWalkRunning
+// TestEventsWalkNotDeferredByFormerPeakWindow — дельта «Попадание в окно» и
+// «Обход уже идёт» (7.2: окно пик-часов снято решением владельца № 8;
+// заменяет TestEventsReconcileDeferredByPeakHours): обход, завершившийся в
+// четверг 09:30:00 UTC — момент, который прежде считался окном пик-часов, —
+// планирует следующий на пятницу 09:30:00–10:00:00 UTC (24ч + джиттер),
+// переноса на конец бывшего окна нет; сработавший таймер при ErrWalkRunning
 // переносит проверку ровно на час позже, второй обход не запускается.
-func TestEventsReconcileDeferredByPeakHours(t *testing.T) {
-	now := schedWeek(3, 9, 30, 0) // четверг 09:30 UTC
-	// (а) планирование с переносом из окна.
+func TestEventsWalkNotDeferredByFormerPeakWindow(t *testing.T) {
+	now := schedWeek(3, 9, 30, 0) // четверг 09:30 UTC — прежде внутри окна
+	// (а) планирование без переноса из бывшего окна.
 	walks := &walkRecorder{}
 	e := newStreamEvents(t, &fakeStreamMeta{}, EventsHooks{Walk: walks.hook}, shortStreamCfg())
 	t.Cleanup(e.wsStop)
@@ -806,23 +958,21 @@ func TestEventsReconcileDeferredByPeakHours(t *testing.T) {
 	if err := e.executeWalk(context.Background(), NeedFullWalk, WalkReasonStartup); err != nil {
 		t.Fatalf("executeWalk: %v", err)
 	}
-	_, at, _, ok := e.pendingWalk()
+	_, at, ok := e.pendingWalk()
 	if !ok {
 		t.Fatal("reconciliation не запланирован")
 	}
-	lo := schedWeek(4, 10, 0, 0) // пятница 10:00:00 UTC
-	hi := lo.Add(30 * time.Minute)
+	lo := schedWeek(4, 9, 30, 0) // пятница 09:30:00 UTC (24ч, тот же час)
+	hi := schedWeek(4, 10, 0, 0) // пятница 10:00:00 UTC (+ джиттер 30 мин)
 	if at.Before(lo) || at.After(hi) {
-		t.Fatalf("scheduled_at = %s, ожидается [%s; %s] (конец окна того же дня + джиттер)", at, lo, hi)
+		t.Fatalf("scheduled_at = %s, ожидается [%s; %s] — переноса на конец бывшего окна нет", at, lo, hi)
 	}
 	if at.UTC().Weekday() != time.Friday {
 		t.Fatalf("день scheduled_at = %s, ожидается пятница", at.UTC().Weekday())
 	}
 
 	// (б) таймер сработал, обход уже идёт (RunWalk → ErrWalkRunning):
-	// повторная проверка через 1 час, второй обход не запущен. Часы — вне
-	// окна (понедельник 20:00 UTC), чтобы reconcile-таймер не уехал на
-	// конец пик-окна и сработал в тесте (укороченный интервал конфига).
+	// повторная проверка через 1 час, второй обход не запущен.
 	cfg := shortStreamCfg()
 	cfg.ReconcileInterval = 60 * time.Millisecond // таймер срабатывает в тесте
 	cfg.ReconcileJitter = 5 * time.Millisecond
@@ -840,13 +990,13 @@ func TestEventsReconcileDeferredByPeakHours(t *testing.T) {
 	}
 	e2 := newStreamEvents(t, &fakeStreamMeta{}, EventsHooks{Walk: runningHook}, cfg)
 	t.Cleanup(e2.wsStop)
-	now2 := schedWeek(7, 20, 0, 0)
+	now2 := schedWeek(1, 8, 30, 0) // вторник 08:30 UTC (прежде внутри окна — таймер не уезжает)
 	e2.now = func() time.Time { return now2 }
 	if err := e2.executeWalk(context.Background(), NeedFullWalk, WalkReasonStartup); err != nil {
 		t.Fatalf("executeWalk (первый): %v", err)
 	}
 	waitForWithin(t, 3*time.Second, func() bool {
-		_, at, _, ok := e2.pendingWalk()
+		_, at, ok := e2.pendingWalk()
 		return ok && at.Equal(now2.Add(walkRetryRunning))
 	}, "повторная проверка после ErrWalkRunning не назначена на +1ч")
 	runMu.Lock()
@@ -857,78 +1007,91 @@ func TestEventsReconcileDeferredByPeakHours(t *testing.T) {
 	}
 }
 
-// TestEventsResyncDeferredByPeakHours — спека «Внутри окна»: вторник
-// 08:30:00 UTC, курсор отклонён → обход запланирован на 10:00:00–10:30:00
-// UTC того же дня, состояние syncing, события применяются, полного обхода
-// ещё не было.
-func TestEventsResyncDeferredByPeakHours(t *testing.T) {
-	now := schedWeek(1, 8, 30, 0) // вторник 08:30 UTC — внутри окна
-	meta := &fakeStreamMeta{steps: []streamStep{
-		// старт с сохранённым курсором: live(cursor-accepted) + локальная часть
-		{stream: &fakeEventsStream{frames: []*pb.WatchEventsResponse{
-			startedFrame("srv-0", 60000),
-			rejectedFrame(pb.WatchCursorRejectReason_WATCH_CURSOR_REJECT_REASON_EXPIRED),
-		}, endErr: io.EOF}},
-		// хвост: resync отложен окном; события применяются, пока обход ждёт
-		{stream: &fakeEventsStream{frames: []*pb.WatchEventsResponse{
-			startedFrame("srv-1", 60000),
-			batchFrame([]*pb.WatchEvent{
-				evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/doc.txt", 700, 9, baseTime().Add(time.Hour).UnixNano()),
-			}, "batch-1"),
-		}}},
-	}}
-	walks := &walkRecorder{}
-	e, p, store := newSchedStream(t, meta, EventsHooks{Walk: walks.hook}, shortStreamCfg())
-	seedPlaceholder(t, p, store, "/doc.txt", 700, 5, baseTime(), true, false)
+// TestEventsFullWalkMarksPendingAndDone — признак и отметка полного обхода
+// (fix-cfapi-events-reconcile-schedule, задачи 3.1/3.2; спека «Незавершённый
+// обход»): начало обхода ставит walk_pending принудительно, отказ хука и
+// отмена ctx признак не снимают (обход, не завершённый до остановки
+// процесса, повторяется на старте); успешное завершение снимает признак и
+// пишет last_full_walk_at по часам подписчика.
+func TestEventsFullWalkMarksPendingAndDone(t *testing.T) {
+	now := schedWeek(7, 20, 0, 0) // понедельник 20:00 UTC
+	calls := 0
+	hook := func(_ context.Context, _ WalkNeed, _ WalkReason) error {
+		calls++
+		switch calls {
+		case 1:
+			return fmt.Errorf("walk hook failure") // отказ хука
+		case 2:
+			return context.Canceled // отмена serve
+		default:
+			return nil
+		}
+	}
+	e := newStreamEvents(t, &fakeStreamMeta{}, EventsHooks{Walk: hook}, shortStreamCfg())
+	t.Cleanup(e.wsStop)
+	e.now = func() time.Time { return now }
 	if err := e.cursor.Reset([]byte("cur-1")); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
-	e.now = func() time.Time { return now }
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := runEvents(e, ctx)
-
-	waitForWithin(t, 3*time.Second, func() bool {
-		_, _, peak, ok := e.pendingWalk()
-		return ok && peak
-	}, "повторная синхронизация не отложена окном пик-часов")
-	reason, at, _, _ := e.pendingWalk()
-	if reason != WalkReasonCursorExpired {
-		t.Fatalf("причина отложенного обхода = %s, ожидается cursor-expired", reason)
-	}
-	lo := schedWeek(1, 10, 0, 0) // вторник 10:00:00 UTC того же дня
-	if at.Before(lo) || at.After(lo.Add(30*time.Minute)) {
-		t.Fatalf("scheduled_at = %s, ожидается [%s; %s]", at, lo, lo.Add(30*time.Minute))
-	}
-	if st := e.State(); st != EventsSyncing {
-		t.Fatalf("состояние при отложенном обходе = %s, ожидается syncing", st)
-	}
-	// Доставка не приостановлена: батч применён, позиция двигается.
-	waitForWithin(t, 3*time.Second, func() bool { return e.counter(cntApplied) > 0 },
-		"событие не применено при отложенном обходе")
-	if got := string(e.cursor.Applied()); got != "batch-1" {
-		t.Errorf("применённая позиция = %q, ожидается %q", got, "batch-1")
-	}
-	for _, c := range walks.all() {
-		if c.need == NeedFullWalk {
-			t.Fatalf("полный обход запущен внутри окна: %+v", walks.all())
+	readRecord := func() eventsCursorRecord {
+		t.Helper()
+		b, err := os.ReadFile(e.cursor.path)
+		if err != nil {
+			t.Fatalf("read events.cursor: %v", err)
 		}
+		var rec eventsCursorRecord
+		if err := json.Unmarshal(b, &rec); err != nil {
+			t.Fatalf("events.cursor не разбирается: %v (%s)", err, b)
+		}
+		return rec
 	}
+
+	// Отказ хука: признак установлен и на диске.
+	if err := e.executeWalk(context.Background(), NeedFullWalk, WalkReasonReconcileStale); err == nil {
+		t.Fatal("executeWalk с отказавшим хуком = nil, ожидается ошибка")
+	}
+	if !e.cursor.WalkPending() {
+		t.Fatal("отказ хука снял признак walk_pending")
+	}
+	if rec := readRecord(); !rec.WalkPending {
+		t.Fatalf("на диске walk_pending не установлен после отказа хука: %+v", rec)
+	}
+
+	// Отмена ctx: признак не снимается.
+	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run не завершился по отмене ctx")
+	if err := e.executeWalk(cancelled, NeedFullWalk, WalkReasonReconcileStale); err == nil {
+		t.Fatal("executeWalk с отменённым ctx = nil, ожидается ошибка отмены")
+	}
+	if !e.cursor.WalkPending() {
+		t.Fatal("отмена обхода сняла признак walk_pending")
+	}
+
+	// Успешное завершение: признак снят, отметка — момент часов подписчика.
+	if err := e.executeWalk(context.Background(), NeedFullWalk, WalkReasonReconcileStale); err != nil {
+		t.Fatalf("executeWalk: %v", err)
+	}
+	if e.cursor.WalkPending() {
+		t.Fatal("успешный обход не снял признак walk_pending")
+	}
+	if got := e.cursor.FullWalkAt(); !got.Equal(now) {
+		t.Fatalf("FullWalkAt() = %v, ожидается момент часов подписчика %v", got, now)
+	}
+	rec := readRecord()
+	if rec.WalkPending {
+		t.Fatalf("на диске walk_pending не снят после успешного обхода: %+v", rec)
+	}
+	if at, err := time.Parse(time.RFC3339, rec.LastFullWalkAt); err != nil || !at.Equal(now) {
+		t.Fatalf("last_full_walk_at на диске = %q, ожидается %s", rec.LastFullWalkAt, now.Format(time.RFC3339))
 	}
 }
 
 // TestEventsSyncingAppliesWhileWalkPending — спека «Отложенный обход не
 // останавливает доставку»: предыдущий полный обход завершился 9 минут назад,
-// курсор отклонён вне окна → resync отложен лимитом на +1 минута, состояние
-// syncing, события применяются, полный обход не запускался.
+// курсор отклонён → resync отложен лимитом на +1 минута, состояние syncing,
+// события применяются, полный обход не запускался.
 func TestEventsSyncingAppliesWhileWalkPending(t *testing.T) {
-	now := schedWeek(7, 20, 0, 0) // понедельник 20:00 UTC — вне окна
+	now := schedWeek(7, 20, 0, 0) // понедельник 20:00 UTC
 	meta := &fakeStreamMeta{steps: []streamStep{
 		{stream: &fakeEventsStream{frames: []*pb.WatchEventsResponse{
 			startedFrame("srv-0", 60000),
@@ -947,6 +1110,14 @@ func TestEventsSyncingAppliesWhileWalkPending(t *testing.T) {
 	if err := e.cursor.Reset([]byte("cur-1")); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
+	// Свежая отметка полного обхода (fix-cfapi-events-reconcile-schedule,
+	// изменение ожидания — фиксация в tasks.md 5.6-бис): без неё старт
+	// проходит полный обход долга и обновляет lastFullWalkEnd — ручной
+	// «9 минут назад» лимит теряется и откладывает resync на 10 минут.
+	// Смысл теста (resync отложен лимитом от предыдущего обхода) сохраняется.
+	if err := e.cursor.MarkFullWalkDone(now.Add(-time.Hour)); err != nil {
+		t.Fatalf("MarkFullWalkDone: %v", err)
+	}
 	e.now = func() time.Time { return now }
 	// Полный обход предыдущего запуска завершился 9 минут назад (лимит).
 	e.mu.Lock()
@@ -958,8 +1129,8 @@ func TestEventsSyncingAppliesWhileWalkPending(t *testing.T) {
 	done := runEvents(e, ctx)
 
 	waitForWithin(t, 3*time.Second, func() bool {
-		reason, at, peak, ok := e.pendingWalk()
-		return ok && reason == WalkReasonCursorExpired && !peak && at.Equal(now.Add(time.Minute))
+		reason, at, ok := e.pendingWalk()
+		return ok && reason == WalkReasonCursorExpired && at.Equal(now.Add(time.Minute))
 	}, "resync не отложен лимитом на конец 10-минутного интервала")
 	if st := e.State(); st != EventsSyncing {
 		t.Fatalf("состояние при отложенном обходе = %s, ожидается syncing", st)
@@ -971,39 +1142,6 @@ func TestEventsSyncingAppliesWhileWalkPending(t *testing.T) {
 		if c.need == NeedFullWalk {
 			t.Fatalf("полный обход запущен внутри лимита: %+v", walks.all())
 		}
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run не завершился по отмене ctx")
-	}
-}
-
-// TestEventsStartupWalkAllowedInPeak — спека «Старт в окне»: serve запущен
-// в среду 07:00:00 UTC без курсора → полный обход запущен сразу (исключение
-// стартового обхода действует и внутри окна), затем live(walk-done).
-func TestEventsStartupWalkAllowedInPeak(t *testing.T) {
-	now := schedWeek(2, 7, 0, 0) // среда 07:00 UTC — внутри окна
-	meta := &fakeStreamMeta{steps: []streamStep{
-		{stream: &fakeEventsStream{frames: []*pb.WatchEventsResponse{startedFrame("srv-1", 60000)}}},
-	}}
-	walks := &walkRecorder{}
-	e, _, _ := newSchedStream(t, meta, EventsHooks{Walk: walks.hook}, shortStreamCfg())
-	e.now = func() time.Time { return now }
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := runEvents(e, ctx)
-
-	waitForWithin(t, 3*time.Second, func() bool { return e.State() == EventsLive },
-		"нет live после стартового обхода")
-	calls := walks.all()
-	if len(calls) != 1 || calls[0].need != NeedFullWalk || calls[0].reason != WalkReasonNoCursor {
-		t.Fatalf("хук Walk = %+v, ожидается один немедленный NeedFullWalk/no-cursor", calls)
-	}
-	if _, _, peak, ok := e.pendingWalk(); ok && peak {
-		t.Error("стартовый обход отложен окном пик-часов")
 	}
 	cancel()
 	select {
@@ -1050,17 +1188,14 @@ func TestEventsAuthzGenerationChangeResubscribes(t *testing.T) {
 		t.Fatalf("переподписка курсор = %q, ожидается применённый %q", cs[1], "srv-1")
 	}
 	// Обход authz: лимит 10 мин от только что завершённого стартового —
-	// отложен ровно на его конец (вне окна — без пик-джиттера).
+	// отложен ровно на его конец.
 	waitForWithin(t, 3*time.Second, func() bool {
-		reason, _, _, ok := e.pendingWalk()
+		reason, _, ok := e.pendingWalk()
 		return ok && reason == WalkReasonAuthz
 	}, "обход reason=authz не запланирован")
-	_, at, peak, _ := e.pendingWalk()
+	_, at, _ := e.pendingWalk()
 	if want := now.Add(10 * time.Minute); !at.Equal(want) {
 		t.Fatalf("scheduled_at authz = %s, ожидается конец лимита %s", at, want)
-	}
-	if peak {
-		t.Error("peak_deferred у обхода вне окна")
 	}
 	if n := hook.count("[events] resync reason=authz scheduled_at="); n != 1 {
 		t.Errorf("строк resync reason=authz: %d, ожидается 1", n)

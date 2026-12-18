@@ -317,6 +317,67 @@ func TestJournalDeleteENOENTAsSuccess(t *testing.T) {
 	}
 }
 
+// TestJournalDeleteVerifiesInode — спека «Идентичность при повторе
+// удаления» (fix-cfapi-events-echo-identity D8, задача 6.2): операция с
+// ненулевым inode сверяет запись backend по пути. По пути в backend inode
+// 42, операция несёт 41 — Delete не вызван, операция снята как исполненная,
+// записи 41 в индексе нет; совпадающий inode и Ino == 0 — прежнее
+// поведение (удаление по пути).
+func TestJournalDeleteVerifiesInode(t *testing.T) {
+	p, backend, _, _, idx, _, _, _ := newJournalTestProvider(t)
+	backend.mu.Lock()
+	backend.files["/x.txt"] = []byte("data")
+	backend.inodes["/x.txt"] = 42
+	backend.mu.Unlock()
+	if err := idx.Put(41, "/x.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	// Чужой inode: удаления в backend нет, операция снята, запись 41 снята.
+	err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/x.txt", Ino: 41})
+	if !isPermanentOpError(err) {
+		t.Fatalf("executeDeleteOp = %v, ожидается перманентное снятие", err)
+	}
+	if n := backend.deletes; n != 0 {
+		t.Errorf("deletes = %d, ожидается 0 (чужая запись backend не удаляется)", n)
+	}
+	if _, ok := idx.Path(41); ok {
+		t.Error("устаревшая запись индекса 41 не удалена")
+	}
+
+	// Совпадающий inode — прежнее поведение: запись удалена в backend.
+	if err := idx.Put(42, "/x.txt"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	if err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/x.txt", Ino: 42}); err != nil {
+		t.Fatalf("executeDeleteOp(совпадающий inode) = %v, ожидается nil", err)
+	}
+	if n := backend.deletes; n != 1 {
+		t.Errorf("deletes = %d, ожидается 1", n)
+	}
+	if _, ok := idx.Path(42); ok {
+		t.Error("индекс не почищен после удаления")
+	}
+	if got := backend.content("/x.txt"); len(got) != 0 {
+		t.Error("backend-запись не удалена")
+	}
+
+	// Нулевой inode операции — прежнее поведение по пути.
+	backend.mu.Lock()
+	backend.files["/y.txt"] = []byte("dd")
+	backend.inodes["/y.txt"] = 43
+	backend.mu.Unlock()
+	if err := p.executeDeleteOp(context.Background(), &JournalOp{Type: OpDelete, Path: "/y.txt", Ino: 0}); err != nil {
+		t.Fatalf("executeDeleteOp(Ino=0) = %v, ожидается nil", err)
+	}
+	if n := backend.deletes; n != 2 {
+		t.Errorf("deletes = %d, ожидается 2", n)
+	}
+	if got := backend.content("/y.txt"); len(got) != 0 {
+		t.Error("backend-запись не удалена при Ino=0")
+	}
+}
+
 // TestJournalReplayRenameAndMkdir — повторы переименования и создания
 // каталога: rename переносит записи индекса (каталог — с потомками),
 // mkdir доводит локальный каталог до плейсхолдера.
@@ -621,6 +682,168 @@ func TestJournalDecomposeForeignChildrenDropped(t *testing.T) {
 	}
 	if len(j.Ops()) != 0 {
 		t.Errorf("декомпозиция поставила потомков: %+v, ожидается пусто", journalOpPaths(j.Ops()))
+	}
+}
+
+// --- change cfapi-delete-dir-defer: отложенное удаление каталога ---
+
+// TestJournalDeferredDirDecomposesKnownChildren — тест 2.4 (спека «В backend
+// остались записи» → исполнение через журнал): каталог, отложенный live-веткой
+// (ENOTEMPTY от Rmdir), декомпозируется replayer-механикой — известные дети
+// исполняются из головы очереди (дети удаляются из backend), затем родитель;
+// индекс и журнал дочищены.
+func TestJournalDeferredDirDecomposesKnownChildren(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	ctx := context.Background()
+	// backend: непустой каталог; индекс знает родителя и обоих детей.
+	backend.mu.Lock()
+	backend.dirs["/deep"] = true
+	backend.inodes["/deep"] = 100
+	backend.files["/deep/a.txt"] = []byte("1")
+	backend.inodes["/deep/a.txt"] = 101
+	backend.files["/deep/b.txt"] = []byte("2")
+	backend.inodes["/deep/b.txt"] = 102
+	backend.mu.Unlock()
+	for _, tc := range []struct {
+		ino  uint64
+		path string
+	}{{100, "/deep"}, {101, "/deep/a.txt"}, {102, "/deep/b.txt"}} {
+		if err := idx.Put(tc.ino, tc.path); err != nil {
+			t.Fatalf("idx.Put(%d): %v", tc.ino, err)
+		}
+	}
+
+	// Live-ветка: rm каталога — ENOTEMPTY → отложенная запись «по inode».
+	p.notifyDeletePath(filepath.Join(p.root, "deep"), 100, true, testConn, testTransfer, testRequest)
+	ops := j.Ops()
+	if len(ops) != 1 || ops[0].Type != OpDelete || ops[0].Path != "/deep" || ops[0].Ino != 100 || !ops[0].IsDir {
+		t.Fatalf("журнал после live-ветки = %+v, ожидается delete /deep ino=100 isDir=true", journalOpPaths(ops))
+	}
+
+	// Исполнение отложенной операции — декомпозиция: дети в голову (по пути),
+	// родитель в хвост; backend не тронут.
+	if err := p.executeJournalOp(ctx, ops[0]); !errors.Is(err, errNeedsDecompose) {
+		t.Fatalf("executeJournalOp = %v, ожидается errNeedsDecompose", err)
+	}
+	ops = j.Ops()
+	if len(ops) != 3 || ops[0].Path != "/deep/a.txt" || ops[1].Path != "/deep/b.txt" || ops[2].Path != "/deep" {
+		t.Fatalf("очередь = %v, ожидается [/deep/a.txt /deep/b.txt /deep]", journalOpPaths(ops))
+	}
+	if !backend.hasDir("/deep") {
+		t.Error("родитель удалён до детей")
+	}
+	// Дети удаляются из backend, затем родитель; индекс и журнал дочищены.
+	for _, op := range ops {
+		if err := p.executeJournalOp(ctx, op); err != nil {
+			t.Fatalf("executeJournalOp(%s %s): %v", op.Type, op.Path, err)
+		}
+		if err := j.Ack(op); err != nil {
+			t.Fatalf("Ack(%s): %v", op.Key(), err)
+		}
+	}
+	if backend.hasDir("/deep") || len(backend.content("/deep/a.txt")) != 0 || len(backend.content("/deep/b.txt")) != 0 {
+		t.Error("backend не дочищен после декомпозиции")
+	}
+	for _, ino := range []uint64{100, 101, 102} {
+		if _, ok := idx.Path(ino); ok {
+			t.Errorf("индекс не почищен: ino=%d", ino)
+		}
+	}
+	if j.Len() != 0 {
+		t.Errorf("журнал = %+v, ожидается пуст", journalOpPaths(j.Ops()))
+	}
+}
+
+// TestJournalDeferredDirForeignTerminalWithinAttempts — тест 2.5 (спека
+// «Только чужие записи»): отложенный каталог, в backend которого записи,
+// неизвестные индексу, — терминально не позднее ingestRemoveAttempts (5)
+// попыток (replayer + фейковые часы), чужая запись и каталог целы, Warn
+// delete_dir_foreign_left.
+func TestJournalDeferredDirForeignTerminalWithinAttempts(t *testing.T) {
+	p, backend, store, _, idx, j, _ := notifyJournalTestProvider(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+	p.journalRetryBase = time.Second
+	cancel := startReplay(t, p)
+	defer cancel()
+
+	backend.mu.Lock()
+	backend.dirs["/foreign"] = true
+	backend.inodes["/foreign"] = 110
+	backend.files["/foreign/stranger.txt"] = []byte("foreign data") // чужая запись — индекс её не знает
+	backend.inodes["/foreign/stranger.txt"] = 111
+	backend.mu.Unlock()
+	if err := idx.Put(110, "/foreign"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	// Live-ветка: rm каталога — ACK StatusSuccess + отложенная запись.
+	p.notifyDeletePath(filepath.Join(p.root, "foreign"), 110, true, testConn, testTransfer, testRequest)
+	if n := store.deleteAckCount(); n != 1 || store.lastDeleteAck().status != cfapi.StatusSuccess {
+		t.Fatalf("live-ветка: ack'ов = %d, ожидается 1 со StatusSuccess", store.deleteAckCount())
+	}
+	if j.Len() != 1 {
+		t.Fatalf("журнал после live-ветки = %+v, ожидается одна запись", journalOpPaths(j.Ops()))
+	}
+
+	// Replayer: первый проход — ENOTEMPTY → декомпозировать нечего →
+	// перманентное снятие (1 попытка ≤ 5), журнал пуст.
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return j.Len() == 0 })
+	if n := hook.count("delete_dir_foreign_left"); n < 1 {
+		t.Errorf("маркеров delete_dir_foreign_left = %d, ожидается >= 1", n)
+	}
+	// Чужая запись и каталог целы (data-safety: неведомое не удаляется);
+	// запись индекса сохранена (консистентно с fix-1.5 — воскрешение при
+	// сверке принято владельцем).
+	if !backend.hasDir("/foreign") || len(backend.content("/foreign/stranger.txt")) == 0 {
+		t.Error("чужие записи backend повреждены")
+	}
+	if _, ok := idx.Path(110); !ok {
+		t.Error("запись индекса снята (должна сохраняться при перманентном отказе)")
+	}
+	// Попыток удаления (live Rmdir + журнальные Delete/Rmdir) — не больше пяти.
+	if attempts := backend.deletes + backend.rmdirs; attempts > ingestRemoveAttempts {
+		t.Errorf("попыток удаления = %d, ожидается <= %d (терминальность)", attempts, ingestRemoveAttempts)
+	}
+}
+
+// TestJournalDeleteVerifiesInodeDir — тест 2.6 (спека «Путь переиспользован»):
+// identity-гарт executeDeleteOp общий и для каталогов — отложенная операция
+// IsDir:true против backend-записи с другой инодой снимается перманентно,
+// записи backend (переиспользованный каталог пользователя с его содержимым)
+// не удаляются, устаревшая запись индекса снимается.
+func TestJournalDeleteVerifiesInodeDir(t *testing.T) {
+	p, backend, _, _, idx, j, _ := notifyJournalTestProvider(t)
+	// Путь занят НОВЫМ каталогом пользователя (другая инода) с содержимым.
+	backend.mu.Lock()
+	backend.dirs["/reused"] = true
+	backend.inodes["/reused"] = 99
+	backend.files["/reused/user-file.txt"] = []byte("new owner data")
+	backend.inodes["/reused/user-file.txt"] = 112
+	backend.mu.Unlock()
+	if err := idx.Put(98, "/reused"); err != nil { // устаревшая запись — инода отложенного каталога
+		t.Fatalf("idx.Put: %v", err)
+	}
+
+	op := &JournalOp{Type: OpDelete, Path: "/reused", Ino: 98, IsDir: true}
+	err := p.executeDeleteOp(context.Background(), op)
+	if !isPermanentOpError(err) {
+		t.Fatalf("executeDeleteOp = %v, ожидается перманентное снятие (identity)", err)
+	}
+	if backend.deletes != 0 || backend.rmdirs != 0 {
+		t.Errorf("backend затронут: deletes=%d rmdirs=%d, ожидается 0/0 (чужой каталог не удаляется)", backend.deletes, backend.rmdirs)
+	}
+	if !backend.hasDir("/reused") || len(backend.content("/reused/user-file.txt")) == 0 {
+		t.Error("переиспользованный каталог пользователя повреждён")
+	}
+	if _, ok := idx.Path(98); ok {
+		t.Error("устаревшая запись индекса 98 не снята")
+	}
+	if len(j.Ops()) != 0 {
+		t.Errorf("журнал = %+v, ожидается пуст (декомпозиция не должна была запуститься)", journalOpPaths(j.Ops()))
 	}
 }
 

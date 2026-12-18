@@ -28,6 +28,9 @@
 //	    события watcher'а) → очередь выгрузки (коалисер пула; до его
 //	    поднятия — журнал операций, спека «Сверка при старте»: «локальные
 //	    файлы без плейсхолдера и плейсхолдеры вне состояния in-sync»);
+//	    dirty-плейсхолдер без записи backend — страховка переживания правки
+//	    (change cfapi-surviving-edit): идемпотентная постановка в журнал
+//	    операций вместо призрака;
 //	(б) записи индекса без локального файла → очередь удаления backend
 //	    через журнал («записи индекса, отсутствующие на диске в каталогах
 //	    с завершённым наполнением»; только созданные провайдером — по
@@ -54,13 +57,16 @@ import (
 // standardOnce — одиночный STANDARD-запрос без повторов занятости: сверка
 // идёт в фоне walk-воркером, блокировать каталог повторами нельзя; занятая
 // (открытая) запись пропускается — её классифицирует следующий close либо
-// следующая сверка.
-func (p *Provider) standardOnce(local string) (isPlaceholder, inSync bool, err error) {
+// следующая сверка. modified — ModifiedDataSize того же ответа (носитель
+// подозрения «нетрекнутая локальная правка», change
+// cfapi-offline-edit-startup-reconcile — localScanDir, H3): дополнительного
+// I/O нет.
+func (p *Provider) standardOnce(local string) (isPlaceholder, inSync bool, modified int64, err error) {
 	info, err := p.istore.StandardInfo(local)
 	if err != nil {
-		return false, false, err
+		return false, false, 0, err
 	}
-	return true, info.InSyncState == cfapi.InSyncStateInSync, nil
+	return true, info.InSyncState == cfapi.InSyncStateInSync, info.ModifiedDataSize, nil
 }
 
 // reconcileDir — write-часть сверки одного каталога (см. шапку файла).
@@ -100,7 +106,7 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 			if _, known := p.idx.Path(e.Inode); !known {
 				continue
 			}
-			isPh, inSync, err := p.standardOnce(local)
+			isPh, inSync, _, err := p.standardOnce(local)
 			if err != nil {
 				logger.Debugf("reconcile %s: state unavailable: %v", rel, err)
 				continue
@@ -109,21 +115,37 @@ func reconcileDir(ctx context.Context, p *Provider, dir string, entries []Backen
 				continue
 			}
 			logger.Debugf("reconcile %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: low})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 			continue
 		}
 		// Имени нет в hub: локальный plain-файл без записи backend
 		// (потерянные события watcher'а) — выгрузка; плейсхолдер без записи
 		// backend — при выключенной подписке stale (U16) — не трогаем, при
 		// включённой — кандидат в призраки (design.md D15, задача 7.1).
-		isPh, _, err := p.standardOnce(local)
+		isPh, inSync, _, err := p.standardOnce(local)
 		if err == nil && isPh {
+			if !inSync {
+				// Страховка переживания правки (change cfapi-surviving-edit):
+				// dirty-запись без записи hub — правка пережила серверное
+				// удаление/переименование, а постановка применителя потеряна
+				// (skip до падения serve; состояние dirty в индексе
+				// осталось). Идемпотентная постановка OpUpload — гард
+				// HasPending (повтор уже ведёт replayer); запись известна по
+				// индексу — без неё identity недоказуема (как у removeGhost).
+				// removeGhost для dirty по-прежнему не трогает (правка — не
+				// призрак), его защита для не-dirty не менялась.
+				if _, known := p.idx.LookupPath(rel); known && (p.journal == nil || !p.journal.HasPending(OpUpload, rel)) {
+					logger.Infof("reconcile %s: surviving edit absent from hub; upload queued [surviving_edit_reconcile]", rel)
+					p.journalAdd(JournalOp{Type: OpUpload, Path: rel})
+				}
+				continue
+			}
 			p.removeGhost(ctx, rel, local)
 			continue
 		}
 		if fi, serr := os.Stat(local); serr == nil && !fi.IsDir() {
 			logger.Debugf("reconcile %s: local file without backend entry; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: low})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 		}
 	}
 	// (б) очередь удаления: записи индекса каталога без локального файла.

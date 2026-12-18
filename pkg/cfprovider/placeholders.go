@@ -82,6 +82,36 @@ type placeholderStore interface {
 	// convert-примитива и нормализация усыновления, design.md D6.4);
 	// updateFlags — CF_UPDATE_FLAGS.
 	Update(path string, fsMetadata cfapi.CFFileMetadata, updateFlags uint32) error
+	// Revert — CfRevertPlaceholder по пути (конфликтная копия, design.md
+	// D2): содержимое плейсхолдера становится обычным файлом, связь с sync
+	// engine разрывается. Вызывается из процесса serve — посторонний
+	// процесс фильтр отклоняет (спайк 5.1, 0x8007018B).
+	Revert(path string) error
+	// SetPinState — pin/unpin по пути (CfSetPinState; резерв обновления
+	// pinned-записи, спайк 5.2: Update(VerifyInSync|Dehydrate) на pinned
+	// платформа отклоняет — 0x80070188). pinState — CF_PIN_STATE,
+	// pinFlags — CF_SET_PIN_FLAGS.
+	SetPinState(path string, pinState, pinFlags uint32) error
+	// Hydrate — сделать содержимое плейсхолдера доступным локально
+	// (гидрация обновлённой pinned-записи): ЯВНАЯ гидратация платформой
+	// CfHydratePlaceholder на [0, размер плейсхолдера) — поддиапазонами,
+	// параллельно, с сессией widening'а в реестре (change
+	// add-explicit-self-hydration, hydration.go). Прежняя гидрация чтением
+	// (os.ReadFile — FETCH_DATA по 4096 байт, ~12 КиБ/с) заменена; ошибка
+	// гидратации возвращается вызывающему БЕЗ чтения через sync root.
+	Hydrate(path string) error
+	// ReadHydrated — helper readPlaceholderHydrated (дизайн C5): контент
+	// локальной записи с гарантией явной гидратации — дегидрированный
+	// плейсхолдер гидратируется до чтения; ошибка гидратации — возврат
+	// без чтения. Вызывающий — резерв конфликта copyAsPlainFile.
+	ReadHydrated(path string) ([]byte, error)
+	// RestartHydration — ответ на мелкий FETCH_DATA активной сессии явной
+	// гидратации операцией RESTART_HYDRATION (change
+	// add-explicit-self-hydration, дизайн C2): сигнал платформе
+	// перезапустить гидратацию файла своими порциями; fileIdentity — эхо
+	// identity колбэка (копия FetchDataJob.FileIdentity), flags —
+	// CF_OPERATION_RESTART_HYDRATION_FLAGS. Ровно один вызов на задание.
+	RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error
 	// StandardInfo — CF_PLACEHOLDER_STANDARD_INFO плейсхолдера (файлы):
 	// OnDiskDataSize — дегидратированность; проверка при усыновлении
 	// плейсхолдера без индексной записи (краш-окно fallback-дегидратации).
@@ -219,7 +249,7 @@ func failedAfterCreate(p *Provider, local, rel, step string, cause error) (place
 // любом шаге (созданная реальная запись удалена; неудавшееся удаление —
 // *quarantineError в цепочке err). FileIdentity — inode LE 8 байт, та же
 // сериализация, что в makeCreateInfo.
-func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind, error) {
+func createEntry(p *Provider, dir string, e BackendEntry) (kind placeholderResultKind, err error) {
 	rel := fsJoin(dir, e.Name)
 	local := localJoin(p.root, rel)
 	mtime := time.Unix(e.MtimeSec, int64(e.MtimeNsec))
@@ -232,6 +262,20 @@ func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind
 	// гонка только по времени: событие в 10-секундном окне супрессии
 	// (watcher-путь) игнорируется, callback-путь фильтра не затрагивается.
 	p.markSelfEvent(strings.ToLower(rel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.3): размещающая мутация — запись объявлена ДО Mkdir/OpenFile
+	// и завершается ПОСЛЕ фактическим исходом (placedID = e.Inode при
+	// созданном плейсхолдере; занятое имя/откат — ничего не размещено).
+	// defer — единая точка завершения на всех исходах примитива.
+	p.markSelfMutation(rel, 0, 0)
+	placed := false
+	defer func() {
+		if placed {
+			p.settleSelfMutation(rel, false, e.Inode, true)
+		} else {
+			p.settleSelfMutation(rel, false, 0, false)
+		}
+	}()
 	if e.IsDir {
 		// Каталог (design.md D6.4): CreateDirectory → SetFileTime →
 		// convert(MARK_IN_SYNC); fallback для каталогов не предусмотрен.
@@ -247,6 +291,7 @@ func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind
 		if err := p.store.Convert(local, true, identity, cfapi.ConvertFlagMarkInSync); err != nil {
 			return failedAfterCreate(p, local, rel, "convert dir", err)
 		}
+		placed = true
 		return resultCreated, nil
 	}
 	f, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
@@ -282,6 +327,7 @@ func createEntry(p *Provider, dir string, e BackendEntry) (placeholderResultKind
 			return failedAfterCreate(p, local, rel, "dehydrate", uerr)
 		}
 	}
+	placed = true
 	return resultCreated, nil
 }
 
@@ -375,8 +421,24 @@ func (b *BackendFS) List(ctx context.Context, dir string) ([]BackendEntry, error
 	return out, nil
 }
 
-// osStore — placeholderStore на локальном диске и cldapi.dll.
-type osStore struct{}
+// osStore — placeholderStore на локальном диске и cldapi.dll. Явная
+// гидратация (change add-explicit-self-hydration) — с состоянием: fanout —
+// число параллельных поддиапазонов (F = max(1, fetchWorkers/2); синхронно с
+// WithFetchWorkers), sessions — общий с Provider реестр сессий widening'а;
+// хуки placeholderSize/placeholderOnDisk/hydratePlaceholder — точки подмены
+// юнитов (nil — реальные вызовы os/cfapi: движок проверяется без cldapi.dll).
+// Историческая заметка: гидрация чтением (os.ReadFile) была отклонением от
+// design.md D3 по спайку 5.2(3) «сырой вызов AV в cldapi»; новая явная
+// гидратация использует handle от CfOpenFileWithOplock и горутины apply'ера
+// (не FETCH-колбэки) — включение механизма за стенд-гейтом T2.
+type osStore struct {
+	fanout   int64              // F поддиапазонов явной гидратации
+	sessions *hydrationRegistry // реестр сессий widening'а (nil — без расширения)
+
+	placeholderSize    func(path string) (int64, error)                    // S_p (прод: os.Lstat)
+	placeholderOnDisk  func(path string) (onDisk, fileID int64, err error) // STANDARD (прод: cfapi)
+	hydratePlaceholder func(path string, off, length int64) error          // CfHydratePlaceholder
+}
 
 func (osStore) Convert(path string, isDir bool, fileIdentity []byte, convertFlags uint32) error {
 	return cfapi.ConvertToPlaceholderByPath(path, isDir, fileIdentity, convertFlags)
@@ -391,6 +453,40 @@ func (osStore) Convert(path string, isDir bool, fileIdentity []byte, convertFlag
 // реального плейсхолдера (живой ретест 27.11); осталась для `status <путь>`.
 func (osStore) SetInSync(path string) error {
 	return cfapi.SetInSyncStateByPath(path, cfapi.InSyncStateInSync)
+}
+
+// SetInSyncState — CfSetInSyncState с явным состоянием (change
+// insync-size-mismatch-gate, design.md §3/E2): сброс залипшего in-sync
+// гейтом расхождения воркера (InSyncStateNotInSync; биндинг существует,
+// пользователей прежде не было). Не UpdateFlagClearInSync — тот же
+// CfOpenFileWithOplock с лишними полями, не Revert — теряется identity
+// (design.md §3 «Механизм сброса»).
+func (osStore) SetInSyncState(path string, state uint32) error {
+	return cfapi.SetInSyncStateByPath(path, state)
+}
+
+// PlaceholderFacts — факты плейсхолдера для коммита FETCH-гидрации и
+// приведения объявленного размера (change cfapi-fetch-hydration-commitment):
+// STANDARD-запрос (CfGetPlaceholderInfo — InSyncState/PinState) и
+// объявленный размер — os.Lstat: у плейсхолдера это логический размер из
+// метаданных фильтра (см. StatOf), CF_PLACEHOLDER_STANDARD_INFO размера не
+// несёт. Отказ запроса/стата — возвращается вызывающему (ветка
+// fetch-commit-failed), мутаций нет.
+func (osStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	info, err := cfapi.PlaceholderStandardInfoByPath(path, false)
+	if err != nil {
+		return placeholderFacts{}, err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return placeholderFacts{}, err
+	}
+	return placeholderFacts{
+		Declared: fi.Size(),
+		InSync:   info.InSyncState == cfapi.InSyncStateInSync,
+		Pinned:   info.PinState == cfapi.PinStatePinned,
+		Modified: info.ModifiedDataSize,
+	}, nil
 }
 
 // AnswerDelete — ACK_DELETE на NOTIFY_DELETE (U19: blocked-style, rm
@@ -414,6 +510,26 @@ func (osStore) AnswerRename(conn cfapi.ConnectionKey, transferKey cfapi.Transfer
 
 func (osStore) Update(path string, fsMetadata cfapi.CFFileMetadata, updateFlags uint32) error {
 	return cfapi.UpdatePlaceholderByPath(path, &fsMetadata, updateFlags)
+}
+
+// Revert — cfapi.RevertPlaceholderByPath с RevertFlagNone (конфликтная
+// копия, design.md D2): содержимое плейсхолдера становится обычным файлом.
+// Субъект — процесс serve: из постороннего процесса фильтр отклоняет
+// (спайк 5.1, 0x8007018B); отказ — резерв copyAsPlainFile у вызывающего.
+func (osStore) Revert(path string) error {
+	return cfapi.RevertPlaceholderByPath(path, cfapi.RevertFlagNone)
+}
+
+// SetPinState — cfapi.SetPinStateByPath (pin/unpin по пути; резерв
+// обновления pinned-записи — спайк 5.2).
+func (osStore) SetPinState(path string, pinState, pinFlags uint32) error {
+	return cfapi.SetPinStateByPath(path, pinState, pinFlags)
+}
+
+// RestartHydration — cfapi.AnswerRestartHydration (ответ на FETCH_DATA
+// операцией RESTART_HYDRATION; hydration.go/fetch.go — widening-решение).
+func (osStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
+	return cfapi.AnswerRestartHydration(conn, transferKey, requestKey, fileIdentity, flags)
 }
 
 func (osStore) StandardInfo(path string) (*cfapi.CFPlaceholderStandardInfo, error) {
@@ -802,9 +918,61 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 	// STANDARD-записи, а не атрибутный флаг (U20: фильтр чистит спец-
 	// атрибуты у in-sync записей — атрибут-положительный чужой файл
 	// усыновлять нельзя; fix-cfapi-followups A1.3).
-	kind := classifyIdentity(p.store, localPath, e.Inode)
+	// stale_readopt (change fix-cfapi-stale-readopt): классификация с
+	// носителями — формат identity и локальный инод из ТОГО ЖЕ единственного
+	// STANDARD-ответа — чтобы различить записи движковой эры (самохил:
+	// adopt/recreate) и чужие данные пользователя (защита conflict).
+	infoStd, isPhStd, serrStd := p.store.StandardInfoOf(localPath)
+	kind, localIno, _ := classifyIdentityInfo(infoStd, isPhStd, serrStd, e.Inode)
 	logger.Debugf("walk classify: %s: %s", rel, kind)
 	if kind != identityOwn {
+		ourFormat := infoStd != nil && len(infoStd.FileIdentityBytes()) == 8
+		// (a) Каталог движковой эры: plain (Mkdir старого движка) или наш
+		// stale-плейсхолдер-каталог — усыновление БЕЗ мутации диска: каталог
+		// контента не несёт, дети классифицируются поштучно (пользовательские
+		// файлы остаются в conflict-классе). Известный-инод путь на будущих
+		// обходах идёт по быстрому known-index (STANDARD-запроса нет).
+		if e.IsDir && (kind == identityPlain || (kind == identityForeign && ourFormat)) {
+			logger.Infof("walk adopt: %s: stale dir re-adopted (%s, identity %d ≠ hub %d)", rel, kind, localIno, e.Inode)
+			if err := p.idx.Put(e.Inode, rel); err != nil {
+				logger.Warnf("walk %s: index %s: %v", res.dir, rel, err)
+				res.conflicts++
+				if len(res.conflictExamples) < 10 {
+					res.conflictExamples = append(res.conflictExamples, e.Name)
+				}
+				return
+			}
+			res.skipped++
+			res.adopted++
+			res.subdirs = append(res.subdirs, rel)
+			return
+		}
+		// (b) Файл нашего 8-байтного формата с уплывшим инодом, дефидрированный
+		// (атрибут-положительный — локального контента нет): recreate по
+		// паттерну removeGhost — markSelfEvent + Remove + createEntry.
+		// Только при allowCreate: EEXIST-переклассификация recreate не
+		// повторяет (без зацикливания). Полные (гидратированные) файлы и
+		// по-настоящему чужие записи — прежний conflict (инвариант «локальный
+		// файл пользователя не перезаписывается и не удаляется»).
+		if !e.IsDir && allowCreate && kind == identityForeign && ourFormat {
+			_, isPhAttr, aerr := p.store.StateOf(localPath)
+			if aerr == nil && isPhAttr {
+				logger.Infof("walk adopt: %s: stale placeholder (identity %d ≠ hub %d); recreated", rel, localIno, e.Inode)
+				p.markSelfEvent(strings.ToLower(rel))
+				if rerr := p.remover.Remove(localPath); rerr != nil && !os.IsNotExist(rerr) {
+					// Удалить не удалось — создание поверх не выполняем.
+					logger.Debugf("walk classify: %s: stale remove: %v", rel, rerr)
+					res.conflicts++
+					if len(res.conflictExamples) < 10 {
+						res.conflictExamples = append(res.conflictExamples, e.Name)
+					}
+					return
+				}
+				createKind, cerr2 := createEntry(p, res.dir, e)
+				applyCreateResult(p, res, e, rel, localPath, createKind, cerr2, failedExamples)
+				return
+			}
+		}
 		// plain/foreign/unknown — конфликт: без createEntry, без idx.Put,
 		// без дегидратации (design.md A1.5; инвариант «локальный файл
 		// пользователя не перезаписывается и не удаляется»); один Warn на
@@ -837,7 +1005,8 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 		// флаге; независимо от исхода сверки запись усыновляется
 		// (идентичность доказана — idx.Put ниже).
 		if fc.statErr == nil && fc.verdict == freshEqual && isPlaceholder {
-			if nerr := ensureDehydrated(p, e, localPath); nerr != nil {
+			edited, nerr := ensureDehydrated(p, e, localPath)
+			if nerr != nil {
 				if rerr := rollbackEntry(localPath); rerr != nil {
 					nerr = fmt.Errorf("%v; rollback: %w", nerr, rerr)
 					var q *quarantineError
@@ -850,6 +1019,24 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 					*failedExamples = append(*failedExamples, e.Name)
 				}
 				return
+			}
+			// Признак нетрекнутой локальной правки (change
+			// cfapi-offline-edit-startup-reconcile, H2): same-size-правка
+			// при freshEqual прежде была невидима, и нормализация-дегидратация
+			// затёрла бы её (равные версии — условие дегидратации). Дегидратация
+			// НЕ выполнялась; задача выгрузки — арбитраж исхода за гейтом
+			// воркера ([suspect_arbitrated]); усыновление не меняется (idx.Put
+			// ниже). Read-only — Warn без очереди (спека «Режим без записи»).
+			if edited {
+				if p.readOnly {
+					logger.Warnf("walk adopt: %s: untracked local edit; read-only mode, upload not queued", rel)
+				} else {
+					if p.events != nil {
+						p.events.incCounter(cntSuspectDetected)
+					}
+					logger.Infof("walk adopt: %s: untracked local edit; upload queued, dehydrate skipped", rel)
+					p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+				}
 			}
 		}
 	}
@@ -870,15 +1057,26 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 // MARK_IN_SYNC); недоступное состояние (ошибка CfGetPlaceholderInfo) —
 // консервативная повторная дегидратация. Отказ нормализации — ошибка:
 // вызывающий откатывает запись (гидратированных нулей не остаётся).
-func ensureDehydrated(p *Provider, e BackendEntry, localPath string) error {
+//
+// Возврат untrackedEdit — на записи признак нетрекнутой локальной правки
+// (in-sync + ModifiedDataSize > 0 того же STANDARD-ответа, change
+// cfapi-offline-edit-startup-reconcile, H2): дегидратация НЕ выполнялась
+// (затёрла бы правку), вызывающий ставит задачу выгрузки. Признак
+// проверяется ДО ветки OnDiskDataSize: same-size-правка на
+// дегидратированном-бы плейсхолдере гидратирует его (OnDiskDataSize > 0) —
+// прежняя ветка дегидратировала бы поверх правки.
+func ensureDehydrated(p *Provider, e BackendEntry, localPath string) (untrackedEdit bool, err error) {
 	info, err := p.store.StandardInfo(localPath)
+	if err == nil && isUntrackedLocalEdit(info.InSyncState == cfapi.InSyncStateInSync, info.ModifiedDataSize) {
+		return true, nil
+	}
 	if err == nil && info.OnDiskDataSize == 0 {
-		return nil // дегидратирован — нормализация не нужна
+		return false, nil // дегидратирован — нормализация не нужна
 	}
 	if err != nil {
 		logger.Debugf("adopt %s: placeholder info unavailable: %v; re-dehydrating conservatively", localPath, err)
 	}
-	return p.store.Update(localPath, makeFsMetadata(e), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
+	return false, p.store.Update(localPath, makeFsMetadata(e), cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
 }
 
 // populateTopLevel наполняет верхний уровень sync root примитивом
@@ -974,7 +1172,12 @@ func handleFetchPlaceholders(ctx context.Context, p *Provider, job *cfapi.FetchP
 	// дефект деривации, лог warns (ответ корневыми записями в чужом каталоге
 	// создал вложенный дубль на живой пробе 2026-11-27 — потому ветки 1-2
 	// обязательны перед этим fallback'ом).
-	dir := p.fsPathOf(job.Path)
+	// Каталог FETCH — существующая запись: канонизация по индексу (change
+	// fix-cfapi-backend-path-case), иначе List по регистру NormalizedPath
+	// промахивается мимо каталога с регистром backend (листинг каталога
+	// backend регистрозависим). Ветки FileIdentity/fallback-root ниже несут
+	// verbatim-регистр без изменений.
+	dir := p.backendPathOf(p.fsPathOf(job.Path))
 	via := "NormalizedPath"
 	switch {
 	case dir != "":

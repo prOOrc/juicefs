@@ -19,17 +19,25 @@
 // ops.journal/placeholders.journal — index.go DefaultStateDir, --state-dir
 // serve). Формат JSON ≤ 4096 байт:
 //
-//	{"protocol_version":1,"cursor":"<base64 std>","saved_at":"<RFC3339 UTC>"}
+//	{"protocol_version":1,"cursor":"<base64 std>","saved_at":"<RFC3339 UTC>",
+//	 "last_full_walk_at":"<RFC3339 UTC>","walk_pending":<bool>}
 //
-// Запись атомарна: временный файл в том же каталоге → Sync → Rename поверх
+// Два последних поля необязательные (fix-cfapi-events-reconcile-schedule
+// D1): отметка окончания последнего успешного полного обхода и признак
+// «обход начат и не завершён»; обе маршалятся в каждой записи. Запись
+// атомарна: временный файл в том же каталоге → Sync → Rename поверх
 // events.cursor (обрыв на любом шаге оставляет прежнее либо новое содержимое
 // целиком). Сохраняется позиция последнего ПРИМЕНЁННОГО батча (не
 // последнего полученного): потерянные между сбросами события гарантированно
 // повторятся. Троттлинг: запись не чаще чем после 500 применённых событий
 // или раз в 5с и только при изменении позиции; безусловно — после
-// WatchStarted (Reset) и при завершении (SaveForced). Файл отсутствующий,
-// не разбираемый, длиннее лимита или с protocol_version ≠ 1 считается
-// отсутствующим.
+// WatchStarted (Reset), при завершении (SaveForced), на старте и по
+// завершении полного обхода (MarkFullWalkStarted/MarkFullWalkDone). Файл
+// отсутствующий, не разбираемый, длиннее лимита или с protocol_version ≠ 1
+// считается отсутствующим. Неразбираемая last_full_walk_at — отсутствующее
+// поле, не вся запись. Старт окна удержания сервера «0-0» на диске не
+// живёт: записывается и читается как пустой курсор (в памяти процесса —
+// легитимная позиция повтора; fix-cfapi-events-cursor-precision D4).
 package cfprovider
 
 import (
@@ -45,6 +53,24 @@ import (
 
 // eventsCursorName — имя файла курсора в каталоге состояния.
 const eventsCursorName = "events.cursor"
+
+// eventsCursorWindowStart — старт окна удержания сервера (pkg/meta/
+// events_bridge.go eventsCursorWindowStart): в памяти — легитимная позиция
+// повтора, на диске — нет. Сервер принимает 0-0 вечно («с начала окна»),
+// поэтому переживший рестарт 0-0 означал бы хвост окна, давно обрезанный
+// мимо применённой позиции клиента, без полного обхода
+// (fix-cfapi-events-cursor-precision D4).
+const eventsCursorWindowStart = "0-0"
+
+// onDiskCursor — позиция в виде, который хранится в файле: 0-0 → пустой
+// курсор (Load вернёт «отсутствует»: следующий старт — хвост и полный
+// обход).
+func onDiskCursor(cursor []byte) []byte {
+	if string(cursor) == eventsCursorWindowStart {
+		return nil
+	}
+	return cursor
+}
 
 // eventsCursorProtocolVersion — версия протокола событий, записываемая в
 // файл (константа spec-формата design.md D8; численно совпадает с
@@ -62,11 +88,19 @@ const (
 	eventsCursorSaveInterval = 5 * time.Second
 )
 
-// eventsCursorRecord — JSON-содержимое events.cursor (design.md D8).
+// eventsCursorRecord — JSON-содержимое events.cursor (design.md D8;
+// fix-cfapi-events-reconcile-schedule D1 — два необязательных поля полного
+// обхода).
 type eventsCursorRecord struct {
 	ProtocolVersion int    `json:"protocol_version"`
 	Cursor          string `json:"cursor"`
 	SavedAt         string `json:"saved_at"`
+	// Отметка полного обхода (change fix-cfapi-events-reconcile-schedule).
+	// Оба поля необязательные: старая запись читается как «обход не
+	// завершался / не начинался», старый бинар — игнорирует неизвестные поля
+	// encoding/json.
+	LastFullWalkAt string `json:"last_full_walk_at,omitempty"` // RFC3339 UTC
+	WalkPending    bool   `json:"walk_pending,omitempty"`      // обход начат и не завершён
 }
 
 // eventsCursor — курсор на диске: позиция последнего применённого батча и
@@ -84,6 +118,8 @@ type eventsCursor struct {
 	lastApplied      []byte           // последняя сообщённая применённая позиция
 	appliedSinceSave int              // применённых позиций с последней записи
 	lastSave         time.Time        // момент последней записи (троттлинг «раз в 5с»)
+	fullWalkAt       time.Time        // last_full_walk_at; нулевое — полный обход не завершался (fix-cfapi-events-reconcile-schedule D1)
+	walkPending      bool             // walk_pending: полный обход начат и не завершён
 }
 
 // openEventsCursor — курсор для каталога состояния stateDir. Файл не
@@ -130,11 +166,33 @@ func (c *eventsCursor) Load() []byte {
 	if rec.ProtocolVersion != eventsCursorProtocolVersion {
 		return nil
 	}
+	// Отметка и признак полного обхода (fix-cfapi-events-reconcile-schedule
+	// D1): читаются, пока запись разбирается и версия протокола совпадает;
+	// неразбираемая отметка — только это поле считается отсутствующим, курсор
+	// записи действует (курсор важнее отметки: потеря отметки стоит одного
+	// лишнего обхода). Последующие отказы — пустой или не декодируемый курсор,
+	// 0-0 на диске — отменяют курсор, но не теряют уже разобранные поля:
+	// saveLocked маршалит их обратно в каждой записи.
+	fullWalkAt := time.Time{}
+	if rec.LastFullWalkAt != "" {
+		if at, err := time.Parse(time.RFC3339, rec.LastFullWalkAt); err == nil {
+			fullWalkAt = at.UTC()
+		}
+	}
+	c.mu.Lock()
+	c.fullWalkAt = fullWalkAt
+	c.walkPending = rec.WalkPending
+	c.mu.Unlock()
 	if rec.Cursor == "" {
 		return nil
 	}
 	cur, err := base64.StdEncoding.DecodeString(rec.Cursor)
 	if err != nil {
+		return nil
+	}
+	if cur = onDiskCursor(cur); len(cur) == 0 {
+		// 0-0 на диске не живёт: файл с ним (записан прежней версией)
+		// считается отсутствующим сразу, без ожидания первой перезаписи.
 		return nil
 	}
 	c.mu.Lock()
@@ -145,17 +203,20 @@ func (c *eventsCursor) Load() []byte {
 }
 
 // MarkApplied — сообщить применённую позицию (после применения батча;
-// heartbeats — по тем же правилам, design.md D8: позиция остаётся у хвоста,
-// иначе нерелевантные записи кольца вытеснят её). Троттлинг внутри: запись
-// выполняется, когда с последней записи применено не менее saveEvery
-// позиций ИЛИ прошёл saveInterval, и только при изменении позиции; иначе
-// позиция только запоминается (SaveForced при завершении её не потеряет).
+// маркеры сердцебиений — по тем же правилам, design.md D8: позиция остаётся
+// у хвоста, иначе нерелевантные записи кольца вытеснят её). Троттлинг
+// внутри: запись выполняется, когда с последней записи применено не менее
+// saveEvery позиций ИЛИ прошёл saveInterval, и только при изменении позиции;
+// иначе позиция только запоминается (SaveForced при завершении её не
+// потеряет). Сравнение с сохранённой — по нормализованной позиции
+// (onDiskCursor), чтобы сердцебиения пустого кольца (0-0) не перезаписывали
+// файл и не накручивали счётчик записей.
 func (c *eventsCursor) MarkApplied(cursor []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastApplied = append([]byte(nil), cursor...)
-	if len(cursor) == 0 || bytes.Equal(cursor, c.lastSaved) {
-		return nil // позиция не изменилась — писать нечего
+	if len(cursor) == 0 || bytes.Equal(onDiskCursor(cursor), c.lastSaved) {
+		return nil // позиция на диске не изменилась — писать нечего
 	}
 	c.appliedSinceSave++
 	if c.appliedSinceSave < c.saveEvery && c.now().Sub(c.lastSave) < c.saveInterval {
@@ -176,6 +237,54 @@ func (c *eventsCursor) SaveForced() error {
 	return c.saveLocked(c.lastApplied)
 }
 
+// MarkFullWalkStarted — полный обход начат: признак на диск принудительно
+// (fix-cfapi-events-reconcile-schedule D2: обход, не завершённый до
+// остановки процесса, повторяется на старте). Позиция — применённая, иначе
+// сохранённая (positionOnDiskLocked); нормализация 0-0 — внутри saveLocked.
+func (c *eventsCursor) MarkFullWalkStarted() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.walkPending = true
+	return c.saveLocked(c.positionOnDiskLocked())
+}
+
+// MarkFullWalkDone — полный обход завершился успешно: отметка времени
+// окончания и снятый признак одной записью. Отказ/отмена обхода до этого
+// вызова признак не снимает — его снимает только успешное завершение.
+func (c *eventsCursor) MarkFullWalkDone(at time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fullWalkAt, c.walkPending = at.UTC(), false
+	return c.saveLocked(c.positionOnDiskLocked())
+}
+
+// positionOnDiskLocked — позиция для принудительной записи отметки/признака:
+// применённая, иначе сохранённая (в памяти процесса 0-0 легитимен —
+// saveLocked нормализует его для диска, дублировать нормализацию здесь не
+// нужно).
+func (c *eventsCursor) positionOnDiskLocked() []byte {
+	if len(c.lastApplied) > 0 {
+		return c.lastApplied
+	}
+	return c.lastSaved
+}
+
+// FullWalkAt — отметка окончания последнего успешного полного обхода;
+// нулевое — обход не завершался (включая неразбираемую отметку в файле).
+func (c *eventsCursor) FullWalkAt() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fullWalkAt
+}
+
+// WalkPending — признак «полный обход начат и не завершён» (на диске или
+// загруженный оттуда).
+func (c *eventsCursor) WalkPending() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.walkPending
+}
+
 // Applied — последняя сообщённая применённая позиция в памяти (без чтения
 // диска): реконнекты, watchdog и переподписка поколения используют её,
 // чтобы не повторять применённые события между сбросами троттлинга
@@ -188,22 +297,33 @@ func (c *eventsCursor) Applied() []byte {
 }
 
 // Reset — безусловная запись новой базовой позиции (design.md D8 «после
-// WatchStarted»): прежняя история применённого курсора забывается,
-// сохранённая позиция становится стартовой для повторов после рестарта.
-// Пустая позиция (хвост) записывается как есть — Load вернёт «отсутствует».
+// WatchStarted»): прежняя история применённого курсора забывается, включая
+// применённую позицию в памяти (fix-cfapi-events-cursor-precision D3:
+// позиция предыдущего поколения недействительна — иначе реконнект до
+// первого применённого события нового поколения повторит запрос
+// отклонённого курсора), сохранённая позиция становится стартовой для
+// повторов после рестарта. Пустая позиция (хвост) записывается как есть —
+// Load вернёт «отсутствует».
 func (c *eventsCursor) Reset(cursor []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.lastApplied = append([]byte(nil), cursor...)
 	return c.saveLocked(cursor)
 }
 
 // saveLocked — атомарная запись (mu держится вызывающим): tmp в том же
-// каталоге → Write → Sync → Close → Rename поверх events.cursor.
+// каталоге → Write → Sync → Close → Rename поверх events.cursor. Пишет и
+// запоминает в lastSaved нормализованную позицию (onDiskCursor).
 func (c *eventsCursor) saveLocked(cursor []byte) error {
+	cursor = onDiskCursor(cursor) // 0-0 на диске не живёт (D4)
 	rec := eventsCursorRecord{
 		ProtocolVersion: eventsCursorProtocolVersion,
 		Cursor:          base64.StdEncoding.EncodeToString(cursor),
 		SavedAt:         c.now().UTC().Format(time.RFC3339),
+		WalkPending:     c.walkPending, // оба поля полного обхода — в каждой записи (D1): троттлинг и Reset их не теряют
+	}
+	if !c.fullWalkAt.IsZero() {
+		rec.LastFullWalkAt = c.fullWalkAt.UTC().Format(time.RFC3339)
 	}
 	b, err := json.Marshal(rec)
 	if err != nil {

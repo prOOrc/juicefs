@@ -22,6 +22,7 @@ package cfprovider
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +108,39 @@ type fakeStore struct {
 	// answerResults — симуляция записи фильтром per-entry Result в наш
 	// массив при обработке TRANSFER-ответа (имя записи → Result).
 	answerResults map[string]cfapi.HRESULT
+	// Cf-мутации конфликта/pinned (fix-cfapi-events-v02-semantics 1.2/2.1):
+	// pins/reverts/hydrates — факты вызовов; oplog — УПОРЯДОЧЕННЫЙ журнал
+	// мутаций («pin:<состояние>», «update», «hydrate», «revert») — тест
+	// pinned-обновления фиксирует последовательность
+	// unpin → Update → re-pin → гидрация; revertErrs/hydrateErrs — инъекция
+	// отказов (резерв copyAsPlainFile, Warn-ветки).
+	pins        []pinCall
+	reverts     []string
+	hydrates    []string
+	oplog       []string
+	revertErrs  map[string]error
+	hydrateErrs map[string]error
+	// restarts — фиксация ответов RESTART_HYDRATION (change
+	// add-explicit-self-hydration, widening-тесты): ключи задания, эхо
+	// identity и флаги.
+	restarts []restartCall
+}
+
+// restartCall — фиксация CfExecute(RESTART_HYDRATION) fakeStore'ом.
+type restartCall struct {
+	conn        cfapi.ConnectionKey
+	transferKey cfapi.TransferKey
+	requestKey  cfapi.RequestKey
+	identity    []byte
+	flags       uint32
+}
+
+// pinCall — фиксация CfSetPinState (unpin/re-pin в цепочке резерва
+// спайка 5.2).
+type pinCall struct {
+	path  string
+	state uint32
+	flags uint32
 }
 
 // convertCall — фиксация convert-примитива (design.md D6.4): путь, тип
@@ -177,6 +211,87 @@ func (f *fakeStore) Update(path string, fsMetadata cfapi.CFFileMetadata, flags u
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, updateCall{path: path, size: fsMetadata.FileSize, flags: flags, lastWriteTime: fsMetadata.BasicInfo.LastWriteTime})
+	f.oplog = append(f.oplog, "update")
+	return nil
+}
+
+// SetPinState — фиксация pin/unpin; модель фильтра обновляет PinState
+// STANDARD-записи (после re-pin тест проверяет «pin сохранён»).
+func (f *fakeStore) SetPinState(path string, pinState, pinFlags uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pins = append(f.pins, pinCall{path: path, state: pinState, flags: pinFlags})
+	f.oplog = append(f.oplog, fmt.Sprintf("pin:%d", pinState))
+	if info, ok := f.standard[path]; ok {
+		info.PinState = pinState
+	}
+	return nil
+}
+
+// Hydrate — фиксация гидрации (FETCH-триггер; для fakeStore модель
+// «гидратация состоялась»); отказ — инъекцией hydrateErrs (Warn-ветка
+// «обновление не отменяется»; helper ReadHydrated — возврат без чтения).
+func (f *fakeStore) Hydrate(path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hydrates = append(f.hydrates, path)
+	f.oplog = append(f.oplog, "hydrate")
+	return f.hydrateErrs[path]
+}
+
+// ReadHydrated — helper readPlaceholderHydrated (change
+// add-explicit-self-hydration, C5): гидратация до чтения, отказ гидратации
+// — без чтения; чтение — os.ReadFile (тесты copyAsPlainFile работают с
+// реальными временными файлами).
+func (f *fakeStore) ReadHydrated(path string) ([]byte, error) {
+	if err := f.Hydrate(path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+// RestartHydration — фиксация ответов RESTART_HYDRATION (widening-тесты
+// change add-explicit-self-hydration): ровно один вызов на задание,
+// эхо identity колбэка.
+func (f *fakeStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restarts = append(f.restarts, restartCall{
+		conn:        conn,
+		transferKey: transferKey,
+		requestKey:  requestKey,
+		identity:    append([]byte(nil), fileIdentity...),
+		flags:       flags,
+	})
+	return nil
+}
+
+// restartCalls — копия журнала RESTART_HYDRATION (тесты widening'а).
+func (f *fakeStore) restartCalls() []restartCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]restartCall(nil), f.restarts...)
+}
+
+// Revert — фиксация CfRevertPlaceholder (конфликтная копия); отказ —
+// инъекцией revertErrs (успех включает резерв copyAsPlainFile).
+// Модель реального поведения: содержимое остаётся, запись становится
+// ОБЫЧНЫМ файлом — плейсхолдерность/identity/STANDARD-ответ снимаются.
+func (f *fakeStore) Revert(path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reverts = append(f.reverts, path)
+	f.oplog = append(f.oplog, "revert")
+	if err, ok := f.revertErrs[path]; ok {
+		return err
+	}
+	if f.localReal == nil {
+		f.localReal = map[string]bool{}
+	}
+	delete(f.local, path)
+	delete(f.standard, path)
+	delete(f.identities, path)
+	f.localReal[path] = true
 	return nil
 }
 
@@ -301,9 +416,64 @@ func (f *fakeStore) SetInSync(path string) error {
 	return nil
 }
 
+// SetInSyncState — CfSetInSyncState с явным состоянием (change
+// insync-size-mismatch-gate; интерфейс ingestStore): модель фильтра правит
+// in-sync в STANDARD-записи пути (сброс гейта воркера — InSyncStateNotInSync).
+func (f *fakeStore) SetInSyncState(path string, state uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info, ok := f.standard[path]
+	if !ok {
+		info = &cfapi.CFPlaceholderStandardInfo{}
+		f.standard[path] = info
+	}
+	info.InSyncState = state
+	return nil
+}
+
 // AnswerDelete/AnswerRename/AnswerDehydrate — no-op заглушки ACK-ответов
 // (U19 и fix-cfapi-followups 29.11) для ingestStore-интерфейса в walk-тестах;
 // факты ack проверяются fakeIngestStore.
+
+// PlaceholderFacts подменного store — модель для walk/бенч-подмены istore:
+// InSync/Pinned/Modified из STANDARD-записи пути, Declared — размер из
+// stats (модель osStore: логический размер из метаданных). Нет
+// STANDARD-записи — ошибка «не плейсхолдер» (как StandardInfoOf для
+// неизвестного пути); нет stats — Declared 0 (модель дегидратированной
+// записи без сверки).
+func (f *fakeStore) PlaceholderFacts(path string) (placeholderFacts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info, ok := f.standard[path]
+	if !ok {
+		return placeholderFacts{}, errFake("fake: not a cloud file")
+	}
+	var declared int64
+	if st, ok := f.stats[path]; ok {
+		declared = st.size
+	}
+	return placeholderFacts{
+		Declared: declared,
+		InSync:   info.InSyncState == cfapi.InSyncStateInSync,
+		Pinned:   info.PinState == cfapi.PinStatePinned,
+		Modified: info.ModifiedDataSize,
+	}, nil
+}
+
+// setModified — носитель подозрения «нетрекнутая локальная правка» (change
+// cfapi-offline-edit-startup-reconcile, задача 4.1): ModifiedDataSize
+// STANDARD-записи пути. Отсутствие записи — Fatal (тихий no-op давал бы
+// «подозрение без носителя» и немые падения дальних проверок).
+func (f *fakeStore) setModified(t *testing.T, path string, n int64) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info, ok := f.standard[path]
+	if !ok {
+		t.Fatalf("setModified %s: STANDARD-записи нет (создай фикстуру раньше)", path)
+	}
+	info.ModifiedDataSize = n
+}
 func (f *fakeStore) AnswerDelete(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, flags uint32, status cfapi.NTStatus) error {
 	return nil
 }
@@ -338,6 +508,34 @@ func (f *fakeStore) transferCalls() []transferCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]transferCall(nil), f.transfers...)
+}
+
+// pinCalls/revertCalls/hydrateCalls/opLog — факты Cf-мутаций конфликта и
+// pinned-обновления (fix-cfapi-events-v02-semantics 1.2/2.1); opLog —
+// упорядоченный журнал (последовательность unpin → Update → re-pin →
+// гидрация).
+func (f *fakeStore) pinCalls() []pinCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]pinCall(nil), f.pins...)
+}
+
+func (f *fakeStore) revertCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.reverts...)
+}
+
+func (f *fakeStore) hydrateCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.hydrates...)
+}
+
+func (f *fakeStore) opLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.oplog...)
 }
 
 // fakeStat — запись «диска» подменного store для сверки свежести (A2):
@@ -408,6 +606,8 @@ func newTestProvider(t *testing.T, root string, backend backendLister, store pla
 	if s, ok := store.(interface {
 		StandardInfo(string) (*cfapi.CFPlaceholderStandardInfo, error)
 		SetInSync(string) error
+		SetInSyncState(string, uint32) error
+		PlaceholderFacts(string) (placeholderFacts, error)
 		AnswerDelete(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerDehydrate(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
 		AnswerRename(cfapi.ConnectionKey, cfapi.TransferKey, cfapi.RequestKey, uint32, cfapi.NTStatus) error
@@ -516,7 +716,7 @@ func TestPopulateTopLevelConflict(t *testing.T) {
 	}}
 	store := &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}}
 	// Комбинированный store: состояние локальных путей — реальный os.Stat.
-	mixed := &stateAwareStore{store: store, state: osStore{}}
+	mixed := &stateAwareStore{store: store, state: &osStore{}}
 	p, idx := newTestProvider(t, root, backend, mixed)
 
 	if err := populateTopLevel(context.Background(), p); err != nil {
@@ -580,6 +780,26 @@ func (s *stateAwareStore) TransferData(conn cfapi.ConnectionKey, transferKey cfa
 
 func (s *stateAwareStore) StateOf(path string) (bool, bool, error) {
 	return s.state.StateOf(path)
+}
+
+func (s *stateAwareStore) Revert(path string) error {
+	return s.store.Revert(path)
+}
+
+func (s *stateAwareStore) SetPinState(path string, pinState, pinFlags uint32) error {
+	return s.store.SetPinState(path, pinState, pinFlags)
+}
+
+func (s *stateAwareStore) Hydrate(path string) error {
+	return s.store.Hydrate(path)
+}
+
+func (s *stateAwareStore) ReadHydrated(path string) ([]byte, error) {
+	return s.store.ReadHydrated(path)
+}
+
+func (s *stateAwareStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
+	return s.store.RestartHydration(conn, transferKey, requestKey, fileIdentity, flags)
 }
 
 // TestPopulateTopLevelRestartNoDuplicates — спека «Перезапуск без дублей»:
@@ -1125,7 +1345,12 @@ func TestHandleFetchPlaceholdersDerivesViaFileIdentity(t *testing.T) {
 // TestFSPathOf — перевод локального пути в fs-путь: полный путь с томом и
 // БЕЗ тома (формат NormalizedPath на живом фильтре, проба U2), другой
 // регистр, относительный путь, пустой и мусор (вне корня, побег, чужой
-// префикс-каталог — "").
+// префикс-каталог — ""). КОНТРАКТ ХВОСТА — verbatim (change
+// fix-cfapi-backend-path-case, задача 5.2, тест T1): корень матчится
+// регистронезависимо (регистр NormalizedPath фильтр не гарантирует), но
+// хвост ПОСЛЕ корня сохраняет регистр входа — backend регистрозависим
+// (понижение хвоста было дефектом фантом-инцидента 13.12; прежний тест
+// фиксировал lower-ЗНАЧЕНИЕ и переписан намеренно).
 func TestFSPathOf(t *testing.T) {
 	p := New(`C:\Users\u\AgioDrive`, "v", nil, nil)
 	cases := []struct{ in, want string }{
@@ -1141,12 +1366,15 @@ func TestFSPathOf(t *testing.T) {
 		{`\Users\u\AgioDrive\companies\deep`, "/companies/deep"},
 		// Удвоенные ведущие разделители и прямой слэш — после Clean.
 		{`//Users/u/AgioDrive/companies`, "/companies"},
-		// Другой регистр: Windows FS регистронезависим.
-		{`c:\users\u\agiodrive\COMPANIES`, "/companies"},
+		// Другой регистр: корень матчится независимо, ХВОСТ — verbatim.
+		{`c:\users\u\agiodrive\COMPANIES`, "/COMPANIES"},
 		{`\USERS\U\AGIODRIVE\companies`, "/companies"},
-		// Относительный путь — относительно корня.
+		{`\USERS\U\AgioDrive\companies\SUB\FiLe.TxT`, "/companies/SUB/FiLe.TxT"},
+		{`C:\Users\u\AgioDrive\Companies\Deep`, "/Companies/Deep"},
+		// Относительный путь — относительно корня, регистр входа verbatim.
 		{"companies", "/companies"},
 		{"companies/deep", "/companies/deep"},
+		{"Companies/DEEP/FILE", "/Companies/DEEP/FILE"},
 		// Не парсится — "" (воркер падает в резолв через FileIdentity).
 		{"", ""},
 		{`C:\elsewhere`, ""},

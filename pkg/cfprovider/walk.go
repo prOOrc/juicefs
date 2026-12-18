@@ -584,7 +584,11 @@ func (p *Provider) listDirWalk(ctx context.Context, stop chan struct{}, dir stri
 // не сверяются (как в walk); чужие/plain поддеревья не спускаются (как
 // конфликт-каталоги walk). Идемпотентна: рестарт без изменений не ставит
 // ничего в очереди и не выводит строк. --read-only отключает постановки в
-// очереди (как reconcileDir — спека «Режим без записи»).
+// очереди (как reconcileDir — спека «Режим без записи»). Поверх скана —
+// журнал касаний (fix-cfapi-events-echo-identity D4): тот же wrap, что
+// walkCore — применитель пишет мутированные пути, localScanDir гейтит
+// постановки очередей (walkSkipTouched), иначе очередь удаления читала бы
+// промежуточное состояние мутации применителя («файл снят, индекс ещё нет»).
 func (p *Provider) RunLocalScan(ctx context.Context) error {
 	if !p.hasDataPath() {
 		return nil // режим этапа 1: сверять нечего
@@ -592,6 +596,22 @@ func (p *Provider) RunLocalScan(ctx context.Context) error {
 	if p.readOnly {
 		logger.Debugf("local scan skipped: read-only mode")
 		return nil
+	}
+	// Журнал касаний (fix-cfapi-events-echo-identity D4): тот же wrap, что
+	// в walkCore — снимок seq в walkTouchSince, включение записи применителя
+	// до возврата. Вне скана снимок остаётся выключенным.
+	var ev *Events
+	if p.events.touchJournalActive() {
+		ev = p.events
+		p.walkMu.Lock()
+		p.walkTouchSince = ev.beginTouchWalk()
+		p.walkMu.Unlock()
+		defer func() {
+			p.walkMu.Lock()
+			p.walkTouchSince = walkTouchDisabled
+			p.walkMu.Unlock()
+			ev.endTouchWalk()
+		}()
 	}
 	dirs := []string{"/"}
 	for len(dirs) > 0 {
@@ -616,10 +636,16 @@ func (p *Provider) RunLocalScan(ctx context.Context) error {
 // (хелпер RunLocalScan): усыновление/очередь выгрузки/конфликт по записям
 // и очередь удаления по записям индекса без файла. Спуск в подкаталоги —
 // через dirs (known и усыновлённые каталоги; конфликтные — нет, как walk).
+// Мутации записей гейтятся журналом касаний (walkSkipTouched —
+// fix-cfapi-events-echo-identity D4, как в reconcileDir: запись,
+// мутированная применителем во время скана, в очереди не участвует).
 func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 	for _, name := range names {
 		rel := fsJoin(dir, name)
 		local := localJoin(p.root, rel)
+		if p.walkSkipTouched(rel) {
+			continue // путь мутирован применителем после старта скана
+		}
 		if _, known := p.idx.LookupPath(rel); known {
 			// Запись индекса: каталог — спуск; файл — сверка состояния
 			// in-sync (один STANDARD-запрос, как reconcileDir). Файла нет —
@@ -631,17 +657,31 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 				*dirs = append(*dirs, rel)
 				continue
 			}
-			isPh, inSync, qerr := p.standardOnce(local)
+			isPh, inSync, modified, qerr := p.standardOnce(local)
 			if qerr != nil {
 				// состояние недоказано (занятая запись) — следующая сверка
 				logger.Debugf("local scan %s: state unavailable: %v", rel, qerr)
+				continue
+			}
+			// Признак нетрекнутой локальной правки (change
+			// cfapi-offline-edit-startup-reconcile, H3): известный in-sync
+			// плейсхолдер с грязными байтами — офлайн-правка при выключенном
+			// serve; молчаливый пропуск проглотил бы её. Задача выгрузки БЕЗ
+			// запросов к hub (носитель локальный — hub-less сверка старта
+			// сохранена); арбитраж исхода — гейт воркера ([suspect_arbitrated]).
+			if isPh && isUntrackedLocalEdit(inSync, modified) {
+				if p.events != nil {
+					p.events.incCounter(cntSuspectDetected)
+				}
+				logger.Debugf("local scan %s: untracked local edit; upload queued", rel)
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 				continue
 			}
 			if isPh && inSync {
 				continue
 			}
 			logger.Debugf("local scan %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(name)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 			continue
 		}
 		// Нет записи индекса: решает идентичность STANDARD-записи (как
@@ -672,7 +712,7 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 			// запись исчезла между перечислением и статом — нечего сверять
 		case identityPlain:
 			logger.Debugf("local scan %s: local file without placeholder; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(name)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
 		default:
 			logger.Warnf("local scan %s: %s record; conflict, skipped", rel, kind)
 		}
@@ -686,6 +726,9 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 		} else if !os.IsNotExist(err) {
 			logger.Warnf("local scan %s: stat: %v", ie.Path, err)
 			continue
+		}
+		if p.walkSkipTouched(ie.Path) {
+			continue // путь мутирован применителем после старта скана
 		}
 		if p.journal != nil && p.journal.HasPending(OpDelete, ie.Path) {
 			continue // повтор уже ведёт replayer

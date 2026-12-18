@@ -62,7 +62,8 @@ func (k identityKind) String() string {
 // идентичность или длина ≠ 8 — foreign.
 func classifyIdentity(store placeholderStore, localPath string, inode uint64) identityKind {
 	info, isPlaceholder, err := store.StandardInfoOf(localPath)
-	return classifyIdentityInfo(info, isPlaceholder, err, inode)
+	kind, _, _ := classifyIdentityInfo(info, isPlaceholder, err, inode)
+	return kind
 }
 
 // classifyIdentityInfo — чистая классификация готового STANDARD-ответа
@@ -70,16 +71,23 @@ func classifyIdentity(store placeholderStore, localPath string, inode uint64) id
 // сделавшие единственный STANDARD-запрос, — localPlaceholderState в
 // localstate.go). Семантика — как у classifyIdentity: ошибка — unknown,
 // не плейсхолдер — plain, чужая/короткая identity — foreign, иначе own.
-func classifyIdentityInfo(info *cfapi.CFPlaceholderStandardInfo, isPlaceholder bool, err error, inode uint64) identityKind {
+// Дополнительно (change fix-cfapi-self-event-identity 1.1) возвращает
+// identity — InodeIdentity() того же ответа (0 — ответа нет или хвост
+// короче 8 байт) и known — сентинел «не плейсхолдер» (определённый ответ
+// STANDARD-запроса: через StandardInfoOfPath это (nil, false, nil), через
+// сырой StandardInfo — ошибка ERROR_NOT_A_CLOUD_FILE); носители те же
+// байты ответа, второго запроса не требуется.
+func classifyIdentityInfo(info *cfapi.CFPlaceholderStandardInfo, isPlaceholder bool, err error, inode uint64) (identityKind, uint64, bool) {
 	if err != nil {
-		return identityUnknown
+		return identityUnknown, 0, cfapi.IsNotAPlaceholder(err)
 	}
 	if !isPlaceholder || info == nil {
-		return identityPlain
+		// Сентинел StandardInfoOfPath: определённый ответ «не плейсхолдер».
+		return identityPlain, 0, true
 	}
-	identity := info.FileIdentityBytes()
-	if len(identity) != 8 || info.InodeIdentity() != inode {
-		return identityForeign
+	identity := info.InodeIdentity()
+	if len(info.FileIdentityBytes()) != 8 || identity != inode {
+		return identityForeign, identity, false
 	}
-	return identityOwn
+	return identityOwn, identity, false
 }

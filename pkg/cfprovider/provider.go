@@ -52,6 +52,31 @@ var logger = utils.GetLogger("cfprovider")
 // при N=1/8/64 параллельных FETCH_DATA).
 const DefaultFetchWorkers = 4
 
+// DefaultFetchWatchdogTimeout — сторожевой интервал fetch-задания по
+// умолчанию (change add-fetch-watchdog-timeout, design.md D2): единая точка
+// правды для флага --fetch-watchdog-timeout serve (значение по умолчанию)
+// и New. Переопределяется WithFetchWatchdogTimeout (гидрация объектов
+// крупнее ~100 МБ на медленном backend — таймаут 15 минут на стенде).
+// С change add-fetch-worker-release-antihang (design.md D1/D11) — предел
+// ОТСУТСТВИЯ ПРОГРЕССА после первой передачи фильтру (до неё действует
+// DefaultFetchFirstByteTimeout); по истечении джоба оставляется (abandon).
+const DefaultFetchWatchdogTimeout = 60 * time.Second
+
+// DefaultFetchFirstByteTimeout — дедлайн первого байта fetch-задания по
+// умолчанию (change add-fetch-worker-release-antihang, design.md D1): время
+// с момента старта read-фазы до первого события прогресса (возврат Pread с
+// данными), в течение которого джоба обязана начать передавать данные;
+// по истечении джоба оставляется с причиной first-byte. Единая точка правды
+// для флага --fetch-first-byte-timeout serve и New; переопределяется
+// WithFetchFirstByteTimeout.
+const DefaultFetchFirstByteTimeout = 30 * time.Second
+
+// DefaultFetchAggWindows — глобальный лимит окон агрегации fetch по умолчанию
+// (change add-fetch-aggregator, design.md D5: 8 × 4 МиБ = 32 МиБ памяти,
+// минимум 4); единая точка правды для флага --fetch-agg-windows serve
+// (значение по умолчанию) и New. Переопределяется WithFetchAggWindows.
+const DefaultFetchAggWindows = 8
+
 // Provider — провайдер Cloud Files API (design.md): проверка регистрации,
 // единственный экземпляр (именованный mutex), подключение
 // CfConnectSyncRoot с таблицей callback'ов; с подключённым data path
@@ -78,6 +103,41 @@ type Provider struct {
 	// вне Go-кучи — M3).
 	fetchWorkers int
 	bufs         *cfapi.BufferPool
+	// hydration — реестр сессий явной гидратации (change
+	// add-explicit-self-hydration, дизайн C2; общий экземпляр с osStore):
+	// osStore.Hydrate открывает сессию файла на время CfHydratePlaceholder,
+	// воркеры пула опрашивают её для widening-решения FETCH_DATA. Создаётся
+	// в New — ненулевой всегда.
+	hydration *hydrationRegistry
+	// blockSelfImplicit — флаг подключения BlockSelfImplicitHydration
+	// (consts.go 0x8; change add-explicit-self-hydration, дизайн C5): с
+	// флагом serve --block-self-implicit-hydration фильтр блокирует
+	// НЕЯВНУЮ гидратацию плейсхолдеров собственными чтениями провайдера
+	// (явная CfHydratePlaceholder не затрагивается). Дефолт false — прежнее
+	// поведение; конфиг — WithBlockSelfImplicitHydration.
+	blockSelfImplicit bool
+	// fetchInflight — fetch-джобы, начатые и не завершённые (change
+	// add-fetch-diagnostics, design.md D2): инкремент на started-записи
+	// handleFetchData, декремент defer'ом; значение — в каждой FETCH_JOB.
+	fetchInflight atomic.Int64
+
+	// Агрегация мелких fetch-джоб (change add-fetch-aggregator, design.md
+	// D8/D10): fetchAgg — агрегатор пер-файловых окон (nil — выключено,
+	// дефолт --fetch-aggregate OFF: прежний монолит без изменений);
+	// fetchAggWindows — глобальный лимит окон (--fetch-agg-windows,
+	// дефолт DefaultFetchAggWindows, минимум 4). Опции — до Start.
+	fetchAgg        *fetchAggregator
+	fetchAggWindows int
+
+	// Полосы приоритетов FETCH_DATA (change add-fetch-priority-lanes,
+	// design.md D1): fetchLanesCfg — конфиг (дефолты defaultFetchLanes-
+	// Config, переопределение With* до Start; дефолт — полосы выключены,
+	// legacy FIFO); fetchLanesPtr — активный планировщик, публикуется
+	// startFetchPool при включённых полосах для репортера маркера queue
+	// (атомарно — репортер читает без блокировок; nil — legacy-режим,
+	// маркер не выводится, sentinel не опрашивается).
+	fetchLanesCfg fetchLanesConfig
+	fetchLanesPtr atomic.Pointer[fetchLanes]
 
 	// Пул выгрузки (этап 5, design.md D8/D9): istore — CfAPI-операции
 	// плейсхолдеров write-пути (PlaceholderState/SetInSync), ibackend —
@@ -101,10 +161,50 @@ type Provider struct {
 	ingestRetryDelay    time.Duration
 	ingestMaxRetryDelay time.Duration
 	stateQueryTimeout   time.Duration // потолок STANDARD-запроса (U19; injectable — тесты)
-	ingestFailed        atomic.Int64
-	clock               ingestClock
-	readOnly            bool
-	readOnlyOnce        sync.Once
+	// Бюджеты зависших вызовов выгрузки (change cfapi-ingest-read-deadline;
+	// injectable — тесты, дефолты — константы ingest.go): открытие источника,
+	// порция чтения и блокирующий вызов финализации исполняются под
+	// бюджетом; исчерпание — исход errSourceStuck (задача-отказ, журнал,
+	// кулдаун). stopWait — жёсткий потолок ожидания воркеров в Stop.
+	ingestOpenBudget     time.Duration
+	ingestReadBudget     time.Duration
+	ingestFinalizeBudget time.Duration
+	stopWait             time.Duration
+	// fetchWatchdogTimeout — сторожевой интервал fetch-задания гидрации
+	// (change add-fetch-watchdog-timeout): с change
+	// add-fetch-worker-release-antihang (design.md D1/D11) — предел
+	// отсутствия прогресса после первой передачи фильтру; дефолт
+	// DefaultFetchWatchdogTimeout, конфиг — WithFetchWatchdogTimeout (флаг
+	// --fetch-watchdog-timeout serve; опции — до Start).
+	fetchWatchdogTimeout time.Duration
+	// fetchFirstByteTimeout — дедлайн первого байта fetch-задания (change
+	// add-fetch-worker-release-antihang, design.md D1): предел от старта
+	// read-фазы до первого события прогресса; дефолт
+	// DefaultFetchFirstByteTimeout, конфиг — WithFetchFirstByteTimeout
+	// (флаг --fetch-first-byte-timeout serve; опции — до Start).
+	fetchFirstByteTimeout time.Duration
+	// fetchLive — живые fetch-джобы по FileID (change
+	// add-fetch-worker-release-antihang, design.md D9): счётчик под отдельным
+	// мьютексом (не p.mu — горячий путь каждого выполнения); инкремент в
+	// начале serveFetchJob, декремент в finish() и в ветке уступки; читается
+	// горутиной FETCH-пробы — проба пропускается при живой гидратации файла.
+	fetchLiveMu sync.Mutex
+	fetchLive   map[uint64]int
+	// ingestStuckCnt — задачи, снятые исходом «вызов не вернулся за бюджет»
+	// (диагностика; в строку [progress] не входит — исход редкий, наблюдаем
+	// Warn'ом [ingest_source_stuck] и Warn'ом [ingest_stop_cap]).
+	ingestStuckCnt atomic.Int64
+	ingestFailed   atomic.Int64
+	clock          ingestClock
+	readOnly       bool
+	readOnlyOnce   sync.Once
+
+	// Счётчики прогресса (change add-progress-markers, design.md D3;
+	// progress.go): гидрация — задания FETCH_DATA, выгрузка — runIngest.
+	// active — датчики в работе, done/bytes — накопительные; failed выгрузки
+	// — существующий ingestFailed выше; queued — снапшоты очередей (не
+	// хранится). Читаются репортером маркеров [progress].
+	progress progressCounters
 
 	// Журнал невыполненных операций backend (этап 6, design.md D9, задачи
 	// 6.3/6.5; ставится WithJournal из serve): неуспешные выгрузка/удаление/
@@ -127,6 +227,37 @@ type Provider struct {
 	dirRenamePending  []string // FIFO OLD_NAME-событий (пары по смежности с NEW)
 	dirRenameOldLimit int
 
+	// Кулдаун заблокированных источников выгрузки (change
+	// cfapi-ingest-open-budget): после исхода «источник занят» повторные
+	// задачи пути не делают ни одного вызова открытия до истечения срока
+	// (первый исход — 30с, удвоение при повторных исходах до 5м; сброс —
+	// первый успешный запуск по пути). В памяти процесса — рестарт
+	// сбрасывает (by design: replayer-бэкофф продолжает держать темп);
+	// записи снимаются успешным открытием, а не по сроку — TTL нужен для
+	// удвоения (рост ограничен числом путей с исходом «занят»).
+	blockedMu    sync.Mutex
+	blockedUntil map[string]ingestBlockedEntry
+
+	// Регистр незакоммиченных FETCH-гидраций с расхождением размеров (change
+	// cfapi-fetch-hydration-commitment, design.md D8; needsresize.go):
+	// FETCH-проба (fetch.go) пишет запись до передачи данных, коммит на
+	// close-completion (commitHydrationAfterClose) и гвард выгрузки
+	// (uploadSizeGuard) читают/снимают её. Ключ — lower fsPath, TTL —
+	// needsResizeTTL; в памяти процесса — рестарт сбрасывает (следующий
+	// FETCH перевзводит).
+	needsResize *needsResizeRegistry
+
+	// Реестр зависших вызовов (change cfapi-ingest-read-deadline, design.md
+	// §3): живость ОСТАВЛЕННЫХ вызовов — отдельный от blockedUntil реестр с
+	// композитным ключом (lower(путь), фаза open/read/finalize) и не более
+	// одной записи на ключ. Создание — момент оставления вызова (исчерпание
+	// бюджета либо отмена Stop'ом); снятие — поздний возврат (late), TTL
+	// ingestStuckTTL — ленивый предохранитель. Задача пути с живой записью
+	// любой фазы переносится гейтом runIngest без обращения к файлу
+	// (кулдаун продлевается удвоением до потолка).
+	stuckMu sync.Mutex
+	stuck   map[string]*ingestStuckEntry
+
 	// Супрессия собственных событий watcher'а (U18-α replace-after-upload):
 	// финализация удаляет и пересоздаёт локальную запись — remove/create
 	// события watcher'а на САМОГО себя классифицировались как «plain →
@@ -137,6 +268,27 @@ type Provider struct {
 	// естественно и вручную не удаляются (рост ограничен числом выгрузок).
 	selfEventMu    sync.Mutex
 	selfEventUntil map[string]time.Time
+
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// design.md): надстройка над окном selfEventUntil — знает, ЧТО мы
+	// мутировали (идентичности удалённого/размещённого, признак завершения,
+	// живой размещённый объект, счётчик ожидаемых эхо REMOVED) и решает
+	// эхо/пользовательский сигнал по совпадению идентичности/живости/счётчика
+	// (selfMutationGate); окно остаётся фолбэком для сигналов без записи.
+	// Ключ — lower fsPath, срок жизни записи — selfEventSuppressWindow,
+	// ленивое истечение по часам провайдера; тот же домен блокировки
+	// (selfEventMu, короткие критические секции — Lstat гейта вне мьютекса).
+	selfMutations map[string]*selfMutationRecord
+
+	// Реестр переносов, выполненных применителем событий
+	// (fix-cfapi-events-echo-identity D2): эхо переноса опознаётся по ПАРЕ
+	// путей (lower(old)\x00lower(new)) — окно супрессии по пути глотало бы и
+	// mv пользователя тех же путей (proposal п. 6). Перед os.Rename
+	// применитель записывает пару со сроком selfEventSuppressWindow (те же
+	// часы, что markSelfEvent); notifyRenamePaths сверяет пару уведомления.
+	// Записи истекают лениво (при обращении), как selfEventUntil.
+	selfRenameMu    sync.Mutex
+	selfRenameUntil map[string]time.Time
 
 	// Подписчик на серверные события hub (add-cfapi-events-consumer,
 	// design.md D2/D13; ставится WithEvents из serve после WithJournal):
@@ -153,10 +305,16 @@ type Provider struct {
 	// Воркеры этапа 2: жизненный цикл внутренних горутин (наполнение,
 	// готовность, walk) — канал stop, закрывается в Stop; wg ждёт их
 	// завершения. Отдельный mutex: Stop держит p.mu во время wg.Wait —
-	// воркеры читают stop без p.mu, иначе взаимная блокировка.
-	stopMu sync.RWMutex
-	stop   chan struct{}
-	wg     sync.WaitGroup
+	// воркеры читают stop без p.mu, иначе взаимная блокировка. stopCtx —
+	// контекст, отменяемый в фазе B потолка Stop (change
+	// cfapi-ingest-read-deadline): воркеры приходят из serve и их ctx Stop
+	// не отменяет — AfterFunc boundedCtx доносит отмену до вызовов под
+	// бюджетом.
+	stopMu     sync.RWMutex
+	stop       chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	wg         sync.WaitGroup
 
 	// Маркер готовности (спека «Готовность», «Hub недоступен»): выводится
 	// ровно один раз за запуск — после соединения и наполнения верхнего
@@ -188,10 +346,11 @@ type Provider struct {
 	walkRunning          bool
 	walkTouchSince       uint64
 
-	mu      sync.Mutex
-	running bool
-	conn    *cfapi.Connection // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
-	mutex   windows.Handle    // именованный mutex единственного экземпляра
+	mu         sync.Mutex
+	running    bool
+	conn       *cfapi.Connection   // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
+	ownConnKey cfapi.ConnectionKey // снимок ключа СВОЕГО подключения (задача 1.3): self-детект FETCH по совпадению; запись в Start до запуска пулов, Stop не трогает — чтение воркерами без гонок
+	mutex      windows.Handle      // именованный mutex единственного экземпляра
 }
 
 // New создаёт провайдера для sync root root. api == nil — реальный
@@ -205,35 +364,54 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 	if dispatch == nil {
 		dispatch = &loggingDispatcher{}
 	}
+	// Реестр сессий явной гидратации (change add-explicit-self-hydration):
+	// один экземпляр на Provider, osStore держит тот же указатель —
+	// Hydrate открывает сессии, fetch-воркеры опрашивают (C2).
+	hydration := newHydrationRegistry()
 	return &Provider{
-		root:                 root,
-		volume:               volume,
-		api:                  api,
-		dispatch:             dispatch,
-		backend:              nil,
-		store:                osStore{},
-		local:                osLocalLister{},
-		fetchWorkers:         DefaultFetchWorkers,
-		bufs:                 cfapi.NewBufferPool(DefaultFetchWorkers),
-		istore:               osStore{},
-		remover:              osRemover{},
-		ingestWorkers:        DefaultIngestWorkers,
-		ingestDelay:          ingestDebounceDelay,
-		ingestRetryDelay:     500 * time.Millisecond,
-		ingestMaxRetryDelay:  30 * time.Second,
-		stateQueryTimeout:    stateQueryTimeout,
-		selfEventUntil:       make(map[string]time.Time),
-		clock:                wallClock{},
-		journalRetryBase:     journalRetryBase,
-		journalRetryMax:      journalRetryMax,
-		activeUploads:        make(map[string]*uploadHandle),
-		dirRenameOldLimit:    256,
-		retryDelay:           2 * time.Second,
-		readyCh:              make(chan struct{}),
-		walkRetryDelay:       time.Second,
-		walkRetryMax:         30 * time.Second,
-		walkProgressInterval: 5 * time.Second,
-		walkTouchSince:       walkTouchDisabled,
+		root:                  root,
+		volume:                volume,
+		api:                   api,
+		dispatch:              dispatch,
+		backend:               nil,
+		store:                 &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
+		local:                 osLocalLister{},
+		fetchWorkers:          DefaultFetchWorkers,
+		bufs:                  cfapi.NewBufferPool(DefaultFetchWorkers),
+		hydration:             hydration,
+		istore:                &osStore{},
+		remover:               osRemover{},
+		ingestWorkers:         DefaultIngestWorkers,
+		ingestDelay:           ingestDebounceDelay,
+		ingestRetryDelay:      500 * time.Millisecond,
+		ingestMaxRetryDelay:   30 * time.Second,
+		stateQueryTimeout:     stateQueryTimeout,
+		ingestOpenBudget:      ingestOpenBudget,
+		ingestReadBudget:      ingestReadBudget,
+		ingestFinalizeBudget:  ingestFinalizeBudget,
+		stopWait:              ingestStopWait,
+		fetchWatchdogTimeout:  DefaultFetchWatchdogTimeout,
+		fetchFirstByteTimeout: DefaultFetchFirstByteTimeout,
+		fetchLive:             make(map[uint64]int),
+		fetchAggWindows:       DefaultFetchAggWindows,
+		fetchLanesCfg:         defaultFetchLanesConfig(),
+		selfEventUntil:        make(map[string]time.Time),
+		selfMutations:         make(map[string]*selfMutationRecord),
+		selfRenameUntil:       make(map[string]time.Time),
+		blockedUntil:          make(map[string]ingestBlockedEntry),
+		needsResize:           newNeedsResizeRegistry(needsResizeTTL),
+		stuck:                 make(map[string]*ingestStuckEntry),
+		clock:                 wallClock{},
+		journalRetryBase:      journalRetryBase,
+		journalRetryMax:       journalRetryMax,
+		activeUploads:         make(map[string]*uploadHandle),
+		dirRenameOldLimit:     256,
+		retryDelay:            2 * time.Second,
+		readyCh:               make(chan struct{}),
+		walkRetryDelay:        time.Second,
+		walkRetryMax:          30 * time.Second,
+		walkProgressInterval:  5 * time.Second,
+		walkTouchSince:        walkTouchDisabled,
 	}
 }
 
@@ -274,12 +452,60 @@ func (p *Provider) WithFetchWorkers(n int) *Provider {
 		n = 1
 	}
 	p.fetchWorkers = n
+	// Fanout явной гидратации (change add-explicit-self-hydration, C3):
+	// osStore держит F = max(1, workers/2); store может быть подменён
+	// тестами — замена только для родного osStore.
+	if s, ok := p.store.(*osStore); ok {
+		s.fanout = hydrationFanoutOf(n)
+	}
 	if p.bufs == nil || poolUnused(p.bufs) {
 		if p.bufs != nil {
 			p.bufs.Close()
 		}
 		p.bufs = cfapi.NewBufferPool(n)
 	}
+	return p
+}
+
+// WithBlockSelfImplicitHydration включает флаг подключения
+// BlockSelfImplicitHydration (change add-explicit-self-hydration, дизайн
+// C5; флаг serve --block-self-implicit-hydration, дефолт OFF — прежнее
+// поведение): фильтр блокирует неявную гидратацию плейсхолдеров чтениями
+// самого провайдера; явная CfHydratePlaceholder не затрагивается. Опции —
+// до Start.
+func (p *Provider) WithBlockSelfImplicitHydration(on bool) *Provider {
+	p.blockSelfImplicit = on
+	return p
+}
+
+// WithFetchWatchdogTimeout задаёт сторожевой интервал fetch-задания
+// гидрации (change add-fetch-watchdog-timeout, design.md D1; флаг
+// --fetch-watchdog-timeout serve): с change
+// add-fetch-worker-release-antihang (design.md D1/D11) — предел отсутствия
+// прогресса после первой передачи фильтру, по истечении джоба оставляется
+// (abandon, fetch_run.go). Неположительные значения (в том числе 0 —
+// «выключено» нет: зависший fetch без прогресса занимал бы слот воркера
+// бессрочно) приводятся к DefaultFetchWatchdogTimeout. Опции вызываются до
+// Start (значение фиксируется до старта воркеров).
+func (p *Provider) WithFetchWatchdogTimeout(d time.Duration) *Provider {
+	if d <= 0 {
+		d = DefaultFetchWatchdogTimeout
+	}
+	p.fetchWatchdogTimeout = d
+	return p
+}
+
+// WithFetchFirstByteTimeout задаёт дедлайн первого байта fetch-задания
+// (change add-fetch-worker-release-antihang, design.md D1; флаг
+// --fetch-first-byte-timeout serve): предел от старта read-фазы до первого
+// события прогресса, по истечении джоба оставляется с причиной first-byte.
+// Неположительные значения приводятся к DefaultFetchFirstByteTimeout
+// («выключено» нет). Опции вызываются до Start.
+func (p *Provider) WithFetchFirstByteTimeout(d time.Duration) *Provider {
+	if d <= 0 {
+		d = DefaultFetchFirstByteTimeout
+	}
+	p.fetchFirstByteTimeout = d
 	return p
 }
 
@@ -290,6 +516,117 @@ func (p *Provider) WithIngestWorkers(n int) *Provider {
 		n = 1
 	}
 	p.ingestWorkers = n
+	return p
+}
+
+// WithFetchAggregate включает агрегацию мелких FETCH_DATA-джоб (change
+// add-fetch-aggregator, design.md D8; флаг serve --fetch-aggregate, дефолт
+// OFF — прежний монолит без изменений: приёмка A/B на одном билде, перевод
+// в ON — отдельное решение владельца после цифр стенда). Создаёт агрегатор
+// с текущим fetchAggWindows и вешает сброс окон на удаление сессии файла
+// из реестра по любой причине (design.md D7). Опции — до Start.
+func (p *Provider) WithFetchAggregate(on bool) *Provider {
+	if !on || p.fetchAgg != nil {
+		return p
+	}
+	opt := defaultAggOptions()
+	opt.maxWindows = p.fetchAggWindows
+	p.fetchAgg = newFetchAggregator(opt)
+	// Сброс окон при удалении/сбросе сессии файла (design.md D7, спека
+	// «Границы и сброс»): Hydrate-поток и on-the-fly unpin — все удаления
+	// проходят hydrationRegistry.remove; ложный сброс стоит одного
+	// re-open ~70 мс (design.md D1).
+	if p.hydration != nil {
+		p.hydration.onRemove = func(fileKey int64) {
+			p.fetchAgg.resetFile(fileKey, aggResetSession)
+		}
+	}
+	return p
+}
+
+// WithFetchAggWindows задаёт глобальный лимит окон агрегации (change
+// add-fetch-aggregator, design.md D5; флаг serve --fetch-agg-windows):
+// 8 × 4 МиБ = 32 МиБ памяти на буферы по умолчанию; минимум 4. Если
+// агрегатор уже создан (WithFetchAggregate раньше) — лимит применяется к
+// нему. Опции — до Start.
+func (p *Provider) WithFetchAggWindows(n int) *Provider {
+	if n < fetchAggMinWindows {
+		n = fetchAggMinWindows
+	}
+	p.fetchAggWindows = n
+	if p.fetchAgg != nil {
+		p.fetchAgg.opt.maxWindows = n
+	}
+	return p
+}
+
+// WithFetchLanes включает полосы приоритетов FETCH_DATA (change
+// add-fetch-priority-lanes, design.md D1; флаг serve --fetch-lanes;
+// production-обвязка включает явно — proposal, спека «Полосы ДОЛЖНЫ
+// включаться явно»: без этой опции пул — прежний FIFO). pauseFile — путь
+// sentinel-файла паузы LOW-полосы (serve: filepath.Join(state-dir,
+// HydrationPausedFilename), design.md D5); пустая строка — пауза не
+// настроена, файл не опрашивается (тесты). Опции — до Start.
+func (p *Provider) WithFetchLanes(on bool, pauseFile string) *Provider {
+	p.fetchLanesCfg.Enabled = on
+	p.fetchLanesCfg.PauseFile = pauseFile
+	return p
+}
+
+// WithFetchLanePausePoll задаёт каденс опроса sentinel-файла паузы
+// (change add-fetch-priority-lanes, спека «Параметры полос»: тот же
+// механизм, что WithFetchWorkers). Неположительное значение — дефолт
+// (каденс таймера обязан быть положительным).
+func (p *Provider) WithFetchLanePausePoll(d time.Duration) *Provider {
+	if d <= 0 {
+		d = DefaultFetchLanePausePoll
+	}
+	p.fetchLanesCfg.PausePoll = d
+	return p
+}
+
+// WithFetchLanePreemptAfter задаёт ожидание головы HIGH, после которого
+// запрашивается уступка LOW-джобы (change add-fetch-priority-lanes).
+// Неположительное значение — уступка без ожидания (буквальная семантика
+// спеки).
+func (p *Provider) WithFetchLanePreemptAfter(d time.Duration) *Provider {
+	p.fetchLanesCfg.PreemptAfter = d
+	return p
+}
+
+// WithFetchLaneMaxPreempt задаёт бюджет уступок одной LOW-джобы из-за
+// HIGH; исчерпание — защита от дальнейших уступок (change add-fetch-
+// priority-lanes). Неположительное значение — уступок из-за HIGH нет
+// (буквальная семантика спеки).
+func (p *Provider) WithFetchLaneMaxPreempt(n int) *Provider {
+	p.fetchLanesCfg.MaxPreempt = n
+	return p
+}
+
+// WithFetchLaneAgeAfter задаёт срок ожидания головы LOW до aging-переноса
+// в хвост HIGH (и минимальный интервал переносов; change add-fetch-
+// priority-lanes). Неположительное значение — переносы не ограничены
+// (буквальная семантика спеки).
+func (p *Provider) WithFetchLaneAgeAfter(d time.Duration) *Provider {
+	p.fetchLanesCfg.AgeAfter = d
+	return p
+}
+
+// WithFetchLaneHighGrace задаёт окно адаптивного резерва с последнего
+// поступления HIGH-джобы (change add-fetch-priority-lanes). Неположительное
+// значение — резерв действует всегда (спека: «при HighGrace <= 0 резерв
+// действует всегда»).
+func (p *Provider) WithFetchLaneHighGrace(d time.Duration) *Provider {
+	p.fetchLanesCfg.HighGrace = d
+	return p
+}
+
+// WithFetchLaneReserveRatio задаёт делитель доли пула, держимой свободной
+// от LOW в окне HighGrace: reserve = max(1, workers/ratio) (change
+// add-fetch-priority-lanes). Значение < 1 нормализуется к дефолту при
+// создании планировщика.
+func (p *Provider) WithFetchLaneReserveRatio(n int) *Provider {
+	p.fetchLanesCfg.ReserveRatio = n
 	return p
 }
 
@@ -346,16 +683,34 @@ func (p *Provider) Start(ctx context.Context) error {
 	// Приёмник заданий устанавливается до подключения: callback'и могут
 	// прийти сразу после CfConnectSyncRoot.
 	cfapi.SetDispatcher(p.dispatch)
-	conn, err := p.api.Connect(p.root, cfapi.CallbackTable(), 0, cfapi.ConnectFlagRequireFullFilePath)
+	// Флаги подключения: RequireFullFilePath всегда; BlockSelfImplicit-
+	// Hydration — по serve --block-self-implicit-hydration (change
+	// add-explicit-self-hydration, C5: с флагом неявная гидратация
+	// собственными чтениями заблокирована фильтром, явная — разрешена).
+	connectFlags := cfapi.ConnectFlagRequireFullFilePath
+	if p.blockSelfImplicit {
+		connectFlags |= cfapi.ConnectFlagBlockSelfImplicitHydration
+	}
+	conn, err := p.api.Connect(p.root, cfapi.CallbackTable(), 0, connectFlags)
 	if err != nil {
 		cfapi.SetDispatcher(nil)
 		_ = windows.CloseHandle(h)
 		return fmt.Errorf("cfprovider: CfConnectSyncRoot(%s): %w", p.root, err)
 	}
 	p.conn = conn
+	// Self-детект FETCH (задача 1.3): снимок ключа своего подключения до
+	// запуска пулов — воркеры читают без блокировок (happens-before через
+	// go-запуски; повторный Start начинается после wg.Wait() остановки).
+	p.ownConnKey = conn.Key
 	p.mutex = h
 	p.stopMu.Lock()
 	p.stop = make(chan struct{})
+	// stopCtx — отменяющий контекст фазы B потолка Stop (change
+	// cfapi-ingest-read-deadline): независим от ctx Start'а (воркеры и так
+	// наследуют его через boundedCtx; фаза B отменяет только вызовы под
+	// бюджетом). На повторный Start создаётся заново — прежний был отменён
+	// в Stop.
+	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
 	p.stopMu.Unlock()
 	p.running = true
 	// Пул буферов закрывается в Stop (задача 3.3: гарантированный возврат);
@@ -378,6 +733,9 @@ func (p *Provider) Start(ctx context.Context) error {
 			defer p.wg.Done()
 			p.readyLoop(ctx)
 		}()
+		// Маркеры прогресса [progress] (change add-progress-markers):
+		// периодические строки гидрации/выгрузки с каденсом 2 с.
+		p.startProgressReporter(ctx)
 	}
 	if p.fbackend != nil && p.idx != nil {
 		// Пул гидратации (design.md D7, этап 3): воркеры обслуживают
@@ -405,18 +763,41 @@ func (p *Provider) Stop() error {
 	}
 	p.conn = nil
 	// Остановка воркеров этапа 2 до закрытия mutex: горутины завершаются
-	// по закрытию stop, Stop ждёт их завершения.
+	// по закрытию stop, Stop ждёт их завершения под жёстким потолком stopWait
+	// (change cfapi-ingest-read-deadline, design.md §4): зависший под бюджетом
+	// вызов больше не может задерживать Stop навсегда.
 	p.stopMu.Lock()
 	if p.stop != nil {
 		close(p.stop)
 		p.stop = nil
 	}
 	p.stopMu.Unlock()
-	p.wg.Wait()
+	p.awaitWorkers()
+	// Сброс окон агрегации ПОСЛЕ остановки воркеров (change
+	// add-fetch-aggregator, T3: shutdown → resetAll): джобы не отвечаются,
+	// фон-заполнения остановлены и дожидается, хэндлы закрыты, буферы
+	// отброшены. Фон-горутины агрегатора в wg не входят — ожидание внутри.
+	if p.fetchAgg != nil {
+		p.fetchAgg.resetAll()
+	}
+	// stopCtx не протекает за Stop (ревью P3): на обычном пути он не
+	// отменялся и жил до следующего Start; после awaitWorkers ни один
+	// bounded-контекст не жив — отмена безопасна на обоих путях.
+	p.stopMu.RLock()
+	stopCancel := p.stopCancel
+	p.stopMu.RUnlock()
+	if stopCancel != nil {
+		stopCancel()
+	}
 	// Воркеры завершены (буферы возвращены defer'ами) — пул можно закрыть.
 	if p.bufs != nil {
 		p.bufs.Close()
 	}
+	// Полосы остановлены вместе с воркерами (lanes.stop из их выходов и из
+	// run-цикла); указатель снимается — репортер маркеров больше не читает
+	// прежний планировщик, до следующего Start маркера queue нет (change
+	// add-fetch-priority-lanes).
+	p.fetchLanesPtr.Store(nil)
 	// Walk завершён (goroutine'ы в wg) — разрешён на следующем запуске.
 	p.walkMu.Lock()
 	p.walkStarted = false
@@ -442,6 +823,61 @@ func (p *Provider) Stop() error {
 	p.running = false
 	logger.Infof("provider stopped for sync root %s", p.root)
 	return firstErr
+}
+
+// awaitWorkers — ожидание завершения горутин провайдера под жёстким
+// потолком stopWait (change cfapi-ingest-read-deadline, design.md §4;
+// спека «Потолок завершения Stop»). Две фазы: фаза A — чистое ожидание
+// stopWait−drain; воркеры, не завершившиеся за неё, стоят в вызовах под
+// бюджетом (до 30с — Stop навсегда ждать не может). Фаза B — отмена
+// stopCtx (AfterFunc boundedCtx доносит до вызовов под бюджетом) и окно
+// drain: воркеры обрабатывают исход stuck (журнал, кулдаун, запись реестра)
+// поверх остановленного провайдера, чтобы снимок реестра в строке Warn был
+// точным. Срыв потолка — ровно одно Warn с числом записей реестра и
+// снимком (путь, фаза, возраст, причина: stop/budget). Обычный путь —
+// возврат в фазе A без предупреждения. Прод-стоп приложения —
+// TerminateProcess (A6): потолок обслуживает тесты и программные стопы;
+// оставленные горутины после возврата Stop делают только late (закрытие
+// дескриптора + снятие записи реестра).
+func (p *Provider) awaitWorkers() {
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+	drain := p.stopWait / 4 // фаза сброса: воркеры отмечают записи после отмены
+	timer := time.NewTimer(p.stopWait - drain)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return // обычный путь: воркеры закрылись в фазе A — без предупреждения
+	case <-timer.C:
+	}
+	p.stopMu.RLock()
+	cancel := p.stopCancel
+	p.stopMu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+	timer.Reset(drain)
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+	// Срыв потолка: одно Warn со снимком реестра зависших вызовов
+	// (маркер [ingest_stop_cap] — единый корреляционный ключ таймлайна).
+	live := p.ingestStuckSnapshot()
+	var details strings.Builder
+	now := p.clock.Now()
+	for _, e := range live {
+		cause := "budget"
+		if e.byStop {
+			cause = "stop"
+		}
+		fmt.Fprintf(&details, "; %s phase=%s age=%s cause=%s", e.key, e.phase, now.Sub(e.since).Truncate(time.Second), cause)
+	}
+	logger.Warnf("ingest stop cap %s: workers did not finish in %s; budget contexts cancelled; stuck calls: %d%s [ingest_stop_cap]",
+		p.stopWait.Truncate(time.Millisecond), (p.stopWait - drain).Truncate(time.Millisecond), len(live), details.String())
 }
 
 // readyLoop добивается наполнения верхнего уровня и после успеха выводит
@@ -564,15 +1000,27 @@ func sleepCtx(ctx context.Context, stop chan struct{}, d time.Duration) bool {
 // относительный имени тома DOS: `\Users\<user>\AgioDrive\companies`):
 // с томом (`C:\Users\<user>\AgioDrive`) и без (`\Users\<user>\AgioDrive`).
 // Вариант без тома сравнивается по «хвосту» — ведущие разделители (в т.ч.
-// удвоенные после Clean) отрезаются. Сравнение без учёта регистра:
-// файловая система Windows регистронезависима, регистр NormalizedPath
-// фильтр не гарантирует.
+// удвоенные после Clean) отрезаются. Сравнение без учёта регистра
+// (файловая система Windows регистронезависима, регистр NormalizedPath
+// фильтр не гарантирует), но ХВОСТ ПУТИ строится из исходного cleaned:
+// backend — регистрозависимый том (change fix-cfapi-backend-path-case),
+// понижение регистра хвоста писало бы в backend lower-пути и в индекс
+// (дефект фантом-инцидента 13.12; git-археология: вербатим-версия 0af291fc
+// была понижена 1493ed39).
 func (p *Provider) fsPathOf(localPath string) string {
 	if localPath == "" {
 		return ""
 	}
 	cleaned := filepath.Clean(localPath) // "/" и "\\" → "\", ".." схлопываются
 	low := strings.ToLower(cleaned)
+	// Срез хвоста из cleaned по длине префикса, совпавшего в low, корректен,
+	// пока ToLower сохраняет длину в байтах (единственное исключение —
+	// U+0130 и подобные); при расхождении длин — прежнее поведение (хвост
+	// из low): консервативно и не портит путь мусорным срезом.
+	relFrom := cleaned
+	if len(low) != len(cleaned) {
+		relFrom = low
+	}
 
 	// Относительный вход (без тома и без ведущего разделителя) — уже
 	// относительно sync root.
@@ -596,7 +1044,7 @@ func (p *Provider) fsPathOf(localPath string) string {
 		matched = true // корень
 	case strings.HasPrefix(low, rootFull+`\`):
 		matched = true
-		rel = filepath.ToSlash(strings.TrimPrefix(low, rootFull+`\`))
+		rel = filepath.ToSlash(relFrom[len(rootFull)+1:])
 	default:
 		// Вариант без тома: сравнение по «хвосту» — ведущие разделители
 		// отрезаются с обеих сторон ( `\Users\...`, `\\Users\...`).
@@ -608,7 +1056,10 @@ func (p *Provider) fsPathOf(localPath string) string {
 				matched = true // корень
 			case strings.HasPrefix(tail, rootTail+`\`):
 				matched = true
-				rel = filepath.ToSlash(strings.TrimPrefix(tail, rootTail+`\`))
+				// Хвост cleaned в координатах low: len(tail) байтов от конца
+				// (ведущие разделители отрезаны поровну), минус совпавший
+				// префикс rootTail+разделитель.
+				rel = filepath.ToSlash(relFrom[len(relFrom)-len(tail)+len(rootTail)+1:])
 			}
 		}
 	}
@@ -622,6 +1073,30 @@ func (p *Provider) fsPathOf(localPath string) string {
 		return "" // ".."-побег за пределы корня
 	}
 	return "/" + rel
+}
+
+// backendPathOf — канонизация пути «существующей записи» через индекс
+// (change fix-cfapi-backend-path-case, задача 1.2): claimed сравнивается
+// по lower-ключу (LookupPath — Windows-семантика lookup'ов), найденная
+// запись возвращается verbatim (Path из byIno, как записано при создании
+// плейсхолдера — регистр backend); записи нет — claimed как есть.
+// Применяется ТОЛЬКО в роли существующей записи (удаления, old-rename,
+// проба, FETCH-каталог, выгрузка известного): в роли нового имени
+// канонизация запрещена — case-only rename схлопнулся бы в no-op
+// (design.md D2). Канонизация — lookup в локальном индексе, backend не
+// трогается (инвариант R2: классификация без backend-вызовов).
+func (p *Provider) backendPathOf(claimed string) string {
+	if claimed == "" || claimed == "/" || p.idx == nil {
+		return claimed
+	}
+	ino, ok := p.idx.LookupPath(claimed)
+	if !ok {
+		return claimed
+	}
+	if real, ok := p.idx.Path(ino); ok && real != "" {
+		return real
+	}
+	return claimed
 }
 
 // acquireInstanceMutex захватывает именованный mutex единственного экземпляра

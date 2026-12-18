@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -166,6 +167,19 @@ func (b *EventsBridge) fanout() {
 	}
 }
 
+// volumeEventPath rebases a writer-relative outbox path onto volume-absolute
+// coordinates (fix-events-volume-coordinates): subdir is the writer's engine
+// root as published in the event (canonical form, may be empty for a
+// volume-root writer). Empty paths stay empty — the "Unresolvable path yields
+// empty path" contract of domain-outbox must survive the rebase. path.Clean
+// tolerates every legacy form of subdir ("", "a/b", "/a/b", "/").
+func volumeEventPath(subdir, p string) string {
+	if p == "" || subdir == "" {
+		return p
+	}
+	return path.Clean("/" + subdir + p)
+}
+
 // decode converts one stream entry into a ring record. An entry without a
 // string "data" field or with an undecodable payload yields a record with
 // ev == nil (malformed): the slot is still occupied, so cursors keep moving
@@ -188,9 +202,14 @@ func (b *EventsBridge) decode(msg *redis.XMessage) *eventsRecord {
 	}
 	rec.volume = ev.Volume
 	rec.typ = watchEventTypeOf(ev.Type)
-	rec.path = ev.Path
-	rec.oldPath = ev.OldPath
-	rec.ev = watchEventFromJuiceFs(&ev, rec.typ)
+	rec.path = volumeEventPath(ev.Subdir, ev.Path)
+	rec.oldPath = volumeEventPath(ev.Subdir, ev.OldPath)
+	tmpl := watchEventFromJuiceFs(&ev, rec.typ)
+	// The frame template carries volume-absolute paths, not raw writer paths:
+	// every subscriber-visible frame is built from rec coordinates, even for
+	// classes that keep the template fields (fix-events-volume-coordinates).
+	tmpl.Path, tmpl.OldPath = rec.path, rec.oldPath
+	rec.ev = tmpl
 	return rec
 }
 

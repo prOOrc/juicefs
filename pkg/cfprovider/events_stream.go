@@ -66,9 +66,9 @@ const (
 )
 
 // streamSignal — сигнал читателя стрима в Run: вердиктные кадры (Started/
-// CursorRejected) и окончание стрима. События батчей и сердцебиения
-// читатель разбирает сам (буфер применителя, MarkApplied) — в Run идут
-// только решения о состояниях и реконнектах.
+// CursorRejected) и окончание стрима. События батчей и сердцебиения читатель
+// ставит в буфер применителя (применённую позицию двигает только применитель)
+// — в Run идут только решения о состояниях и реконнектах.
 type streamSignal struct {
 	kind     int // sigStarted | sigRejected | sigEnded
 	started  *pb.WatchStarted
@@ -409,13 +409,37 @@ func (e *Events) Run(ctx context.Context) error {
 
 // handleStarted — WatchStarted: вердикт старта и восстановление состояний
 // (design.md D7/D13). Стрим с подтверждённым курсором — live без hub-
-// обхода (локальная часть сверки — единственный вызов хука с NeedLocalScan,
-// на старте); хвостовой стрим — resync: полный обход после сохранения его
-// стартовой позиции, затем live (walk-done). Реконнекты с применённым
-// курсором никакого нового обхода не порождают (строка live dedup'ится
-// setState — повтор той же пары).
+// обхода, КРОМЕ долга полного обхода (fix-cfapi-events-reconcile-schedule
+// D3: признак незавершённого обхода или устаревшая/отсутствующая отметка —
+// полный обход до live с причиной долга); локальная часть сверки —
+// единственный вызов хука с NeedLocalScan, на старте без долга. Хвостовой
+// стрим — resync: полный обход после сохранения его стартовой позиции, затем
+// live (walk-done). Реконнекты с применённым курсором без долга никакого
+// нового обхода не порождают (строка live dedup'ится setState — повтор той
+// же пары).
 func (e *Events) handleStarted(ctx context.Context, firstVerdict, genTail, genHadCursor bool, openedTail, tailWalkPending *bool, tailReason WalkReason) {
 	if genHadCursor && !genTail {
+		// Долг полного обхода (fix-cfapi-events-reconcile-schedule D3):
+		// позиция принята, но полнота пространства имён не доказана — полный
+		// обход до live. Проверяется на каждом WatchStarted с принятым
+		// курсором: неудачный обход (включая ErrWalkRunning) оставляет долг,
+		// каждый следующий WatchStarted повторяет попытку. Без хука обходов
+		// долг не проверяется: repay его нечем, канал не запирать.
+		if e.hooks.Walk != nil {
+			if reason, owed := e.startupWalkOwed(); owed {
+				// Причина первого вердикта фиксируется до успешного
+				// завершения обхода (setState дедуплицирует повторы пары).
+				reason = e.wsFixStartupReason(reason)
+				e.setState(EventsSyncing, string(reason))
+				e.startupWalk(ctx, reason)
+				return
+			}
+		}
+		if firstVerdict && e.hooks.Walk != nil {
+			// Свежая отметка: периодический обход планируется от неё
+			// (fix-cfapi-events-reconcile-schedule D4), а не от «сейчас».
+			e.armReconcileFromMark(ctx)
+		}
 		// сохранённый/применённый курсор принят — hub-обход не нужен
 		e.setState(EventsLive, reasonCursorAccepted)
 		if firstVerdict {
@@ -457,13 +481,44 @@ func (e *Events) handleStarted(ctx context.Context, firstVerdict, genTail, genHa
 	}
 }
 
+// startupWalkOwed — нужен ли полный обход до live при принятом курсоре, и
+// причина долга (fix-cfapi-events-reconcile-schedule D3). Признак
+// walk_pending проверяется первым: он точнее описывает состояние файла
+// (прошлый обход начат и не завершён). Иначе — отметка отсутствует, не
+// разобралась или с неё прошло больше ReconcileInterval (период
+// периодического обхода — тот же предохранитель).
+func (e *Events) startupWalkOwed() (WalkReason, bool) {
+	if e.cursor.WalkPending() {
+		return WalkReasonWalkPending, true
+	}
+	if at := e.cursor.FullWalkAt(); at.IsZero() || e.nowFn().Sub(at) > e.reconcileInterval() {
+		return WalkReasonReconcileStale, true
+	}
+	return "", false
+}
+
+// startupWalk — полный обход по долгу старта (fix-cfapi-events-reconcile-
+// schedule D3): идёт до первого live, поэтому попадает под существующее
+// исключение стартового обхода (walkStartupExempt — без лимита 10 минут и
+// без переноса по окну). Обход выполняется синхронно в цикле Run, как
+// хвостовой. Неудача хука (включая ErrWalkRunning) оставляет долг:
+// walkPending уже true (D2), каждый следующий WatchStarted повторяет
+// попытку; состояние до тех пор syncing, события применяются.
+func (e *Events) startupWalk(ctx context.Context, reason WalkReason) {
+	_ = e.requestWalk(ctx, NeedFullWalk, reason)
+}
+
 // pumpStream — читатель одного поколения стрима: Recv до ошибки, кадры —
 // по типам. WatchStarted сохраняет стартовую позицию курсора безусловно
 // (design.md D8; resync: «сохранить WatchStarted.cursor до начала обхода»)
 // и сообщает её Run (вердикт старта); батч — в буфер применителя целиком
-// (push блокируется при заполнении — backpressure, design.md D9; каждое
-// событие несёт курсор батча); сердцебиение — MarkApplied (троттлинг
-// внутри); любой кадр будит watchdog Run.
+// (push блокируется при заполнении — backpressure, design.md D9): события
+// несут позицию, предшествующую батчу, а после последнего события ставится
+// маркер конца батча с курсором батча — применённая позиция двигается
+// только маркером; сердцебиение — маркер в той же очереди (позиция
+// применяется применителем после всего полученного до него; при тишине
+// позиция остаётся у хвоста и по троттлингу записи — design.md D8); любой
+// кадр будит watchdog Run.
 func (e *Events) pumpStream(ctx context.Context, stream pb.MetaService_WatchEventsClient, sigs chan<- streamSignal, frames chan<- struct{}) {
 	ping := func() {
 		select {
@@ -472,6 +527,13 @@ func (e *Events) pumpStream(ctx context.Context, stream pb.MetaService_WatchEven
 		}
 	}
 	var lastErr error
+	// delivered — позиция, полностью доставленная в буфер до текущего
+	// батча (fix-cfapi-events-cursor-precision D1): события батча несут её,
+	// потому что курсор батча станет применённым только его маркером конца.
+	// Копия (не переиспользование среза): элементы буфера хранят срез
+	// курсора как есть — запись в общий backing array искажала бы курсоры
+	// уже поставленных событий.
+	var delivered []byte
 	defer func() {
 		sigs <- streamSignal{kind: sigEnded, err: lastErr}
 	}()
@@ -488,24 +550,37 @@ func (e *Events) pumpStream(ctx context.Context, stream pb.MetaService_WatchEven
 			if err := e.cursor.Reset(f.Started.GetCursor()); err != nil {
 				logger.Warnf("events cursor: %v", err)
 			}
+			delivered = append([]byte(nil), f.Started.GetCursor()...)
 			sigs <- streamSignal{kind: sigStarted, started: f.Started}
 		case *pb.WatchEventsResponse_Events:
 			eventsFramesTotal.WithLabelValues("batch").Inc()
 			batch := f.Events
+			end := batch.GetCursor()
 			for _, ev := range batch.GetEvents() {
-				if !e.buf.push(ev, batch.GetCursor()) {
+				if !e.buf.push(ev, delivered) { // позиция ДО батча: событие ещё не в применённой позиции
 					lastErr = ctx.Err() // буфер закрыт при остановке serve
 					return
 				}
 			}
+			if n := len(batch.GetEvents()); n > 0 {
+				if !e.buf.push(nil, end) { // маркер конца батча: позиция двигается только здесь
+					lastErr = ctx.Err()
+					return
+				}
+			}
+			delivered = append([]byte(nil), end...)
 		case *pb.WatchEventsResponse_CursorRejected:
 			eventsFramesTotal.WithLabelValues("rejected").Inc()
 			sigs <- streamSignal{kind: sigRejected, rejected: f.CursorRejected}
 		case *pb.WatchEventsResponse_Heartbeat:
 			eventsFramesTotal.WithLabelValues("heartbeat").Inc()
-			// Позиция остаётся у хвоста и по троттлингу (design.md D8).
-			if err := e.cursor.MarkApplied(f.Heartbeat.GetCursor()); err != nil {
-				logger.Warnf("events cursor: %v", err)
+			// Позиция сердцебиения применяется только после всего полученного
+			// по стриму до него: маркер идёт через буфер за событиями
+			// предыдущих батчей (FIFO). При тишине позиция остаётся у хвоста
+			// и по троттлингу записи (design.md D8).
+			if !e.buf.push(nil, f.Heartbeat.GetCursor()) {
+				lastErr = ctx.Err()
+				return
 			}
 		default:
 			// Кадр без полезной нагрузки — только обновление времени.
@@ -676,12 +751,15 @@ func logStreamError(what string, err error) {
 
 // statsLine — строка `[events] stats` (design.md D7): раз в StatsInterval;
 // buffered — текущая длина буфера, deferred — текущая длина очереди
-// отложенных (оба gauge).
+// отложенных (оба gauge). suspect-* — диагностика нетрекнутых правок
+// (change cfapi-offline-edit-startup-reconcile, задача 3.2): detected —
+// детекции детекторов, conflict/upload — исходы арбитража гейта.
 func (e *Events) statsLine() string {
 	return fmt.Sprintf(
-		"[events] stats applied=%d noop=%d conflict=%d pinned=%d journal=%d deferred=%d dedup=%d unknown=%d buffered=%d",
+		"[events] stats applied=%d noop=%d conflict=%d pinned=%d journal=%d deferred=%d dedup=%d unknown=%d suspect-detected=%d suspect-conflict=%d suspect-upload=%d buffered=%d",
 		e.counter(cntApplied), e.counter(cntNoop), e.counter(cntConflict), e.counter(cntPinned),
-		e.counter(cntJournal), e.defq.len(), e.counter(cntDedup), e.counter(cntUnknown), e.buf.Len(),
+		e.counter(cntJournal), e.defq.len(), e.counter(cntDedup), e.counter(cntUnknown),
+		e.counter(cntSuspectDetected), e.counter(cntSuspectConflict), e.counter(cntSuspectUpload), e.buf.Len(),
 	)
 }
 

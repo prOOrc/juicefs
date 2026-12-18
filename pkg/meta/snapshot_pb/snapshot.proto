@@ -1,0 +1,101 @@
+/*
+ * AGIO Drive, Copyright 2026
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+// NOTE: this file is a copy of agio-platform's
+// src/internal/drive/infrastructure/metasnapshot/v1/snapshot.proto
+// (sync with agio-platform, change add-consolidation-scan-sources, design D8
+// v2). Keep the service/message/field layout identical; only go_package and
+// the header differ. The wire contract is the full method name
+// agio.drive.metasnapshot.v1.TreeSnapshot/Walk — never rename the package or
+// the service here.
+//
+// The fork's `juicefs snapshot serve` command serves this contract: per
+// request it streams one metadata tree walk of the local meta engine (no
+// mount) to the platform's consolidation worker.
+//
+// The protocol evolves additively only: existing field numbers never change
+// meaning, new fields and messages are appended.
+//
+// Global registration guard: generated files self-register into the protobuf
+// global registry at init, and two .proto files with the same file name or
+// the same package linked into one binary panic at init. Within this
+// repository the file name (snapshot.proto) and the package
+// (agio.drive.metasnapshot.v1) are unique — never reuse either name in
+// another proto here and never copy this proto into this repository again.
+syntax = "proto3";
+
+package agio.drive.metasnapshot.v1;
+
+option go_package = "github.com/juicedata/juicefs/pkg/meta/snapshot_pb";
+
+// TreeSnapshot is a stateless read-only stream of one metadata tree walk per
+// request; additive-only protocol evolution.
+service TreeSnapshot {
+  // The last message of a successful stream is the summary followed by EOF;
+  // any other end is a failed walk, there is no partial success
+  // (self-validating summary).
+  rpc Walk(WalkRequest) returns (stream WalkEvent);
+}
+
+// WalkRequest describes the tree to walk: the roots to traverse (the meta
+// store itself is bound to the service at startup, the request never carries
+// meta credentials).
+message WalkRequest {
+  // roots are the facility-level roots to traverse (1..N); a path is resolved
+  // from the JuiceFS root by Lookup, the empty string means the root inode.
+  repeated string roots = 1;
+  // facility_id is informational, for server logs only.
+  string facility_id = 2;
+}
+
+// WalkEvent is one message of the Walk stream: either a batch of walked
+// entries or the terminating summary.
+message WalkEvent {
+  oneof event {
+    EntryBatch batch = 1;
+    WalkSummary summary = 2;
+  }
+}
+
+// EntryBatch is a chunk of entries streamed in walk order.
+message EntryBatch {
+  // Up to 1024 entries.
+  repeated Entry entries = 1;
+}
+
+// Entry is a single visited file or directory, 1:1 with the platform's
+// domain scan entry (ports.MetaEntry).
+message Entry {
+  // path is facility-level, relative to the JuiceFS root, without a trailing
+  // slash; is_dir is the source of truth for the entry kind.
+  string path = 1;
+  // is_dir reports whether the entry is a directory; empty directories are
+  // reported as entries too.
+  bool is_dir = 2;
+  // size is the entry size in bytes as reported by the metadata.
+  int64 size = 3;
+  // mtime_unix_micro is the modification time in Unix microseconds,
+  // truncated down; 0 = unknown.
+  int64 mtime_unix_micro = 4;
+}
+
+// WalkSummary terminates a successful walk and makes it self-validating:
+// without it (or with mismatching counters) the walk counts as failed.
+message WalkSummary {
+  // entry_count is the total number of streamed entries; the client MUST
+  // verify it against the number of received entries.
+  uint64 entry_count = 1;
+  // directory_count is the number of streamed directories.
+  uint64 directory_count = 2;
+  // file_count is the number of streamed files.
+  uint64 file_count = 3;
+  // walk_duration_ms is the server-side walk duration, informational.
+  uint64 walk_duration_ms = 4;
+}

@@ -25,14 +25,15 @@
 // createEntry (свалка ложных «локаль новее»). Stat-ошибка — ничего
 // (удаление обработает reconcileDir). equal — ноль мутаций, строк и
 // STANDARD-запросов (идемпотентность: рестарт без изменений выводит ноль
-// строк свежести).
+// строк свежести). Backend-новее (fix-cfapi-events-v02-semantics 6.1,
+// design.md D6): правленная запись — конфликтная копия, затем ревалидация
+// (createEntry, identity неизменен); pinned — ревалидация с сохранением
+// pin и гидрацией (revalidatePlaceholder, резерв спайка 5.2).
 package cfprovider
 
 import (
 	"strings"
 	"time"
-
-	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
 // freshMtimeSlack — допуск сравнения mtime (design.md A2: конвенция грубых
@@ -40,6 +41,20 @@ import (
 // до секунд на переходах; ужесточение по пробе U-F2 — константа в одном
 // месте).
 const freshMtimeSlack = 2 * time.Second
+
+// isUntrackedLocalEdit — признак нетрекнутой локальной правки (change
+// cfapi-offline-edit-startup-reconcile, предикат design.md): плейсхолдер
+// in sync (презумпция VerifyInSync/платформы) при ненулевом
+// ModifiedDataSize (CF_PLACEHOLDER_STANDARD_INFO — грязные байты с
+// последней синхронизации, трекаются фильтром наперекор залипшему in-sync;
+// верификация probe'ом 12.12). inSync и modifiedDataSize — из уже
+// выполняемого STANDARD-ответа (localPlaceholderState/placeholderSyncState)
+// — детекция без дополнительных запросов. Устаревший плейсхолдер (чужая
+// выгрузка не применена, локальных записей нет) даёт modified=0 — не
+// подозрение; FETCH-гидрация читателем modified не поднимает.
+func isUntrackedLocalEdit(inSync bool, modifiedDataSize int64) bool {
+	return inSync && modifiedDataSize > 0
+}
 
 // freshVerdict — вердикт сверки свежести локальной записи и записи hub.
 type freshVerdict int
@@ -91,14 +106,16 @@ func compareVersion(size int64, mtime time.Time, e BackendEntry) freshVerdict {
 }
 
 // freshCounters — счётчики строки `walk fresh:` (design.md A2, Info при
-// ненулевой сумме). Сверка в индекс не пишет.
+// ненулевой сумме). Сверка в индекс не пишет. pinned — обновлённые
+// pinned-записи (fix-cfapi-events-v02-semantics 6.1, решение № 2; прежде —
+// skip).
 type freshCounters struct {
 	revalidated  int // ревалидаций backend-новее: markSelfEvent + Update(VerifyInSync|Dehydrate)
 	queuedUpload int // локальнее — в очередь выгрузки (reconcile-механизм)
 	readonly     int // локальнее при --read-only — только Warn, без очереди
-	pinned       int // backend-новее, но pinned — skip + Warn
+	pinned       int // обновлённые pinned-записи: unpin → Update → re-pin → гидрация
 	ambiguous    int // размер разошёлся при |Δmtime| ≤ допуск — skip + Warn
-	outOfSync    int // skip: локальная запись вне in-sync (ветка за очередью сверки/конфликт)
+	outOfSync    int // skip: конфликтная копия не создана / применителя нет
 }
 
 func (c *freshCounters) add(d freshCounters) {
@@ -131,7 +148,9 @@ type freshCheck struct {
 // assessFreshness) и ДЕЙСТВИЯ вердикта (2.3): localNewer — очередь
 // выгрузки (read-only → Warn; out-of-sync → ветка за reconcileDir);
 // backendNewer — markSelfEvent + Update(VerifyInSync|Dehydrate)
-// (pinned/out-of-sync → skip + Warn); ambiguous — skip + Warn. Ошибка
+// (pinned/out-of-sync → skip + Warn); при признаке нетрекнутой локальной
+// правки — задача выгрузки без ревалидации (H1, change
+// cfapi-offline-edit-startup-reconcile); ambiguous — skip + Warn. Ошибка
 // STANDARD-запроса — консервативный skip без действий и без счётчика
 // (повтор на следующем walk: ревалидация на недоказанном состоянии могла
 // бы задеть pinned).
@@ -170,32 +189,91 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 			logger.Warnf("walk fresh: %s: local newer; read-only mode, upload not queued", rel)
 			return fc
 		}
-		// Предохранитель устаревшего листинга (design.md D15, задача 7.1;
-		// спека «Устаревший листинг не вызывает выгрузку», только при
-		// включённой подписке — события применяются параллельно с обходом):
-		// own-плейсхолдер in-sync без операций журнала не выгружается — его
-		// «новизна» против листинга могла возникнуть из отставания листинга
-		// от применённых событий (обход откатил бы метаданные/контент на
-		// версию устаревшего листинга). При events == nil ветка неактивна.
+		// Предохранитель устаревшего листинга — D-relax (change
+		// insync-size-mismatch-gate, §4, решение владельца; прежде — skip
+		// без постановки, design.md D15, задача 7.1): ветка больше не
+		// skip-ает — состояние направляется на воркер-верификацию (падение в
+		// queueUpload ниже), счётчики сохранены как диагностика.
+		// Безопасность обеспечивает гейт in-sync-skip в runIngest: свежий
+		// List на устаревшем листинге даёт равные размеры — skip без сброса
+		// и без выгрузки (сценарий D15 «откат сервера его же контентом»
+		// нейтрализуется свежей сверкой). При events == nil ветка неактивна.
 		if p.events != nil && assess.identity == identityOwn && (p.journal == nil || !p.journal.HasOpsFor(rel)) {
 			p.events.incCounter(cntStaleListing)
 			eventsStaleListing.Inc() // cfapi_events_stale_listing_skipped_total (задача 9.1)
-			logger.Debugf("walk fresh: %s: local newer on in-sync placeholder without journal ops; stale listing, upload skipped", rel)
-			return fc
+			logger.Debugf("walk fresh: %s: local newer on in-sync placeholder without journal ops; stale listing, directed to worker verification", rel)
 		}
 		logger.Debugf("walk fresh: %s: local newer; upload queued", rel)
 		fc.counts.queuedUpload++
 		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
 	case freshBackendNewer:
-		// Backend новее: гейты — skip + Warn (design.md A2).
-		if assess.pinned {
-			fc.counts.pinned++
-			logger.Warnf("walk fresh: %s: pinned stale (backend newer); skipped", rel)
+		// Backend новее (fix-cfapi-events-v02-semantics 6.1, design.md D6).
+		// Правленная запись (вне in-sync) — конфликтная копия правленной
+		// записи (makeConflictCopy), затем ревалидация: запись снята с пути,
+		// плейсхолдер версии hub строится заново createEntry-примитивом —
+		// identity inode НЕ изменен (backend-newer той же записи), запись
+		// индекса остаётся валидной (сверка в индекс не пишет); отказ копии —
+		// прежний skip + Warn. Pinned — ревалидация с сохранением pin и
+		// гидрацией (решение владельца № 2; резерв спайка 5.2 —
+		// revalidatePlaceholder: unpin → Update → re-pin → явная гидратация
+		// CfHydratePlaceholder, change add-explicit-self-hydration).
+		if !assess.inSync {
+			if p.events == nil {
+				// применителя нет (подписка выключена) — копию создать нечем:
+				// прежний skip + Warn (повтор на следующем walk/рестарте)
+				fc.counts.outOfSync++
+				logger.Warnf("walk fresh: %s: backend newer, out-of-sync (both sides edited); skipped", rel)
+				return fc
+			}
+			parentRel, _ := splitEventPath(rel)
+			if _, ok := p.events.makeConflictCopy(parentRel, rel, localPath, assess.mtime); !ok {
+				fc.counts.outOfSync++
+				logger.Warnf("walk fresh: %s: conflict copy failed; skipped", rel)
+				return fc
+			}
+			if kind, cerr := createEntry(p, parentRel, e); kind != resultCreated {
+				// копия правок сохранена; записи плейсхолдера на пути нет,
+				// индекс освобождается — рекреация следующим walk
+				// (имя свободно, inode вне индекса → to-create)
+				if derr := p.idx.Delete(e.Inode); derr != nil {
+					logger.Warnf("walk fresh: %s: index delete failed: %v", rel, derr)
+				}
+				logger.Warnf("walk fresh: %s: placeholder recreate failed: %v", rel, cerr)
+				return fc
+			}
+			fc.counts.revalidated++
 			return fc
 		}
-		if !assess.inSync {
-			fc.counts.outOfSync++
-			logger.Warnf("walk fresh: %s: backend newer, out-of-sync (both sides edited); skipped", rel)
+		// Подозрение нетрекнутой локальной правки (change
+		// cfapi-offline-edit-startup-reconcile, H1): backendNewer при
+		// признаке (in-sync залип, фильтр несёт грязные байты) — ревалидация
+		// и pinned-цепочка затёрли бы локальную правку (потеря R9 12.12).
+		// Детектор — ходок (R2): задача выгрузки, арбитраж исхода — гейт
+		// воркера ([suspect_arbitrated]). Ветка стоит ДО pinned-ветки и
+		// ПОСЛЕ out-of-sync (сюда доходит только in-sync backendNewer);
+		// ambiguous (отдельный case ниже) детекцию не получает — прежний
+		// skip + Warn (S6). Read-only — как ветка localNewer: Warn без
+		// очереди (спека «Режим без записи»).
+		if isUntrackedLocalEdit(assess.inSync, assess.modifiedDataSize) {
+			if p.readOnly {
+				fc.counts.readonly++
+				logger.Warnf("walk fresh: %s: untracked local edit; read-only mode, upload not queued", rel)
+				return fc
+			}
+			if p.events != nil {
+				p.events.incCounter(cntSuspectDetected)
+			}
+			fc.counts.queuedUpload++
+			logger.Debugf("walk fresh: %s: untracked local edit; upload queued", rel)
+			p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+			return fc
+		}
+		if assess.pinned {
+			if err := p.revalidatePlaceholder(e, rel, localPath, true); err != nil {
+				logger.Warnf("walk fresh: %s: pinned revalidation failed: %v", rel, err)
+				return fc
+			}
+			fc.counts.pinned++ // обновлённые pinned-записи (решение № 2)
 			return fc
 		}
 		// Ревалидация: супрессия собственного watcher-события ОБЯЗАТЕЛЬНА до
@@ -205,9 +283,8 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		// walk). Update обновляет size/mtime до записи hub и дегидратирует
 		// (DEHYDRATE обязателен: гидратированный stale-контент без него
 		// остался бы старым; следующее чтение FETCH'нет новую версию).
-		p.markSelfEvent(strings.ToLower(rel))
-		if uerr := p.store.Update(localPath, makeFsMetadata(e), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate); uerr != nil {
-			logger.Warnf("walk fresh: %s: revalidation failed: %v", rel, uerr)
+		if err := p.revalidatePlaceholder(e, rel, localPath, false); err != nil {
+			logger.Warnf("walk fresh: %s: revalidation failed: %v", rel, err)
 			return fc
 		}
 		fc.counts.revalidated++

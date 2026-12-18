@@ -346,6 +346,15 @@ func TestWalkCancel(t *testing.T) {
 	if n := hook.count("walk complete:"); n != 0 {
 		t.Errorf("строк `walk complete:` %d, ожидается 0", n)
 	}
+	// Change add-progress-markers (задача 4.1): финальная строка несёт тот же
+	// набор ключей в том же порядке, что периодическая `walk:`.
+	var cancelled string
+	for _, m := range hook.messages {
+		if strings.HasPrefix(m, "walk cancelled:") {
+			cancelled = m
+		}
+	}
+	assertWalkKeys(t, cancelled, "walk cancelled:")
 }
 
 // TestWalkIdempotentSecondRun — задача 2.9: повторный walk на неизменном
@@ -401,11 +410,14 @@ func TestWalkIdempotentSecondRun(t *testing.T) {
 	}
 }
 
-// TestWalkConflictDirSkipsSubtree — задача 2.9 (и 2.4 для walk):
-// конфликт-каталог (одноимённый локальный не-плейсхолдер, не в индексе) —
-// один Warn на родительский каталог (формат design.md D6.8), конфликт-каталог
-// и его поддерево не обходятся, в индекс не попадают.
-func TestWalkConflictDirSkipsSubtree(t *testing.T) {
+// TestWalkStaleDirAdoptedSubtreeWalked — change fix-cfapi-stale-readopt
+// (бывш. TestWalkConflictDirSkipsSubtree, задача 2.9): локальный
+// не-плейсхолдер-каталог без индексной записи на пути hub-каталога больше НЕ
+// конфликт-каталог — он усыновляется индексом БЕЗ мутации диска, поддерево
+// обходится, hub-дети материализуются (merge-семантика синхронизируемого
+// корня); пользовательские файлы внутри остаются в conflict-классе
+// (поштучная классификация детей).
+func TestWalkStaleDirAdoptedSubtreeWalked(t *testing.T) {
 	root := t.TempDir()
 	dirs := walkTree()
 	dirs["/a"] = append(dirs["/a"], BackendEntry{Name: "locked", Inode: 10, IsDir: true, MtimeSec: 6})
@@ -421,20 +433,28 @@ func TestWalkConflictDirSkipsSubtree(t *testing.T) {
 	logger.AddHook(hook)
 
 	mkdirPlaceholder(t, root, "/a") // walk спускается только в созданные плейсхолдеры-каталоги
+	// Усыновлённый каталог существует на диске (не-плейсхолдер старой эры):
+	// дети материализуются внутрь (merge-семантика).
+	if err := os.MkdirAll(filepath.Join(root, "a", "locked"), 0o755); err != nil {
+		t.Fatalf("mkdir locked: %v", err)
+	}
 	runWalkOnce(t, p, []string{"/a"})
 
-	if n := backend.callCount("/a/locked"); n != 0 {
-		t.Errorf("поддерево конфликт-каталога обходится: /a/locked листился %d раз, ожидается 0", n)
+	// Каталог усыновлён: индекс знает hub-инод, поддерево листилось.
+	if got, ok := idx.Path(10); !ok || got != "/a/locked" {
+		t.Errorf("idx.Path(10) = (%q, %v), ожидается /a/locked (уссыновлённый каталог)", got, ok)
 	}
-	if _, ok := idx.Path(11); ok {
-		t.Error("запись из поддерева конфликт-каталога попала в индекс")
+	if n := backend.callCount("/a/locked"); n == 0 {
+		t.Error("поддерево усыновлённого каталога не обходится: /a/locked не листился")
 	}
-	if _, ok := idx.Path(10); ok {
-		t.Error("конфликт-каталог попал в индекс")
+	// Hub-ребёнок материализован внутри усыновлённого каталога (merge).
+	if got, ok := idx.Path(11); !ok || got != "/a/locked/inner" {
+		t.Errorf("idx.Path(11) = (%q, %v), ожидается /a/locked/inner", got, ok)
 	}
+	// Конфликт-Warn на /a больше нет: усыновление — не конфликт.
 	want := "walk conflict: /a: skipped 1 hub entries, e.g. [locked]"
-	if n := hook.count(want); n != 1 {
-		t.Errorf("строк %q: %d, ожидается ровно 1 (один Warn на каталог)", want, n)
+	if n := hook.count(want); n != 0 {
+		t.Errorf("строк %q: %d, ожидается 0 (каталог усыновлён)", want, n)
 	}
 	// Остальное поддерево /a достроено.
 	if got, ok := idx.Path(5); !ok || got != "/a/c/g.bin" {
@@ -884,7 +904,7 @@ func TestWalkExistsReclassifyConflict(t *testing.T) {
 	// Состояние — реальный os.Stat (osStore), CfAPI — подменные.
 	store := &stateAwareStore{
 		store: &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}},
-		state: osStore{},
+		state: &osStore{},
 	}
 	p, idx := newWalkTestProvider(t, root, backend, store, hidingLocal{inner: osLocalLister{}, hide: "clash.bin"})
 	hook := &logCapture{}
@@ -1111,5 +1131,94 @@ func TestWalkAdoptionDehydratedSkipsNormalization(t *testing.T) {
 	// синхронизированного плейсхолдера») — ровно одна, с числом записей.
 	if n := hook.count("walk adopt: entries=1"); n != 1 {
 		t.Errorf("строк `walk adopt: entries=1`: %d, ожидается 1", n)
+	}
+}
+
+// suspectAdoptionCase — фикстура S9/S10 (change
+// cfapi-offline-edit-startup-reconcile, H2): усыновляемый own-плейсхолдер
+// при равных версиях (equal) с носителем подозрения (ModifiedDataSize > 0,
+// hydrated — populate-плейсхолдеры на стенде несут данные на диске).
+func suspectAdoptionCase(t *testing.T) (*Provider, *Index, *fakeStore, *Journal, *Events, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	backend := newRecordingBackend(map[string][]BackendEntry{
+		"/adopt": {{Name: "lost.bin", Inode: 181, Size: 3, MtimeSec: 1}},
+	})
+	store := &fakeStore{
+		local: map[string]bool{filepath.Join(root, "adopt", "lost.bin"): true},
+		standard: map[string]*cfapi.CFPlaceholderStandardInfo{
+			filepath.Join(root, "adopt", "lost.bin"): ownStdInfo(181, 3), // hydrated
+		},
+		stats: map[string]fakeStat{
+			filepath.Join(root, "adopt", "lost.bin"): {size: 3, mtime: time.Unix(1, 0)},
+		},
+	}
+	store.standard[filepath.Join(root, "adopt", "lost.bin")].InSyncState = cfapi.InSyncStateInSync
+	p, idx := newWalkTestProvider(t, root, backend, store, fakeLocal{store})
+	j := withJournal(t, p)
+	e := withEvents(t, p)
+	local := filepath.Join(root, "adopt", "lost.bin")
+	store.setModified(t, local, 3)
+	return p, idx, store, j, e, local, root
+}
+
+// TestWalkAdoptionSuspectQueuesUpload — S10 (спека «Нормализация из
+// метаданных hub»): усыновление при равных версиях встречает плейсхолдер с
+// признаком (same-size-правка при freshEqual прежде была невидима) —
+// дегидратация НЕ выполняется, задача выгрузки поставлена, запись
+// усыновляется (idx.Put).
+func TestWalkAdoptionSuspectQueuesUpload(t *testing.T) {
+	p, idx, store, j, e, local, root := suspectAdoptionCase(t)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	mkdirPlaceholder(t, root, "/adopt")
+	runWalkOnce(t, p, []string{"/adopt"})
+
+	if got, ok := idx.Path(181); !ok || got != "/adopt/lost.bin" {
+		t.Fatalf("idx.Path(181) = (%q, %v), ожидается /adopt/lost.bin (усыновлена)", got, ok)
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0 (дегидратации нет)", n)
+	}
+	if !j.HasPending(OpUpload, "/adopt/lost.bin") {
+		t.Error("задача выгрузки не поставлена в журнал")
+	}
+	if c := e.counter(cntSuspectDetected); c != 1 {
+		t.Errorf("счётчик suspect-detected = %d, ожидается 1", c)
+	}
+	if n := hook.count("walk adopt: /adopt/lost.bin: untracked local edit"); n != 1 {
+		t.Errorf("строки детекции подозрения: %d, ожидается 1", n)
+	}
+	// Правка сохранена в модели фильтра: запись осталась плейсхолдером.
+	store.mu.Lock()
+	_, stillThere := store.local[local]
+	store.mu.Unlock()
+	if !stillThere {
+		t.Error("запись исчезла из модели фильтра (правка не сохранена)")
+	}
+}
+
+// TestWalkAdoptionSuspectRepeatSingleUpload — S9 (спека «Локальный скан при
+// старте» → идемпотентность populate при старте): повторный проход walk по
+// усыновлённой с признаком записи — задача выгрузки в журнале по-прежнему
+// ОДНА (дедупликация по ключу), Update по-прежнему ноль.
+func TestWalkAdoptionSuspectRepeatSingleUpload(t *testing.T) {
+	p, _, store, j, _, _, root := suspectAdoptionCase(t)
+
+	mkdirPlaceholder(t, root, "/adopt")
+	runWalkOnce(t, p, []string{"/adopt"})
+	if !j.HasPending(OpUpload, "/adopt/lost.bin") {
+		t.Fatal("первый проход: задачи выгрузки нет")
+	}
+	before := j.Len()
+
+	runWalkOnce(t, p, []string{"/adopt"})
+
+	if after := j.Len(); after != before {
+		t.Errorf("операций журнала после повторного прохода = %d, ожидается %d (одна задача)", after, before)
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("Update вызван %d раз, ожидается 0 (и на повторе)", n)
 	}
 }

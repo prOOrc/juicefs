@@ -256,7 +256,10 @@ func CfReleaseTransferKey(fileHandle syscall.Handle, transferKey *TransferKey) {
 }
 
 // CfHydratePlaceholder запрашивает гидратацию диапазона; блокирует до
-// завершения FETCH_DATA (разрешён только из пула выгрузки — design.md D3).
+// завершения FETCH_DATA. Вызов допустим из горутин гидрации движка
+// (не из FETCH-колбэк-потоков — см. change add-explicit-self-hydration,
+// design C1/Windows-специфика); историческая пометка «из пула выгрузки»
+// (design.md D3) снята change'ом.
 func CfHydratePlaceholder(fileHandle syscall.Handle, startingOffset, length int64, hydrateFlags uint32, overlapped uintptr) error {
 	r, _, _ := procCfHydratePlaceholder.Call(
 		uintptr(fileHandle),
@@ -385,6 +388,51 @@ func openPlaceholderHandle(path string, isDir bool) (syscall.Handle, error) {
 	return syscall.Handle(h), nil
 }
 
+// placeholderQueryOpenMode — режим открытия записи для CfGetPlaceholderInfo
+// (change add-fetch-worker-release-antihang, design.md D9): доступ только на
+// чтение и полный совместный доступ (параллельная гидратация и читатели
+// пользователя не должны получать ERROR_SHARING_VIOLATION от
+// FETCH-пробы/`clouddrive status`); FILE_FLAG_BACKUP_SEMANTICS — только
+// каталогам (файловый хендл с ним фильтр отвергает 0x8007017c — живая
+// диагностика этапа 5, см. openPlaceholderHandle).
+// fix-cfapi-stale-readopt: ФАЙЛЫ открываются с FILE_READ_ATTRIBUTES вместо
+// GENERIC_READ — data-доступ к дефидрированному плейсхолдеру включает
+// гидрационную семантику фильтра: без CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_
+// HYDRATION open провайдера запускает неявную гидрацию (самовызов из
+// fetch-пайплайна — pinnedSizeOf), с флагом — open блокируется до явной
+// гидрации, которая для state-запроса не придёт (живой кейс 18.12: 10
+// горутин fetch-джобов висели в CreateFile минутами, hydrate-tree —
+// code=stall). Запрос состояния не читает данные — атрибутного доступа
+// достаточно; каталогам GENERIC_READ оставлен (data-семантики у каталогов
+// нет, а BACKUP_SEMANTICS-хендл и так требуется).
+func placeholderQueryOpenMode(isDir bool) (access, shareMode, createFlags uint32) {
+	flags := uint32(0)
+	if isDir {
+		flags = windows.FILE_FLAG_BACKUP_SEMANTICS
+		return windows.GENERIC_READ,
+			windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
+	}
+	return windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
+}
+
+// openPlaceholderQueryHandle открывает запись для STANDARD-запроса
+// (CfGetPlaceholderInfo) в режиме placeholderQueryOpenMode. Для
+// convert/update/revert используется openPlaceholderHandle — у тех операций
+// доступ на запись обязателен, режим не меняется (инвариант I8).
+func openPlaceholderQueryHandle(path string, isDir bool) (syscall.Handle, error) {
+	path16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	access, shareMode, flags := placeholderQueryOpenMode(isDir)
+	h, err := windows.CreateFile(path16, access, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", path, err)
+	}
+	return syscall.Handle(h), nil
+}
+
 // ConvertToPlaceholderByPath — CfConvertToPlaceholder по пути (convert-примитив
 // создания записей, design.md D6.4): открывает хендл сам (одна обёртка для
 // файла и каталога); identity удерживает вызывающий байт-срез на время вызова.
@@ -420,8 +468,12 @@ func UpdatePlaceholderByPath(path string, fsMetadata *CFFileMetadata, updateFlag
 // (CfGetPlaceholderInfo, cfapi.h): OnDiskDataSize/ValidatedDataSize —
 // дегидратированность плейсхолдера; проверка при усыновлении плейсхолдера без
 // индексной записи (краш-окно fallback-дегидратации, design.md D6.4).
+// Хендл — только на чтение с полным совместным доступом
+// (openPlaceholderQueryHandle, change add-fetch-worker-release-antihang,
+// design.md D9): запрос состояния не конкурирует за доступ с параллельной
+// гидратацией и читателями пользователя.
 func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStandardInfo, error) {
-	h, err := openPlaceholderHandle(path, isDir)
+	h, err := openPlaceholderQueryHandle(path, isDir)
 	if err != nil {
 		return nil, err
 	}

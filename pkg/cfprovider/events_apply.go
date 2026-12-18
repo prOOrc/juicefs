@@ -23,12 +23,15 @@
 // каждой мутацией, порядок «файл → индекс» при удалении, инвалидация
 // fs.InvalidateEntry/InvalidateAttr после мутаций. В журнал выгрузки
 // применитель не пишет ни в одном режиме (design.md D18); xattrs
-// игнорируются. Строки журнала — без путей: корреляция по типу и inode.
+// игнорируются. Строки журнала — без путей: корреляция по типу и inode
+// (исключение — маркеры переживания правки surviving_edit_* в logger'е:
+// путь по требованию учёта, change cfapi-surviving-edit).
 package cfprovider
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -71,7 +74,12 @@ const (
 	cntUnknown
 	cntInvalid   // невалидные пути событий
 	cntRootMoved // DIR_DELETED пути "/" (design.md D6)
-	cntOutOfSync // skip: запись вне in-sync
+	cntOutOfSync // skip: запись вне in-sync (инкремент — FILE_WRITTEN: отказ конфликтной копии)
+	// Пережившая правка (change cfapi-surviving-edit): серверное удаление/
+	// переименование dirty-записи — правка побеждает, выгрузка поставлена
+	// (наблюдаемость цикла восстановления записи).
+	cntSurvivedDelete
+	cntSurvivedRename
 	cntReconnects
 	// Счётчики согласования обхода с применителем (design.md D15, задача
 	// 7.1): пропуск мутации walk по журналу касаний, предохранитель
@@ -80,6 +88,14 @@ const (
 	cntWalkSkippedTouched
 	cntStaleListing
 	cntWalkTouchOverflow
+	// Подозрение нетрекнутой локальной правки (change
+	// cfapi-offline-edit-startup-reconcile, задача 3.2): detected —
+	// детекции детекторов (H1/H2/H3/H4); conflict — исходы арбитража
+	// гейта «конфликтная копия»; upload — исходы «сброс + выгрузка»
+	// (equal+признак; diverged считается прежней статистикой гейта).
+	cntSuspectDetected
+	cntSuspectConflict
+	cntSuspectUpload
 	evCountLast
 )
 
@@ -155,11 +171,7 @@ func (e *Events) startApplier(ctx context.Context) {
 	}()
 	go func() {
 		defer close(e.applyStop)
-		poll := e.cfg.DeferredPoll
-		if poll <= 0 {
-			poll = DefaultEventsConfig().DeferredPoll
-		}
-		ticker := time.NewTicker(poll)
+		ticker := time.NewTicker(e.deferTick())
 		defer ticker.Stop()
 		for {
 			select {
@@ -197,21 +209,88 @@ func (e *Events) applyItem(ctx context.Context, it eventsBufferItem) {
 }
 
 // applyWatchEvent — точка применения события с журналом касаний (design.md
-// D15, задача 7.1): после исполненной мутации путь события (и старый путь
-// переносов) пишется в журнал касаний, пока идёт обход — walk пропустит
-// свои мутации этих путей по снимку seq. Вне обхода add — no-op (журнал
-// пуст). Сама таблица мутаций — dispatchWatchEvent (без изменений).
+// D15, задача 7.1; fix-cfapi-events-echo-identity D3): путь события (и
+// старый путь переносов) пишется в журнал касаний ДО начала мутации —
+// сверка, увидевшая промежуточное состояние мутации («файл снят, индекс
+// ещё нет»), пропустит путь; после исполненной мутации касание повторяется.
+// Вне обхода add — no-op (журнал пуст). Здесь же окно супрессии
+// самособытий переводставляется от ЗАВЕРШЕНИЯ мутации (rearmSelfEvents).
+// Сама таблица мутаций — dispatchWatchEvent (без изменений).
+// selfMutationFacts — фактический исход мутации применителя для завершения
+// записи реестра собственных мутаций (change fix-cfapi-self-event-identity
+// 4.1): обработчики собирают их ПОСЛЕ syscall'ов, rearmSelfEvents завершает
+// записи при verdictApplied (в той же точке, где перевставляется окно
+// супрессии). removed — мутация удалила объект по пути; placedID/placed —
+// размещённый объект и его идентичность (identity события/записи).
+type selfMutationFacts struct {
+	removed  bool
+	placedID uint64
+	placed   bool
+}
+
+// setMutFacts — записать факты исхода по пути (lower ключ; вызывается
+// обработчиком после syscall'ов успешной ветки).
+func (e *Events) setMutFacts(rel string, facts selfMutationFacts) {
+	e.mutFacts[strings.ToLower(rel)] = facts
+}
+
+// clearMutFacts — сбросить факты предыдущего события (verdictSkipped/
+// deferred не завершают записи — факты не должны протекать в следующее).
+func (e *Events) clearMutFacts() {
+	for k := range e.mutFacts {
+		delete(e.mutFacts, k)
+	}
+}
+
 func (e *Events) applyWatchEvent(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	start := e.nowFn()
+	e.clearMutFacts() // факты отказной ветки прошлого события не протекают
+	e.touchRecord(ev) // касание ДО мутации (fix-cfapi-events-echo-identity D3)
 	verdict := e.dispatchWatchEvent(ctx, ev)
 	// Метрики применителя (design.md D19, задача 9.1): длительность и исход
 	// с метками типа и вердикта — без путей; вид над учётом вердиктов.
 	eventsApplySeconds.Observe(e.nowFn().Sub(start).Seconds())
 	eventsAppliedTotal.WithLabelValues(eventTypeToken(ev.GetType()), verdictToken(verdict)).Inc()
 	if verdict == verdictApplied {
+		e.rearmSelfEvents(ev) // окно супрессии — от ЗАВЕРШЕНИЯ мутации
 		e.touchRecord(ev)
 	}
 	return verdict
+}
+
+// rearmSelfEvents — перевставить окно супрессии самособытий на все
+// затронутые мутацией пути (fix-cfapi-events-echo-identity D3): окно
+// отсчитывается от завершения мутации применителя, а не только от её
+// начала — эхо watcher'а приходит ПОСЛЕ мутации и должно попасть в окно
+// при любой длительности мутации. Здесь же (change
+// fix-cfapi-self-event-identity 4.1) завершаются записи реестра собственных
+// мутаций фактическим исходом, собранным обработчиками (selfMutationFacts):
+// та же точка, где перевставляется окно (спека «Инварианты применителя»);
+// фактов нет (сигнальные ветки verdictApplied без мутаций — suspect,
+// постановка выгрузки) — записи нет, завершать нечего.
+func (e *Events) rearmSelfEvents(ev *pb.WatchEvent) {
+	if rel, ok := eventPathOf(ev.GetPath()); ok {
+		e.p.markSelfEvent(strings.ToLower(rel))
+		e.settleMutFact(rel)
+	}
+	if old := ev.GetOldPath(); old != "" {
+		if oldRel, ok := eventPathOf(old); ok {
+			e.p.markSelfEvent(strings.ToLower(oldRel))
+			e.settleMutFact(oldRel)
+		}
+	}
+}
+
+// settleMutFact — завершить запись реестра по пути собранными фактами
+// (change fix-cfapi-self-event-identity 4.1); фактов нет — записей нет.
+func (e *Events) settleMutFact(rel string) {
+	key := strings.ToLower(rel)
+	facts, ok := e.mutFacts[key]
+	if !ok {
+		return
+	}
+	delete(e.mutFacts, key)
+	e.p.settleSelfMutation(rel, facts.removed, facts.placedID, facts.placed)
 }
 
 // touchRecord — записать мутированные пути события в журнал касаний.
@@ -417,9 +496,12 @@ func (e *Events) journalHoldsUnder(rel string) bool {
 	return e.p.journal != nil && e.p.journal.HasOpsUnder(rel)
 }
 
-// deferEvent — снять событие в отложенные (design.md D12): ключ lower(path),
-// новое заменяет старое; срок по причине (busy 60с, journal 600с). Курсор
-// при этом НЕ удерживается (позиция сообщена в обычном порядке).
+// deferEvent — снять событие в отложенные (design.md D12; нарастающая пауза
+// fix-cfapi-events-v02-semantics 7.1 — решение владельца № 4): ключ
+// lower(path), первое отложение — пауза DeferTick (1с), повтор той же записи
+// — удвоенная до DeferRetryMax (32с), новое событие с тем же ключом —
+// пауза сброшена; срок 60с для busy и для journal. Курсор при этом НЕ
+// удерживается (позиция сообщена в обычном порядке).
 func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -431,7 +513,7 @@ func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 		ttl = e.cfg.JournalDeferTTL
 	}
 	if ttl <= 0 {
-		ttl = DefaultEventsConfig().BusyDeferTTL
+		ttl = DefaultEventsConfig().JournalDeferTTL
 	}
 	if !e.defq.put(deferredEvent{
 		typ:    eventTypeToken(ev.GetType()),
@@ -439,9 +521,8 @@ func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 		low:    strings.ToLower(rel),
 		ino:    ev.GetInode(),
 		reason: reason,
-		until:  time.Now().Add(ttl),
 		ev:     ev,
-	}) {
+	}, e.nowFn(), ttl, e.deferTick(), e.deferRetryMax()) {
 		e.incCounter(cntDeferDropped)
 		logger.Warnf("events apply %s: deferred queue overflow; skipped (inode %d)", eventTypeToken(ev.GetType()), ev.GetInode())
 		return verdictSkipped
@@ -452,6 +533,24 @@ func (e *Events) deferEvent(ev *pb.WatchEvent, reason string) applyVerdict {
 		e.incCounter(cntJournal)
 	}
 	return verdictDeferred
+}
+
+// deferTick — базовый тик применителя и первая пауза повтора отложенных
+// (P-значение); неположительное лечится дефолтом (конвенция Run).
+func (e *Events) deferTick() time.Duration {
+	if e.cfg.DeferTick <= 0 {
+		return DefaultEventsConfig().DeferTick
+	}
+	return e.cfg.DeferTick
+}
+
+// deferRetryMax — потолок паузы повтора отложенных (P-значение);
+// неположительное лечится дефолтом.
+func (e *Events) deferRetryMax() time.Duration {
+	if e.cfg.DeferRetryMax <= 0 {
+		return DefaultEventsConfig().DeferRetryMax
+	}
+	return e.cfg.DeferRetryMax
 }
 
 // lookupBackendEntry — Lookup записи меты по родителю/имени (design.md D12
@@ -494,10 +593,11 @@ func metaEventOf(ev *pb.WatchEvent, en BackendEntry) *pb.WatchEvent {
 }
 
 // retryDeferred — один проход опроса отложенных (вызывается применителем
-// раз в cfg.DeferredPoll): истёкшие снимаются с Warn и счётчиком;
-// освободившиеся — перечитываются из меты и применяются (design.md D12).
+// раз в cfg.DeferTick): истёкшие снимаются с Warn и счётчиком; не дозревшие
+// до retryAt ждут следующего тика; освободившиеся — перечитываются из меты
+// и применяются (design.md D12).
 func (e *Events) retryDeferred(ctx context.Context) {
-	now := time.Now()
+	now := e.nowFn()
 	for _, d := range e.defq.snapshot() {
 		if ctx.Err() != nil {
 			return
@@ -508,6 +608,9 @@ func (e *Events) retryDeferred(ctx context.Context) {
 				logger.Warnf("events apply %s: deferred %s expired; skipped (inode %d)", d.typ, d.reason, d.ino)
 			}
 			continue
+		}
+		if d.retryAt.After(now) {
+			continue // пауза повтора ещё не истекла (нарастающая пауза — 7.1)
 		}
 		if d.reason == deferReasonJournal && e.journalHolds(d.path) {
 			continue // операция журнала ещё в работе — ждём дальше
@@ -553,12 +656,22 @@ func (e *Events) retryDeferredItem(ctx context.Context, d deferredEvent) {
 	}
 }
 
-// applyFileWritten — FILE_WRITTEN по таблице design.md D4: записи нет или
-// inode другой → как FILE_CREATED; plain/foreign/unknown → конфликт;
-// pinned → skip; вне in-sync → skip; журнал → отложить; размер и mtime в
-// допуске → без действий; иначе markSelfEvent → Update(VerifyInSync|
-// Dehydrate) → InvalidateAttr. Расхождение размера при mtime в допуске и
-// mtime события старше локального — расхождение (применяется).
+// applyFileWritten — FILE_WRITTEN по таблице design.md D1 (v0.2): записи
+// нет или inode другой → как FILE_CREATED; plain/foreign/unknown →
+// конфликт; журнал → отложить; файл исчез → как FILE_CREATED; версии равны
+// (size совпадает, mtime в допуске) → без действий — сравнение ДО ветки
+// правок (design.md D1: иначе эхо собственной выгрузки создавало бы
+// конфликтную копию самого себя); правленная запись (вне in-sync) →
+// конфликтная копия + создание записи версии события (pinned уходит с
+// копией — решение владельца № 6); признак нетрекнутой локальной правки —
+// задача выгрузки без Update (H4, change
+// cfapi-offline-edit-startup-reconcile: ревалидация затёрла бы правку,
+// арбитраж — гейт воркера); иначе — обновление: markSelfEvent →
+// Update(VerifyInSync|Dehydrate), для pinned — с сохранением pin и
+// гидрацией (резерв спайка 5.2 — revalidatePlaceholder), затем
+// InvalidateAttr. Расхождение размера при mtime в допуске и mtime события
+// старше локального — расхождение (применяется). Счётчик pinned —
+// обновлённые pinned-записи.
 func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -587,16 +700,6 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_WRITTEN: %s record; conflict, skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned {
-		e.incCounter(cntPinned)
-		logger.Warnf("events apply FILE_WRITTEN: pinned; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
-	if !st.inSync {
-		e.incCounter(cntOutOfSync)
-		logger.Warnf("events apply FILE_WRITTEN: out-of-sync; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
 	if e.journalHolds(rel) {
 		return e.deferEvent(ev, deferReasonJournal)
 	}
@@ -615,20 +718,60 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 		return verdictSkipped
 	}
 	// «не новее → нет действий» = размер и mtime совпадают в допуске
-	// (уточнение design.md D4); любое расхождение применяется.
+	// (уточнение design.md D4); любое расхождение применяется. Проверка ДО
+	// ветки правок (design.md D1): эхо собственной выгрузки — без действий.
 	evMtime := time.Unix(0, ev.GetMtimeNs())
 	slack := e.cfg.MtimeSlack
 	if size == entry.Size && !mtime.Before(evMtime.Add(-slack)) && !mtime.After(evMtime.Add(slack)) {
 		e.incCounter(cntNoop)
 		return verdictNoop
 	}
-	// Ревалидация как walk fresh: супрессия ДО Update обязательна (сбой
-	// Update или снятие in-sync фильтром иначе родили бы выгрузку
-	// устаревшего контента поверх новой версии backend).
-	e.p.markSelfEvent(strings.ToLower(rel))
-	if err := e.p.store.Update(local, makeFsMetadata(entry), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate); err != nil {
+	// Сброс окон агрегации fetch (change add-fetch-aggregator, design.md D11):
+	// событие дошло сюда только при расхождении с версией события — ниже
+	// контент записи backend заменяется; окна файла с прежним содержимым
+	// устаревают. Ложный сброс (skip-ветка) стоит одного re-open ~70 мс.
+	if e.p.fetchAgg != nil {
+		e.p.fetchAgg.resetByIno(ev.GetInode())
+	}
+	if !st.inSync {
+		// правленная запись: конфликтная копия (pinned уходит с ней —
+		// решение № 6), затем создание записи версии события
+		parentRel, _ := splitEventPath(rel)
+		if _, ok := e.makeConflictCopy(parentRel, rel, local, mtime); !ok {
+			e.incCounter(cntOutOfSync)
+			logger.Warnf("events apply FILE_WRITTEN: conflict copy failed; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		// имя свободно; индекс освобождается ДО создания (сбой создания не
+		// оставляет мёртвую запись — рекреация следующим событием/walk)
+		if err := e.p.idx.Delete(ev.GetInode()); err != nil {
+			logger.Warnf("events apply FILE_WRITTEN: index delete failed: %v", err)
+		}
+		return e.createRecord(ctx, parentRel, rel, local, entry)
+	}
+	// Подозрение нетрекнутой локальной правки (change
+	// cfapi-offline-edit-startup-reconcile, H4): in-sync залип (VerifyInSync
+	// прошёл бы), но фильтр несёт грязные байты — ревалидация затёрла бы
+	// локальную правку удалённым обновлением (онлайн-класс «проглоченной
+	// правки», R9 12.12). Update не выполняется (и markSelfEvent не нужен —
+	// мутации нет): задача выгрузки, арбитраж исхода — гейт воркера
+	// ([suspect_arbitrated]).
+	if isUntrackedLocalEdit(st.inSync, st.modified) {
+		e.incCounter(cntSuspectDetected)
+		logger.Warnf("events apply FILE_WRITTEN: %s: untracked local edit; upload queued, update skipped (inode %d)", rel, ev.GetInode())
+		e.p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+		return verdictSkipped
+	}
+	// Обновление до версии события (pinned — с сохранением pin и гидрацией,
+	// резерв спайка 5.2): супрессия ДО Update обязательна (сбой Update или
+	// снятие in-sync фильтром иначе родили бы выгрузку устаревшего контента
+	// поверх новой версии backend).
+	if err := e.p.revalidatePlaceholder(entry, rel, local, st.pinned); err != nil {
 		logger.Warnf("events apply FILE_WRITTEN: update failed; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
+	}
+	if st.pinned {
+		e.incCounter(cntPinned) // обновлённые pinned-записи (решение № 2)
 	}
 	// Видимость в проводнике (design.md D22, best-effort): Update —
 	// CfUpdatePlaceholder, метаданные изменились БЕЗ файлового события —
@@ -647,14 +790,99 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 	return verdictApplied
 }
 
-// applyFileCreated — FILE_CREATED по таблице design.md D4. Операция журнала
-// на путь откладывает событие до её исполнения (спека «Операция журнала на
-// имя»: после — состояние записи из меты). Имя свободно → createEntry
-// (identity = inode, MARK_IN_SYNC|DEHYDRATE — как walk; примитив сам ставит
-// супрессию на путь); plain/foreign/unknown → конфликт; own с тем же inode
-// → без действий; own с другим inode у чистого старого → identity-first
-// замена (удалить старый файл → индекс, создать новый); в остальных
-// состояниях → конфликт.
+// revalidatePlaceholder — ревалидация плейсхолдера до версии записи hub
+// entry (общий хелпер применителя FILE_WRITTEN и сверке свежести —
+// design.md D3/D6): супрессия собственного события ДО Update (сбой на
+// середине иначе родил бы выгрузку устаревшего контента поверх новой
+// версии backend), затем Update(size/mtime, VerifyInSync|Dehydrate).
+//
+// Pinned (решение владельца № 2 — копия актуальна и доступна офлайн):
+// ОБЯЗАТЕЛЬНЫЙ резерв по спайку 5.2 (tasks.md §5) — Update с DEHYDRATE на
+// pinned платформа ОТКЛОНЯЕТ (0x80070188 «cannot be performed on pinned
+// cloud files»), поэтому: unpin → Update → re-pin → гидрация. Гидрация —
+// ЯВНАЯ, платформой (change add-explicit-self-hydration, спека «Явная
+// гидратация pinned-плейсхолдеров движком»): store.Hydrate выпускает
+// CfHydratePlaceholder на [0, размер плейсхолдера) поддиапазонами с сессией
+// widening'а (hydration.go); историческая гидрация чтением (os.ReadFile —
+// FETCH_DATA по 4096 байт, ~12 КиБ/с; отклонение по спайку 5.2(3)) заменена.
+// Сбой unpin — отказ без мутаций (ошибка возвратом); сбой Update —
+// восстановление pin и отказ; сбои re-pin/гидрации — обновление остаётся
+// (Warn), требование сформулировано по результату (pinned + данные новой
+// версии локально).
+func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, pinned bool) error {
+	p.markSelfEvent(strings.ToLower(rel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.2/4.3 — общий хелпер применителя и сверки свежести):
+	// in-place ревалидация — размещающая мутация с НЕИЗМЕННОЙ идентичностью
+	// (placedID = inode записи hub); завершается фактическим исходом Update.
+	p.markSelfMutation(rel, 0, 0)
+	// Шаги цепочки — записи REVALIDATE (change add-fetch-diagnostics,
+	// design.md D7, задача 4.1): по порядку относительно FETCH_CANCEL/
+	// FETCH_JOB видно, кто ведёт ретрай-цикл гидрации — движок или фильтр.
+	if pinned {
+		if err := p.store.SetPinState(local, cfapi.PinStateUnpinned, cfapi.SetPinFlagNone); err != nil {
+			logRevalidateStep(entry.Inode, "unpin", entry.Size, err)
+			p.settleSelfMutation(rel, false, 0, false)
+			return fmt.Errorf("unpin: %w", err)
+		}
+		logRevalidateStep(entry.Inode, "unpin", entry.Size, nil)
+	}
+	uerr := p.store.Update(local, makeFsMetadata(entry), cfapi.UpdateFlagVerifyInSync|cfapi.UpdateFlagDehydrate)
+	if uerr != nil {
+		logRevalidateStep(entry.Inode, "update", entry.Size, uerr)
+		if pinned {
+			// обновление не состоялось — вернуть запись в исходное состояние
+			if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
+				logger.Warnf("revalidate: re-pin after failed update: %v", rerr)
+			}
+		}
+		p.settleSelfMutation(rel, false, 0, false)
+		return fmt.Errorf("update: %w", uerr)
+	}
+	logRevalidateStep(entry.Inode, "update", entry.Size, nil)
+	p.settleSelfMutation(rel, false, entry.Inode, true)
+	if pinned {
+		if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
+			logRevalidateStep(entry.Inode, "repin", entry.Size, rerr)
+			logger.Warnf("revalidate: re-pin failed (update kept): %v", rerr)
+		} else {
+			logRevalidateStep(entry.Inode, "repin", entry.Size, nil)
+		}
+		// Явная гидратация (change add-explicit-self-hydration, спека
+		// «Явная гидратация pinned-плейсхолдеров движком»): begin/end вокруг
+		// store.Hydrate (design.md D7) — CfHydratePlaceholder на
+		// [0, placeholderSize) поддиапазонами (hydration.go), чтения через
+		// sync root нет. Контекста у пути нет, deadline=none; «прочитано» —
+		// размер записи при успехе (данные валидны — fetch'ей нет), 0 при
+		// ошибке.
+		hydrateStart := time.Now()
+		logRevalidateHydrateBegin(entry.Inode, entry.Size, false, 0)
+		herr := p.store.Hydrate(local)
+		hRead := entry.Size
+		if herr != nil {
+			hRead = 0
+		}
+		logRevalidateHydrateEnd(entry.Inode, entry.Size, false, 0, hRead, time.Since(hydrateStart), herr)
+		if herr != nil {
+			// обновление состоялось; офлайн-данные появятся при следующем
+			// обращении (Warn без отмены обновления)
+			logger.Warnf("revalidate: pinned re-hydration failed (update kept): %v", herr)
+		}
+	}
+	return nil
+}
+
+// applyFileCreated — FILE_CREATED по таблице design.md D1 (v0.2). Операция
+// журнала на путь откладывает событие до её исполнения (спека «Операция
+// журнала на имя»: после — состояние записи из меты). Имя свободно →
+// createEntry (identity = inode, MARK_IN_SYNC|DEHYDRATE — как walk;
+// примитив сам ставит супрессию на путь); plain/foreign/unknown → конфликт;
+// own с тем же inode → без действий; own с другим inode у чистого старого
+// (in-sync, pinned или нет — решение владельца № 1) → identity-first
+// замена (удалить старый файл → индекс, создать новый); старый с правками
+// → конфликтная копия старой записи (makeConflictCopy), затем та же
+// замена; отказ копии — конфликт без мутаций; в остальных состояниях →
+// конфликт.
 func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -691,14 +919,33 @@ func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyV
 			logger.Warnf("events apply FILE_CREATED: %s record; conflict, skipped (inode %d)", st.identity, ev.GetInode())
 			return verdictSkipped
 		}
-		if st.pinned || !st.inSync {
-			// замена допустима только у чистого старого (in-sync, не pinned)
-			e.incCounter(cntConflict)
-			logger.Warnf("events apply FILE_CREATED: old record pinned or edited; conflict, skipped (inode %d)", ev.GetInode())
-			return verdictSkipped
+		if !st.inSync {
+			// старый с правками: конфликтная копия, затем та же замена
+			// (решение владельца № 5); mtime копии — локальное время
+			// модификации правленной записи
+			_, mtime, _, serr := e.p.store.StatOf(local)
+			if serr != nil {
+				logger.Warnf("events apply FILE_CREATED: local state unavailable; conflict, skipped (inode %d)", ev.GetInode())
+				e.incCounter(cntConflict)
+				return verdictSkipped
+			}
+			if _, ok := e.makeConflictCopy(parentRel, rel, local, mtime); !ok {
+				e.incCounter(cntConflict)
+				logger.Warnf("events apply FILE_CREATED: conflict copy failed; conflict without mutations, skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			}
+			if err := e.p.idx.Delete(ino); err != nil {
+				logger.Warnf("events apply FILE_CREATED: index delete failed: %v", err)
+			}
+			return e.createRecord(ctx, parentRel, rel, local, entry)
 		}
-		// identity-first замена: удалить старый (файл → индекс), создать новый
+		// identity-first замена чистого старого (pinned не защищает —
+		// решение владельца № 1): удалить старый (файл → индекс), создать новый.
+		// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+		// tasks 4.1/4.2): removedID — идентичность удаляемого старого, одно
+		// эхо REMOVED; завершение — по фактам после createRecord (rearm).
 		e.p.markSelfEvent(strings.ToLower(rel))
+		e.p.markSelfMutation(rel, ino, 1)
 		if err := e.p.remover.Remove(local); err != nil && !os.IsNotExist(err) {
 			if isSharingViolation(err) {
 				return e.deferEvent(ev, deferReasonBusy)
@@ -709,7 +956,13 @@ func (e *Events) applyFileCreated(ctx context.Context, ev *pb.WatchEvent) applyV
 		if err := e.p.idx.Delete(ino); err != nil {
 			logger.Warnf("events apply FILE_CREATED: index delete failed: %v", err)
 		}
-		return e.createRecord(ctx, parentRel, rel, local, entry)
+		v := e.createRecord(ctx, parentRel, rel, local, entry)
+		if v == verdictApplied {
+			// Старый удалён (нашим Remove — не not-exist), новый размещён
+			// createEntry'ем с идентичностью события.
+			e.setMutFacts(rel, selfMutationFacts{removed: true, placedID: ev.GetInode(), placed: true})
+		}
+		return v
 	}
 }
 
@@ -742,12 +995,16 @@ func (e *Events) createRecord(ctx context.Context, parentRel, rel, local string,
 	}
 }
 
-// applyFileDeleted — FILE_DELETED по таблице design.md D4: записи нет →
-// без действий; own in-sync, не pinned, без журнала → markSelfEvent →
-// удалить файл → удалить запись индекса → InvalidateEntry; правки/pinned/
-// журнал/plain/foreign → skip + Warn; busy → отложить. Файл удаляется
-// раньше записи индекса (design.md D3: сбой между шагами оставляет запись
-// индекса без файла — её уберёт очередь удаления при следующей сверке).
+// applyFileDeleted — FILE_DELETED по таблице design.md D4 (в редакции B0
+// v0.2: pinned не защищает чистую запись — решение владельца № 1): записи
+// нет → без действий; own in-sync (pinned или нет) без журнала →
+// markSelfEvent → удалить файл → удалить запись индекса → InvalidateEntry;
+// правка (вне in-sync) → правка побеждает: файл остаётся, выгрузка
+// поставлена по текущему пути + счётчик и маркер surviving_edit_delete
+// (change cfapi-surviving-edit); журнал/plain/foreign → skip + Warn;
+// busy → отложить. Файл удаляется раньше записи индекса (design.md D3:
+// сбой между шагами оставляет запись индекса без файла — её уберёт очередь
+// удаления при следующей сверке).
 func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	rel, ok := eventPathOf(ev.GetPath())
 	if !ok {
@@ -759,6 +1016,21 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 		e.incCounter(cntNoop)
 		return verdictNoop // записи нет — без действий
 	}
+	// Identity-first (fix-cfapi-events-echo-identity D5): inode события
+	// ненулевой и отличен от inode записи — по пути находится другой файл,
+	// событие относится к записи, которой здесь нет. Нулевой inode
+	// (синтетика границы) — прежнее поведение по пути.
+	if ev.GetInode() != 0 && ev.GetInode() != ino {
+		e.incCounter(cntConflict)
+		logger.Warnf("events apply FILE_DELETED: path holds another identity; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
+	// Сброс окон агрегации fetch (change add-fetch-aggregator, design.md D11):
+	// файл удаляется/заменяется ниже (включая surviving-edit — контент
+	// меняется довыгрузкой); окна с прежним содержимым устаревают.
+	if e.p.fetchAgg != nil {
+		e.p.fetchAgg.resetByIno(ev.GetInode())
+	}
 	local := localJoin(e.p.root, rel)
 	parentRel, name := splitEventPath(rel)
 	parentIno := e.parentInoOf(ctx, parentRel) // до мутации (design.md D6)
@@ -768,45 +1040,83 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned {
-		e.incCounter(cntPinned)
-		logger.Warnf("events apply FILE_DELETED: pinned; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
 	if !st.inSync {
-		e.incCounter(cntOutOfSync)
-		logger.Warnf("events apply FILE_DELETED: out-of-sync; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
+		// Правка побеждает удаление (change cfapi-surviving-edit, решение
+		// владельца 11.12: довыгрузка пережившей правки — приоритет над
+		// skip-веткой применителя): файл остаётся на диске, выгрузка
+		// ставится по текущему пути — запись backend возникает снова, после
+		// выгрузки файл in-sync. Конфликтная копия при удалении не
+		// создаётся (решение владельца № 4). Постановка — journalAdd-форма;
+		// HasPending и дедупликация журнала (ключ Type+lower(Path))
+		// гардируют дубли. verdictApplied: событие доведено до разрешающего
+		// действия — постановки выгрузки (локальных мутаций применитель не
+		// делает, skip-исхода нет); исполнение — штатный конвейер runIngest:
+		// dirty-плейсхолдер, state query успешен → not-in-sync → upload
+		// (skip-гейт skipKnownUnchanged не задействован — файл остаётся
+		// плейсхолдером, NOT_A_CLOUD_FILE не возникает).
+		if e.p.journal == nil || !e.p.journal.HasPending(OpUpload, rel) {
+			e.p.journalAdd(JournalOp{Type: OpUpload, Path: rel})
+		}
+		e.incCounter(cntSurvivedDelete)
+		logger.Infof("events apply FILE_DELETED: surviving edit; upload queued [surviving_edit_delete] %s (inode %d)", rel, ev.GetInode())
+		return verdictApplied
 	}
 	if e.journalHolds(rel) {
 		logger.Warnf("events apply FILE_DELETED: journal operation pending; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
 	}
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2): removedID — идентичность удаляемой записи, одно эхо
+	// REMOVED (watcher); NOTIFY_DELETE-эхо опознаётся по identity.
 	e.p.markSelfEvent(strings.ToLower(rel))
+	e.p.markSelfMutation(rel, ino, 1)
+	removedByUs := false
 	if err := e.p.remover.Remove(local); err != nil {
 		if os.IsNotExist(err) {
-			// файла уже нет (пользователь удалил) — доводим индекс до диска
+			// файла уже нет (пользователь удалил) — доводим индекс до диска;
+			// удаление не наше — счётчик эхо завершением обнуляется
 		} else if isSharingViolation(err) {
 			return e.deferEvent(ev, deferReasonBusy)
 		} else {
 			logger.Warnf("events apply FILE_DELETED: remove failed; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
+	} else {
+		removedByUs = true
 	}
 	if err := e.p.idx.Delete(ino); err != nil {
 		logger.Warnf("events apply FILE_DELETED: index delete failed: %v", err)
 	}
 	e.invalidateEntry(parentIno, name)
+	e.setMutFacts(rel, selfMutationFacts{removed: removedByUs})
 	e.incCounter(cntApplied)
 	return verdictApplied
 }
 
-// applyFileRenamed — FILE_RENAMED по таблице design.md D4: old_path пуст
-// или записи по old_path нет → как FILE_CREATED(new_path); новое имя
-// занято, журнал на старом или новом, старый pinned/вне in-sync → skip +
-// Warn (запись остаётся на старом пути); иначе markSelfEvent на оба пути →
-// os.Rename (identity сохраняется) → indexAfterBackendRename → инвалидация
-// обоих входов и атрибута; busy → отложить.
+// applyFileRenamed — FILE_RENAMED по таблице design.md D1 (в редакции B0
+// v0.2 — fix-cfapi-events-v02-semantics 4.1: чистый pinned источник
+// переносится — решение владельца № 1; правленый источник — skip, остаётся
+// на старом пути — решение № 4; правленая цель — конфликтная копия цели,
+// затем перенос — решение № 5, без исключения для pinned: pin уходит с
+// копией — решение № 6; pinned не препятствует чистой цели — решение № 1).
+// ПОРЯДОК ПРОВЕРОК — identity-first (fix-cfapi-events-echo-identity D5–D7,
+// ниже до гейтов skip): old_path пуст, записи по old_path нет или её inode
+// отличен от ненулевого inode события → как FILE_CREATED(new_path)
+// (identity-first: по старому пути другой файл — перенести нечего); затем
+// skip-гейты и ветки таблицы: журнал на старом или новом → skip + Warn;
+// источник
+// вне in-sync → правка побеждает, сплит по именам: файл остаётся на старом
+// пути, выгрузка ставится по нему + счётчик и маркер surviving_edit_rename
+// (change cfapi-surviving-edit); новое имя занято plain/foreign/журналом →
+// skip + Warn + счётчик; занято
+// правленой own-целью (вне in-sync) → конфликтная копия цели
+// (makeConflictCopy; отказ — конфликт без мутаций) и перенос; занято
+// чистым own-плейсхолдером (in-sync, pinned или нет — призрак) → цель
+// удаляется (файл → индекс; busy — отложить) и перенос выполняется; иначе
+// markSelfEvent на оба пути, markSelfRename пары ДО os.Rename (эхо
+// опознаётся по паре), os.Rename (identity сохраняется), восстановление
+// in-sync записи, indexAfterBackendRename → инвалидация обоих входов и
+// атрибута; busy → отложить.
 func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	newRel, ok := eventPathOf(ev.GetPath())
 	oldRel, oldOK := eventPathOf(ev.GetOldPath())
@@ -817,8 +1127,12 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 	if ev.GetOldPath() == "" || !oldOK {
 		return e.applyFileCreated(ctx, ev) // старого нет — как FILE_CREATED
 	}
+	// Identity-first (fix-cfapi-events-echo-identity D5): записи по старому
+	// пути нет или её inode отличен от ненулевого inode события — перенести
+	// нечего, применяем как FILE_CREATED с путём N (нулевой inode события —
+	// прежнее поведение по пути).
 	oldIno, known := e.p.idx.LookupPath(oldRel)
-	if !known {
+	if !known || (ev.GetInode() != 0 && ev.GetInode() != oldIno) {
 		return e.applyFileCreated(ctx, ev)
 	}
 	newLocal := localJoin(e.p.root, newRel)
@@ -829,16 +1143,10 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 	oldParentRel, _ := splitEventPath(oldRel)
 	newParentIno := e.parentInoOf(ctx, newParentRel) // до мутации
 	oldParentIno := e.parentInoOf(ctx, oldParentRel)
-	// Гейты skip + Warn: новое имя занято (запись индекса или локальная
-	// запись), журнал на любом из путей, старый pinned/вне in-sync.
-	if _, occupied := e.p.idx.LookupPath(newRel); occupied {
-		logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
-	if exists, _, err := e.p.store.StateOf(newLocal); err == nil && exists {
-		logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
+	// Гейты skip + Warn (спека: вторая проверка — до решения о занятой
+	// цели): журнал на любом из путей, источник вне in-sync. Pinned источник
+	// переносится наравне с чистым (fix-cfapi-events-v02-semantics 4.1 —
+	// решение владельца № 1).
 	if e.journalHolds(oldRel) || e.journalHolds(newRel) {
 		logger.Warnf("events apply FILE_RENAMED: journal operation pending; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
@@ -848,18 +1156,131 @@ func (e *Events) applyFileRenamed(ctx context.Context, ev *pb.WatchEvent) applyV
 		logger.Warnf("events apply FILE_RENAMED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned || !st.inSync {
-		logger.Warnf("events apply FILE_RENAMED: source pinned or edited; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
+	if !st.inSync {
+		// Правка побеждает переименование — сплит по именам (change
+		// cfapi-surviving-edit, решение владельца 11.12 — приоритет над
+		// skip-веткой): правленый источник остаётся на СТАРОМ пути и
+		// довыгружается туда — на сервере существуют обе записи (прежнее
+		// имя с правкой, новое — версия без правки), без потери и
+		// перезаписи. Следование переименованию (перенацеливание отложенной
+		// выгрузки на новый путь) — follow-up. Постановка — journalAdd-форма,
+		// дедупликация журнала (ключ Type+lower(Path)) гардирует дубли
+		// (гейт журнала выше и так снимает события на путь с ожидающей
+		// операцией — до этой ветки дубликаты постановки не доходят).
+		// Вердикт — как в ветке переживания удаления (см. applyFileDeleted).
+		e.p.journalAdd(JournalOp{Type: OpUpload, Path: oldRel})
+		e.incCounter(cntSurvivedRename)
+		logger.Infof("events apply FILE_RENAMED: surviving edit; upload queued [surviving_edit_rename] %s (inode %d)", oldRel, ev.GetInode())
+		return verdictApplied
+	}
+	// Занятое имя (fix-cfapi-events-echo-identity D6 в редакции B0 v0.2 —
+	// fix-cfapi-events-v02-semantics 4.1): правленая own-цель (вне in-sync;
+	// pinned или нет — pin уходит с копией, решение владельца № 6) —
+	// конфликтная копия цели (makeConflictCopy; решение № 5), затем перенос;
+	// чистая own-цель (in-sync, pinned или нет — решение владельца № 1, без
+	// операций журнала) — призрак: записи с этим именем на сервере больше
+	// нет — удаляется (файл → индекс; busy — отложить) и перенос
+	// выполняется. Прочая занятая цель (plain, foreign, журнал) — skip +
+	// Warn + счётчик конфликтов (отказ копии правленой цели — тоже конфликт
+	// без мутаций). removedTarget — факт удаления цели нашими руками (для
+	// фактов реестра собственных мутаций после переноса).
+	removedTarget := false
+	if tIno, occupied := e.p.idx.LookupPath(newRel); occupied {
+		tst := e.p.localPlaceholderState(newLocal, tIno)
+		if tst.identity != identityOwn || e.journalHolds(newRel) {
+			e.incCounter(cntConflict)
+			logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		if !tst.inSync {
+			// правленая цель: конфликтная копия цели (правки не теряются,
+			// rename переносит pin вместе с файлом; отказ Revert — резерв
+			// copyAsPlainFile), затем перенос; mtime копии — локальное
+			// время модификации цели
+			_, tMtime, _, serr := e.p.store.StatOf(newLocal)
+			if serr != nil {
+				e.incCounter(cntConflict)
+				logger.Warnf("events apply FILE_RENAMED: target state unavailable; skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			}
+			if _, ok := e.makeConflictCopy(newParentRel, newRel, newLocal, tMtime); !ok {
+				e.incCounter(cntConflict)
+				logger.Warnf("events apply FILE_RENAMED: target conflict copy failed; skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			}
+			if err := e.p.idx.Delete(tIno); err != nil {
+				logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
+			}
+		} else {
+			// чистая цель (pinned или нет): удалить (файл → индекс).
+			// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+			// tasks 4.1/4.2): removedID — идентичность удаляемой цели, одно
+			// эхо REMOVED; завершение записи нового пути — по фактам после
+			// переноса (rearm: removedID цели + placedID источника).
+			removedTarget = false
+			e.p.markSelfEvent(strings.ToLower(newRel))
+			e.p.markSelfMutation(newRel, tIno, 1)
+			if err := e.p.remover.Remove(newLocal); err != nil && !os.IsNotExist(err) {
+				if isSharingViolation(err) {
+					return e.deferEvent(ev, deferReasonBusy)
+				}
+				logger.Warnf("events apply FILE_RENAMED: target removal failed; skipped (inode %d)", ev.GetInode())
+				return verdictSkipped
+			} else if err == nil {
+				removedTarget = true
+			}
+			if err := e.p.idx.Delete(tIno); err != nil {
+				logger.Warnf("events apply FILE_RENAMED: target index delete failed: %v", err)
+			}
+		}
+	}
+	if exists, _, err := e.p.store.StateOf(newLocal); err == nil && exists {
+		e.incCounter(cntConflict)
+		logger.Warnf("events apply FILE_RENAMED: target occupied; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped // осталась запись без индекса: plain-файл и пр.
 	}
 	e.p.markSelfEvent(strings.ToLower(oldRel))
 	e.p.markSelfEvent(strings.ToLower(newRel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2, rename — обе части пары): старый путь — removedID
+	// переносимого (после переноса путь пуст); новый — слияние с записью
+	// снятия цели (removedID цели сохраняется, счётчик эхо берётся максимумом).
+	e.p.markSelfMutation(oldRel, oldIno, 0)
+	e.p.markSelfMutation(newRel, 0, 0)
+	// Пара путей записывается ДО os.Rename (fix-cfapi-events-echo-identity
+	// D2/D3): notifyRenamePaths опознаёт эхо по совпадению пары; запись до
+	// мутации закрывает гонку «эхо раньше переноса индекса».
+	e.p.markSelfRename(strings.ToLower(oldRel), strings.ToLower(newRel))
 	if err := e.renameFn(oldLocal, newLocal); err != nil {
 		if isSharingViolation(err) {
 			return e.deferEvent(ev, deferReasonBusy)
 		}
 		logger.Warnf("events apply FILE_RENAMED: rename failed; skipped (inode %d)", ev.GetInode())
 		return verdictSkipped
+	}
+	// Факты исхода для завершения записей реестра (rearm при verdictApplied):
+	// старый путь опустел (перенос — removed), новый хранит источник
+	// (placedID = inode источника); удаление цели — факт removedTarget.
+	e.setMutFacts(oldRel, selfMutationFacts{removed: true})
+	e.setMutFacts(newRel, selfMutationFacts{removed: removedTarget, placedID: oldIno, placed: true})
+	// In-sync сохраняется после переноса (fix-cfapi-events-echo-identity
+	// D7): содержимое записи байт-в-байт совпадает с backend — иначе
+	// закрытие по новому пути классифицируется как правка и уходит в
+	// выгрузку (живой круг 11.1: повторная выгрузка → эхо FILE_WRITTEN).
+	// SetInSync — тот же примитив, которым финализация выгрузки помечает
+	// запись, под тем же бюджетом финализации (change
+	// cfapi-ingest-read-deadline): тот же тип риска (CfOpenFileWithOplock).
+	// Гейт реестра зависших вызовов ПЕРЕД вызовом: живая запись пути —
+	// re-assert пропускается без обращения (задача пути в полёте); вердикт
+	// не меняется ни при отказе, ни при пропуске (E3). Каталоги правилом не
+	// затронуты — выгрузке не подлежат.
+	if nst := e.p.localPlaceholderState(newLocal, oldIno); nst.identity == identityOwn && !nst.inSync {
+		newKey := strings.ToLower(newRel)
+		if e.p.ingestStuckGate(newKey) {
+			logger.Warnf("events apply FILE_RENAMED: re-assert in-sync skipped; stuck registry live [ingest_source_stuck] (inode %d)", ev.GetInode())
+		} else if err := e.p.setInSyncBounded(ctx, newKey, newLocal, newRel); err != nil {
+			logger.Warnf("events apply FILE_RENAMED: re-assert in-sync failed (phase finalize): %v", err)
+		}
 	}
 	e.reindexAfterRename(ctx, oldRel, newRel, oldIno, false)
 	e.invalidateEntry(oldParentIno, oldName)
@@ -1037,6 +1458,14 @@ func (e *Events) applyDirDeleted(ctx context.Context, ev *pb.WatchEvent) applyVe
 		e.incCounter(cntNoop)
 		return verdictNoop // нет — без действий
 	}
+	// Identity-first (fix-cfapi-events-echo-identity D5): inode события
+	// ненулевой и отличен от inode записи — по пути другой каталог.
+	// Нулевой inode — прежнее поведение по пути.
+	if ev.GetInode() != 0 && ev.GetInode() != ino {
+		e.incCounter(cntConflict)
+		logger.Warnf("events apply DIR_DELETED: path holds another identity; skipped (inode %d)", ev.GetInode())
+		return verdictSkipped
+	}
 	local := localJoin(e.p.root, rel)
 	parentRel, name := splitEventPath(rel)
 	parentIno := e.parentInoOf(ctx, parentRel) // до мутации (design.md D6)
@@ -1078,45 +1507,55 @@ func (e *Events) applyDirDeleted(ctx context.Context, ev *pb.WatchEvent) applyVe
 
 // removeDirRecord — удалить пустой каталог и его запись (общий хвост
 // DIR_DELETED: файл раньше индекса, инвалидация после; busy — отложить
-// исходное событие).
+// исходное событие). Pinned каталог не защищён (fix-cfapi-events-v02-semantics
+// 3.3: решение владельца № 1).
 func (e *Events) removeDirRecord(ctx context.Context, rel, local string, ino, parentIno uint64, name string, ev *pb.WatchEvent) applyVerdict {
 	st := e.p.localPlaceholderState(local, ino)
 	if st.identity != identityOwn {
 		logger.Warnf("events apply DIR_DELETED: %s record; skipped (inode %d)", st.identity, ev.GetInode())
 		return verdictSkipped
 	}
-	if st.pinned {
-		e.incCounter(cntPinned)
-		logger.Warnf("events apply DIR_DELETED: pinned; skipped (inode %d)", ev.GetInode())
-		return verdictSkipped
-	}
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2): removedID — идентичность удаляемого каталога, одно эхо
+	// REMOVED (watcher); NOTIFY_DIRECTORY_DELETED-эхо в гонке до чистки
+	// индекса опознаётся счётчиком (X=0).
 	e.p.markSelfEvent(strings.ToLower(rel))
+	e.p.markSelfMutation(rel, ino, 1)
+	removedByUs := false
 	if err := e.p.remover.Remove(local); err != nil {
 		if os.IsNotExist(err) {
-			// каталога уже нет — доводим индекс до диска
+			// каталога уже нет — доводим индекс до диска; удаление не наше
 		} else if isSharingViolation(err) {
 			return e.deferEvent(ev, deferReasonBusy)
 		} else {
 			logger.Warnf("events apply DIR_DELETED: remove failed; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
+	} else {
+		removedByUs = true
 	}
 	if err := e.p.idx.Delete(ino); err != nil {
 		logger.Warnf("events apply DIR_DELETED: index delete failed: %v", err)
 	}
 	e.invalidateEntry(parentIno, name)
+	e.setMutFacts(rel, selfMutationFacts{removed: removedByUs})
 	e.incCounter(cntApplied)
 	return verdictApplied
 }
 
-// applyDirMoved — DIR_MOVED по таблице design.md D4/D5: old_path пуст или
-// записи по old_path нет → как DIR_CREATED(new_path); old_path и new_path
-// существуют → новое авторитетно: удалить старое поддерево (нет журнала
-// под old_path, нет pinned, нет занятых дескрипторов — иначе skip + Warn);
+// applyDirMoved — DIR_MOVED по таблице design.md D4/D5 (в редакции B0 v0.2:
+// pinned в старом поддереве не препятствует его удалению — решение владельца
+// № 1/№ 5) и fix-cfapi-events-echo-identity D5: old_path пуст, записи по
+// old_path нет или её inode отличен от ненулевого inode события → как
+// DIR_CREATED(new_path) (identity-first: по старому пути другой каталог —
+// перенести нечего); old_path и new_path существуют → новое авторитетно
+// ТОЛЬКО при совпадении inode записи нового пути с inode события, иначе —
+// skip + Warn + счётчик: удалить старое поддерево (нет журнала под
+// old_path и нет занятых дескрипторов — иначе skip + Warn);
 // old_path есть, new_path нет, под old_path журнал → skip + Warn; иначе —
-// достроить родителей new_path → markSelfEvent на оба пути → os.Rename →
-// indexAfterBackendDirRename → инвалидация обоих входов и атрибута; busy →
-// отложить.
+// достроить родителей new_path → markSelfEvent на оба пути, markSelfRename
+// пары ДО os.Rename → os.Rename → indexAfterBackendDirRename → инвалидация
+// обоих входов и атрибута; busy → отложить.
 func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerdict {
 	newRel, ok := eventPathOf(ev.GetPath())
 	oldRel, oldOK := eventPathOf(ev.GetOldPath())
@@ -1127,15 +1566,24 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	if ev.GetOldPath() == "" || !oldOK {
 		return e.applyDirCreated(ctx, ev) // старого нет — как DIR_CREATED
 	}
+	// Identity-first (fix-cfapi-events-echo-identity D5): по старому пути
+	// другой каталог (запись с иным inode) либо старого нет вовсе —
+	// перенести нечего, применяем как DIR_CREATED с путём N (нулевой inode
+	// события — прежнее поведение по пути). Отсутствие записи по O решает
+	// «чужой каталог» только при отсутствии и локального каталога O:
+	// индекс может уже указывать на N (walk построил поддерево записью
+	// того же inode — Put перезаписывает прежний путь записи), это сценарий
+	// «Новое поддерево уже построено», а не чужой каталог.
 	oldIno, knownOld := e.p.idx.LookupPath(oldRel)
 	oldLocal := localJoin(e.p.root, oldRel)
 	newLocal := localJoin(e.p.root, newRel)
-	// «существуют» — локально (спека DIR_MOVED: индекс может указывать
-	// только на новый путь, если walk уже построил поддерево N записью
-	// того же inode — Put перезаписывает прежний путь записи).
+	// «существуют» — локально (спека DIR_MOVED).
 	_, oldExists, _ := e.p.store.StateOf(oldLocal)
 	_, newExists, _ := e.p.store.StateOf(newLocal)
-	if ev.GetOldPath() != "" && oldOK && !knownOld && !oldExists {
+	if !knownOld && !oldExists {
+		return e.applyDirCreated(ctx, ev)
+	}
+	if knownOld && ev.GetInode() != 0 && ev.GetInode() != oldIno {
 		return e.applyDirCreated(ctx, ev)
 	}
 	_, oldName := splitEventPath(oldRel)
@@ -1146,12 +1594,29 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	newParentIno := e.parentInoOf(ctx, newParentRel)
 
 	if oldExists && newExists {
-		// «новое поддерево уже построено»: новое авторитетно, старое долой
-		if e.journalHoldsUnder(oldRel) || e.hasPinnedUnder(oldRel) {
-			logger.Warnf("events apply DIR_MOVED: old subtree journaled or pinned; skipped (inode %d)", ev.GetInode())
+		// «новое поддерево уже построено»: новое авторитетно, только если
+		// это ТОТ ЖЕ каталог (fix-cfapi-events-echo-identity D5: inode
+		// записи нового пути совпадает с inode события; нулевой inode —
+		// прежнее поведение по пути), иначе чужое поддерево не трогается.
+		nIno, nKnown := e.p.idx.LookupPath(newRel)
+		if !nKnown || (ev.GetInode() != 0 && ev.GetInode() != nIno) {
+			e.incCounter(cntConflict)
+			logger.Warnf("events apply DIR_MOVED: target holds another directory; skipped (inode %d)", ev.GetInode())
+			return verdictSkipped
+		}
+		// новое авторитетно, старое долой (pinned под старым не препятствует:
+		// копия поддерева построена обходом без pin — решение владельца № 1/№ 5)
+		if e.journalHoldsUnder(oldRel) {
+			logger.Warnf("events apply DIR_MOVED: old subtree journaled; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
 		e.p.markSelfEvent(strings.ToLower(oldRel))
+		// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+		// tasks 4.1/4.2): removedID — идентичность удаляемого поддерева,
+		// одно эхо REMOVED на корень старого пути (дети — вне скоупа гейта,
+		// прежнее поведение).
+		e.p.markSelfMutation(oldRel, oldIno, 1)
+		removedOld := false
 		if err := e.removeAllFn(oldLocal); err != nil {
 			if isSharingViolation(err) {
 				return e.deferEvent(ev, deferReasonBusy)
@@ -1159,6 +1624,7 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 			logger.Warnf("events apply DIR_MOVED: old subtree removal failed; skipped (inode %d)", ev.GetInode())
 			return verdictSkipped
 		}
+		removedOld = true
 		// Запись индекса самого каталога снимается, только если она всё ещё
 		// указывает под старый префикс (Put нового пути мог её перезаписать).
 		if knownOld {
@@ -1172,6 +1638,7 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 			logger.Warnf("events apply DIR_MOVED: index prefix delete: %v", err)
 		}
 		e.invalidateEntry(oldParentIno, oldName)
+		e.setMutFacts(oldRel, selfMutationFacts{removed: removedOld})
 		e.incCounter(cntApplied)
 		return verdictApplied
 	}
@@ -1186,6 +1653,14 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	}
 	e.p.markSelfEvent(strings.ToLower(oldRel))
 	e.p.markSelfEvent(strings.ToLower(newRel))
+	// Реестр собственных мутаций (change fix-cfapi-self-event-identity,
+	// tasks 4.1/4.2, rename — обе части пары): старый путь — removedID
+	// переносимого каталога; новый — размещающий (placedID = inode).
+	e.p.markSelfMutation(oldRel, oldIno, 0)
+	e.p.markSelfMutation(newRel, 0, 0)
+	// Пара путей записывается ДО os.Rename (fix-cfapi-events-echo-identity
+	// D2/D3): эхо переноса каталога опознаётся по совпадению пары.
+	e.p.markSelfRename(strings.ToLower(oldRel), strings.ToLower(newRel))
 	if err := e.renameFn(oldLocal, newLocal); err != nil {
 		if isSharingViolation(err) {
 			return e.deferEvent(ev, deferReasonBusy)
@@ -1199,21 +1674,10 @@ func (e *Events) applyDirMoved(ctx context.Context, ev *pb.WatchEvent) applyVerd
 	e.invalidateEntry(oldParentIno, oldName)
 	e.invalidateEntry(newParentIno, newName)
 	e.invalidateAttr(ev.GetInode())
+	// Факты исхода для завершения записей реестра (rearm): старый путь
+	// опустел, новый хранит перенесённый каталог (inode сохраняется).
+	e.setMutFacts(oldRel, selfMutationFacts{removed: true})
+	e.setMutFacts(newRel, selfMutationFacts{placedID: oldIno, placed: true})
 	e.incCounter(cntApplied)
 	return verdictApplied
-}
-
-// hasPinnedUnder — есть ли pinned записи в каталоге rel или под ним
-// (гейт DIR_MOVED «новое поддерево уже построено»).
-func (e *Events) hasPinnedUnder(rel string) bool {
-	entries := e.p.idx.PathsInDir(rel)
-	if ino, ok := e.p.idx.LookupPath(rel); ok {
-		entries = append(entries, IndexPathEntry{Ino: ino, Path: rel})
-	}
-	for _, en := range entries {
-		if st := e.p.localPlaceholderState(localJoin(e.p.root, en.Path), en.Ino); st.pinned {
-			return true
-		}
-	}
-	return false
 }
