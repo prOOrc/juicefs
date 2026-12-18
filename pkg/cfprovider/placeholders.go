@@ -918,9 +918,61 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 	// STANDARD-записи, а не атрибутный флаг (U20: фильтр чистит спец-
 	// атрибуты у in-sync записей — атрибут-положительный чужой файл
 	// усыновлять нельзя; fix-cfapi-followups A1.3).
-	kind := classifyIdentity(p.store, localPath, e.Inode)
+	// stale_readopt (change fix-cfapi-stale-readopt): классификация с
+	// носителями — формат identity и локальный инод из ТОГО ЖЕ единственного
+	// STANDARD-ответа — чтобы различить записи движковой эры (самохил:
+	// adopt/recreate) и чужие данные пользователя (защита conflict).
+	infoStd, isPhStd, serrStd := p.store.StandardInfoOf(localPath)
+	kind, localIno, _ := classifyIdentityInfo(infoStd, isPhStd, serrStd, e.Inode)
 	logger.Debugf("walk classify: %s: %s", rel, kind)
 	if kind != identityOwn {
+		ourFormat := infoStd != nil && len(infoStd.FileIdentityBytes()) == 8
+		// (a) Каталог движковой эры: plain (Mkdir старого движка) или наш
+		// stale-плейсхолдер-каталог — усыновление БЕЗ мутации диска: каталог
+		// контента не несёт, дети классифицируются поштучно (пользовательские
+		// файлы остаются в conflict-классе). Известный-инод путь на будущих
+		// обходах идёт по быстрому known-index (STANDARD-запроса нет).
+		if e.IsDir && (kind == identityPlain || (kind == identityForeign && ourFormat)) {
+			logger.Infof("walk adopt: %s: stale dir re-adopted (%s, identity %d ≠ hub %d)", rel, kind, localIno, e.Inode)
+			if err := p.idx.Put(e.Inode, rel); err != nil {
+				logger.Warnf("walk %s: index %s: %v", res.dir, rel, err)
+				res.conflicts++
+				if len(res.conflictExamples) < 10 {
+					res.conflictExamples = append(res.conflictExamples, e.Name)
+				}
+				return
+			}
+			res.skipped++
+			res.adopted++
+			res.subdirs = append(res.subdirs, rel)
+			return
+		}
+		// (b) Файл нашего 8-байтного формата с уплывшим инодом, дефидрированный
+		// (атрибут-положительный — локального контента нет): recreate по
+		// паттерну removeGhost — markSelfEvent + Remove + createEntry.
+		// Только при allowCreate: EEXIST-переклассификация recreate не
+		// повторяет (без зацикливания). Полные (гидратированные) файлы и
+		// по-настоящему чужие записи — прежний conflict (инвариант «локальный
+		// файл пользователя не перезаписывается и не удаляется»).
+		if !e.IsDir && allowCreate && kind == identityForeign && ourFormat {
+			_, isPhAttr, aerr := p.store.StateOf(localPath)
+			if aerr == nil && isPhAttr {
+				logger.Infof("walk adopt: %s: stale placeholder (identity %d ≠ hub %d); recreated", rel, localIno, e.Inode)
+				p.markSelfEvent(strings.ToLower(rel))
+				if rerr := p.remover.Remove(localPath); rerr != nil && !os.IsNotExist(rerr) {
+					// Удалить не удалось — создание поверх не выполняем.
+					logger.Debugf("walk classify: %s: stale remove: %v", rel, rerr)
+					res.conflicts++
+					if len(res.conflictExamples) < 10 {
+						res.conflictExamples = append(res.conflictExamples, e.Name)
+					}
+					return
+				}
+				createKind, cerr2 := createEntry(p, res.dir, e)
+				applyCreateResult(p, res, e, rel, localPath, createKind, cerr2, failedExamples)
+				return
+			}
+		}
 		// plain/foreign/unknown — конфликт: без createEntry, без idx.Put,
 		// без дегидратации (design.md A1.5; инвариант «локальный файл
 		// пользователя не перезаписывается и не удаляется»); один Warn на

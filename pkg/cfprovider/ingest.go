@@ -2824,6 +2824,17 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 				logger.Warnf("ingest %s: state query timed out on reclassification; known record; task dropped (no upload)", task.fsPath)
 				return nil
 			}
+			// Гейт stale_readopt (change fix-cfapi-stale-readopt): неизвестная
+			// запись с атрибут-положительным источником — виртуализованный
+			// плейсхолдер без локального контента. Фолбэк «выгрузка как новый
+			// файл» залил бы пустышку поверх серверного контента (живой кейс
+			// 18.12: pending-оп реплея на stale-плейсхолдере старой эры).
+			// Проверка — дешёвый os.Stat без STANDARD-запроса: тот уже висел
+			// (U19), повторного зависания быть не должно.
+			if _, isPhAttr, aerr := p.store.StateOf(task.local); aerr == nil && isPhAttr {
+				logger.Warnf("ingest %s: state query timed out on reclassification; stale dehydrated placeholder; upload forbidden [stale_readopt]", task.fsPath)
+				return nil
+			}
 			logger.Warnf("ingest %s: state query timed out on reclassification; unknown record -> uploading as new file", task.fsPath)
 			isPlaceholder, inSync, modified = false, false, 0
 		} else {

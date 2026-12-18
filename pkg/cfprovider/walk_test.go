@@ -410,11 +410,14 @@ func TestWalkIdempotentSecondRun(t *testing.T) {
 	}
 }
 
-// TestWalkConflictDirSkipsSubtree — задача 2.9 (и 2.4 для walk):
-// конфликт-каталог (одноимённый локальный не-плейсхолдер, не в индексе) —
-// один Warn на родительский каталог (формат design.md D6.8), конфликт-каталог
-// и его поддерево не обходятся, в индекс не попадают.
-func TestWalkConflictDirSkipsSubtree(t *testing.T) {
+// TestWalkStaleDirAdoptedSubtreeWalked — change fix-cfapi-stale-readopt
+// (бывш. TestWalkConflictDirSkipsSubtree, задача 2.9): локальный
+// не-плейсхолдер-каталог без индексной записи на пути hub-каталога больше НЕ
+// конфликт-каталог — он усыновляется индексом БЕЗ мутации диска, поддерево
+// обходится, hub-дети материализуются (merge-семантика синхронизируемого
+// корня); пользовательские файлы внутри остаются в conflict-классе
+// (поштучная классификация детей).
+func TestWalkStaleDirAdoptedSubtreeWalked(t *testing.T) {
 	root := t.TempDir()
 	dirs := walkTree()
 	dirs["/a"] = append(dirs["/a"], BackendEntry{Name: "locked", Inode: 10, IsDir: true, MtimeSec: 6})
@@ -430,20 +433,28 @@ func TestWalkConflictDirSkipsSubtree(t *testing.T) {
 	logger.AddHook(hook)
 
 	mkdirPlaceholder(t, root, "/a") // walk спускается только в созданные плейсхолдеры-каталоги
+	// Усыновлённый каталог существует на диске (не-плейсхолдер старой эры):
+	// дети материализуются внутрь (merge-семантика).
+	if err := os.MkdirAll(filepath.Join(root, "a", "locked"), 0o755); err != nil {
+		t.Fatalf("mkdir locked: %v", err)
+	}
 	runWalkOnce(t, p, []string{"/a"})
 
-	if n := backend.callCount("/a/locked"); n != 0 {
-		t.Errorf("поддерево конфликт-каталога обходится: /a/locked листился %d раз, ожидается 0", n)
+	// Каталог усыновлён: индекс знает hub-инод, поддерево листилось.
+	if got, ok := idx.Path(10); !ok || got != "/a/locked" {
+		t.Errorf("idx.Path(10) = (%q, %v), ожидается /a/locked (уссыновлённый каталог)", got, ok)
 	}
-	if _, ok := idx.Path(11); ok {
-		t.Error("запись из поддерева конфликт-каталога попала в индекс")
+	if n := backend.callCount("/a/locked"); n == 0 {
+		t.Error("поддерево усыновлённого каталога не обходится: /a/locked не листился")
 	}
-	if _, ok := idx.Path(10); ok {
-		t.Error("конфликт-каталог попал в индекс")
+	// Hub-ребёнок материализован внутри усыновлённого каталога (merge).
+	if got, ok := idx.Path(11); !ok || got != "/a/locked/inner" {
+		t.Errorf("idx.Path(11) = (%q, %v), ожидается /a/locked/inner", got, ok)
 	}
+	// Конфликт-Warn на /a больше нет: усыновление — не конфликт.
 	want := "walk conflict: /a: skipped 1 hub entries, e.g. [locked]"
-	if n := hook.count(want); n != 1 {
-		t.Errorf("строк %q: %d, ожидается ровно 1 (один Warn на каталог)", want, n)
+	if n := hook.count(want); n != 0 {
+		t.Errorf("строк %q: %d, ожидается 0 (каталог усыновлён)", want, n)
 	}
 	// Остальное поддерево /a достроено.
 	if got, ok := idx.Path(5); !ok || got != "/a/c/g.bin" {
