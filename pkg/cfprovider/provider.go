@@ -214,15 +214,22 @@ type Provider struct {
 	// activeUploads — активные выгрузки для отмены при REMOVED (задача 6.5);
 	// syncRootWarnOnce — однократный Warn удаления sync root (задача 6.2);
 	// dirRenameOld — сопоставление OLD/NEW_NAME dir-событий watcher'а.
-	journal           *Journal
-	journalRetryBase  time.Duration
-	journalRetryMax   time.Duration
-	ingestDbMu        sync.Mutex
-	ingestDb          *ingestDebouncer
-	uploadLocks       sync.Map // lower(fsPath) → *sync.Mutex (сериализация выгрузок пути)
-	activeMu          sync.Mutex
-	activeUploads     map[string]*uploadHandle
-	syncRootWarnOnce  sync.Once
+	journal          *Journal
+	journalRetryBase time.Duration
+	journalRetryMax  time.Duration
+	ingestDbMu       sync.Mutex
+	ingestDb         *ingestDebouncer
+	uploadLocks      sync.Map // lower(fsPath) → *sync.Mutex (сериализация выгрузок пути)
+	activeMu         sync.Mutex
+	activeUploads    map[string]*uploadHandle
+	syncRootWarnOnce sync.Once
+
+	// Warn-once исхода «финализация повтором не доведена» (change
+	// fix-cfapi-replay-idempotency, ревью 2 MINOR 1b; journal.go
+	// warnFinalizePendingOnce): ключ — lower fsPath; состояние снимается,
+	// когда финализация доведена либо квитанция перестала совпадать.
+	finalizeWarnMu    sync.Mutex
+	finalizeWarned    map[string]bool
 	dirRenameMu       sync.Mutex
 	dirRenamePending  []string // FIFO OLD_NAME-событий (пары по смежности с NEW)
 	dirRenameOldLimit int
@@ -411,6 +418,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		journalRetryBase:      journalRetryBase,
 		journalRetryMax:       journalRetryMax,
 		activeUploads:         make(map[string]*uploadHandle),
+		finalizeWarned:        make(map[string]bool),
 		dirRenameOldLimit:     256,
 		broken:                newBrokenRegistryMemory(),
 		retryDelay:            2 * time.Second,
@@ -437,6 +445,25 @@ func (p *Provider) WithJournal(j *Journal) *Provider {
 // метки живут в памяти процесса и теряются при рестарте (режим тестов).
 func (p *Provider) WithBrokenRegistry(r *BrokenRegistry) *Provider {
 	p.broken = r
+	return p
+}
+
+// WithNeedsResizeFile подключает файл регистра незакоммиченных FETCH-гидраций
+// (change fix-cfapi-replay-idempotency, задача 5.2/D6; serve вызывает после
+// WithJournal с путём NeedsResizeJournalPath(stateDir)): гвард «эхо откатанной
+// гидрации» восстанавливается при старте и действует после жёсткого
+// рестарта. Отказ подключения — Warn, регистр продолжает работать в памяти
+// (как до change'а). Пустой путь — no-op (режим без каталога состояния).
+func (p *Provider) WithNeedsResizeFile(path string) *Provider {
+	if path == "" {
+		return p
+	}
+	if p.needsResize == nil {
+		p.needsResize = newNeedsResizeRegistry(needsResizeTTL)
+	}
+	if err := p.needsResize.attachFile(path); err != nil {
+		logger.Warnf("needsresize journal %s unavailable; registry stays in memory: %v", path, err)
+	}
 	return p
 }
 

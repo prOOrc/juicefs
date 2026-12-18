@@ -138,16 +138,18 @@ func (s *walkStats) logAdopted() {
 }
 
 // logFresh — строка `walk fresh: revalidated=%d queued-upload=%d readonly=%d
-// pinned=%d ambiguous=%d out-of-sync=%d` (Info, только при ненулевой сумме;
-// fix-cfapi-followups A2, спека «Сверка при старте»). Рестарт без изменений
+// pinned=%d ambiguous=%d out-of-sync=%d upload-pending=%d` (Info, только при
+// ненулевой сумме; fix-cfapi-followups A2, спека «Сверка при старте»).
+// upload-pending — пропуски ревалидации из-за незавершённой выгрузки пути
+// (change fix-cfapi-replay-idempotency, задача 6.2). Рестарт без изменений
 // не выводит строку: equal не увеличивает ни одного счётчика.
 func (s *walkStats) logFresh() {
 	s.mu.Lock()
 	f := s.fresh
 	s.mu.Unlock()
 	if f.total() > 0 {
-		logger.Infof("walk fresh: revalidated=%d queued-upload=%d readonly=%d pinned=%d ambiguous=%d out-of-sync=%d",
-			f.revalidated, f.queuedUpload, f.readonly, f.pinned, f.ambiguous, f.outOfSync)
+		logger.Infof("walk fresh: revalidated=%d queued-upload=%d readonly=%d pinned=%d ambiguous=%d out-of-sync=%d upload-pending=%d",
+			f.revalidated, f.queuedUpload, f.readonly, f.pinned, f.ambiguous, f.outOfSync, f.uploadPending)
 	}
 }
 
@@ -674,14 +676,14 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 					p.events.incCounter(cntSuspectDetected)
 				}
 				logger.Debugf("local scan %s: untracked local edit; upload queued", rel)
-				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 				continue
 			}
 			if isPh && inSync {
 				continue
 			}
 			logger.Debugf("local scan %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 			continue
 		}
 		// Нет записи индекса: решает идентичность STANDARD-записи (как
@@ -712,7 +714,7 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 			// запись исчезла между перечислением и статом — нечего сверять
 		case identityPlain:
 			logger.Debugf("local scan %s: local file without placeholder; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
 		default:
 			logger.Warnf("local scan %s: %s record; conflict, skipped", rel, kind)
 		}

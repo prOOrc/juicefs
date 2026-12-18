@@ -830,8 +830,14 @@ func TestFinalizeIngestClearsBrokenMark(t *testing.T) {
 	}
 
 	f := &fakeIngestFile{b: backend, path: "/fin.txt", ino: 42}
-	if err := p.finalizeIngest(context.Background(), ingestTask{fsPath: "/fin.txt", local: local, key: "/fin.txt"}, true, f, 10, time.Unix(1700000100, 0), nil); err != nil {
+	// сигнатура fix-cfapi-replay-idempotency: inode числом, результат —
+	// (доведена ли финализация, ошибка)
+	completed, err := p.finalizeIngest(context.Background(), ingestTask{fsPath: "/fin.txt", local: local, key: "/fin.txt"}, true, f.ino, 10, time.Unix(1700000100, 0), nil)
+	if err != nil {
 		t.Fatalf("finalizeIngest: %v", err)
+	}
+	if !completed {
+		t.Fatal("finalizeIngest не доведена — снятие метки не проверено")
 	}
 	if _, ok := p.broken.LookupIno(42); ok {
 		t.Fatal("метка выгруженного файла не снята finalizeIngest")

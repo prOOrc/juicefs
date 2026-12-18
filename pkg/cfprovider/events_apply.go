@@ -759,7 +759,9 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 	if isUntrackedLocalEdit(st.inSync, st.modified) {
 		e.incCounter(cntSuspectDetected)
 		logger.Warnf("events apply FILE_WRITTEN: %s: untracked local edit; upload queued, update skipped (inode %d)", rel, ev.GetInode())
-		e.p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+		// Задача от события пользователя — originEvent (гвард регресса не
+		// действует, ревью 1 MINOR 4/D5).
+		e.p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originEvent})
 		return verdictSkipped
 	}
 	// Обновление до версии события (pinned — с сохранением pin и гидрацией,

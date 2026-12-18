@@ -1521,7 +1521,7 @@ func cloudDriveServe(c *cli.Context) error {
 	// изменений и распространение операций в backend (задача 5.6);
 	// --block-self-implicit-hydration включает guard неявной само-гидрации
 	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithBrokenRegistry(broken).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithBrokenRegistry(broken).WithNeedsResizeFile(cfprovider.NeedsResizeJournalPath(stateDir)).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.

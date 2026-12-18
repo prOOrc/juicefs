@@ -679,3 +679,77 @@ func TestCheckFreshnessSuspectAmbiguousSkips(t *testing.T) {
 		t.Errorf("строк Warn ambiguous: %d, ожидается 1", n)
 	}
 }
+
+// TestCheckFreshnessBackendNewerPendingUploadSkips — change
+// fix-cfapi-replay-idempotency, задача 6.1/D7 (сценарий «Незавершённая
+// выгрузка при более новой записи hub»): при ожидающей или идущей выгрузке
+// пути ревалидация с дегидратацией пропускается без мутаций (в т.ч. для
+// pinned), счётчик upload-pending увеличен.
+func TestCheckFreshnessBackendNewerPendingUploadSkips(t *testing.T) {
+	cases := []struct {
+		name   string
+		pinned bool
+	}{
+		{name: "plain", pinned: false},
+		{name: "pinned", pinned: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			entry := BackendEntry{Name: "pending.bin", Inode: 420, Size: 99, MtimeSec: 42}
+			localPath := root + "\\pending.bin"
+			store := divergedStore(localPath, entry.Inode, fakeStat{size: 7, mtime: time.Unix(10, 0)}, func(info *cfapi.CFPlaceholderStandardInfo) {
+				if tc.pinned {
+					info.PinState = cfapi.PinStatePinned
+				}
+			})
+			p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+			j, err := NewJournal(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewJournal: %v", err)
+			}
+			defer j.Close()
+			p.journal = j
+			if err := j.Add(JournalOp{Type: OpUpload, Path: "/pending.bin"}); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			hook := &logCapture{}
+			logger.AddHook(hook)
+
+			fc := p.checkFreshness(entry, "/pending.bin", localPath)
+
+			if fc.counts.uploadPending != 1 || fc.counts.total() != 1 {
+				t.Fatalf("счётчики: %+v, ожидается upload-pending=1", fc.counts)
+			}
+			if n := len(store.updateCalls()); n != 0 {
+				t.Errorf("Update вызван при незавершённой выгрузке: %d вызовов, ожидается 0", n)
+			}
+			if n := len(store.pinCalls()); n != 0 {
+				t.Errorf("SetPinState вызван при незавершённой выгрузке: %d вызовов, ожидается 0", n)
+			}
+			if n := len(store.opLog()); n != 0 {
+				t.Errorf("мутации плейсхолдера при незавершённой выгрузке: %v, ожидается пусто", store.opLog())
+			}
+			if c := hook.count("walk_upload_pending"); c != 1 {
+				t.Errorf("маркеров walk_upload_pending = %d, ожидается 1", c)
+			}
+		})
+	}
+
+	// Идущая (активная) выгрузка — тот же пропуск без мутаций.
+	root := t.TempDir()
+	entry := BackendEntry{Name: "active.bin", Inode: 421, Size: 99, MtimeSec: 42}
+	localPath := root + "\\active.bin"
+	store := divergedStore(localPath, entry.Inode, fakeStat{size: 7, mtime: time.Unix(10, 0)}, nil)
+	p, _ := newTestProvider(t, root, &fakeBackend{}, store)
+	p.trackUpload("/active.bin", &uploadHandle{})
+	defer p.untrackUpload("/active.bin", p.activeUploads["/active.bin"])
+
+	fc := p.checkFreshness(entry, "/active.bin", localPath)
+	if fc.counts.uploadPending != 1 {
+		t.Fatalf("счётчики: %+v, ожидается upload-pending=1 (активная выгрузка)", fc.counts)
+	}
+	if n := len(store.updateCalls()); n != 0 {
+		t.Errorf("Update вызван при идущей выгрузке: %d вызовов, ожидается 0", n)
+	}
+}
