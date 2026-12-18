@@ -24,8 +24,8 @@
 
 - [x] 3.1 go vet + go test ./pkg/cfapi ./pkg/cfprovider ./pkg/fs (полный пакет — ok).
 - [x] 3.2 Сборка движка CGO_ENABLED=0, теги cfapionly,nosqlite,nogspt,nogateway,nowebdav.
-- [ ] 3.3 Живой стенд: деплой → reconnect → walk → 18 файлов материализуются,
+- [x] 3.3 Живой стенд: деплой → reconnect → walk → 18 файлов материализуются,
       Err22-открытия уходят, журнал без выгрузок.
-- [ ] 3.4 Матрица гидрации: T1 on-demand (+md5 vs sigma), T2 streaming 4GB,
+- [x] 3.4 Матрица гидрации: T1 on-demand (+md5 vs sigma), T2 streaming 4GB,
       T3 recursive pin каталога, T4 recursive дефидрация каталога.
-- [ ] 3.5 Отчёт в coord + архивация change.
+- [x] 3.5 Отчёт в coord + архивация change.
