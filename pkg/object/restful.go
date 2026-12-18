@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/viki-org/dnscache"
@@ -148,8 +149,81 @@ func dialRandom(ctx context.Context, dialer *net.Dialer, network string, ips []n
 	return nil, lastErr
 }
 
+// tcpKeepAlive is the TCP keep-alive probe period for object-storage
+// connections. Go enables keep-alive by default (15s when KeepAlive is zero);
+// the value is pinned explicitly and must not exceed the net.Dialer default,
+// so keep-alive is never weaker than the default behaviour.
+const tcpKeepAlive = 15 * time.Second
+
+// ConnMaxLifetime is the maximum age of one object-storage connection: the
+// first Read or Write after this age closes the connection. It must stay at
+// or above four data-request budgets (GetTimeout/PutTimeout, 60s by default)
+// so that a request aborted by the expiry always fits into a fresh connection.
+const ConnMaxLifetime = 5 * time.Minute
+
+// lifetimeConn closes the underlying connection at the first Read or Write
+// after deadline. The data layer repeats the aborted request on a new one;
+// the SDK does not retry (RetryMaxAttempts = 1 in s3.go).
+type lifetimeConn struct {
+	net.Conn
+	deadline time.Time
+	once     sync.Once
+}
+
+func (c *lifetimeConn) Read(b []byte) (int, error) {
+	if time.Now().After(c.deadline) {
+		c.once.Do(c.expire)
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *lifetimeConn) Write(b []byte) (int, error) {
+	if time.Now().After(c.deadline) {
+		c.once.Do(c.expire)
+	}
+	return c.Conn.Write(b)
+}
+
+// expire aborts the connection at once: blocked Read and Write calls return
+// net.ErrClosed. expire adds no delay of its own; the data-layer backoff
+// (try*try seconds, pkg/chunk/cached_store.go) still applies.
+func (c *lifetimeConn) expire() {
+	_ = c.Conn.Close()
+}
+
+func newDialer() *net.Dialer {
+	return &net.Dialer{Timeout: 10 * time.Second, KeepAlive: tcpKeepAlive}
+}
+
+// dialContext is the DialContext of the shared transport. Every successfully
+// dialed connection leaves through one exit point wrapped with lifetimeConn.
+func dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := newDialer()
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	var conn net.Conn
+	if ip := net.ParseIP(host); ip != nil {
+		conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	} else {
+		ips, ferr := resolver.Fetch(host)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if len(ips) == 0 {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		ipv6, ipv4 := splitIPsByVersion(ips)
+		conn, err = dialParallel(ctx, dialer, network, ipv6, ipv4, port)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &lifetimeConn{Conn: conn, deadline: time.Now().Add(ConnMaxLifetime)}, nil
+}
+
 func init() {
-	dialer := &net.Dialer{Timeout: time.Second * 10}
 	httpClient = &http.Client{
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -159,26 +233,9 @@ func init() {
 			MaxIdleConnsPerHost:   500,
 			ReadBufferSize:        32 << 10,
 			WriteBufferSize:       32 << 10,
-			DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(address)
-				if err != nil {
-					return nil, err
-				}
-				if ip := net.ParseIP(host); ip != nil {
-					return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				}
-				ips, err := resolver.Fetch(host)
-				if err != nil {
-					return nil, err
-				}
-				if len(ips) == 0 {
-					return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
-				}
-				ipv6, ipv4 := splitIPsByVersion(ips)
-				return dialParallel(ctx, dialer, network, ipv6, ipv4, port)
-			},
-			DisableCompression: true,
-			TLSClientConfig:    &tls.Config{},
+			DialContext:           dialContext,
+			DisableCompression:    true,
+			TLSClientConfig:       &tls.Config{},
 		},
 		Timeout: time.Hour,
 	}
