@@ -36,9 +36,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// TestPlaceholderQueryOpenMode — спека «режим открытия запроса»: доступ
-// GENERIC_READ, шаринг FILE_SHARE_READ|WRITE|DELETE,
-// FILE_FLAG_BACKUP_SEMANTICS — только каталогу.
+// TestPlaceholderQueryOpenMode — спека «режим открытия запроса»
+// (fix-cfapi-stale-readopt): файлы — FILE_READ_ATTRIBUTES (data-доступ к
+// дефидрированному плейсхолдеру включает гидрационную семантику фильтра и
+// блокирует state-запрос), шаринг FILE_SHARE_READ|WRITE|DELETE,
+// FILE_FLAG_BACKUP_SEMANTICS — только каталогу (каталогам оставлен
+// GENERIC_READ — data-семантики нет).
 func TestPlaceholderQueryOpenMode(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -48,9 +51,9 @@ func TestPlaceholderQueryOpenMode(t *testing.T) {
 		wantFlags uint32
 	}{
 		{
-			name:      "file: read-only, full sharing, no backup semantics",
+			name:      "file: attributes-only, full sharing, no backup semantics",
 			isDir:     false,
-			wantAcc:   uint32(windows.GENERIC_READ),
+			wantAcc:   uint32(windows.FILE_READ_ATTRIBUTES),
 			wantShare: uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE),
 			wantFlags: 0,
 		},
