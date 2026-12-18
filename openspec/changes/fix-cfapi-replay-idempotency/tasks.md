@@ -244,3 +244,12 @@
   старых `FILE_WRITTEN`, персистентное кольцо дедупликации).
 - `openspec validate fix-cfapi-replay-idempotency`, затем apply и
   `openspec archive fix-cfapi-replay-idempotency --yes` после реализации.
+
+Семантический merge с fix-cfapi-write-meta-create выполнен: executeUploadOp — один
+снимок `snap := *op` (Ops() — копии) + живая копия Pending под j.mu; finalizeFlushedOp
+получает &snap и сохраняет TryLock/errFinalizePending/backoff/Warn-once; правило D5
+write-meta (inode из индекса) действует в retire; «open local: gone» — воркер снимает
+свое намерение ackIntent (чужое остаётся replayer'у, ts-гвард); queueUpload — origin
+задаёт вызывающий (scan-очереди write-meta с originScan); provider.go — finalizeWarned
++ поля write-meta; journal_test.go — тесты обоих change'ов без дублей имён.
+

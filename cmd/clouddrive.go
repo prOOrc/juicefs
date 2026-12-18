@@ -28,6 +28,7 @@ import (
 	"mime"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -385,8 +386,8 @@ $ juicefs clouddrive cleanup`,
 			},
 			{
 				Name:      "status",
-				ArgsUsage: "[PATH]",
-				Usage:     "Show sync root registration state; with PATH — placeholder state of the entry (placeholder/in-sync)",
+				ArgsUsage: "[PATH] [META-URL]",
+				Usage:     "Show sync root registration state; with PATH — placeholder state of the entry (placeholder/in-sync/plain); with META-URL — for a plain file, the scan decision against the hub listing (Hub: line)",
 				Action:    cloudDriveStatus,
 			},
 			{
@@ -789,6 +790,7 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 		}
 	}
 	var parts []string
+	var hubLine string
 	if state&cfapi.PlaceholderStatePlaceholder != 0 {
 		parts = append(parts, "placeholder")
 		if state&cfapi.PlaceholderStateInSync != 0 {
@@ -811,6 +813,14 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 			if info, ierr := cfapi.PlaceholderStandardInfoByPath(path, fi.IsDir()); ierr == nil {
 				inSync, hydration := cfapi.StandardStateDescriptions(fi.Size(), info)
 				parts = append(parts, "placeholder, "+hydration+" ("+inSync+")")
+			} else if cfapi.IsNotAPlaceholder(ierr) {
+				// Локальная запись без плейсхолдера (plain-файл пользователя,
+				// change fix-cfapi-write-meta-create, design.md §6): State
+				// plain; строка `Hub:` — решение скана по правилу «Скан не
+				// выгружает plain-файл с именем в hub» (без META-URL —
+				// not checked).
+				parts = append(parts, "plain")
+				hubLine = cloudDrivePlainHubLine(c, indexPath, fi)
 			} else {
 				// Ошибка запроса не глотается молча (задача 5.8): у
 				// плейсхолдера запрос STANDARD обязан проходить — честная
@@ -832,7 +842,41 @@ func cloudDriveStatusPath(c *cli.Context, root, arg string) error {
 	// Строка Broken (change fix-cfapi-fetch-fail-fast, design.md D11):
 	// состояние метки «битый» записи из журнала broken.journal.
 	fmt.Printf("Broken:     %s\n", cfprovider.BrokenStatusLine(stateDir, indexPath))
+	if hubLine != "" {
+		fmt.Printf("Hub:        %s\n", hubLine)
+	}
 	return nil
+}
+
+// cloudDrivePlainHubLine — строка `Hub:` для plain-файла sync root (change
+// fix-cfapi-write-meta-create, design.md §6): второй аргумент META-URL не
+// задан — сравнение с hub не выполнялось (команда остаётся чисто
+// локальной); задан — data path собирается одной попыткой (как ls/hash,
+// withCloudDriveStack), листинг родительского каталога записи, поиск имени
+// без учёта регистра и решение cfprovider.PlainHubStatus (compareVersion —
+// только описание соотношения версий).
+func cloudDrivePlainHubLine(c *cli.Context, indexPath string, fi os.FileInfo) string {
+	size, mtime := fi.Size(), fi.ModTime()
+	metaURI := c.Args().Get(1)
+	if metaURI == "" {
+		return "not checked (pass META-URL as the second argument to compare the name with the hub)"
+	}
+	stack, err := buildCloudDriveStack(metaURI, stsNodeOptionsFrom(c), c.String("subdir"))
+	if err != nil {
+		return cfprovider.PlainHubStatus(size, mtime, fi.IsDir(), false, cfprovider.BackendEntry{}, err)
+	}
+	defer stack.Close()
+	entries, err := cfprovider.NewBackendFS(stack.fsys).List(context.Background(), path.Dir(indexPath))
+	if err != nil {
+		return cfprovider.PlainHubStatus(size, mtime, fi.IsDir(), false, cfprovider.BackendEntry{}, err)
+	}
+	name := path.Base(indexPath)
+	for _, e := range entries {
+		if strings.EqualFold(e.Name, name) {
+			return cfprovider.PlainHubStatus(size, mtime, fi.IsDir(), true, e, nil)
+		}
+	}
+	return cfprovider.PlainHubStatus(size, mtime, fi.IsDir(), false, cfprovider.BackendEntry{}, nil)
 }
 
 // cloudDriveRepairOps — реальные RepairOps для CLI (change

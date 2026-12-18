@@ -1938,12 +1938,29 @@ func (p *Provider) finalizeDeclaredSize(task ingestTask, uploaded BackendEntry) 
 // известных плейсхолдеров (этап 6, задачи 6.1–6.2). NOTIFY-задания не
 // требуют ответа CfExecute — Complete не нужен.
 func (p *Provider) ingestRouter(ctx context.Context, db *ingestDebouncer, d *cfapi.Dispatcher, stop chan struct{}) {
+	// Опрос отброшенных заданий диспетчера (change fix-cfapi-write-meta-
+	// create, задача 5.1): рост Dropped() — потерянные close-уведомления или
+	// события (переполнение очередей) — компенсируется локальным сканом
+	// (причина queue-overflow); одно предупреждение на приращение.
+	poll := p.dropPollInterval
+	if poll <= 0 {
+		poll = defaultDropPollInterval
+	}
+	drops := time.NewTicker(poll)
+	defer drops.Stop()
+	var lastDropped int64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-stop:
 			return
+		case <-drops.C:
+			if cur := d.Dropped(); cur > lastDropped {
+				p.requestLocalRescan("queue-overflow")
+				logger.Warnf("dispatcher dropped %d job(s) (total %d) [notify_dropped]", cur-lastDropped, cur)
+			}
+			lastDropped = d.Dropped()
 		case job := <-d.CloseCompletion():
 			if job == nil {
 				continue
@@ -3272,6 +3289,7 @@ func (p *Provider) runIngest(ctx context.Context, task ingestTask) error {
 	if fi.IsDir() {
 		// Источник — каталог: выгружать нечего (ревью 2 NIT 10) —
 		// намерение снято, иначе replayer снял бы его перманентным Warn.
+		logger.Debugf("ingest %s: local path is a directory; skipped", task.fsPath)
 		noopExit("directory-source")
 		return nil
 	}
@@ -3754,13 +3772,18 @@ func (p *Provider) finalizeIngest(ctx context.Context, task ingestTask, isPlaceh
 		default:
 			// Удаление состоялось, размещение не завершилось (зависло/отказ).
 			p.settleSelfMutation(task.fsPath, true, 0, false)
+			// Имени на диске нет — повтор «при следующем close» невозможен;
+			// плейсхолдер восстанавливает точечная сверка каталога по листингу
+			// hub (change fix-cfapi-write-meta-create, D4). Запрос ставится
+			// для обоих исходов (отказ и errSourceStuck).
+			p.requestDirReconcile(path.Dir(task.fsPath), "recreate-failed")
 			if errors.Is(rerr, errSourceStuck) {
 				// Зависло (change cfapi-ingest-read-deadline): задача-отказ,
 				// счётчик отказов пересоздания не трогается (не его класс).
 				return false, rerr
 			}
 			p.ingestFailed.Add(1)
-			logger.Warnf("ingest %s: recreate placeholder: %v (content uploaded; will retry on next close/restart)", task.fsPath, rerr)
+			logger.Warnf("ingest %s: recreate placeholder: %v (content uploaded; placeholder restore queued)", task.fsPath, rerr)
 			return false, nil
 		}
 	}
@@ -4162,6 +4185,14 @@ func (p *Provider) startIngestPool(ctx context.Context, d *cfapi.Dispatcher) {
 			p.ingestWorker(ctx, db.out, stop)
 		}()
 	}
+	// Цикл reconciler'а (change fix-cfapi-write-meta-create, задача 3.4):
+	// компенсирующий локальный rescan и точечные сверки каталогов — до
+	// watcher'а, чтобы восстановление после его отказа сразу имело цикл.
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		p.runReconcileLoop(ctx, stop)
+	}()
 	// Watcher ReadDirectoryChangesW (design.md U6, живая трассировка 27.11):
 	// основной детектор user-изменений (фильтр не доставляет
 	// NOTIFY_FILE_CLOSE_COMPLETION для plain-файлов); NOTIFY-канал остаётся

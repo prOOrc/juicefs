@@ -29,10 +29,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
@@ -271,4 +274,372 @@ func TestRouteWatcherDirEventPairs(t *testing.T) {
 	default:
 		t.Fatal("NEW с чужим родителем не маршрутизирован как создание")
 	}
+}
+
+// recordingClock — часы супервизора watcher'а со снимком запрошенных
+// таймеров (снапшот пауз теста TestWatcherBackoffCapsAtMax); срабатывания —
+// у вложенных fakeClock (advance).
+type recordingClock struct {
+	fc     *fakeClock
+	mu     sync.Mutex
+	timers []time.Duration
+}
+
+func (c *recordingClock) Now() time.Time { return c.fc.Now() }
+
+func (c *recordingClock) NewTimer(d time.Duration) ingestTimer {
+	c.mu.Lock()
+	c.timers = append(c.timers, d)
+	c.mu.Unlock()
+	return c.fc.NewTimer(d)
+}
+
+func (c *recordingClock) snapshot() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.timers...)
+}
+
+// waitWatcherGone — горутины провайдера (watcher в p.wg) завершились:
+// подмены глобальных точек (watchOpenRoot/watchGetOverlapped) восстанавливаются
+// только после полного выхода, иначе затяжной watcher предыдущей итерации
+// (-count=N) потребляет подмену следующей.
+func waitWatcherGone(t *testing.T, p *Provider) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Error("горутины watcher'а не завершились за 3 c")
+	}
+}
+
+// newWatcherSupervisorProvider — провайдер супервизора watcher'а с корнем,
+// отсутствующим при старте (отказ открытия первой попытки детерминирован).
+func newWatcherSupervisorProvider(t *testing.T) (*Provider, string) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "late-root")
+	idx, err := NewIndex(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewIndex: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	p := New(root, "watcher-vol", &fakeSyncRootAPI{registered: true}, nil)
+	p.idx = idx
+	p.store = &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}}
+	return p, root
+}
+
+// runWatcherDb — коалисер заданий watcher'а (без воркеров: задания читает
+// тест через db.out).
+func runWatcherDb(ctx context.Context, stop chan struct{}) (*ingestDebouncer, chan struct{}) {
+	db := newIngestDebouncer(20*time.Millisecond, wallClock{})
+	dbDone := make(chan struct{})
+	go func() {
+		defer close(dbDone)
+		db.run(ctx, stop)
+	}()
+	return db, dbDone
+}
+
+// TestWatcherOverflowRequestsLocalRescan — спека «Переполнение буфера
+// watcher'а»: ERROR_NOTIFY_ENUM_DIR — предупреждение с маркером
+// [watcher_overflow], запрос локального скана с причиной watcher-overflow,
+// цикл продолжается (созданный после переполнения файл доставляется в
+// классификатор и даёт задание).
+func TestWatcherOverflowRequestsLocalRescan(t *testing.T) {
+	p, _, _, _, _, _ := newIngestTestProvider(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	defer close(stop)
+	db, dbDone := runWatcherDb(ctx, stop)
+
+	orig := watchGetOverlapped
+	calls := 0
+	watchGetOverlapped = func(h windows.Handle, ol *windows.Overlapped, n *uint32, b bool) error {
+		calls++
+		if calls == 1 {
+			return windows.ERROR_NOTIFY_ENUM_DIR
+		}
+		return orig(h, ol, n, b)
+	}
+	defer func() { watchGetOverlapped = orig }()
+
+	prev := logger.Level
+	logger.SetLevel(logrus.InfoLevel)
+	defer logger.SetLevel(prev)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	p.startFileWatcher(ctx, db, cfapi.NewDispatcher(cfapi.DefaultQueueOptions()), stop)
+
+	// События пачки до переполнения теряются (первое завершение I/O).
+	first := filepath.Join(p.root, "lost.txt")
+	if err := os.WriteFile(first, []byte("lost batch"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Дедлайн шире стандартного waitFor, и событие каталога повторяется:
+	// доставку первого завершения I/O watcher'а под нагрузкой (-count=N)
+	// неделя ОС может задерживать; перезапись пути гарантирует новые
+	// завершения независимо от момента старта чтения.
+	overflowSeen := make(chan struct{})
+	go func() {
+		for hook.count("[watcher_overflow]") == 0 {
+			_ = os.WriteFile(first, []byte("lost batch"), 0o644)
+			time.Sleep(20 * time.Millisecond)
+		}
+		close(overflowSeen)
+	}()
+	select {
+	case <-overflowSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("маркер [watcher_overflow] не записан за 10 c")
+	}
+	if reason, ok := p.pendingRescan(); !ok || reason != "watcher-overflow" {
+		t.Fatalf("pendingRescan = (%q, %v), ожидается (watcher-overflow, true)", reason, ok)
+	}
+
+	// Цикл продолжился: следующий файл доставляется в классификатор.
+	// (Синтетический ENUM_DIR не обязан терять данные завершённой операции —
+	// порядок доставки lost/after зависит от недокументированной семантики
+	// переиспользования OVERLAPPED; инвариант сценария — доставлен именно
+	// after-overflow, порядок гасится.)
+	second := filepath.Join(p.root, "after-overflow.txt")
+	if err := os.WriteFile(second, []byte("delivered"), 0o644); err != nil {
+		t.Fatalf("write second: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var got ingestTask
+	for got.fsPath != "/after-overflow.txt" {
+		select {
+		case got = <-db.out:
+		default:
+			if time.Now().After(deadline) {
+				t.Fatal("задание /after-overflow.txt не доставлено после переполнения")
+			}
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		if got.fsPath != "/after-overflow.txt" && got.fsPath != "/lost.txt" {
+			t.Fatalf("неожиданное задание = %+v", got)
+		}
+	}
+	if n := hook.count("[watcher_overflow]"); n != 1 {
+		t.Errorf("строк [watcher_overflow] = %d, ожидается 1", n)
+	}
+	// Ревью M8: негативные сценарии маркеров — отказов и восстановления
+	// в этом тесте нет (первый запуск без восстановления; потерь нет).
+	if n := hook.count("[watcher_recovered]"); n != 0 {
+		t.Errorf("строк [watcher_recovered] = %d, ожидается 0 (первый запуск)", n)
+	}
+	if n := hook.count("[watcher_degraded]"); n != 0 {
+		t.Errorf("строк [watcher_degraded] = %d, ожидается 0 (отказов нет)", n)
+	}
+	cancel()
+	<-dbDone
+	waitWatcherGone(t, p)
+}
+
+// TestWatcherRetriesOpenAndRecovers — спеки «Отказ открытия» и
+// «Восстановление»: каталог sync root отсутствует при старте —
+// предупреждение [watcher_degraded] и повтор через watcherRetryBase (часы
+// fakeClock); после создания каталога — [watcher_recovered], запрос скана
+// watcher-recovered, события доставляются.
+func TestWatcherRetriesOpenAndRecovers(t *testing.T) {
+	p, root := newWatcherSupervisorProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	p.clock = clock
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	defer close(stop)
+	db, dbDone := runWatcherDb(ctx, stop)
+
+	prev := logger.Level
+	logger.SetLevel(logrus.InfoLevel)
+	defer logger.SetLevel(prev)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	p.startFileWatcher(ctx, db, cfapi.NewDispatcher(cfapi.DefaultQueueOptions()), stop)
+	waitFor(t, func() bool { return hook.count("[watcher_degraded]") >= 1 })
+
+	// Каталог создан, часы сдвинуты — повтор успешен.
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatalf("mkdir root: %v", err)
+	}
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return hook.count("[watcher_recovered]") >= 1 })
+	if reason, ok := p.pendingRescan(); !ok || reason != "watcher-recovered" {
+		t.Fatalf("pendingRescan = (%q, %v), ожидается (watcher-recovered, true)", reason, ok)
+	}
+	local := filepath.Join(root, "back.txt")
+	if err := os.WriteFile(local, []byte("back online"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := recvTask(t, db.out)
+	if got.fsPath != "/back.txt" {
+		t.Fatalf("задание после восстановления = %+v, ожидается /back.txt", got)
+	}
+	if n := hook.count("restart in 1s [watcher_degraded]"); n < 1 {
+		t.Errorf("первая пауза перезапуска не равна watcherRetryBase: %d строк", n)
+	}
+	cancel()
+	<-dbDone
+	waitWatcherGone(t, p)
+}
+
+// TestWatcherStopDuringRetryBackoff — спека «Остановка во время паузы»:
+// закрытие stop во время паузы между попытками — новых попыток нет,
+// горутина watcher'а завершилась.
+func TestWatcherStopDuringRetryBackoff(t *testing.T) {
+	p, _ := newWatcherSupervisorProvider(t)
+
+	orig := watchOpenRoot
+	var opens atomic.Int64 // воркер инкрементирует из горутины watcher'а (ревью финал M2)
+	watchOpenRoot = func(r string) (windows.Handle, error) {
+		opens.Add(1)
+		return orig(r)
+	}
+	defer func() { watchOpenRoot = orig }()
+
+	db := newIngestDebouncer(20*time.Millisecond, wallClock{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	p.startFileWatcher(ctx, db, cfapi.NewDispatcher(cfapi.DefaultQueueOptions()), stop)
+	waitFor(t, func() bool { return opens.Load() >= 1 })
+
+	// Остановка в паузе (watcherRetryBase = 1 c): горутина завершается
+	// (супервизор ждёт тот же канал остановки, что получил при старте).
+	close(stop)
+	watcherDone := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(watcherDone)
+	}()
+	select {
+	case <-watcherDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("горутина watcher'а не завершилась за 1 c после остановки в паузе")
+	}
+	if n := opens.Load(); n != 1 {
+		t.Errorf("попыток открытия = %d, ожидается 1", n)
+	}
+}
+
+// TestWatcherBackoffCapsAtMax — спека «Пауза растёт до потолка»: шесть
+// отказов подряд — паузы перед повторами 1, 2, 4, 8, 16 и 30 секунд
+// (снимок таймеров часов).
+func TestWatcherBackoffCapsAtMax(t *testing.T) {
+	p, _ := newWatcherSupervisorProvider(t)
+	clock := newFakeClock(time.Unix(0, 0))
+	rec := &recordingClock{fc: clock}
+	p.clock = rec
+
+	orig := watchOpenRoot
+	var opens atomic.Int64 // воркер инкрементирует из горутины watcher'а (ревью финал M2)
+	watchOpenRoot = func(r string) (windows.Handle, error) {
+		opens.Add(1)
+		return 0, errFake("fake: root unavailable")
+	}
+	defer func() { watchOpenRoot = orig }()
+
+	db := newIngestDebouncer(20*time.Millisecond, wallClock{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	p.startFileWatcher(ctx, db, cfapi.NewDispatcher(cfapi.DefaultQueueOptions()), stop)
+
+	// Шесть отказов: пауза перед каждым повтором удваивается до потолка.
+	pauses := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second}
+	for i, d := range pauses {
+		waitFor(t, func() bool { return opens.Load() >= int64(i+1) })
+		clock.advance(d)
+	}
+	waitFor(t, func() bool { return opens.Load() >= 7 })
+	got := rec.snapshot()
+	// Седьмая попытка могла успеть запросить следующий таймер (тот же
+	// потолок 30 с) — проверяется префикс шести пауз сценария.
+	if len(got) < 6 {
+		t.Fatalf("таймеров = %d, ожидается ≥ 6: %v", len(got), got)
+	}
+	for i, d := range pauses {
+		if got[i] != d {
+			t.Errorf("пауза %d = %s, ожидается %s", i+1, got[i], d)
+		}
+	}
+	// Остановка тем же каналом, что ждёт супервизор (часы fakeClock: паузу
+	// никто не двигает — закрытие канала единственный выход из паузы).
+	close(stop)
+	waitWatcherGone(t, p)
+}
+
+// TestWatcherPauseResetsAfterStableEpisode — ревью финал 3c: эпизод
+// наблюдения дольше watcherRetryBase сбрасывает паузу к базе (отказ после
+// долгой работы — новая серия нарастания, не продолжение серии).
+func TestWatcherPauseResetsAfterStableEpisode(t *testing.T) {
+	p, _ := newWatcherSupervisorProvider(t)
+	// Корень СУЩЕСТВУЕТ: первая попытка «наблюдает» ≥ 1 c (медленный
+	// отказ чтения результата), затем отказ открытия мгновенный.
+	root := p.root
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("mkdir root: %v", err)
+	}
+	clock := newFakeClock(time.Unix(0, 0))
+	rec := &recordingClock{fc: clock}
+	p.clock = rec
+
+	orig := watchOpenRoot
+	var opens atomic.Int64
+	watchOpenRoot = func(r string) (windows.Handle, error) {
+		switch opens.Add(1) {
+		case 3: // третья попытка — стабильный эпизод ≥ базы, затем отказ
+			time.Sleep(1100 * time.Millisecond)
+			return 0, errFake("fake: watch died after a long episode")
+		}
+		return 0, errFake("fake: root unavailable") // попытки 1, 2, 4+ — быстрые отказы
+	}
+	defer func() { watchOpenRoot = orig }()
+
+	db := newIngestDebouncer(20*time.Millisecond, wallClock{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := make(chan struct{})
+	p.startFileWatcher(ctx, db, cfapi.NewDispatcher(cfapi.DefaultQueueOptions()), stop)
+
+	// Серия: отказы 1 и 2 — паузы 1 и 2 (нарастание). Часы fake: таймер
+	// тикает только по advance — ждём регистрации таймера, затем двигаем.
+	waitFor(t, func() bool { return len(rec.snapshot()) >= 1 })
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return opens.Load() >= 2 })
+	waitFor(t, func() bool { return len(rec.snapshot()) >= 2 })
+	clock.advance(2 * time.Second)
+	waitFor(t, func() bool { return opens.Load() >= 3 })
+	// Стабильный эпизод ≥ 1 c завершён отказом — пауза СБРОШЕНА к базе
+	// (ревью финал 3c; без сброса была бы 4 c).
+	waitFor(t, func() bool { return len(rec.snapshot()) >= 3 })
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return opens.Load() >= 4 })
+	got := rec.snapshot()
+	if len(got) < 3 {
+		t.Fatalf("таймеров = %d, ожидается ≥ 3", len(got))
+	}
+	if got[0] != time.Second {
+		t.Errorf("пауза 1 = %s, ожидается 1s", got[0])
+	}
+	if got[1] != 2*time.Second {
+		t.Errorf("пауза 2 = %s, ожидается 2s (нарастание серии)", got[1])
+	}
+	if got[2] != time.Second {
+		t.Errorf("пауза после стабильного эпизода = %s, ожидается 1s (сброс к базе)", got[2])
+	}
+	close(stop)
+	waitWatcherGone(t, p)
 }

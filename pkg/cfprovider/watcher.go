@@ -165,15 +165,75 @@ func parseNotifyEvents(buf []byte) []string {
 	return names
 }
 
-// startFileWatcher запускает watcher'а (после маркера, рядом с пулом
-// выгрузки — startIngestPool; один на корень: guard StartIngest).
+// watcherRetryBase / watcherRetryMax — нарастающая пауза перезапуска
+// watcher'а после отказа (change fix-cfapi-write-meta-create, design.md §4):
+// те же база и потолок, что у готовности (retryDelay → 30с) и replayer'а
+// журнала (journalRetryBase/journalRetryMax).
+const (
+	watcherRetryBase = time.Second
+	watcherRetryMax  = 30 * time.Second
+)
+
+// openWatchRoot — CreateFile каталога sync root (FILE_LIST_DIRECTORY +
+// BACKUP_SEMANTICS + OVERLAPPED) — хендл для асинхронного
+// ReadDirectoryChangesW.
+func openWatchRoot(root string) (windows.Handle, error) {
+	root16, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return 0, err
+	}
+	return windows.CreateFile(root16, windows.FILE_LIST_DIRECTORY, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OVERLAPPED, 0)
+}
+
+// Точки подмены для тестов (инвариант «Движок проверяется без CfAPI»):
+// открытие каталога sync root и чтение результата overlapped-операции.
+var (
+	watchOpenRoot      = openWatchRoot
+	watchGetOverlapped = windows.GetOverlappedResult
+)
+
+// startFileWatcher запускает супервизор watcher'а (после маркера, рядом с
+// пулом выгрузки — startIngestPool; один на корень: guard StartIngest).
 // d — диспетчер для dir-событий (запасной механизм U9, задача 6.1).
 func (p *Provider) startFileWatcher(ctx context.Context, db *ingestDebouncer, d *cfapi.Dispatcher, stop chan struct{}) {
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		p.runFileWatcher(ctx, db, d, stop)
+		p.runFileWatcherSupervisor(ctx, db, d, stop)
 	}()
+}
+
+// runFileWatcherSupervisor — перезапуск watcher'а после отказа (change
+// fix-cfapi-write-meta-create, дефект D3, design.md §4): тело цикла —
+// watchOnce; отказ (кроме остановки serve) — предупреждение с маркером
+// [watcher_degraded] и повтор через нарастающую паузу watcherRetryBase →
+// watcherRetryMax. Первый запуск за запуск serve отказом не считается
+// (degraded выставляется только после первого возврата по ошибке).
+func (p *Provider) runFileWatcherSupervisor(ctx context.Context, db *ingestDebouncer, d *cfapi.Dispatcher, stop chan struct{}) {
+	delay := watcherRetryBase
+	degraded := false
+	for {
+		started := time.Now()
+		p.watchOnce(ctx, db, d, stop, degraded)
+		if ctx.Err() != nil || stopClosed(stop) {
+			return // остановка serve — без повтора
+		}
+		// Наблюдение дольше базы — успешная работа (ревью NIT 10): отказ
+		// после долгого эпизода — новая серия, пауза сбрасывается к базе
+		// (нарастание — только для серии быстрых отказов подряд).
+		if time.Since(started) >= watcherRetryBase {
+			delay = watcherRetryBase
+		}
+		degraded = true
+		logger.Warnf("watcher %s: stopped; restart in %s [watcher_degraded]", p.root, delay)
+		if !p.sleepJournal(ctx, stop, delay) {
+			return
+		}
+		delay *= 2
+		if delay > watcherRetryMax {
+			delay = watcherRetryMax
+		}
+	}
 }
 
 // noteDirRenameOld запоминает OLD_NAME-событие в FIFO-очередь ожидания.
@@ -257,24 +317,23 @@ func (p *Provider) routeWatcherDirEvent(d *cfapi.Dispatcher, action uint32, full
 	}
 }
 
-// runFileWatcher — цикл watcher'а: overlapped ReadDirectoryChangesW на корне
-// sync root (WatchSubtree=true), события → маршрутизация: REMOVED — отмена
-// выгрузки (задача 6.5); dir-события — очереди Directory* диспетчера (U9,
-// задача 6.1); прочие файловые — классификация → коалисер.
-// Отмена — CancelIoEx по ctx/stop: операция завершается OPERATION_ABORTED
-// (GetOverlappedResult), event взводится, цикл выходит, handle закрывается.
-// Все структуры I/O — в куче (Overlapped переживёт завершение операции).
-func (p *Provider) runFileWatcher(ctx context.Context, db *ingestDebouncer, d *cfapi.Dispatcher, stop chan struct{}) {
-	root16, err := windows.UTF16PtrFromString(p.root)
+// watchOnce — одна попытка цикла watcher'а (тело прежнего runFileWatcher,
+// change fix-cfapi-write-meta-create, задача 4.1): overlapped
+// ReadDirectoryChangesW на корне sync root (WatchSubtree=true), события →
+// маршрутизация: REMOVED — отмена выгрузки (задача 6.5); dir-события —
+// очереди Directory* диспетчера (U9, задача 6.1); прочие файловые —
+// классификация → коалисер. Отмена — CancelIoEx по ctx/stop: операция
+// завершается OPERATION_ABORTED (GetOverlappedResult), event взводится,
+// цикл выходит, handle закрывается. Все структуры I/O — в куче (Overlapped
+// переживёт завершение операции). Любой возврат — управление у
+// супервизора (перезапуск по его правилам); degraded — это ПОПЫТКА
+// восстановления после отказа: при первом успешном ReadDirectoryChanges —
+// Info [watcher_recovered] и запрос локального скана (первый запуск за
+// запуск serve — degraded false, маркера и скана нет).
+func (p *Provider) watchOnce(ctx context.Context, db *ingestDebouncer, d *cfapi.Dispatcher, stop chan struct{}, degraded bool) {
+	h, err := watchOpenRoot(p.root)
 	if err != nil {
-		logger.Warnf("watcher %s: path: %v; local changes are detected by close notifications only", p.root, err)
-		return
-	}
-	// FILE_LIST_DIRECTORY + BACKUP_SEMANTICS + OVERLAPPED — хендл каталога
-	// для асинхронного ReadDirectoryChangesW.
-	h, err := windows.CreateFile(root16, windows.FILE_LIST_DIRECTORY, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OVERLAPPED, 0)
-	if err != nil {
-		logger.Warnf("watcher %s: open: %v; local changes are detected by close notifications only", p.root, err)
+		logger.Warnf("watcher %s: open: %v; retry scheduled by supervisor", p.root, err)
 		return
 	}
 	done := make(chan struct{})
@@ -282,7 +341,7 @@ func (p *Provider) runFileWatcher(ctx context.Context, db *ingestDebouncer, d *c
 	defer close(done)
 	event, err := windows.CreateEvent(nil, 1, 0, nil) // manual-reset
 	if err != nil {
-		logger.Warnf("watcher %s: create event: %v; local changes are detected by close notifications only", p.root, err)
+		logger.Warnf("watcher %s: create event: %v; retry scheduled by supervisor", p.root, err)
 		return
 	}
 	defer windows.CloseHandle(event) //nolint:errcheck
@@ -317,7 +376,10 @@ func (p *Provider) runFileWatcher(ctx context.Context, db *ingestDebouncer, d *c
 		}
 	}()
 	buf := make([]byte, watcherBufferSize)
-	logger.Debugf("watcher started: root=%s filter=0x%x buffer=%d", p.root, watcherNotifyFilter, watcherBufferSize)
+	logger.Debugf("watcher started: root=%s filter=0x%x buffer=%d degraded=%v", p.root, watcherNotifyFilter, watcherBufferSize, degraded)
+	// [watcher_recovered] — один раз на попытку восстановления, при первом
+	// успешно выставленном ReadDirectoryChanges (design.md §4).
+	recovered := false
 	for {
 		// Неблокирующая проверка отмены ПЕРЕД КАЖДЫМ ReadDirectoryChanges:
 		// между итерациями разбора событий ctx/stop могли сработать — без
@@ -342,21 +404,27 @@ func (p *Provider) runFileWatcher(ctx context.Context, db *ingestDebouncer, d *c
 			logger.Warnf("watcher %s: ReadDirectoryChanges: %v; watcher stopped", p.root, err)
 			return
 		}
+		if degraded && !recovered {
+			recovered = true
+			logger.Infof("watcher %s: recovered after failure [watcher_recovered]", p.root)
+			p.requestLocalRescan("watcher-recovered")
+		}
 		if s, werr := windows.WaitForSingleObject(event, windows.INFINITE); werr != nil || s != windows.WAIT_OBJECT_0 {
 			logger.Warnf("watcher %s: wait: err=%v state=%d; watcher stopped", p.root, werr, s)
 			return
 		}
 		var nbytes uint32
-		if err := windows.GetOverlappedResult(h, ov, &nbytes, false); err != nil {
+		if err := watchGetOverlapped(h, ov, &nbytes, false); err != nil {
 			switch {
 			case errors.Is(err, windows.ERROR_OPERATION_ABORTED):
 				logger.Debugf("watcher %s: stopped (I/O canceled)", p.root)
 				return
 			case errors.Is(err, windows.ERROR_NOTIFY_ENUM_DIR), errors.Is(err, windows.ERROR_MORE_DATA):
-				// Пачка не поместилась в буфер — её события потеряны;
-				// прототип (design.md U6): Warn + продолжение, следующие
-				// записи и сверка при старте восполняют.
-				logger.Warnf("watcher %s: notification buffer overflow, some events lost; continuing", p.root)
+				// Пачка не поместилась в буфер — её события потеряны; цикл
+				// продолжается, потеря компенсируется сканом (change
+				// fix-cfapi-write-meta-create: маркер + запрос rescan).
+				p.noteWatcherOverflow()
+				logger.Warnf("watcher %s: notification buffer overflow, some events lost; rescan requested [watcher_overflow]", p.root)
 				continue
 			default:
 				var eno syscall.Errno

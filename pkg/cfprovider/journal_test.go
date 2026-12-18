@@ -40,11 +40,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/sirupsen/logrus"
 )
 
 // TestJournalAddAckReload — базовый контракт журнала: Add с дедупликацией
@@ -1455,6 +1455,560 @@ func TestJournalHasOpsForAndUnder(t *testing.T) {
 	defer empty.Close()
 	if empty.HasOpsFor("/a/b.txt") || empty.HasOpsUnder("/") {
 		t.Error("пустой журнал дал положительный гард")
+	}
+}
+
+// goneReasonCount — точное число строк исхода reason=source_gone (строки
+// reason=source_gone_no_entry / reason=source_gone_listing_failed содержат
+// подстроку reason=source_gone — вычитаются).
+func goneReasonCount(hook *logCapture) int {
+	return hook.count("reason=source_gone") - hook.count("reason=source_gone_no_entry") - hook.count("reason=source_gone_listing_failed")
+}
+
+// permFailLister — листинг с перманентным отказом (для ветки
+// source_gone_listing_failed).
+type permFailLister struct{}
+
+func (permFailLister) List(ctx context.Context, dir string) ([]BackendEntry, error) {
+	return nil, &permanentListError{err: errFake("fake: 404 gone")}
+}
+
+// TestJournalReplaySourceGoneQueuesDelete — спека «Очистка записи
+// неподтверждённой выгрузки при исчезновении источника» (change
+// fix-cfapi-write-meta-create, D5): повтор OpUpload без квитанции при
+// отсутствующем источнике — листинг родителя hub; запись-файл → замена на
+// удаление по inode (Warn reason=source_gone); записи нет / имя занято
+// каталогом → снятие (INFO reason=source_gone_no_entry); транзиентная
+// ошибка листинга → операция остаётся; перманентная → снятие с Warn; с
+// квитанцией — снятие без удаления; идущая выгрузка пути — errUploadInFlight;
+// появившийся снова локальный файл снимает удаление.
+func TestJournalReplaySourceGoneQueuesDelete(t *testing.T) {
+	newCase := func(t *testing.T) (*Provider, *fakeIngestBackend, *fakeBackend, *Journal) {
+		t.Helper()
+		p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+		p.backend = lister
+		return p, backend, lister, j
+	}
+	seedBackendEntry := func(backend *fakeIngestBackend, lister *fakeBackend) {
+		backend.mu.Lock()
+		backend.files["/ghost.bin"] = []byte("partial data")
+		backend.inodes["/ghost.bin"] = 41
+		backend.mu.Unlock()
+		lister.mu.Lock()
+		lister.dirs["/"] = []BackendEntry{{Name: "ghost.bin", Inode: 41, Size: 12}}
+		lister.mu.Unlock()
+	}
+
+	t.Run("backend entry present -> replace with delete", func(t *testing.T) {
+		p, backend, lister, j := newCase(t)
+		seedBackendEntry(backend, lister)
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		prev := logger.Level
+		logger.SetLevel(logrus.InfoLevel)
+		defer logger.SetLevel(prev)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		op := j.Ops()[0]
+		if err := p.executeUploadOp(context.Background(), op); err != nil {
+			t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+		}
+		if j.HasPending(OpUpload, "/ghost.bin") {
+			t.Error("OpUpload остался (ожидалась замена на удаление)")
+		}
+		del, ok := p.journal.Pending(OpDelete, "/ghost.bin")
+		if !ok || del.Ino != 0 {
+			t.Fatalf("OpDelete = %+v, ожидается ino=0 (путь вне индекса — удаление по имени, ревью M1)", del)
+		}
+		if n := goneReasonCount(hook); n != 1 {
+			t.Errorf("строк reason=source_gone = %d, ожидается 1", n)
+		}
+		if n := hook.count("reason=source_gone_no_entry"); n != 0 {
+			t.Errorf("строк reason=source_gone_no_entry = %d, ожидается 0", n)
+		}
+
+		// Следующий проход replayer'а: запись удалена из backend.
+		delOp := j.Ops()[0]
+		if delOp.Type != OpDelete {
+			t.Fatalf("операция = %+v, ожидается delete", delOp)
+		}
+		if err := p.executeJournalOp(context.Background(), delOp); err != nil {
+			t.Fatalf("executeJournalOp(delete) = %v", err)
+		}
+		if len(backend.content("/ghost.bin")) != 0 {
+			t.Error("запись backend не удалена")
+		}
+		if n := backend.deletes; n != 1 {
+			t.Errorf("deletes = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("index path, foreign hub inode -> foreign entry kept", func(t *testing.T) {
+		// Ревью M1(a): путь известен индексу (inode 41), запись hub несёт
+		// другой inode (99, другой клиент) — замена ставит удаление по
+		// ИНДЕКСНОМУ inode; гард executeDeleteOp «another identity»
+		// сохраняет чужую запись (как живой путь handleLocalRemoved).
+		p, backend, lister, j := newCase(t)
+		if err := p.idx.Put(41, "/doc.bin"); err != nil {
+			t.Fatalf("idx.Put: %v", err)
+		}
+		backend.mu.Lock()
+		backend.files["/doc.bin"] = []byte("foreign entry")
+		backend.inodes["/doc.bin"] = 99
+		backend.mu.Unlock()
+		lister.mu.Lock()
+		lister.dirs["/"] = []BackendEntry{{Name: "doc.bin", Inode: 99, Size: 13}}
+		lister.mu.Unlock()
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/doc.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		prev := logger.Level
+		logger.SetLevel(logrus.InfoLevel)
+		defer logger.SetLevel(prev)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		if err := p.executeUploadOp(context.Background(), j.Ops()[0]); err != nil {
+			t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+		}
+		del, ok := p.journal.Pending(OpDelete, "/doc.bin")
+		if !ok || del.Ino != 41 {
+			t.Fatalf("OpDelete = %+v, ожидается по индексному inode 41", del)
+		}
+		// Исполнение замены: чужая запись не тронута, операция снята.
+		delOp := j.Ops()[0]
+		err := p.executeJournalOp(context.Background(), delOp)
+		if err == nil || !isPermanentOpError(err) || !strings.Contains(err.Error(), "holds another identity") {
+			t.Fatalf("executeJournalOp = %v, ожидается перманентный «holds another identity»", err)
+		}
+		if aerr := p.journal.Ack(j.Ops()[0]); aerr != nil {
+			t.Fatalf("Ack: %v", aerr)
+		}
+		if n := j.Len(); n != 0 {
+			t.Errorf("журнал = %+v, ожидается пусто (OpDelete нет — ревью M1a)", n)
+		}
+		if n := backend.deletes; n != 0 {
+			t.Errorf("deletes = %d, ожидается 0 (чужая запись сохранена)", n)
+		}
+		if len(backend.content("/doc.bin")) == 0 {
+			t.Error("чужая запись backend удалена")
+		}
+		if n := hook.count("backend entry is inode"); n != 1 {
+			t.Errorf("строк Warn гарда идентичности = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("index path, matching inode -> delete by index inode", func(t *testing.T) {
+		// Ревью M1(b): путь известен индексу, запись hub с тем же inode —
+		// удаление по индексному inode исполняется штатно.
+		p, backend, lister, j := newCase(t)
+		if err := p.idx.Put(41, "/ghost.bin"); err != nil {
+			t.Fatalf("idx.Put: %v", err)
+		}
+		seedBackendEntry(backend, lister)
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		if err := p.executeUploadOp(context.Background(), j.Ops()[0]); err != nil {
+			t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+		}
+		del, ok := p.journal.Pending(OpDelete, "/ghost.bin")
+		if !ok || del.Ino != 41 {
+			t.Fatalf("OpDelete = %+v, ожидается по индексному inode 41", del)
+		}
+		delOp := j.Ops()[0]
+		if err := p.executeJournalOp(context.Background(), delOp); err != nil {
+			t.Fatalf("executeJournalOp(delete) = %v", err)
+		}
+		if n := backend.deletes; n != 1 {
+			t.Errorf("deletes = %d, ожидается 1", n)
+		}
+		if len(backend.content("/ghost.bin")) != 0 {
+			t.Error("своя запись backend не удалена")
+		}
+	})
+
+	t.Run("no backend entry -> dropped with info", func(t *testing.T) {
+		p, backend, lister, j := newCase(t)
+		lister.mu.Lock()
+		lister.dirs["/"] = []BackendEntry{}
+		lister.mu.Unlock()
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		prev := logger.Level
+		logger.SetLevel(logrus.InfoLevel)
+		defer logger.SetLevel(prev)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		err := p.executeUploadOp(context.Background(), j.Ops()[0])
+		if !isPermanentOpError(err) {
+			t.Fatalf("executeUploadOp = %v, ожидается перманентное снятие", err)
+		}
+		if n := hook.count("reason=source_gone_no_entry"); n != 1 {
+			t.Errorf("строк INFO reason=source_gone_no_entry = %d, ожидается 1", n)
+		}
+		if j.HasPending(OpDelete, "/ghost.bin") {
+			t.Error("OpDelete поставлен при отсутствии записи")
+		}
+		if n := backend.deletes; n != 0 {
+			t.Errorf("deletes = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("transient listing failure -> op retained", func(t *testing.T) {
+		p, _, lister, j := newCase(t)
+		lister.mu.Lock()
+		lister.dirs["/"] = []BackendEntry{}
+		lister.mu.Unlock()
+		lister.failNum = 1 // первый листинг отказывает (транзиентный errFake)
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+
+		err := p.executeUploadOp(context.Background(), j.Ops()[0])
+		if err == nil || isPermanentOpError(err) {
+			t.Fatalf("executeUploadOp = %v, ожидается транзиентная ошибка", err)
+		}
+		if !j.HasPending(OpUpload, "/ghost.bin") {
+			t.Error("операция снята при транзиентном отказе листинга")
+		}
+		if j.HasPending(OpDelete, "/ghost.bin") {
+			t.Error("OpDelete поставлен при транзиентном отказе листинга")
+		}
+		// Повтор при успешном пустом листинге — перманентный исход; снятие
+		// делает replayer (Ack перманентного исхода, runJournalReplay).
+		if perr := p.executeUploadOp(context.Background(), j.Ops()[0]); !isPermanentOpError(perr) {
+			t.Fatalf("повторный executeUploadOp = %v, ожидается перманентное снятие", perr)
+		}
+		if aerr := p.journal.Ack(j.Ops()[0]); aerr != nil {
+			t.Fatalf("Ack перманентного исхода: %v", aerr)
+		}
+		if j.Len() != 0 {
+			t.Errorf("журнал = %+v, ожидается пусто", j.Ops())
+		}
+	})
+
+	t.Run("permanent listing failure -> dropped with warn", func(t *testing.T) {
+		p, backend, _, j := newCase(t)
+		p.backend = &permFailLister{}
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		prev := logger.Level
+		logger.SetLevel(logrus.InfoLevel)
+		defer logger.SetLevel(prev)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		err := p.executeUploadOp(context.Background(), j.Ops()[0])
+		if !isPermanentOpError(err) {
+			t.Fatalf("executeUploadOp = %v, ожидается перманентное снятие", err)
+		}
+		if n := hook.count("reason=source_gone_listing_failed"); n != 1 {
+			t.Errorf("строк Warn reason=source_gone_listing_failed = %d, ожидается 1", n)
+		}
+		if j.HasPending(OpDelete, "/ghost.bin") {
+			t.Error("OpDelete поставлен при перманентном отказе листинга")
+		}
+		if n := backend.deletes; n != 0 {
+			t.Errorf("deletes = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("name occupied by dir -> dropped with info", func(t *testing.T) {
+		p, backend, lister, j := newCase(t)
+		lister.mu.Lock()
+		lister.dirs["/"] = []BackendEntry{{Name: "ghost.bin", Inode: 77, IsDir: true}}
+		lister.mu.Unlock()
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		prev := logger.Level
+		logger.SetLevel(logrus.InfoLevel)
+		defer logger.SetLevel(prev)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		if perr := p.executeUploadOp(context.Background(), j.Ops()[0]); !isPermanentOpError(perr) {
+			t.Fatalf("executeUploadOp = %v, ожидается перманентное снятие", perr)
+		}
+		if n := hook.count("reason=source_gone_no_entry"); n != 1 {
+			t.Errorf("строк INFO = %d, ожидается 1", n)
+		}
+		if j.HasPending(OpDelete, "/ghost.bin") {
+			t.Error("OpDelete поставлен на имя, занятое каталогом")
+		}
+		if n := backend.deletes; n != 0 {
+			t.Errorf("deletes = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("flushed receipt -> dropped without delete", func(t *testing.T) {
+		p, backend, lister, j := newCase(t)
+		seedBackendEntry(backend, lister)
+		if err := j.Add(flushedUploadOp("/ghost.bin", 12, baseTime())); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		if err := p.executeUploadOp(context.Background(), j.Ops()[0]); !isPermanentOpError(err) {
+			t.Fatalf("executeUploadOp = %v, ожидается перманентное снятие", err)
+		}
+		if j.HasPending(OpDelete, "/ghost.bin") {
+			t.Error("OpDelete поставлен для операции с квитанцией")
+		}
+		if n := backend.deletes; n != 0 {
+			t.Errorf("deletes = %d, ожидается 0 (подтверждённая версия не удаляется)", n)
+		}
+		// Спека «Квитанция стоит»: AND точечная сверка каталога запрошена —
+		// плейсхолдер подтверждённой версии восстанавливается (ревью финал 3a).
+		if reason, ok := p.pendingDirReconciles()["/"]; !ok || reason != "recreate-failed" {
+			t.Errorf("точечная сверка = (%q, %v), ожидается (recreate-failed, true)", reason, ok)
+		}
+	})
+
+	t.Run("upload in flight -> retained", func(t *testing.T) {
+		p, _, _, j := newCase(t)
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		h := &uploadHandle{}
+		p.trackUpload("/ghost.bin", h)
+		defer p.untrackUpload("/ghost.bin", h) // реальный хендл (ревью NIT 13)
+
+		err := p.executeUploadOp(context.Background(), j.Ops()[0])
+		if !errors.Is(err, errUploadInFlight) {
+			t.Fatalf("executeUploadOp = %v, ожидается errUploadInFlight", err)
+		}
+		if !j.HasPending(OpUpload, "/ghost.bin") {
+			t.Error("операция снята при идущей выгрузке пути")
+		}
+		if j.HasPending(OpDelete, "/ghost.bin") {
+			t.Error("OpDelete поставлен при идущей выгрузке пути")
+		}
+	})
+
+	t.Run("local entry exists again -> delete refused", func(t *testing.T) {
+		p, backend, lister, j := newCase(t)
+		seedBackendEntry(backend, lister)
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/ghost.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		if err := p.executeUploadOp(context.Background(), j.Ops()[0]); err != nil {
+			t.Fatalf("executeUploadOp = %v, ожидается nil", err)
+		}
+		delOp := j.Ops()[0]
+		if delOp.Type != OpDelete {
+			t.Fatalf("операция = %+v, ожидается delete", delOp)
+		}
+		// Файл по пути создан заново до исполнения удаления.
+		if err := os.WriteFile(localJoin(p.root, "/ghost.bin"), []byte("remade"), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		err := p.executeJournalOp(context.Background(), delOp)
+		if err == nil || !isPermanentOpError(err) || !strings.Contains(err.Error(), "exists again") {
+			t.Fatalf("executeJournalOp = %v, ожидается перманентный отказ «exists again»", err)
+		}
+		if n := backend.deletes; n != 0 {
+			t.Errorf("deletes = %d, ожидается 0 (запись backend не тронута)", n)
+		}
+		if len(backend.content("/ghost.bin")) == 0 {
+			t.Error("запись backend удалена")
+		}
+	})
+}
+
+// TestJournalReplaySourceGoneCleansCreatedEntry — сквозной сценарий спеки
+// «Запись с именем операции есть в hub» (change fix-cfapi-write-meta-
+// create, D5): оборванная выгрузка создала запись; источник удалён;
+// replayer заменяет операцию на удаление по inode (Warn reason=source_gone)
+// и следующим проходом удаляет запись из backend.
+func TestJournalReplaySourceGoneCleansCreatedEntry(t *testing.T) {
+	p, backend, _, _, _, j, _, clock := newJournalTestProvider(t)
+	lister := newScanHub(backend) // листинг объявляет созданную запись (inodeOf)
+	p.backend = lister
+	lister.dirs["/"] = false // корень известен листеру
+
+	prev := logger.Level
+	logger.SetLevel(logrus.InfoLevel)
+	defer logger.SetLevel(prev)
+	hook := &logCapture{}
+	logger.AddHook(hook)
+
+	// Оборванная выгрузка: Flush отказывает — намерение без квитанции,
+	// запись в backend уже создана.
+	local := filepath.Join(p.root, "ghost.txt")
+	data := patternBytes(64)
+	if err := os.WriteFile(local, data, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	backend.mu.Lock()
+	backend.flushErr = syscall.EIO
+	backend.mu.Unlock()
+	p.runIngest(context.Background(), ingestTask{fsPath: "/ghost.txt", local: local, key: "/ghost.txt"})
+	if len(backend.content("/ghost.txt")) == 0 {
+		t.Fatal("запись backend не создана (фикстура сломана)")
+	}
+	if !j.HasPending(OpUpload, "/ghost.txt") {
+		t.Fatal("намерение OpUpload не в журнале")
+	}
+
+	// Источник удалён при остановленном serve; replayer доводит до конца.
+	if err := os.Remove(local); err != nil {
+		t.Fatalf("remove local: %v", err)
+	}
+	cancel := startReplay(t, p)
+	defer cancel()
+	clock.advance(time.Second)
+	waitFor(t, func() bool { return len(backend.content("/ghost.txt")) == 0 && j.Len() == 0 })
+	if n := goneReasonCount(hook); n != 1 {
+		t.Errorf("строк reason=source_gone = %d, ожидается 1", n)
+	}
+	if n := backend.deletes; n != 1 {
+		t.Errorf("deletes = %d, ожидается 1", n)
+	}
+}
+
+// TestIngestOpenGoneAckKeepsReplacedRow — семантический merge (правило 2,
+// мутант «ackIntent снимает чужую операцию пути без ts-гварда»): между
+// Intent'ом задачи и выходом «open local: gone» строка заменена на
+// OpDelete (REMOVED → ReplaceUploadWithDelete); ackIntent с ts-гвардом
+// НЕ снимает чужую (новую) строку — OpDelete остаётся replayer'у и
+// удалит запись по inode индекса.
+func TestIngestOpenGoneAckKeepsReplacedRow(t *testing.T) {
+	p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	p.backend = lister
+	_ = lister
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/doc.bin"}); err != nil {
+		t.Fatalf("journal add: %v", err)
+	}
+	if err := p.idx.Put(41, "/doc.bin"); err != nil {
+		t.Fatalf("idx.Put: %v", err)
+	}
+	backend.mu.Lock()
+	backend.files["/doc.bin"] = []byte("entry content")
+	backend.inodes["/doc.bin"] = 41 // inode совпадает: удаление исполнится
+	backend.mu.Unlock()
+
+	// Хендл открытия: перед отказом симулируем REMOVED-замену строки на
+	// OpDelete (источник удалён в окне задачи); затем — «файл не найден».
+	// Предмет теста — только ts-гвард Ack (строка переживает воркер).
+	local := localJoin(p.root, "/doc.bin")
+	prev := ingestOpenLocal
+	ingestOpenLocal = func(name string) (*os.File, error) {
+		if err := p.journal.ReplaceUploadWithDelete("/doc.bin", 41); err != nil {
+			t.Errorf("ReplaceUploadWithDelete: %v", err)
+		}
+		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+	}
+	defer func() { ingestOpenLocal = prev }()
+	_ = local
+
+	p.runIngest(context.Background(), ingestTask{fsPath: "/doc.bin", local: local, key: "/doc.bin"})
+
+	// OpDelete (чужая/новая строка) пережила выход воркера; ts-гвард Ack
+	// не снял её (мутант «ack по пути/типу без ts» уронит это).
+	del, ok := p.journal.Pending(OpDelete, "/doc.bin")
+	if !ok || del.Ino != 41 {
+		t.Fatalf("OpDelete = %+v, ожидается по inode 41 (строка пережила воркер)", del)
+	}
+	// Исполнение удаления чистит backend по гарту идентичности... здесь
+	// inode совпадает — запись удалена штатно.
+	if err := p.executeJournalOp(context.Background(), j.Ops()[0]); err != nil {
+		t.Fatalf("executeJournalOp(delete) = %v", err)
+	}
+	if n := backend.deletes; n != 1 {
+		t.Errorf("deletes = %d, ожидается 1", n)
+	}
+}
+
+// TestJournalReplaySourceGoneStaleSnapshotSeesReceipt — ревью M2: снимок
+// операции прохода (Flushed=false) устарел, воркер успел подтвердить версию
+// (MarkFlushed) — executeUploadOp перечитывает живую запись под j.mu:
+// квитанция в силе, удаление не ставится, операция снимается (точечная
+// сверка каталога запрошена — ревью M4).
+func TestJournalReplaySourceGoneStaleSnapshotSeesReceipt(t *testing.T) {
+	p, backend, lister, j := func() (*Provider, *fakeIngestBackend, *fakeBackend, *Journal) {
+		p, backend, _, _, _, j, _, _ := newJournalTestProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{}}
+		p.backend = lister
+		return p, backend, lister, j
+	}()
+	// Запись в hub есть — без перечитывания retire поставил бы удаление.
+	backend.mu.Lock()
+	backend.files["/doc.bin"] = []byte("confirmed version")
+	backend.inodes["/doc.bin"] = 55
+	backend.mu.Unlock()
+	lister.mu.Lock()
+	lister.dirs["/"] = []BackendEntry{{Name: "doc.bin", Inode: 55, Size: 17}}
+	lister.mu.Unlock()
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/doc.bin"}); err != nil {
+		t.Fatalf("journal add: %v", err)
+	}
+	// Снимок операции — КОПИЯ полей (сосед переводит Ops() на копии):
+	// Flushed=false в момент снятия; MarkFlushed обновляет живую запись,
+	// копия устаревает — решать обязан перечитывающий гард executeUploadOp.
+	snap := *j.Ops()[0]
+	snap.Flushed = false
+	// Воркер подтверждает версию (живая запись получает квитанцию).
+	if err := j.MarkFlushed("/doc.bin", 17, baseTime().UnixNano()); err != nil {
+		t.Fatalf("MarkFlushed: %v", err)
+	}
+	// Источник исчез; повтор по устаревшему снимку.
+	if err := os.Remove(localJoin(p.root, "/doc.bin")); !os.IsNotExist(err) && err != nil {
+		t.Fatalf("pre: источника и не было: %v", err)
+	}
+	err := p.executeUploadOp(context.Background(), &snap)
+	if !isPermanentOpError(err) {
+		t.Fatalf("executeUploadOp = %v, ожидается перманентное снятие", err)
+	}
+	if j.HasPending(OpDelete, "/doc.bin") {
+		t.Error("OpDelete поставлен по устаревшему снимку (квитанция живой записи проигнорирована)")
+	}
+	if n := backend.deletes; n != 0 {
+		t.Errorf("deletes = %d, ожидается 0 (подтверждённая версия сохранена)", n)
+	}
+	if reason, ok := p.pendingDirReconciles()["/"]; !ok || reason != "recreate-failed" {
+		t.Errorf("точечная сверка = (%q, %v), ожидается (recreate-failed, true)", reason, ok)
+	}
+}
+
+// TestJournalMarkFlushedAppendFailureRestoresMemory — ревью NIT 16: при
+// отказе append квитанция НЕ остаётся в памяти (восстановление прежних
+// значений): перезапуск прочитал бы операцию без квитанции, и исчезнувший
+// источник снял бы подтверждённую версию удалением по правилу D5.
+func TestJournalMarkFlushedAppendFailureRestoresMemory(t *testing.T) {
+	j, err := NewJournal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewJournal: %v", err)
+	}
+	defer j.Close()
+	if err := j.Add(JournalOp{Type: OpUpload, Path: "/x.bin", Size: 0}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	// Отказ append: переоткрытие файла журнала невозможно (путь в
+	// несуществующем каталоге).
+	j.mu.Lock()
+	if j.file != nil {
+		_ = j.file.Close()
+		j.file = nil
+	}
+	j.path = filepath.Join(t.TempDir(), "missing-dir", "ops.journal")
+	j.mu.Unlock()
+
+	if err := j.MarkFlushed("/x.bin", 5, 1); err == nil {
+		t.Fatal("MarkFlushed = nil, ожидается ошибка append")
+	}
+	op, ok := j.Pending(OpUpload, "/x.bin")
+	if !ok {
+		t.Fatal("операция исчезла из памяти")
+	}
+	if op.Flushed || op.Size != 0 {
+		t.Errorf("в памяти квитанция после отказа append: Flushed=%v size=%d, ожидается Flushed=false size=0", op.Flushed, op.Size)
 	}
 }
 

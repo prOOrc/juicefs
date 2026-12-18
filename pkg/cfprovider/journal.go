@@ -53,6 +53,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -359,10 +360,20 @@ func (j *Journal) MarkFlushed(fsPath string, size, srcMtimeNs int64) error {
 	if cur.Flushed && cur.Size == size && cur.SrcMtimeNs == srcMtimeNs {
 		return nil // квитанция уже записана (повтор MarkFlushed той же версии)
 	}
+	// Квитанция — сначала на диск (change fix-cfapi-write-meta-create,
+	// NIT 16): при отказе append память восстанавливается — жёсткий останов
+	// не оставляет квитанцию «в памяти без строки» (перезапуск прочитал бы
+	// операцию без квитанции; исчезнувший источник снял бы подтверждённую
+	// версию удалением по правилу D5).
+	prevSize, prevMtime, prevFlushed := cur.Size, cur.SrcMtimeNs, cur.Flushed
 	cur.Size = size
 	cur.SrcMtimeNs = srcMtimeNs
 	cur.Flushed = true
-	return j.appendLocked(*cur)
+	if err := j.appendLocked(*cur); err != nil {
+		cur.Size, cur.SrcMtimeNs, cur.Flushed = prevSize, prevMtime, prevFlushed
+		return err
+	}
+	return nil
 }
 
 // LinesSinceCompact — число строк, дописанных с прошлой компакции
@@ -965,39 +976,66 @@ func (p *Provider) executeJournalOp(ctx context.Context, op *JournalOp) error {
 // executeUploadOp — повтор выгрузки: тот же runIngest (классификация и
 // финализация те же, originReplay — гвард регресса версии действует);
 // неуспех внутри runIngest обновляет запись журнала (дедупликация по ключу).
-// Локальный файл исчез — выгрузить нечего: перманентное снятие (защиту
-// подтверждённой версии делает ReplaceUploadWithDelete на событии REMOVED,
-// задача 6.5). По пути идёт живая выгрузка — errUploadInFlight (задача 2.3:
-// replayer паузирует цикл). Операция с квитанцией (Flushed) и совпадающими
-// метаданными источника/записи — финализирующий повтор: данные не пишутся,
-// только финализация (change fix-cfapi-replay-idempotency, задача 4.3/D3).
+// По пути идёт живая выгрузка — errUploadInFlight (задача 2.3: replayer
+// паузирует цикл); проверка перенесена ДО источника (change
+// fix-cfapi-write-meta-create: окно remove+recreate финализации — имя на
+// диске временно отсутствует, намерение с квитанцией не снимается «local
+// file is gone», пока задача пути ещё идёт). Операция с квитанцией (Flushed)
+// и совпадающими метаданными источника/записи — финализирующий повтор:
+// данные не пишутся, только финализация (change
+// fix-cfapi-replay-idempotency, задача 4.3/D3). Локальный источник
+// исчез БЕЗ квитанции — неподтверждённая выгрузка ценности не имеет:
+// запись backend с этим именем удаляется отдельной операцией журнала
+// (change fix-cfapi-write-meta-create, D5); с квитанцией — снятие без
+// удаления, как прежде.
 func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 	// Путь backend — канонизация по индексу (change
 	// fix-cfapi-backend-path-case, таблица Execution Flow «Upload известного
 	// → backendPathOf»): legacy-запись журнала с lower-путём известной
 	// записи создала бы lower-двойника в backend; новая (неизвестная
 	// индексу) — регистр записи в журнале verbatim. Ключ задачи — lower.
-	fsPath := p.backendPathOf(op.Path)
+	snap := *op // стабильный снимок на проход (Ops() отдаёт копии — replay 2/2;
+	// здесь — вторая защита от живых чтений): поля решения читаются из одной
+	// копии (ревью финал NIT) и из живой копии Pending под j.mu ниже.
+	fsPath := p.backendPathOf(snap.Path)
 	local := localJoin(p.root, fsPath)
-	if _, err := os.Stat(local); err != nil {
-		if os.IsNotExist(err) {
-			// Операция снята перманентно — эпизод ожидания финализации
-			// завершён (ревью 2 NIT: иначе новая операция пути получила бы
-			// 0 Warn).
-			p.clearFinalizePendingWarn(strings.ToLower(fsPath))
-			return permanentOpErrorf("local file %s is gone; upload dropped", fsPath)
-		}
-		return err
-	}
 	key := strings.ToLower(fsPath)
 	p.activeMu.Lock()
 	_, inFlight := p.activeUploads[key]
 	p.activeMu.Unlock()
 	if inFlight {
-		return errUploadInFlight
+		return errUploadInFlight // намерение принадлежит идущей задаче — в т.ч. при исчезнувшем источнике
 	}
-	if op.Flushed {
-		done, err := p.finalizeFlushedOp(ctx, op, fsPath, local)
+	if _, err := os.Stat(local); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		// Операция снята перманентно — эпизод ожидания финализации
+		// завершён (replay 2/2, ревью 2 NIT: иначе новая операция пути
+		// получила бы 0 Warn).
+		p.clearFinalizePendingWarn(strings.ToLower(fsPath))
+		// Живая операция перечитывается под j.mu (change fix-cfapi-write-
+		// meta-create, ревью M2): снимок прохода мог уступить MarkFlushed
+		// воркера (Flushed=false в снапшоте, true в актуальной записи) —
+		// решение по квитанции принимается по живой записи, иначе
+		// retireUnconfirmedUpload снял бы подтверждённую версию удалением.
+		live, hasLive := p.journal.Pending(OpUpload, fsPath)
+		flushed := snap.Flushed
+		if hasLive {
+			flushed = live.Flushed
+		}
+		if flushed {
+			// Подтверждённая версия: удаление не ставится; имени на диске
+			// нет — повтор «при следующем close» невозможен, плейсхолдер
+			// подтверждённой выгрузки восстанавливает точечная сверка
+			// каталога (не теряется при отказе листинга/рестарте).
+			p.requestDirReconcile(path.Dir(fsPath), "recreate-failed")
+			return permanentOpErrorf("local file %s is gone; upload dropped", fsPath)
+		}
+		return p.retireUnconfirmedUpload(ctx, fsPath)
+	}
+	if snap.Flushed {
+		done, err := p.finalizeFlushedOp(ctx, &snap, fsPath, local)
 		if done || err != nil {
 			return err
 		}
@@ -1005,12 +1043,54 @@ func (p *Provider) executeUploadOp(ctx context.Context, op *JournalOp) error {
 		// (файл или запись изменились после подтверждения); якорь mtime
 		// квитанции — для гварда регресса (ревью 1 MINOR 5).
 		task := ingestTask{fsPath: fsPath, local: local, key: key, origin: originReplay}
-		if op.Flushed && op.SrcMtimeNs != 0 {
-			task.receiptMtime = time.Unix(0, op.SrcMtimeNs)
+		if snap.SrcMtimeNs != 0 { // якорь mtime — из снимка (не живой указатель, ревью финал)
+			task.receiptMtime = time.Unix(0, snap.SrcMtimeNs)
 		}
 		return p.runIngest(ctx, task)
 	}
 	return p.runIngest(ctx, ingestTask{fsPath: fsPath, local: local, key: key, origin: originReplay})
+}
+
+// retireUnconfirmedUpload — источник операции без квитанции исчез (change
+// fix-cfapi-write-meta-create, D5, design.md §7; правило сужено решением
+// оркестратора по ревью): неподтверждённая выгрузка ценности не имеет,
+// локальное намерение пользователя — удаление. Для пути, ИЗВЕСТНОГО
+// индексу, заменой ставится удаление по ИНДЕКСНОМУ inode — запись hub с
+// иным inode (создана другим клиентом) сохраняется гардом
+// executeDeleteOp «another identity», как у живого пути handleLocalRemoved;
+// путь вне индекса — ino=0, удаление по имени (остаточный риск принят, как
+// у живого пути). Записи в hub нет — снятие (INFO); транзиентная ошибка
+// листинга — операция остаётся (повтор replayer'ом); перманентная — снятие
+// с предупреждением.
+func (p *Provider) retireUnconfirmedUpload(ctx context.Context, fsPath string) error {
+	if p.backend == nil {
+		logger.Warnf("journal upload %s: source gone before confirmation; backend lister unavailable; upload dropped [journal_source_gone] reason=source_gone_listing_failed", fsPath)
+		return permanentOpErrorf("local file %s is gone; upload dropped", fsPath)
+	}
+	// Инод — из индекса (гард живого пути handleLocalRemoved, задача 6.5):
+	// inode собственного листинга делает проверку идентичности тавтологичной.
+	var ino uint64
+	if p.idx != nil {
+		if found, ok := p.idx.LookupPath(fsPath); ok {
+			ino = found
+		}
+	}
+	be, err := p.backendEntryStat(ctx, fsPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist) || (err == nil && be.IsDir):
+		logger.Infof("journal upload %s: source gone before confirmation; no backend entry; upload dropped [journal_source_gone] reason=source_gone_no_entry", fsPath)
+		return permanentOpErrorf("local file %s is gone; upload dropped", fsPath)
+	case err != nil && classifyListError(err) == listPermanent:
+		logger.Warnf("journal upload %s: source gone before confirmation; parent listing failed permanently (%v); upload dropped [journal_source_gone] reason=source_gone_listing_failed", fsPath, err)
+		return permanentOpErrorf("local file %s is gone; parent listing: %v", fsPath, err)
+	case err != nil:
+		return err // транзиентный отказ листинга: операция остаётся, повтор replayer'ом
+	}
+	if rerr := p.journal.ReplaceUploadWithDelete(fsPath, ino); rerr != nil {
+		return rerr
+	}
+	logger.Warnf("journal upload %s: source gone before confirmation; entry queued for delete by inode %d [journal_source_gone] reason=source_gone", fsPath, ino)
+	return nil // Ack прежнего снимка — no-op: операция заменена
 }
 
 // finalizeFlushedOp — финализирующий повтор операции с квитанцией (change

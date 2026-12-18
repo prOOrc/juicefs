@@ -34,6 +34,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
@@ -384,6 +386,112 @@ func TestReconcileIndexRenamePrefixAndPathsInDir(t *testing.T) {
 	}
 }
 
+// TestReconcilePlainHubNameNeverQueued — спека «Полный обход без
+// дополнительных запросов» и инвариант D1 (change fix-cfapi-write-meta-
+// create): plain-файл вне индекса с именем в hub при любом соотношении
+// версий — конфликт walk как прежде (conflicts == 1), задачи нет, журнал
+// пуст, creates == 0, ДОПОЛНИТЕЛЬНЫХ листингов hub нет (имя уже в переданном
+// листинге); путь, удержанный журналом, — одна строка [scan_plain_held]
+// без задачи и без мутаций.
+func TestReconcilePlainHubNameNeverQueued(t *testing.T) {
+	base := baseTime()
+	newCase := func(t *testing.T, hubEntries []BackendEntry, localSize int64, localMt time.Time) (*Provider, *fakeIngestBackend, *fakeBackend) {
+		t.Helper()
+		p, backend, _, fstore, _, _, _ := newReconcileProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": hubEntries}}
+		p.backend = lister
+		seedPlainFile(t, p, fstore, "/stale.bin", localSize, localMt)
+		return p, backend, lister
+	}
+	hubEntry := func(size int64, mt time.Time) BackendEntry {
+		return BackendEntry{Name: "stale.bin", Inode: 41, Size: size, MtimeSec: int64(mt.Unix()), MtimeNsec: uint32(mt.Nanosecond())}
+	}
+	for _, tc := range []struct {
+		name      string
+		localSize int64
+		localMt   time.Time
+		hubSize   int64
+		hubMt     time.Time
+	}{
+		{"local newer, other size", 7, base.Add(10 * time.Second), 5, base},
+		{"versions equal", 5, base, 5, base},
+		{"local older", 5, base.Add(-10 * time.Second), 5, base},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, lister := newCase(t, []BackendEntry{hubEntry(tc.hubSize, tc.hubMt)}, tc.localSize, tc.localMt)
+
+			res := populateDirectory(context.Background(), p, "/", hubEntriesOf(lister, "/"))
+
+			if res.conflicts != 1 {
+				t.Errorf("conflicts = %d, ожидается 1 (конфликт walk как прежде)", res.conflicts)
+			}
+			if n := backend.creates; n != 0 {
+				t.Errorf("creates = %d, ожидается 0", n)
+			}
+			if n := lister.listCalls(); n != 0 {
+				t.Errorf("listCalls = %d, ожидается 0 (имя уже в переданном листинге)", n)
+			}
+		})
+	}
+
+	t.Run("journal holds path -> held", func(t *testing.T) {
+		p, _, _ := newCase(t, nil, 5, base)
+		j := p.journal
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/stale.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		prev := logger.Level
+		logger.SetLevel(logrus.DebugLevel)
+		defer logger.SetLevel(prev)
+		hook := &logCapture{}
+		logger.AddHook(hook)
+
+		populateDirectory(context.Background(), p, "/", nil)
+
+		if n := j.Len(); n != 1 {
+			t.Errorf("журнал изменился: %d операций, ожидается 1 (задача не добавлена)", n)
+		}
+		if n := hook.count("[scan_plain_held]"); n != 1 {
+			t.Errorf("строк [scan_plain_held] = %d, ожидается 1", n)
+		}
+	})
+}
+
+// TestWalkLocalOnlyDirScanned — спека «Файл в новом локальном каталоге
+// выгружается при старте» (режим полного обхода, change fix-cfapi-write-
+// meta-create, D2): каталог loc отсутствует в листинге hub, локально
+// loc/plain.txt — каталог создан в backend (mkdirs == 1), plain-файл
+// поставлен в очередь выгрузки, конфликтов нет.
+func TestWalkLocalOnlyDirScanned(t *testing.T) {
+	p, backend, _, fstore, _, j, _ := newReconcileProvider(t)
+	// В листинге корня каталога loc нет; листинг /loc (после создания в
+	// backend) — пустой: plain-файл уходит в выгрузку как новый.
+	lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}, "/loc": {}}}
+	p.backend = lister
+	seedPlainDir(t, p, fstore, "/loc")
+	seedPlainFile(t, p, fstore, "/loc/plain.txt", 4, baseTime())
+
+	res := populateDirectory(context.Background(), p, "/", hubEntriesOf(lister, "/"))
+
+	if n := backend.mkdirs; n != 1 {
+		t.Errorf("mkdirs = %d, ожидается 1", n)
+	}
+	if !j.HasPending(OpUpload, "/loc/plain.txt") {
+		t.Error("очередь выгрузки не содержит /loc/plain.txt")
+	}
+	if res.conflicts != 0 {
+		t.Errorf("conflicts = %d, ожидается 0", res.conflicts)
+	}
+}
+
+// hubEntriesOf — снимок записей каталога из fakeBackend (фикстура таблиц
+// выше).
+func hubEntriesOf(lister *fakeBackend, dir string) []BackendEntry {
+	lister.mu.Lock()
+	defer lister.mu.Unlock()
+	return append([]BackendEntry(nil), lister.dirs[dir]...)
+}
+
 // TestReconcileDeleteQueueReplayedAfterRestart — журнал с очередью удаления
 // переживает перезапуск: NewJournal в том же каталоге состояния загружает
 // операцию, исполнение (ветка replayer'а) доводит до backend.
@@ -415,4 +523,108 @@ func TestReconcileDeleteQueueReplayedAfterRestart(t *testing.T) {
 	if _, ok := p.idx.Path(8); ok {
 		t.Error("индекс не почищен")
 	}
+}
+
+// TestReconcileDirIdentityGate — ревью M6: локальный каталог без записи
+// индекса в ветке «имени нет в hub» reconcileDir идёт в
+// scanLocalOnlyDir/scanLocalSubtree только при доказанной plain-идентичности
+// (тот же гейт, что localScanDir); недоказанная (отказ STANDARD-запроса) —
+// конфликт-класс без мутаций backend.
+func TestReconcileDirIdentityGate(t *testing.T) {
+	t.Run("unknown identity -> no backend mutations", func(t *testing.T) {
+		p, backend, _, fstore, _, _, _ := newReconcileProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}, "/loc": {}}}
+		p.backend = lister
+		// Каталог известен «диску» модели (StatOf отвечает), но
+		// STANDARD-запрос отказывает (standardOfErr) — identityUnknown:
+		// недоказанная идентичность в propagateDirCreate не попадает.
+		local := localJoin(p.root, "/loc")
+		if err := os.MkdirAll(local, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		fstore.mu.Lock()
+		if fstore.stats == nil {
+			fstore.stats = map[string]fakeStat{}
+		}
+		fstore.stats[local] = fakeStat{isDir: true, mtime: time.Unix(1, 0)}
+		if fstore.standardOfErr == nil {
+			fstore.standardOfErr = map[string]error{}
+		}
+		fstore.standardOfErr[local] = errFake("fake: STANDARD denied")
+		fstore.mu.Unlock()
+		populateDirectory(context.Background(), p, "/", hubEntriesOf(lister, "/"))
+		if n := backend.mkdirs; n != 0 {
+			t.Errorf("mkdirs = %d, ожидается 0 (идентичность недоказана)", n)
+		}
+		if _, ok := p.idx.LookupPath("/loc"); ok {
+			t.Error("каталог с недоказанной идентичностью попал в индекс")
+		}
+	})
+	t.Run("plain identity -> created and subtree scanned", func(t *testing.T) {
+		p, backend, _, fstore, _, j, _ := newReconcileProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}, "/loc": {}}}
+		p.backend = lister
+		seedPlainDir(t, p, fstore, "/loc")
+		seedPlainFile(t, p, fstore, "/loc/plain.txt", 4, baseTime())
+
+		populateDirectory(context.Background(), p, "/", hubEntriesOf(lister, "/"))
+
+		if n := backend.mkdirs; n != 1 {
+			t.Errorf("mkdirs = %d, ожидается 1 (plain-каталог создан)", n)
+		}
+		if !j.HasPending(OpUpload, "/loc/plain.txt") {
+			t.Error("очередь выгрузки не содержит /loc/plain.txt")
+		}
+	})
+}
+
+// TestDeleteQueueSkipsUploadPending — ревью M9: очередь удаления «запись
+// индекса без файла» пропускает пути с ожидающей или идущей выгрузкой —
+// в окне remove+recreate финализации имя на диске временно отсутствует,
+// периодический скан не ставит OpDelete на только что выгруженную запись.
+func TestDeleteQueueSkipsUploadPending(t *testing.T) {
+	// (а) очередь удаления reconcileDir (полный обход).
+	t.Run("reconcile dir", func(t *testing.T) {
+		p, _, _, _, _, j, _ := newReconcileProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+		p.backend = lister
+		if err := p.idx.Put(61, "/busy.bin"); err != nil {
+			t.Fatalf("idx.Put: %v", err)
+		}
+		if err := j.Add(JournalOp{Type: OpUpload, Path: "/busy.bin"}); err != nil {
+			t.Fatalf("journal add: %v", err)
+		}
+		populateDirectory(context.Background(), p, "/", nil)
+		if j.HasPending(OpDelete, "/busy.bin") {
+			t.Error("OpDelete поставлен при ожидающей выгрузке пути")
+		}
+		// Выгрузка снята — запись честно уходит в очередь удаления.
+		op := j.Ops()[0]
+		if aerr := j.Ack(op); aerr != nil {
+			t.Fatalf("Ack: %v", aerr)
+		}
+		populateDirectory(context.Background(), p, "/", nil)
+		if !j.HasPending(OpDelete, "/busy.bin") {
+			t.Error("после снятия выгрузки OpDelete не поставлен")
+		}
+	})
+	// (б) очередь удаления localScanDir (локальный скан).
+	t.Run("local scan dir", func(t *testing.T) {
+		p, _, _, _, _, j, _ := newReconcileProvider(t)
+		lister := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
+		p.backend = lister
+		if err := p.idx.Put(62, "/flight.bin"); err != nil {
+			t.Fatalf("idx.Put: %v", err)
+		}
+		h := &uploadHandle{}
+		p.trackUpload("/flight.bin", h)
+		defer p.untrackUpload("/flight.bin", h) // идущая выгрузка пути
+
+		if err := p.RunLocalScan(context.Background()); err != nil {
+			t.Fatalf("RunLocalScan: %v", err)
+		}
+		if j.HasPending(OpDelete, "/flight.bin") {
+			t.Error("OpDelete поставлен при идущей выгрузке пути")
+		}
+	})
 }

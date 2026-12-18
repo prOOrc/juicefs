@@ -359,6 +359,46 @@ type Provider struct {
 	walkRunning          bool
 	walkTouchSince       uint64
 
+	// Цикл reconciler'а (change fix-cfapi-write-meta-create, design.md §3):
+	// компенсирующий локальный rescan (потеря событий watcher'а,
+	// переполнение очереди диспетчера, недоказанные записи) и точечные
+	// сверки каталогов. Запросы — неблокирующие: флаг rescanPending +
+	// последняя причина, множество rescanDirs (каталог → причина), сигнал —
+	// буферизованный канал rescanWake ёмкости 1. rescanLastEnd — момент
+	// окончания последнего скана (часы провайдера) для анти-шторма
+	// localRescanMinInterval; rescanUnprovenPasses — подряд проходы с
+	// unproven > 0 (потолок localRescanUnprovenMax, дальше — только
+	// периодический скан). Интервалы и период опроса отброшенных заданий —
+	// настраиваемые поля (injectable — тесты), значения по умолчанию —
+	// константы rescan.go. Счётчики — наблюдаемость (строки маркеров не
+	// зависят от них). localScanRunning — эксклюзивность скана (под p.mu,
+	// рядом с walkRunning); walkPending — «запрошен обход»: скан уступает
+	// между каталогами, обход стартует после завершения скана (инвариант
+	// «обход и локальный скан не выполняются одновременно», ревью M5).
+	// rescanDirRetries — попытки точечной сверки каталога при транзиентном
+	// отказе листинга (потолок dirReconcileRetriesMax, пауза
+	// dirReconcileRetryDelay — восстановление плейсхолдера подтверждённой
+	// выгрузки не теряется при кратком отказе hub, ревью M4).
+	rescanMu               sync.Mutex
+	rescanWake             chan struct{}
+	rescanPending          bool
+	rescanReason           string
+	rescanDirs             map[string]string
+	rescanDirRetries       map[string]int
+	rescanDirNotBefore     map[string]time.Time // каталог → срок повтора точечной сверки (ретрай без блокировки цикла)
+	rescanLastEnd          time.Time
+	rescanUnprovenPasses   int
+	localScanRunning       bool
+	walkPending            bool
+	localRescanInterval    time.Duration
+	localRescanMinInterval time.Duration
+	walkScanWaitBudget     time.Duration // бюджет ожидания уступки скана обходом (ревью финал: injectable)
+	dirReconcileRetryDelay time.Duration
+	dropPollInterval       time.Duration
+	watchOverflowCnt       atomic.Int64
+	localRescanCnt         atomic.Int64
+	dirReconcileCnt        atomic.Int64
+
 	mu         sync.Mutex
 	running    bool
 	conn       *cfapi.Connection   // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
@@ -382,51 +422,61 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 	// Hydrate открывает сессии, fetch-воркеры опрашивают (C2).
 	hydration := newHydrationRegistry()
 	return &Provider{
-		root:                  root,
-		volume:                volume,
-		api:                   api,
-		dispatch:              dispatch,
-		backend:               nil,
-		store:                 &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
-		local:                 osLocalLister{},
-		fetchWorkers:          DefaultFetchWorkers,
-		bufs:                  cfapi.NewBufferPool(DefaultFetchWorkers),
-		hydration:             hydration,
-		istore:                &osStore{},
-		remover:               osRemover{},
-		ingestWorkers:         DefaultIngestWorkers,
-		ingestDelay:           ingestDebounceDelay,
-		ingestRetryDelay:      500 * time.Millisecond,
-		ingestMaxRetryDelay:   30 * time.Second,
-		stateQueryTimeout:     stateQueryTimeout,
-		ingestOpenBudget:      ingestOpenBudget,
-		ingestReadBudget:      ingestReadBudget,
-		ingestFinalizeBudget:  ingestFinalizeBudget,
-		stopWait:              ingestStopWait,
-		fetchWatchdogTimeout:  DefaultFetchWatchdogTimeout,
-		fetchFirstByteTimeout: DefaultFetchFirstByteTimeout,
-		fetchLive:             make(map[uint64]int),
-		fetchAggWindows:       DefaultFetchAggWindows,
-		fetchLanesCfg:         defaultFetchLanesConfig(),
-		selfEventUntil:        make(map[string]time.Time),
-		selfMutations:         make(map[string]*selfMutationRecord),
-		selfRenameUntil:       make(map[string]time.Time),
-		blockedUntil:          make(map[string]ingestBlockedEntry),
-		needsResize:           newNeedsResizeRegistry(needsResizeTTL),
-		stuck:                 make(map[string]*ingestStuckEntry),
-		clock:                 wallClock{},
-		journalRetryBase:      journalRetryBase,
-		journalRetryMax:       journalRetryMax,
-		activeUploads:         make(map[string]*uploadHandle),
-		finalizeWarned:        make(map[string]bool),
-		dirRenameOldLimit:     256,
-		broken:                newBrokenRegistryMemory(),
-		retryDelay:            2 * time.Second,
-		readyCh:               make(chan struct{}),
-		walkRetryDelay:        time.Second,
-		walkRetryMax:          30 * time.Second,
-		walkProgressInterval:  5 * time.Second,
-		walkTouchSince:        walkTouchDisabled,
+
+		root:                   root,
+		volume:                 volume,
+		api:                    api,
+		dispatch:               dispatch,
+		backend:                nil,
+		store:                  &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
+		local:                  osLocalLister{},
+		fetchWorkers:           DefaultFetchWorkers,
+		bufs:                   cfapi.NewBufferPool(DefaultFetchWorkers),
+		hydration:              hydration,
+		istore:                 &osStore{},
+		remover:                osRemover{},
+		ingestWorkers:          DefaultIngestWorkers,
+		ingestDelay:            ingestDebounceDelay,
+		ingestRetryDelay:       500 * time.Millisecond,
+		ingestMaxRetryDelay:    30 * time.Second,
+		stateQueryTimeout:      stateQueryTimeout,
+		ingestOpenBudget:       ingestOpenBudget,
+		ingestReadBudget:       ingestReadBudget,
+		ingestFinalizeBudget:   ingestFinalizeBudget,
+		stopWait:               ingestStopWait,
+		fetchWatchdogTimeout:   DefaultFetchWatchdogTimeout,
+		fetchFirstByteTimeout:  DefaultFetchFirstByteTimeout,
+		fetchLive:              make(map[uint64]int),
+		fetchAggWindows:        DefaultFetchAggWindows,
+		fetchLanesCfg:          defaultFetchLanesConfig(),
+		selfEventUntil:         make(map[string]time.Time),
+		selfMutations:          make(map[string]*selfMutationRecord),
+		selfRenameUntil:        make(map[string]time.Time),
+		blockedUntil:           make(map[string]ingestBlockedEntry),
+		needsResize:            newNeedsResizeRegistry(needsResizeTTL),
+		stuck:                  make(map[string]*ingestStuckEntry),
+		clock:                  wallClock{},
+		journalRetryBase:       journalRetryBase,
+		journalRetryMax:        journalRetryMax,
+		activeUploads:          make(map[string]*uploadHandle),
+		finalizeWarned:         make(map[string]bool),
+		dirRenameOldLimit:      256,
+		broken:                 newBrokenRegistryMemory(),
+		retryDelay:             2 * time.Second,
+		readyCh:                make(chan struct{}),
+		walkRetryDelay:         time.Second,
+		walkRetryMax:           30 * time.Second,
+		walkProgressInterval:   5 * time.Second,
+		walkTouchSince:         walkTouchDisabled,
+		rescanWake:             make(chan struct{}, 1),
+		rescanDirs:             make(map[string]string),
+		rescanDirRetries:       make(map[string]int),
+		rescanDirNotBefore:     make(map[string]time.Time),
+		dirReconcileRetryDelay: 2 * time.Second,
+		localRescanInterval:    localRescanInterval,
+		localRescanMinInterval: localRescanMinInterval,
+		walkScanWaitBudget:     DefaultWalkScanWaitBudget,
+		dropPollInterval:       defaultDropPollInterval,
 	}
 }
 
