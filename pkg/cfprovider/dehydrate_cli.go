@@ -128,9 +128,10 @@ func (c *backendListCache) BackendList(ctx context.Context, dir string) ([]Backe
 
 // Blocked — делегирование стыка dehydrateBlocker внутренним ops: обёртка
 // не должна скрывать блокер от примитива, иначе стык маркера «битого»
-// плейсхолдера (design.md D11, подключит fix-cfapi-fetch-fail-fast) на
-// боевом пути RunDehydrate молча обходится — type assertion в Dehydrate
-// видит только обёртку. Внутренний ops без блокера — не blocked.
+// плейсхолдера (реализация — реестр битых плейсхолдеров, broken.go, change
+// fix-cfapi-fetch-fail-fast, design.md D13) на боевом пути RunDehydrate
+// молча обходится — type assertion в Dehydrate видит только обёртку.
+// Внутренний ops без блокера — не blocked.
 func (c *backendListCache) Blocked(fsPath string) (string, bool) {
 	if blocker, ok := c.DehydrateOps.(dehydrateBlocker); ok {
 		return blocker.Blocked(fsPath)

@@ -92,6 +92,10 @@ const (
 	DehydrateCodeNoEffect        = "no_effect"
 	DehydrateCodeConvertFailed   = "convert_failed"
 	DehydrateCodeVerifyFailed    = "verify_failed"
+	// placeholder_broken — цель с меткой «битый» в broken.journal (стык
+	// change fix-cfapi-fetch-fail-fast, design.md D13): облачные слайсы
+	// отсутствуют, локальная копия может быть единственной.
+	DehydrateCodePlaceholderBroken = "placeholder_broken"
 )
 
 // DehydrateClass — класс цели (design.md, таблица A): доказательство полной
@@ -190,9 +194,9 @@ type DehydrateGate interface {
 }
 
 // dehydrateBlocker — необязательный стык: источник запрета дегидратации по
-// пути (например, persistent-маркер битого плейсхолдера, design.md D11).
-// Реализации пока нет: подключит change fix-cfapi-fetch-fail-fast вместе с
-// кодом причины (перечень D9 этим change не расширяется).
+// пути (persistent-маркер битого плейсхолдера, design.md D11). Реализация:
+// реестр битых плейсхолдеров (broken.go); код причины —
+// DehydrateCodePlaceholderBroken.
 type dehydrateBlocker interface {
 	Blocked(fsPath string) (reason string, blocked bool)
 }
@@ -351,9 +355,9 @@ func dehydrateClassifyFile(ops DehydrateOps, path, fsPath string, attrs uint32, 
 // по пути (I6). ctx прерывает busy-паузу открытия гейта; отменённый ctx —
 // отказ unknown (исполнитель прогона не печатает строку отменённой цели).
 func Dehydrate(ctx context.Context, ops DehydrateOps, target DehydrateTarget) DehydrateResult {
-	// D11 — стык маркера «битого» плейсхолдера: до гейтов и любых операций
-	// цели. Реализации стыка в этом change нет (подключит
-	// fix-cfapi-fetch-fail-fast вместе с кодом причины).
+	// D13 — стык маркера «битого» плейсхолдера (change fix-cfapi-fetch-fail-fast):
+	// до гейтов и любых операций цели; реализация стыка — реестр битых
+	// плейсхолдеров (broken.go), код причины — DehydrateCodePlaceholderBroken.
 	if blocker, ok := ops.(dehydrateBlocker); ok {
 		if reason, blocked := blocker.Blocked(target.FsPath); blocked {
 			return DehydrateResult{Outcome: DehydrateFailed, Code: reason, Size: target.Size}

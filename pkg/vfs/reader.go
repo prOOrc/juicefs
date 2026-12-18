@@ -73,8 +73,8 @@ type FileReader interface {
 	Close(ctx meta.Context)
 }
 
-// ReadErrorCause — необязательная способность FileReader: типизированная причина
-// последнего отказного чтения (nil — errno не имеет доказанной причины).
+// ReadErrorCause — optional FileReader capability: the typed cause of the
+// last failed read (nil — the errno has no proven cause).
 type ReadErrorCause interface{ ReadCause() error }
 
 type DataReader interface {
@@ -221,7 +221,7 @@ func (s *sliceReader) run() {
 	f.Unlock()
 	defer p.Release()
 
-	rctx, abort := context.WithCancel(s.ctx) // s.ctx — контекст этого слайса (newSlice)
+	rctx, abort := context.WithCancel(s.ctx) // s.ctx — this slice's context (newSlice)
 	defer abort()
 	ctx := context.WithValue(rctx, meta.CtxKey("inode"), inode) // Output inode in log for debugging
 	n, rerr := f.r.Read(ctx, abort, p, slices, (uint32(s.block.off))%meta.ChunkSize, f)

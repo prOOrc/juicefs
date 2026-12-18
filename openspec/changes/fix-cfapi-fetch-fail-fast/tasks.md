@@ -86,9 +86,13 @@ Windows. Обозначения тегов:
       Warn-строки `S3_GET_NOT_FOUND` — `code="NoSuchKey" xml=true proven=true` и
       `code="NotFound" xml=true proven=false`; добавлен
       `TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped` (404 `NotFound` с телом
-      `text/html` — не типизировано; форма маркера `xml=false proven=false` для такого
-      ответа тестом не закреплена — NIT ревью итерации 2, переносится в интеграцию). Проверка:
-      `go test -tags T-OBJ -run 'TestS3GetNotFoundAnswerLoggedOnce|TestS3GetOtherErrorsAreNotTypedNotFound|TestS3GetMissingObjectIsTypedNotFound|TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped' -count=1 ./pkg/object/`,
+      `text/html` — не типизировано; форма маркера `xml=false proven=false` закреплена
+      этим же тестом через hook — NIT ревью итерации 2, выполнено в интеграции).
+      Дедупликация маркера — по паре (код, формат тела): кейс «пустое тело» в таблице
+      `TestS3GetOtherErrorsAreNotTypedNotFound`; отдельный тест
+      `TestS3GetNotFoundMarkerDeduplicatedByCodeAndBodyFormat` (NIT ревью итерации 2).
+      Проверка:
+      `go test -tags T-OBJ -run 'TestS3GetNotFoundAnswerLoggedOnce|TestS3GetOtherErrorsAreNotTypedNotFound|TestS3GetMissingObjectIsTypedNotFound|TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped|TestS3GetNotFoundMarkerDeduplicatedByCodeAndBodyFormat' -count=1 ./pkg/object/`,
       `go vet -tags T-OBJ ./pkg/object/` и повтор шлюза 1.5.
 
 ## 2. Chunk store
@@ -375,13 +379,13 @@ design.md D13; номера строк соседнего change — по его
 (`feature/fix-cfapi-clockwork-fetch`) на момент написания. Существующие
 тест-функции обоих change'ов не переписываются.
 
-- [ ] 9.0 Предусловие (в worktree интеграции):
+- [x] 9.0 Предусловие (в worktree интеграции):
       `grep -n "dehydrateBlocker" pkg/cfprovider/dehydrate.go pkg/cfprovider/dehydrate_cli.go` —
-      интерфейс (dehydrate.go:192-198), проверка в `Dehydrate` (:353-361) и
-      делегирование в обёртке `RunDehydrate` (dehydrate_cli.go:134-139) на месте;
+      интерфейс (dehydrate.go:196-202), проверка в `Dehydrate` (:361-365) и
+      делегирование в обёртке `RunDehydrate` (dehydrate_cli.go:129-139) на месте;
       `cloudDriveDehydrateOps` объявлен в `cmd/clouddrive.go`; `BrokenRegistry` —
       в `pkg/cfprovider/broken.go`.
-- [ ] 9.1 `pkg/cfprovider`: константа `DehydrateCodePlaceholderBroken = "placeholder_broken"`
+- [x] 9.1 `pkg/cfprovider`: константа `DehydrateCodePlaceholderBroken = "placeholder_broken"`
       в блоке failed-кодов `dehydrate.go` (:82-94, рядом с `DehydrateCodeNotInIndex`);
       в `broken.go` — утверждение типа `var _ dehydrateBlocker = (*BrokenRegistry)(nil)`
       и метод `(*BrokenRegistry).Blocked(fsPath) (reason string, blocked bool)`
@@ -403,7 +407,7 @@ design.md D13; номера строк соседнего change — по его
       записи цель не блокируется и уходит общим гейтам примитива;
       `(*BrokenRegistry)(nil).Blocked(…)` — не blocked. Проверка:
       `go test -tags T -run 'TestBrokenRegistryDehydrateBlocker|TestBrokenRegistry|TestRunDehydrateBlockerRefusedThroughWrapper|TestRunDehydrateStateDirUntouched' -count=1 ./pkg/cfprovider/`.
-- [ ] 9.2 `cmd/clouddrive.go`: поле `broken *cfprovider.BrokenRegistry` у
+- [x] 9.2 `cmd/clouddrive.go`: поле `broken *cfprovider.BrokenRegistry` у
       `cloudDriveDehydrateOps` и метод `Blocked` (делегирование, nil-безопасное); в
       `cloudDriveDehydrate` после `OpenIndexReadOnly` —
       `broken, err := cfprovider.LoadBrokenRegistry(stateDir)`; ошибка —
@@ -422,16 +426,22 @@ design.md D13; номера строк соседнего change — по его
       `broken` — не blocked. Проверка:
       `go test -tags T -run 'Clouddrive|CloudDrive|Hydrate' -count=1 ./cmd/`;
       `grep -n "LoadBrokenRegistry" cmd/clouddrive.go` — точка вызова в `cloudDriveDehydrate`.
-- [ ] 9.3 Шлюз интеграции (в worktree интеграции): `CGO_ENABLED=0 go build -tags T .`;
+- [x] 9.3 Шлюз интеграции (в worktree интеграции): `CGO_ENABLED=0 go build -tags T .`;
       `go vet -tags T ./pkg/cfprovider/... ./cmd/`;
       `go test -tags T -count=1 ./pkg/cfprovider/ ./pkg/cfapi/ ./pkg/fs/` и срез
       `./cmd/` — зелёные; тесты соседнего change без регрессии
       (`-run 'TestRunDehydrate|TestDehydrate|TestClouddriveDehydrate'`).
+      Факт: все команды 9.3 зелёные (cfprovider 19.0s, cfapi, fs; cmd-срез
+      `Clouddrive|CloudDrive|Hydrate|Broken`; тесты соседа без регрессии); отмечены 9.0–9.3,
+      9.4 — стенд, не выполнялся. Номера `mutate_test_job_number`: 16
+      (broken_dehydrate_test.go), 17 (clouddrive_dehydrate_broken_test.go).
 - [ ] 9.4 **G5 — стенд (Windows).** Для помеченного плейсхолдера
       `clouddrive dehydrate META-URL <путь>` печатает строку цели
-      `state=failed code=placeholder_broken` и завершается с кодом 1; локальные
+      `file index=0 state=failed code=placeholder_broken` и завершается с кодом 1; локальные
       данные на месте, `clouddrive broken <путь>` показывает `broken=yes`;
-      здоровый сосед в том же прогоне обработан как обычно.
+      здоровый сосед в том же прогоне обработан как обычно. Проводка поля
+      `broken: broken` в `cloudDriveDehydrate` юнит-тестом не защищена (нужен
+      meta-стек) и проверяется только этим стендом.
 
 ## Workflow follow-up
 

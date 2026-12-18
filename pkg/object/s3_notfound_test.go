@@ -38,6 +38,8 @@ func s3NotFoundTestServer(t *testing.T, status int, body string) *httptest.Serve
 		ct := "application/xml"
 		if strings.HasPrefix(body, "<html") {
 			ct = "text/html"
+		} else if body == "" {
+			ct = "text/plain"
 		}
 		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(status)
@@ -119,6 +121,11 @@ func TestS3GetOtherErrorsAreNotTypedNotFound(t *testing.T) {
 			name:   "NoXMLBody",
 			status: http.StatusNotFound,
 			body:   `<html><body>proxy says no</body></html>`,
+		},
+		{
+			name:   "EmptyBody",
+			status: http.StatusNotFound,
+			body:   ``,
 		},
 	}
 	for _, c := range cases {
@@ -220,10 +227,10 @@ func TestS3GetNotFoundAnswerLoggedOnce(t *testing.T) {
 	}
 }
 
-// TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped — код NotFound (выведенный SDK
-// из HTTP-статуса) даже при расширении перечня не доказывает отсутствие
-// объекта без S3-XML тела: HTML-ответ прокси/неверного endpoint'а с тем же
-// 404 не типизируется.
+// TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped — the NotFound code (derived
+// by the SDK from the HTTP status) does not prove a missing object even with
+// an extended list, unless the error body is S3-XML: an HTML answer from a
+// proxy or a wrong endpoint with the same 404 is not typed.
 func TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped(t *testing.T) {
 	clearS3NotFoundLogged()
 	orig := s3MissingCodes
@@ -237,6 +244,8 @@ func TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	client := newS3NotFoundTestClient(t, srv.URL+"/bucket")
+	hook := &s3LogCapture{}
+	logger.AddHook(hook)
 	_, err := client.Get(t.Context(), "chunks/0/0/1_0_4096", 0, -1)
 	if err == nil {
 		t.Fatalf("Get() = nil error, want error")
@@ -247,5 +256,70 @@ func TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped(t *testing.T) {
 	var nf *NotFoundError
 	if errors.As(err, &nf) {
 		t.Fatalf("HTML 404 body must not produce *NotFoundError, got %v", err)
+	}
+	if got := hook.count(`code="NotFound" xml=false proven=false`); got != 1 {
+		t.Fatalf("marker lines xml=false proven=false = %d, want 1", got)
+	}
+
+	// empty body (the same SDK NotFound code derived from the HTTP status) is
+	// not a proof either; the marker for this case is covered by the
+	// (code, body format) dedup test below.
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(empty.Close)
+	client2 := newS3NotFoundTestClient(t, empty.URL+"/bucket")
+	_, err = client2.Get(t.Context(), "chunks/0/0/1_0_4096", 0, -1)
+	if err == nil {
+		t.Fatalf("Get() = nil error, want error (empty body)")
+	}
+	if errors.Is(err, utils.ErrObjectNotFound) {
+		t.Fatalf("empty 404 body must not be typed, got %v", err)
+	}
+}
+
+// TestS3GetNotFoundMarkerDeduplicatedByCodeAndBodyFormat — the S3_GET_NOT_FOUND
+// marker is deduplicated by the (code, body format) pair: the same NotFound
+// code answered first with a proxy HTML body and later with an S3-XML body is
+// logged twice — fails if the dedup key is the code alone.
+func TestS3GetNotFoundMarkerDeduplicatedByCodeAndBodyFormat(t *testing.T) {
+	clearS3NotFoundLogged()
+	responses := []struct {
+		ct   string
+		body string
+	}{
+		{"text/html", `<html><body>proxy says no</body></html>`},
+		{"application/xml", `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotFound</Code><Message>The resource you requested does not exist</Message></Error>`},
+		{"application/xml", `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotFound</Code><Message>The resource you requested does not exist</Message></Error>`},
+	}
+	var idx int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		i := idx
+		if i < len(responses)-1 {
+			idx++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", responses[i].ct)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(responses[i].body))
+	}))
+	defer srv.Close()
+	client := newS3NotFoundTestClient(t, srv.URL+"/bucket")
+
+	hook := &s3LogCapture{}
+	logger.AddHook(hook)
+	for range responses {
+		if _, err := client.Get(t.Context(), "chunks/0/0/1_0_4096", 0, -1); err == nil {
+			t.Fatalf("Get() = nil error, want error")
+		}
+	}
+	if got := hook.count(`code="NotFound" xml=false proven=false`); got != 1 {
+		t.Fatalf("xml=false proven=false lines = %d, want 1", got)
+	}
+	if got := hook.count(`code="NotFound" xml=true proven=false`); got != 1 {
+		t.Fatalf("xml=true proven=false lines = %d, want 1 (dedup key must include the body format)", got)
 	}
 }

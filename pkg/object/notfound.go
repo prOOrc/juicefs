@@ -22,8 +22,9 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
-// NotFoundError — ответ хранилища «объект отсутствует» на Get: ключ объекта,
-// HTTP-статус, код ошибки сервиса и исходная ошибка клиента (доступна через Unwrap).
+// NotFoundError — the storage answer "object absent" to Get: the object key,
+// HTTP status, service error code and the original client error (available
+// via Unwrap).
 type NotFoundError struct {
 	Key    string
 	Status int

@@ -616,9 +616,15 @@ func (p *Provider) pruneBroken() {
 
 Формат повторяет `placeholders.journal` и `ops.journal` (index.go:42-51,
 journal.go:76-95): одна JSON-строка на запись, обрезанный хвост пропускается с
-предупреждением. Два писателя (serve и CLI `--clear`) не конфликтуют: обе стороны
+предупреждением. Закрытие обрыва при открытии на append решается по флагу
+«оборван» из applyJournal, а не по размеру файла: готовая запись, дописанная
+другим процессом в окно между чтением журнала и проверкой, полна — её применит
+следующий Sync (правка ревью итерации 2, `closeTruncatedTail`). Два писателя
+(serve и CLI `--clear`) не конфликтуют: обе стороны
 только дописывают строки в режиме append, файл не уменьшается, потеря чужих строк
-исключена; serve читает прирост файла. Компакция не вводится: 2157 меток ≈ 0.5 МБ.
+исключена; serve читает прирост файла. Чтение прироста доступно и read-only
+реестрам подсистем движка: CLI-дегидрация подчитывает метки и снятия из `Blocked`
+(`SyncIfDue`, D13), файл при этом не изменяет. Компакция не вводится: 2157 меток ≈ 0.5 МБ.
 
 ```go
 // pkg/cfprovider/broken.go
@@ -677,7 +683,7 @@ func (r *BrokenRegistry) Mark(m BrokenMark) (bool, error)           // false —
 func (r *BrokenRegistry) ClearIno(ino uint64) (bool, error)         // false — метки не было
 func (r *BrokenRegistry) ClearPath(path string) (bool, error)
 func (r *BrokenRegistry) ClearAll() (int, error)                    // число снятых
-func (r *BrokenRegistry) Sync() error                               // применить прирост журнала
+func (r *BrokenRegistry) Sync() error                               // применить прирост журнала (в том числе read-only реестрам)
 func (r *BrokenRegistry) SyncIfDue() error                          // Sync не чаще syncEvery
 func (r *BrokenRegistry) Prune(alive func(ino uint64) bool) (int, error)
 func (r *BrokenRegistry) NoteRefusal(ino uint64) bool               // true — логировать Warn сейчас
@@ -693,11 +699,18 @@ func (r *BrokenRegistry) Blocked(fsPath string) (reason string, blocked bool) //
 - `ClearIno`/`ClearPath`/`ClearAll` при отсутствии меток — no-op без записи.
 - `Sync`: `os.Stat`; размер больше `readOff` — дочитать с `readOff` и применить;
   размер меньше — перечитать файл целиком; файл отсутствует — no-op. Ошибка
-  `Stat` — no-op (возврат ошибки только ошибкам чтения).
+  `Stat` — no-op (возврат ошибки только ошибкам чтения). Файл не изменяется —
+  в том числе при оборванном хвосте: закрытие хвоста делает только реестр
+  записи при открытии (`closeTruncatedTail`). Ошибка чтения — липкая
+  (`syncErr`): `SyncIfDue` возвращает её и между due-вызовами (fail-closed
+  держится, пока чтение не удастся; частота чтений serve не меняется —
+  `lastSync` при ошибке не сбрасывается), успешное чтение прироста сбрасывает;
+  Warn один раз на эпизод, повторные — Debug.
 - `Prune` снимает метки, для которых `alive(ino)` ложен, надгробиями по inode.
 - `NoteRefusal`: Warn, если записи `lastWarn` нет или прошло не меньше `logEvery`;
   записывает время.
-- Read-only реестр: методы записи возвращают `ErrBrokenReadOnly`, файл не трогают.
+- Read-only реестр: методы записи возвращают `ErrBrokenReadOnly`, файл не трогают;
+  `Sync`/`SyncIfDue` читают прирост журнала, не изменяя файл.
 
 Альтернативы: (а) переписывать файл целиком при каждом изменении — отклонено: гонка
 с CLI и потеря чужих строк; (б) слушатель в `Index` — отклонено: ~45 точек
@@ -849,8 +862,8 @@ func BrokenStatusLine(stateDir, fsPath string) string
 Примитив дегидратации (change add-cfapi-dehydrate-primitive, его design.md D11)
 объявил необязательный стык: если `ops` удовлетворяет `dehydrateBlocker`
 (`Blocked(fsPath) (reason, bool)`), `Dehydrate` возвращает отказ до гейтов и
-любых операций цели (dehydrate.go:192-198, :353-361); обёртка `backendListCache`
-в `RunDehydrate` делегирует стык (dehydrate_cli.go:134-139). Реализация стыка и
+любых операций цели (dehydrate.go:196-202, :361-365); обёртка `backendListCache`
+в `RunDehydrate` делегирует стык (dehydrate_cli.go:129-139). Реализация стыка и
 код причины — этот change: у плейсхолдера с меткой облачные слайсы отсутствуют,
 локальная копия может быть единственной — снять локальные данные значило бы
 потерять файл.
@@ -887,8 +900,19 @@ type cloudDriveDehydrateOps struct {
 	broken  *cfprovider.BrokenRegistry // LoadBrokenRegistry — только чтение
 }
 
-// Blocked — стык dehydrateBlocker: помеченная цель не дегидрируется.
+// Blocked — стык dehydrateBlocker: помеченная цель не дегидрируется. Перед
+// проверкой реестр подчитывает прирост журнала (SyncIfDue): метки и снятия,
+// сделанные живым serve по ходу прогона, видны блокеру; липкая ошибка чтения
+// держит fail-closed между due-вызовами. Ошибка чтения журнала блокирует
+// цель: состояние цели не доказано, ни одна мутация недопустима (Debug с
+// путём цели — Warn об эпизоде ошибки пишет сам реестр, один раз).
 func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked bool) {
+	if o.broken != nil { // SyncIfDue на nil-реестре не вызывается (метод разыменовал бы приёмник)
+		if err := o.broken.SyncIfDue(); err != nil {
+			logger.Debugf("sync broken registry before dehydrate %s: %v", fsPath, err)
+			return cfprovider.DehydrateCodePlaceholderBroken, true
+		}
+	}
 	return o.broken.Blocked(fsPath) // метод nil-безопасен: ops без реестра — не blocked
 }
 
@@ -901,7 +925,9 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
 		return cli.Exit("", 1)
 	}
 	defer func() {
-		_ = broken.Close()
+		if cerr := broken.Close(); cerr != nil {
+			logger.Warnf("close broken registry: %v", cerr)
+		}
 	}()
 	// внутри withCloudDriveStack:
 		ops := cloudDriveDehydrateOps{root: root, idx: idx, pending: pending, backend: cfprovider.NewBackendFS(stack.fsys), broken: broken}
@@ -921,7 +947,16 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
   пересчётов в блокере нет. В тестах путь метки строится тем же `DehydrateFsPath`.
 - **Снятая метка.** Надгробие в журнале убирает метку; реестр только для чтения
   читает файл при открытии, поэтому на момент запуска `dehydrate` видны и снятия,
-  сделанные `clouddrive broken … --clear` ранее.
+  сделанные `clouddrive broken … --clear` ранее. Метки и надгробия, появившиеся
+  уже по ходу прогона, подхватываются read-only реестром на пути блокера:
+  `cloudDriveDehydrateOps.Blocked` перед проверкой вызывает `SyncIfDue`
+  (чтение журнала доступно реестрам без права записи). Ошибка `Sync` — цель
+  блокируется (`placeholder_broken`, fail-closed — состояние цели не доказано);
+  ошибка липкая (`syncErr` реестра): она возвращается и между due-вызовами,
+  пока чтение журнала не удастся — под длительной блокировкой журнала
+  блокируется каждая цель, а не одна в секунду; успешное чтение прироста
+  сбрасывает. Лог: Warn один раз на эпизод ошибки (пишет реестр), в блокере —
+  Debug с путём цели.
 - **Порядок работ.** `dehydrate.go` есть только в ветке
   add-cfapi-dehydrate-primitive — группа 9 выполняется в worktree интеграции
   после merge обоих change'ов; fail-fast архивируется последним.
@@ -933,13 +968,15 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
   Импорт `pkg/cfprovider` → `pkg/object` не добавляется: ключ объекта и статус
   провайдер берёт из текста причины.
 - **change add-cfapi-dehydrate-primitive — стык `dehydrateBlocker`:** примитив
-  объявил необязательный стык (dehydrate.go:192-198, проверка до гейтов — :353-361,
-  делегирование в обёртке `RunDehydrate` — dehydrate_cli.go:134-139); реализацию
+  объявил необязательный стык (dehydrate.go:196-202, проверка до гейтов — :361-365,
+  делегирование в обёртке `RunDehydrate` — dehydrate_cli.go:129-139); реализацию
   подключает этот change (D13, задачи группы 9, worktree интеграции):
   `cloudDriveDehydrateOps` реализует `Blocked(fsPath)` поверх
   `LoadBrokenRegistry(stateDir)` — только чтение, как индекс и журнал операций в
-  CLI-процессе дегидратации; код причины — `DehydrateCodePlaceholderBroken`
-  (`placeholder_broken`), объявляется рядом с остальными `DehydrateCode*`. Цель с
+  CLI-процессе дегидратации; `SyncIfDue` перед проверкой подхватывает метки и
+  снятия живого serve, ошибка чтения — fail-closed. Код причины —
+  `DehydrateCodePlaceholderBroken` (`placeholder_broken`), объявляется рядом с
+  остальными `DehydrateCode*`. Цель с
   меткой не дегидрируется: данные backend такой записи отсутствуют, локальная
   копия может быть единственной. Файл `broken.journal` — новый, форматы
   `placeholders.journal`/`ops.journal` не меняются.
@@ -1008,6 +1045,21 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
   fetch-отказа): плейсхолдер с погибшими слайсами, который никто не открывал после
   гибели, метки не имеет и может быть дегидрирован примитивом; обход с чтением
   данных вне change (Non-goals: walk, events, скан данные не читают).
+- [Окно-гонка «чужая готовая запись между applyJournal и OpenFile в
+  NewBrokenRegistry»] → тестовым швом не моделируется (правка ревью интеграции):
+  решение о закрытии хвоста — по флагу truncated из applyJournal, а не по размеру,
+  поэтому чужая полная запись не перескакивается (D8); сценарий покрыт чтением
+  кода closeTruncatedTail, а
+  TestBrokenRegistryReadyRecordAppendedInLoadWindow прогоняет те же шаги с
+  реальным O_APPEND-хендлом (детерминированного шва в NewBrokenRegistry нет —
+  чужая запись между чтением журнала и проверкой не инжектируется).
+- [Sync живого писателя отбрасывает truncated] → хвост, оборванный другим
+  процессом (упавший писатель CLI), живой serve не закрывает: `Sync` фиксирует
+  флаг, но игнорирует его — следующая запись serve склеится с огрызком (строка
+  пропускается загрузкой как невалидная, метки до склейки сохранены). Закрытие
+  хвоста делает только реестр, открывшийся после обрыва
+  (`closeTruncatedTail`). Follow-up вне этапа: закрытие оборванного хвоста
+  в `Sync` реестра записи.
 
 ## Migration Plan
 
@@ -1028,12 +1080,12 @@ func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked b
 
 | Слой | Файл | Тесты |
 |---|---|---|
-| object | `pkg/object/s3_notfound_test.go` (`//go:build !nos3`) | `TestS3GetMissingObjectIsTypedNotFound`, `TestS3GetOtherErrorsAreNotTypedNotFound`, `TestS3GetNotFoundAnswerLoggedOnce`, `TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped` |
+| object | `pkg/object/s3_notfound_test.go` (`//go:build !nos3`) | `TestS3GetMissingObjectIsTypedNotFound`, `TestS3GetOtherErrorsAreNotTypedNotFound` (включая кейс «пустое тело»), `TestS3GetNotFoundAnswerLoggedOnce`, `TestS3GetNotFoundCodeWithoutXMLBodyIsNotTyped`, `TestS3GetNotFoundMarkerDeduplicatedByCodeAndBodyFormat` |
 | object | `pkg/object/notfound_test.go` | `TestRestfulStorageGetStatusClassification`, `TestMemGetMissingKeyIsTypedNotFound`, `TestNotFoundErrorChain` |
 | chunk | `pkg/chunk/cached_store_notfound_test.go` | `TestStoreLoadNotFoundTyped`, `TestReadAtRangeNotFoundNoFullReadFallback`, `TestReadAtKeepsFallbackForOtherErrors` |
 | vfs | `pkg/vfs/reader_test.go` (новые функции) | `TestReaderMissingObjectFailsWithoutRetries`, `TestReaderTransientErrorStillRetries`, `TestReaderMissingObjectAbortsSiblingSlices` |
 | fs | `pkg/fs/fs_notfound_test.go` | `TestFilePreadMissingObjectFailsFastWithCause` |
-| provider | `pkg/cfprovider/broken_test.go` | `TestBrokenRegistryPersistence`, `TestBrokenRegistryClearPathClearAll`, `TestBrokenRegistrySkipsTruncatedLine`, `TestBrokenRegistryTruncatedTailThenMark`, `TestBrokenRegistryPrunesOrphans`, `TestBrokenRegistrySyncPicksUpExternalClear`, `TestBrokenRegistryReadOnlyLoad`, `TestBrokenRegistryReadOnlyRejectsWrites` |
+| provider | `pkg/cfprovider/broken_test.go` | `TestBrokenRegistryPersistence`, `TestBrokenRegistryClearPathClearAll`, `TestBrokenRegistrySkipsTruncatedLine`, `TestBrokenRegistryTruncatedTailThenMark`, `TestBrokenRegistryReadyRecordAppendedInLoadWindow`, `TestBrokenRegistryMarkValidation`, `TestBrokenRegistryPrunesOrphans`, `TestBrokenRegistrySyncPicksUpExternalClear`, `TestBrokenRegistryReadOnlyLoad`, `TestBrokenRegistryReadOnlyRejectsWrites` |
 | provider | `pkg/cfprovider/broken_cli_test.go` | `TestBrokenReportListsMarks`, `TestBrokenReportSinglePath`, `TestBrokenClearPathAndAll`, `TestBrokenStatusLine` |
 | provider | `pkg/cfprovider/fetch_broken_test.go` | `TestFetchMissingObjectFailsFastAndMarks`, `TestFetchMissingObjectPortionedCoversRemainder`, `TestFetchMissingObjectAfterAbandonStillMarks`, `TestFetchBrokenMarkIsIdempotent`, `TestFetchBrokenNotMarkedOnOpenError`, `TestFetchBrokenNotMarkedOnTransientErrors`, `TestFetchBrokenPlaceholderRefusedInstantly`, `TestFetchBrokenRefusalBypassesAggregatorAndWidening`, `TestFetchBrokenCanceledJobAnswersCanceled`, `TestFetchBrokenRefusalEndsAfterExternalClear`, `TestFetchBrokenTerminalReleasesLaneBackoff`, `TestFetchBrokenMarkedLoggedOnce`, `TestBrokenRefusalLogRateLimited`, `TestRevalidatePlaceholderClearsBrokenMark`, `TestRevalidatePlaceholderKeepsMarkOnUpdateFailure`, `TestUploadSyncedClearsBrokenMark`, `TestBrokenMarkPrunesOrphans`, `TestStartPrunesBrokenOrphans`, `TestFinalizeIngestClearsBrokenMark` |
 | provider | `pkg/cfprovider/stateview_test.go` (новая функция) | `TestResetStateView_WipesBrokenJournal` |

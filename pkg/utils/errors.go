@@ -26,9 +26,9 @@ var (
 	ErrFuncTimeout = errors.New("function timeout")
 	ErrSkipped     = errors.New("skipped")
 	ErrExtlink     = syscall.Errno(1000)
-	// ErrObjectNotFound — доказанный ответ хранилища «объект данных отсутствует»
-	// на чтение (S3: код NoSuchKey; RESTful: HTTP 404). Носитель —
-	// *object.NotFoundError. Таймаут, 5xx, сеть, 403, NoSuchBucket и отмена этому
-	// сентинелу не удовлетворяют.
+	// ErrObjectNotFound — proven storage answer "the data object is missing"
+	// on read (S3: NoSuchKey error code; RESTful: HTTP 404). The carrier is
+	// *object.NotFoundError. Timeouts, 5xx, network errors, 403, NoSuchBucket
+	// and cancellation do not satisfy this sentinel.
 	ErrObjectNotFound = errors.New("object not found")
 )

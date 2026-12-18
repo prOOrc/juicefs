@@ -1126,10 +1126,7 @@ func cloudDriveBroken(c *cli.Context) error {
 		fmt.Printf("error code=state_dir\n")
 		return cli.Exit("", 1)
 	}
-	marks := lreg.Len()
-	if cerr := lreg.Close(); cerr != nil {
-		logger.Warnf("close broken registry: %v", cerr)
-	}
+	marks := lreg.Len() // Close — после последнего использования lreg (отчёт ниже)
 	if c.Bool("clear") {
 		// Снятие (design D11): при нуле меток — итог marks=0 без открытия
 		// журнала на append; надгробия дописываются реестром на append.
@@ -1163,6 +1160,9 @@ func cloudDriveBroken(c *cli.Context) error {
 	}
 	// Отчёт — только чтение.
 	code, err := cfprovider.RunBrokenReport(lreg, indexPath, os.Stdout)
+	if cerr := lreg.Close(); cerr != nil {
+		logger.Warnf("close broken registry: %v", cerr)
+	}
 	if err != nil {
 		fmt.Printf("error code=state_dir\n")
 		return cli.Exit("", 1)
@@ -1191,9 +1191,27 @@ var errDehydrateRunFinished = errors.New("dehydrate run finished")
 // ConvertToPlaceholderByPath (как Repair, design.md D7).
 type cloudDriveDehydrateOps struct {
 	root    string
-	idx     *cfprovider.Index     // OpenIndexReadOnly — только чтение
-	pending map[string]bool       // LoadPendingOpPaths — только чтение
-	backend *cfprovider.BackendFS // cfprovider.NewBackendFS(stack.fsys)
+	idx     *cfprovider.Index          // OpenIndexReadOnly — только чтение
+	pending map[string]bool            // LoadPendingOpPaths — только чтение
+	backend *cfprovider.BackendFS      // cfprovider.NewBackendFS(stack.fsys)
+	broken  *cfprovider.BrokenRegistry // LoadBrokenRegistry — только чтение (стык fix-cfapi-fetch-fail-fast, D13)
+}
+
+// Blocked — стык dehydrateBlocker: помеченная цель не дегидрируется
+// (cloud-слайсы отсутствуют, локальная копия может быть единственной).
+// Перед проверкой реестр подчитывает прирост журнала (SyncIfDue): метки и
+// снятия, сделанные живым serve по ходу прогона, видны блокеру; липкая
+// ошибка чтения держит fail-closed между due-вызовами. Ошибка чтения журнала
+// блокирует цель: состояние цели не доказано, ни одна мутация недопустима
+// (Debug с путём цели — Warn об эпизоде ошибки пишет сам реестр, один раз).
+func (o cloudDriveDehydrateOps) Blocked(fsPath string) (reason string, blocked bool) {
+	if o.broken != nil { // SyncIfDue на nil-реестре не вызывается (метод разыменовал бы приёмник)
+		if err := o.broken.SyncIfDue(); err != nil {
+			logger.Debugf("sync broken registry before dehydrate %s: %v", fsPath, err)
+			return cfprovider.DehydrateCodePlaceholderBroken, true
+		}
+	}
+	return o.broken.Blocked(fsPath) // метод nil-безопасен: ops без реестра — не blocked
 }
 
 // Lstat — атрибуты/размер/mtime/тип записи БЕЗ открытия файла
@@ -1342,6 +1360,20 @@ func cloudDriveDehydrate(c *cli.Context) error {
 	defer func() {
 		_ = idx.Close()
 	}()
+	// Реестр битых плейсхолдеров (change fix-cfapi-fetch-fail-fast, D13):
+	// только чтение; ошибка чтения — fail-closed (состояние целей не
+	// доказано — ни одна цель не мутируется).
+	broken, err := cfprovider.LoadBrokenRegistry(stateDir)
+	if err != nil {
+		logger.Warnf("load broken registry %s read-only: %v", stateDir, err)
+		fmt.Println(cfprovider.DehydrateFatal("state_dir_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	defer func() {
+		if cerr := broken.Close(); cerr != nil {
+			logger.Warnf("close broken registry: %v", cerr)
+		}
+	}()
 	pending, err := cfprovider.LoadPendingOpPaths(stateDir)
 	if err != nil {
 		logger.Warnf("load pending ops from %s: %v", stateDir, err)
@@ -1351,7 +1383,7 @@ func cloudDriveDehydrate(c *cli.Context) error {
 	// Стек как у ls/hash (design.md D8): одна попытка, до первой мутации.
 	var exitCode int
 	stackErr := withCloudDriveStack(c, func(stack *cloudDriveStack) error {
-		ops := cloudDriveDehydrateOps{root: root, idx: idx, pending: pending, backend: cfprovider.NewBackendFS(stack.fsys)}
+		ops := cloudDriveDehydrateOps{root: root, idx: idx, pending: pending, backend: cfprovider.NewBackendFS(stack.fsys), broken: broken}
 		opt := cfprovider.DehydrateOptions{
 			Path:      path,
 			Root:      root,

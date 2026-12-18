@@ -20,11 +20,14 @@
 package cfprovider
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // mutate_test_job_number: 10
@@ -338,9 +341,205 @@ func TestBrokenRegistryReadOnlyRejectsWrites(t *testing.T) {
 	}
 }
 
+// TestBrokenRegistrySyncErrStickyBetweenDue — липкая ошибка чтения журнала:
+// SyncIfDue возвращает её на каждом вызове между due (fail-closed держится
+// без повторных чтений — частота serve не меняется), успешное чтение
+// прироста сбрасывает. Ошибка чтения — диапазонная блокировка файла
+// (LockFileEx): Stat проходит, чтение падает.
+func TestBrokenRegistrySyncErrStickyBetweenDue(t *testing.T) {
+	dir := t.TempDir()
+	jPath := BrokenJournalPath(dir)
+	w, err := NewBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry: %v", err)
+	}
+	if _, err := w.Mark(brokenTestMark(41, "/sticky/a.bin")); err != nil {
+		t.Fatalf("Mark: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reg, err := LoadBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("LoadBrokenRegistry: %v", err)
+	}
+	defer reg.Close()
+	reg.syncEvery = time.Hour // между due — час: липкость проверяется без ожиданий
+
+	// другой процесс дописывает метку; чтение прироста блокируется
+	next := brokenTestMark(42, "/sticky/b.bin")
+	line, err := json.Marshal(brokenRecord{BrokenMark: next})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	aw, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	if _, err := aw.Write(append(line, '\n')); err != nil {
+		t.Fatalf("append mark: %v", err)
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatalf("close append handle: %v", err)
+	}
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(jPath),
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("create lock handle: %v", err)
+	}
+	var ol windows.Overlapped
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 0, 1, &ol); err != nil {
+		t.Fatalf("lock journal: %v", err)
+	}
+
+	// первый вызов — due: свежая ошибка чтения
+	if err := reg.SyncIfDue(); err == nil {
+		t.Fatal("ошибка чтения заблокированного журнала не возвращена на due-вызове")
+	}
+	// между due: каждый вызов возвращает липкую ошибку, чтение не повторяется
+	for i := 0; i < 3; i++ {
+		if err := reg.SyncIfDue(); err == nil {
+			t.Fatalf("вызов %d: липкая ошибка потеряна — fail-closed не держится между due", i)
+		}
+	}
+	if _, ok := reg.LookupIno(42); ok {
+		t.Fatal("метка применена, хотя чтение журнала падало")
+	}
+
+	// снятие блокировки: успешное чтение прироста сбрасывает липкую ошибку
+	if err := windows.UnlockFileEx(h, 0, 0, 1, &ol); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	if err := windows.CloseHandle(h); err != nil {
+		t.Fatalf("close lock handle: %v", err)
+	}
+	if err := reg.Sync(); err != nil {
+		t.Fatalf("Sync после снятия блокировки: %v", err)
+	}
+	// !due (syncEvery = 1h): липкая ошибка обязана быть сброшенной
+	if err := reg.SyncIfDue(); err != nil {
+		t.Fatalf("липкая ошибка не сброшена успешным чтением: %v", err)
+	}
+	if _, ok := reg.LookupIno(42); !ok {
+		t.Fatal("метка не подхвачена успешным Sync")
+	}
+	if _, ok := reg.LookupIno(41); !ok {
+		t.Fatal("исходная метка потеряна")
+	}
+}
+
+// TestBrokenRegistryReadOnlySyncKeepsJournalAndPicksUp — read-only реестр
+// (LoadBrokenRegistry) не меняет файл журнала ни одним чтением (Sync/SyncIfDue,
+// включая оборванный хвост), но подхватывает записи другого процесса:
+// дописанная метка начинает блокировать (Blocked), надгробие снимает блок.
+// Точка вызова — Blocked CLI-дегидратации (cmd/clouddrive.go, design.md D8).
+func TestBrokenRegistryReadOnlySyncKeepsJournalAndPicksUp(t *testing.T) {
+	dir := t.TempDir()
+	jPath := BrokenJournalPath(dir)
+	w, err := NewBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry: %v", err)
+	}
+	if _, err := w.Mark(brokenTestMark(21, "/live/a.bin")); err != nil {
+		t.Fatalf("Mark: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reg, err := LoadBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("LoadBrokenRegistry: %v", err)
+	}
+	reg.syncEvery = 0 // SyncIfDue без ограничений частоты (brokenSyncInterval не ждать)
+
+	read := func() []byte {
+		t.Helper()
+		data, err := os.ReadFile(jPath)
+		if err != nil {
+			t.Fatalf("read journal: %v", err)
+		}
+		return data
+	}
+	before := read()
+	if err := reg.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := reg.SyncIfDue(); err != nil {
+		t.Fatalf("SyncIfDue: %v", err)
+	}
+	if after := read(); !bytes.Equal(before, after) {
+		t.Fatalf("read-only Sync изменил журнал:\n%q\n%q", before, after)
+	}
+
+	// оборванный хвост от другого процесса: read-only Sync не закрывает его
+	tail, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	if _, err := tail.WriteString(`{"ino":98,"pat`); err != nil {
+		t.Fatalf("append tail: %v", err)
+	}
+	tail.Close()
+	mid := read()
+	if err := reg.Sync(); err != nil {
+		t.Fatalf("Sync(tail): %v", err)
+	}
+	if after := read(); !bytes.Equal(mid, after) {
+		t.Fatalf("read-only Sync закрыл/изменил оборванный хвост:\n%q\n%q", mid, after)
+	}
+
+	// другой процесс открывает реестр записи (закрывает огрызок) и дописывает
+	// метку; read-only реестр видит её после SyncIfDue — Blocked блокирует
+	w2, err := NewBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry(2): %v", err)
+	}
+	if _, err := w2.Mark(brokenTestMark(22, "/live/b.bin")); err != nil {
+		t.Fatalf("Mark(2): %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close(2): %v", err)
+	}
+	if err := reg.SyncIfDue(); err != nil {
+		t.Fatalf("SyncIfDue(2): %v", err)
+	}
+	if _, blocked := reg.Blocked("/live/b.bin"); !blocked {
+		t.Fatal("метка, дописанная другим процессом, не видна read-only реестру")
+	}
+	if _, blocked := reg.Blocked("/LIVE/A.BIN"); !blocked {
+		t.Fatal("исходная метка потеряна при подхвате")
+	}
+
+	// надгробие другого процесса снимает блок
+	w3, err := NewBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry(3): %v", err)
+	}
+	if cleared, err := w3.ClearPath("/live/b.bin"); err != nil || !cleared {
+		t.Fatalf("ClearPath = %v, %v", cleared, err)
+	}
+	if err := w3.Close(); err != nil {
+		t.Fatalf("Close(3): %v", err)
+	}
+	if err := reg.SyncIfDue(); err != nil {
+		t.Fatalf("SyncIfDue(3): %v", err)
+	}
+	if _, blocked := reg.Blocked("/live/b.bin"); blocked {
+		t.Fatal("надгробие другого процесса не сняло блок")
+	}
+}
+
 // TestBrokenRegistryTruncatedTailThenMark — обрыв хвоста при крахе: огрызок
 // закрывается при открытии на append, первая запись не склеивается с ним,
-// Sync не перечитывает и не логирует хвост повторно.
+// Sync не перечитывает и не логирует хвост повторно; независимо загруженный
+// реестр видит метку, дописанную после закрытия хвоста (точка вызова закрытия
+// в NewBrokenRegistry). Отдельный случай — валидная запись без '\n': не
+// применяется при открытии, хвост закрывается, при независимой загрузке
+// становится полной строкой.
 func TestBrokenRegistryTruncatedTailThenMark(t *testing.T) {
 	dir := t.TempDir()
 	full := brokenTestMark(1, "/before-crash.mov")
@@ -386,6 +585,27 @@ func TestBrokenRegistryTruncatedTailThenMark(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
+	// НЕЗАВИСИМАЯ загрузка того же каталога: метка, дописанная после закрытия
+	// хвоста, видна — хвост закрыт в точке вызова NewBrokenRegistry, запись
+	// не склеилась с огрызком
+	rLoad, err := LoadBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("independent load: %v", err)
+	}
+	if _, ok := rLoad.LookupIno(1); !ok {
+		t.Fatal("метка до краха не видна независимой загрузке")
+	}
+	gotLoad, ok := rLoad.LookupIno(2)
+	if !ok {
+		t.Fatal("метка после обрыва не видна независимой загрузке (хвост не закрыт в NewBrokenRegistry — запись склеилась с огрызком)")
+	}
+	if gotLoad.Path != "/after-crash.mov" {
+		t.Fatalf("Path = %q, want %q", gotLoad.Path, "/after-crash.mov")
+	}
+	if err := rLoad.Close(); err != nil {
+		t.Fatalf("close read-only: %v", err)
+	}
+
 	// reopen: обе метки на месте, огрызок не склеился со следующей строкой
 	r2, err := NewBrokenRegistry(dir)
 	if err != nil {
@@ -401,5 +621,166 @@ func TestBrokenRegistryTruncatedTailThenMark(t *testing.T) {
 	}
 	if got.Path != "/after-crash.mov" {
 		t.Fatalf("Path = %q, want %q", got.Path, "/after-crash.mov")
+	}
+
+	// валидная запись без '\n' (другой процесс дописал JSON, но не перевод
+	// строки): при открытии не применяется, хвост закрывается, независимая
+	// загрузка после закрытия видит и её, и метку, дописанную следом
+	dir2 := t.TempDir()
+	first := brokenTestMark(10, "/nn/first.mov")
+	lineFirst, err := json.Marshal(brokenRecord{BrokenMark: first})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	tail := brokenTestMark(99, "/nn/no-newline.mov")
+	lineTail, err := json.Marshal(brokenRecord{BrokenMark: tail})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	content := append(append(lineFirst, '\n'), lineTail...) // без '\n' в конце
+	if err := os.WriteFile(BrokenJournalPath(dir2), content, 0o644); err != nil {
+		t.Fatalf("write journal(2): %v", err)
+	}
+	hook2 := &logCapture{}
+	logger.AddHook(hook2)
+	ra, err := NewBrokenRegistry(dir2)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry(2): %v", err)
+	}
+	if _, ok := ra.LookupIno(99); ok {
+		t.Fatal("валидная запись без '\\n' применена при открытии — обрыв должен пропускаться")
+	}
+	if n := hook2.count("has no newline"); n != 1 {
+		t.Fatalf("Warn «has no newline» = %d, ожидается 1", n)
+	}
+	if _, err := ra.Mark(brokenTestMark(11, "/nn/second.mov")); err != nil {
+		t.Fatalf("Mark(2): %v", err)
+	}
+	if err := ra.Close(); err != nil {
+		t.Fatalf("Close(2): %v", err)
+	}
+	rb, err := LoadBrokenRegistry(dir2)
+	if err != nil {
+		t.Fatalf("LoadBrokenRegistry(2): %v", err)
+	}
+	defer rb.Close()
+	if _, ok := rb.LookupIno(10); !ok {
+		t.Fatal("метка до огрызка не видна независимой загрузке(2)")
+	}
+	got99, ok := rb.LookupIno(99)
+	if !ok {
+		t.Fatal("хвост не закрыт '\\n': валидная запись без перевода строки не стала полной строкой")
+	}
+	if got99.Path != "/nn/no-newline.mov" {
+		t.Fatalf("Path(99) = %q, want %q", got99.Path, "/nn/no-newline.mov")
+	}
+	got11, ok := rb.LookupIno(11)
+	if !ok {
+		t.Fatal("метка после закрытия хвоста склеилась с огрызком")
+	}
+	if got11.Path != "/nn/second.mov" {
+		t.Fatalf("Path(11) = %q, want %q", got11.Path, "/nn/second.mov")
+	}
+}
+
+// TestBrokenRegistryReadyRecordAppendedInLoadWindow — окно «готовая запись
+// дописана другим процессом между applyJournal и закрытием хвоста»: решение
+// по флагу truncated (не по размеру) не добавляет пустую строку и не
+// перескакивает чужую запись — Sync применяет её.
+func TestBrokenRegistryReadyRecordAppendedInLoadWindow(t *testing.T) {
+	dir := t.TempDir()
+	jPath := BrokenJournalPath(dir)
+	first := brokenTestMark(1, "/first.mov")
+	line, err := json.Marshal(brokenRecord{BrokenMark: first})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(jPath, append(line, '\n'), 0o644); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+
+	// эмуляция окна открытия: журнал прочитан, запись другого процесса
+	// дописана после чтения (она полная — с '\n')
+	r := newBrokenRegistryMemory()
+	r.jPath = jPath
+	applied, truncated, err := r.applyJournal(0)
+	if err != nil {
+		t.Fatalf("applyJournal: %v", err)
+	}
+	if truncated {
+		t.Fatal("журнал без обрыва: флаг truncated должен быть false")
+	}
+	foreign := `{"ino":2,"path":"/second.mov","reason":"chunks-missing","since":"2026-01-01T00:00:00Z"}` + "\n"
+	f, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	if _, err := f.WriteString(foreign); err != nil {
+		t.Fatalf("append foreign record: %v", err)
+	}
+	f.Close()
+
+	// закрытие хвоста на реальном O_APPEND-хендле: nil-хендл глотал бы мутации
+	// (решение по размеру внутри closeTruncatedTail уходило бы в ветку ошибки
+	// Stat). Флаг false — решение по размеру дописало бы '\n' (пустая строка)
+	// и перескочило чужую запись
+	tail, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open journal for tail check: %v", err)
+	}
+	got := r.closeTruncatedTail(tail, truncated, applied)
+	if err := tail.Close(); err != nil {
+		t.Fatalf("close tail handle: %v", err)
+	}
+	if got != applied {
+		t.Fatalf("closeTruncatedTail = %d, want applied=%d (no skip of the foreign record)", got, applied)
+	}
+	r.readOff = got
+
+	// чужая запись применяется Sync'ом
+	if err := r.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if _, ok := r.LookupIno(2); !ok {
+		t.Fatal("чужая запись перескочена закрытием хвоста (потеряна до Sync)")
+	}
+	data, err := os.ReadFile(jPath)
+	if err != nil {
+		t.Fatalf("reread journal: %v", err)
+	}
+	if !bytes.HasSuffix(data, []byte(foreign)) || bytes.Contains(data, []byte("\n\n")) {
+		t.Fatalf("журнал повреждён закрытием хвоста (пустая строка): %q", data)
+	}
+}
+
+// TestBrokenRegistryMarkValidation — метка без inode или пути отвергается
+// валидацией Mark: ничего не пишется в журнал и не попадает в память
+// (загрузка отбрасывает такие строки — писать их нельзя).
+func TestBrokenRegistryMarkValidation(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewBrokenRegistry(dir)
+	if err != nil {
+		t.Fatalf("NewBrokenRegistry: %v", err)
+	}
+	defer r.Close()
+
+	cases := []BrokenMark{
+		{Ino: 0, Path: "/no-inode.mov", Reason: BrokenReasonObjectMissing, Since: time.Now()},
+		{Ino: 5, Path: "", Reason: BrokenReasonObjectMissing, Since: time.Now()},
+	}
+	for i, m := range cases {
+		added, err := r.Mark(m)
+		if err == nil {
+			t.Fatalf("Mark(case %d) = nil error, want validation error", i)
+		}
+		if added {
+			t.Fatalf("Mark(case %d) reports added", i)
+		}
+	}
+	if r.Len() != 0 {
+		t.Fatalf("Len = %d, want 0 (invalid marks must not be stored)", r.Len())
+	}
+	if data, err := os.ReadFile(BrokenJournalPath(dir)); err != nil || len(data) != 0 {
+		t.Fatalf("invalid marks written to the journal: data=%q err=%v", data, err)
 	}
 }

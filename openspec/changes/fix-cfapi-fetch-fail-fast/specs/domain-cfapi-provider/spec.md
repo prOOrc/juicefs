@@ -291,6 +291,7 @@ SHALL NOT изменять файл журнала.
 - **WHEN** у реестра, открытого через `LoadBrokenRegistry`, вызываются `Mark`, `ClearIno`, `ClearPath`, `ClearAll`
 - **THEN** методы возвращают ошибку, файл журнала не изменяется
 - **Verified-by**: pkg/cfprovider/broken_test.go::TestBrokenRegistryReadOnlyRejectsWrites [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/broken_test.go::TestBrokenRegistryReadOnlySyncKeepsJournalAndPicksUp [НОВЫЙ ТЕСТ]
 
 ### Requirement: Битый плейсхолдер не дегидрируется
 
@@ -305,9 +306,17 @@ SHALL NOT изменять файл журнала.
 - **THEN** исход — `DehydrateFailed` с `Code` равным `placeholder_broken`; операции цели (`OpenGate`, `Snapshot`, `SetUnpinned`, `UpdateDehydrate`, `Convert`) не вызывались; файл `broken.journal` не изменён; строка цели в отчёте прогона — `state=failed code=placeholder_broken`, код выхода 1
 - **Verified-by**: pkg/cfprovider/broken_dehydrate_test.go::TestBrokenRegistryDehydrateBlocker [НОВЫЙ ТЕСТ]
 - **Verified-by**: cmd/clouddrive_dehydrate_broken_test.go::TestClouddriveDehydrateBlockedByBrokenRegistry [НОВЫЙ ТЕСТ]
+- **Verified-by**: cmd/clouddrive_dehydrate_broken_test.go::TestClouddriveDehydrateStateDirUnavailableFailClosed [НОВЫЙ ТЕСТ]
+- **Verified-by**: cmd/clouddrive_dehydrate_broken_test.go::TestClouddriveDehydrateBlockedSyncFailureFailClosed [НОВЫЙ ТЕСТ]
 
 #### Scenario: метка снята
 - **WHEN** метка пути снята (`clouddrive broken … --clear` либо по свидетельству смены данных), после чего дегидрация вызывается для того же пути
 - **THEN** блокер не срабатывает: исход определяется гейтами примитива, код `placeholder_broken` не возвращается
 - **Verified-by**: pkg/cfprovider/broken_dehydrate_test.go::TestBrokenRegistryDehydrateBlocker [НОВЫЙ ТЕСТ]
 - **Verified-by**: cmd/clouddrive_dehydrate_broken_test.go::TestClouddriveDehydrateBlockedByBrokenRegistry [НОВЫЙ ТЕСТ]
+
+#### Scenario: Журнал меток стал нечитаемым по ходу прогона
+- **WHEN** во время прогона дегидратации чтение прироста `broken.journal` не удаётся (Sync возвращает ошибку), после чего блокер обращается к немаркированной цели, к пути с меткой, дописанной в журнал, и снова к немаркированной
+- **THEN** каждая из целей получает отказ `state=failed code=placeholder_broken` — липкая ошибка держит fail-closed на каждом вызове блокера до успешного чтения журнала; ни одна цель не мутируется, код выхода 1; после восстановления читаемости журнала — с ближайшего due-чтения (не позже интервала синхронизации реестра) — fail-closed снят, подхваченные метки блокируют свои пути
+- **Verified-by**: cmd/clouddrive_dehydrate_broken_test.go::TestClouddriveDehydrateBlockedSyncFailureFailClosed [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/broken_test.go::TestBrokenRegistrySyncErrStickyBetweenDue [НОВЫЙ ТЕСТ]

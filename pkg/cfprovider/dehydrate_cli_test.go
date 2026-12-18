@@ -512,8 +512,9 @@ func TestRunDehydrateStateDirUntouched(t *testing.T) {
 }
 
 // blockedDehydrateOps — fakeDehydrateOps с реализацией стыка
-// dehydrateBlocker (модель будущего маркера «битого» плейсхолдера, design.md
-// D11; подключит fix-cfapi-fetch-fail-fast): Blocked отвечает причиной для
+// dehydrateBlocker (модель маркера «битого» плейсхолдера, design.md
+// D11/D13; реализация стыка — реестр битых плейсхолдеров, change
+// fix-cfapi-fetch-fail-fast): Blocked отвечает причиной для
 // одного пути в стиле fs.
 type blockedDehydrateOps struct {
 	*fakeDehydrateOps

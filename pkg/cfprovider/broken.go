@@ -95,6 +95,7 @@ type BrokenRegistry struct {
 	readOff   int64             // применённая часть журнала
 	lastSync  time.Time
 	syncEvery time.Duration    // SyncIfDue — не чаще (тесты: 0)
+	syncErr   error            // липкая ошибка чтения журнала: держит fail-closed между вызовами, пока чтение не удастся
 	logEvery  time.Duration    // окно NoteRefusal (дефолт brokenRefusalLogInterval)
 	now       func() time.Time // тесты подменяют
 }
@@ -130,7 +131,7 @@ func NewBrokenRegistry(stateDir string) (*BrokenRegistry, error) {
 	}
 	r := newBrokenRegistryMemory()
 	r.jPath = BrokenJournalPath(stateDir)
-	applied, err := r.applyJournal(0)
+	applied, truncated, err := r.applyJournal(0)
 	if err != nil {
 		return nil, err
 	}
@@ -138,15 +139,33 @@ func NewBrokenRegistry(stateDir string) (*BrokenRegistry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cfprovider: open broken journal %s: %w", r.jPath, err)
 	}
-	if fi, serr := f.Stat(); serr == nil && fi.Size() > applied {
-		// хвост без '\n': закрыть огрызок и считать его применённым
-		if _, werr := f.Write([]byte{'\n'}); werr == nil {
-			applied = fi.Size() + 1
-		}
-	}
-	r.readOff = applied
+	r.readOff = r.closeTruncatedTail(f, truncated, applied)
 	r.file = f
 	return r, nil
+}
+
+// closeTruncatedTail закрывает оборванный крахом хвост журнала '\n' и
+// принимает его применённым; возвращает позицию применённой части для
+// readOff. Решение — по флагу truncated из applyJournal, а не по размеру
+// файла: готовая запись, дописанная другим процессом в окно между чтением
+// журнала и этой проверкой, полна — её применит следующий Sync, тогда как
+// решение по размеру добавило бы пустую строку и перескочило бы чужую
+// запись (метка жила бы до рестарта). Ошибки Stat/Write не глотаются —
+// Warn; при отказе записи позиция остаётся на applied (повтор на Sync).
+func (r *BrokenRegistry) closeTruncatedTail(f *os.File, truncated bool, applied int64) int64 {
+	if !truncated {
+		return applied
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		logger.Warnf("broken journal %s: stat after truncated tail: %v", r.jPath, err)
+		return applied
+	}
+	if _, err := f.Write([]byte{'\n'}); err != nil {
+		logger.Warnf("broken journal %s: close truncated tail: %v", r.jPath, err)
+		return applied
+	}
+	return fi.Size() + 1
 }
 
 // LoadBrokenRegistry читает журнал меток без права записи: отчёты и
@@ -161,32 +180,33 @@ func LoadBrokenRegistry(stateDir string) (*BrokenRegistry, error) {
 	if _, err := os.Stat(r.jPath); os.IsNotExist(err) {
 		return r, nil
 	}
-	applied, err := r.applyJournal(0)
+	applied, truncated, err := r.applyJournal(0)
 	if err != nil {
 		return nil, err
 	}
+	_ = truncated // read-only: хвост не закрываем, readOff — последняя полная строка
 	r.readOff = applied
 	return r, nil
 }
 
 // applyJournal дочитывает журнал с позиции from и применяет записи; возвращает
-// позицию применённого хвоста (обрезанная последняя строка пропускается
-// с предупреждением). Обрезка/невалидная JSON — skip, не ошибка: журнал
-// append-only, падение могло оборвать последнюю строку.
-func (r *BrokenRegistry) applyJournal(from int64) (int64, error) {
+// позицию применённого хвоста и признак оборванной последней строки (обрезка
+// пропускается с предупреждением). Обрезка/невалидная JSON — skip, не ошибка:
+// журнал append-only, падение могло оборвать последнюю строку.
+func (r *BrokenRegistry) applyJournal(from int64) (applied int64, truncated bool, err error) {
 	f, err := os.Open(r.jPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return from, nil
+			return from, false, nil
 		}
-		return from, fmt.Errorf("cfprovider: open broken journal %s: %w", r.jPath, err)
+		return from, false, fmt.Errorf("cfprovider: open broken journal %s: %w", r.jPath, err)
 	}
 	defer f.Close()
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
-		return from, fmt.Errorf("cfprovider: seek broken journal %s: %w", r.jPath, err)
+		return from, false, fmt.Errorf("cfprovider: seek broken journal %s: %w", r.jPath, err)
 	}
 	reader := bufio.NewReader(f)
-	var applied int64 = from
+	applied = from
 	line := 0
 	for {
 		raw, err := reader.ReadBytes('\n')
@@ -194,7 +214,7 @@ func (r *BrokenRegistry) applyJournal(from int64) (int64, error) {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return applied, fmt.Errorf("cfprovider: read broken journal %s: %w", r.jPath, err)
+			return applied, truncated, fmt.Errorf("cfprovider: read broken journal %s: %w", r.jPath, err)
 		}
 		line++
 		complete := err == nil
@@ -204,6 +224,7 @@ func (r *BrokenRegistry) applyJournal(from int64) (int64, error) {
 				applied += int64(len(raw))
 				continue
 			}
+			truncated = true
 			break
 		}
 		var rec brokenRecord
@@ -212,6 +233,7 @@ func (r *BrokenRegistry) applyJournal(from int64) (int64, error) {
 			if !complete {
 				// хвост без '\n' мог быть оборван на середине записи
 				logger.Warnf("broken journal %s: tail line %d is incomplete, skipping", r.jPath, line)
+				truncated = true
 				break
 			}
 			logger.Warnf("broken journal %s line %d is not a valid record, skipping: %v", r.jPath, line, mErr)
@@ -220,12 +242,13 @@ func (r *BrokenRegistry) applyJournal(from int64) (int64, error) {
 		}
 		if !complete {
 			logger.Warnf("broken journal %s: tail line %d has no newline, skipping", r.jPath, line)
+			truncated = true
 			break
 		}
 		r.applyRecord(rec)
 		applied += int64(len(raw))
 	}
-	return applied, nil
+	return applied, truncated, nil
 }
 
 // valid — запись журнала имеет осмысленное содержимое.
@@ -401,6 +424,24 @@ func (r *BrokenRegistry) ClearPath(path string) (bool, error) {
 	return true, nil
 }
 
+// Реализация стыка примитива дегидратации (dehydrate.go, design.md D13).
+var _ dehydrateBlocker = (*BrokenRegistry)(nil)
+
+// Blocked — реализация стыка dehydrateBlocker: цель с меткой не дегидрируется.
+// fsPath — путь цели в стиле fs (DehydrateTarget.FsPath: классификация строит
+// его через DehydrateFsPath(root, localPath)) и приходит с регистром как на
+// диске — не канонический путь индекса, поэтому поиск строго регистронезависимый
+// (LookupPath). nil-реестр — не blocked (ops без реестра не блокируют цели).
+func (r *BrokenRegistry) Blocked(fsPath string) (reason string, blocked bool) {
+	if r == nil {
+		return "", false
+	}
+	if _, ok := r.LookupPath(fsPath); ok {
+		return DehydrateCodePlaceholderBroken, true
+	}
+	return "", false
+}
+
 // ClearAll снимает все метки; возвращает число снятых.
 func (r *BrokenRegistry) ClearAll() (int, error) {
 	if r.readOnly {
@@ -422,11 +463,18 @@ func (r *BrokenRegistry) ClearAll() (int, error) {
 	return n, nil
 }
 
-// Sync применяет прирост журнала (записи другого процесса — CLI --clear).
-// Размер больше applied — дочитать с applied; размер меньше — перечитать
-// целиком; файл отсутствует — no-op. Ошибка Stat — no-op.
+// Sync применяет прирост журнала (записи другого процесса — CLI --clear):
+// чтение доступно и read-only реестрам — вызов идёт из Blocked на пути
+// CLI-дегидратации (cmd/clouddrive.go, cloudDriveDehydrateOps.Blocked, там же
+// SyncIfDue; design.md D8/D13). Размер больше applied — дочитать с applied;
+// размер меньше — перечитать целиком; файл отсутствует — no-op. Ошибка Stat —
+// no-op. Read-only реестр файл не изменяет: закрытие оборванного хвоста
+// делает только реестр записи при открытии (closeTruncatedTail). Ошибка
+// чтения запоминается (липкая syncErr): SyncIfDue возвращает её и между
+// due-вызовами — fail-closed держится, пока чтение не удастся; успешное
+// чтение прироста сбрасывает липкую ошибку.
 func (r *BrokenRegistry) Sync() error {
-	if r.readOnly || r.jPath == "" {
+	if r.jPath == "" {
 		return nil
 	}
 	r.mu.Lock()
@@ -442,18 +490,37 @@ func (r *BrokenRegistry) Sync() error {
 	if fi.Size() == from {
 		return nil
 	}
-	applied, err := r.applyJournal(from)
+	applied, _, err := r.applyJournal(from)
 	if err != nil {
+		r.stickySyncErr(err)
 		return err
 	}
 	r.readOff = applied
+	r.syncErr = nil // успешное чтение прироста — липкая ошибка сброшена
 	return nil
 }
 
+// stickySyncErr запоминает ошибку чтения журнала (вызывается из Sync под
+// r.mu): Warn один раз на эпизод — первая ошибка после успешного чтения,
+// повторные — Debug, чтобы под длительной блокировкой журнала не было Warn
+// на каждую цель.
+func (r *BrokenRegistry) stickySyncErr(err error) {
+	if r.syncErr == nil {
+		logger.Warnf("broken journal %s: sync failed: %v", r.jPath, err)
+	} else {
+		logger.Debugf("broken journal %s: sync still failing: %v", r.jPath, err)
+	}
+	r.syncErr = err
+}
+
 // SyncIfDue — Sync не чаще syncEvery (подхват надгробий CLI на пути запроса
-// файла: только при обращении к меткам, без фонового опроса).
+// файла: только при обращении к меткам, без фонового опроса; чтение — и для
+// read-only реестров). Липкая ошибка чтения (syncErr) возвращается и между
+// due-вызовами: fail-closed держится на каждом вызове, пока чтение не
+// удастся; частота чтений serve не меняется (lastSync при ошибке не
+// сбрасывается).
 func (r *BrokenRegistry) SyncIfDue() error {
-	if r.readOnly || r.jPath == "" {
+	if r.jPath == "" {
 		return nil
 	}
 	r.mu.Lock()
@@ -462,9 +529,10 @@ func (r *BrokenRegistry) SyncIfDue() error {
 	if due {
 		r.lastSync = now
 	}
+	sticky := r.syncErr
 	r.mu.Unlock()
 	if !due {
-		return nil
+		return sticky
 	}
 	return r.Sync()
 }

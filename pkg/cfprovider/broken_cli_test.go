@@ -215,4 +215,12 @@ func TestBrokenStatusLine(t *testing.T) {
 	if got := BrokenStatusLine("", "/status.mov"); got != "n/a (pass --state-dir or --volume-name to look up)" {
 		t.Fatalf("BrokenStatusLine(пустой state-dir) = %q", got)
 	}
+	// ошибка чтения журнала меток: broken.journal — каталог (Open падает)
+	brokenDir := t.TempDir()
+	if err := os.MkdirAll(BrokenJournalPath(brokenDir), 0o755); err != nil {
+		t.Fatalf("mkdir broken.journal: %v", err)
+	}
+	if got := BrokenStatusLine(brokenDir, "/status.mov"); got != "n/a (broken registry unavailable)" {
+		t.Fatalf("BrokenStatusLine(ошибка чтения журнала) = %q", got)
+	}
 }
