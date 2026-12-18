@@ -149,7 +149,12 @@ func dialRandom(ctx context.Context, dialer *net.Dialer, network string, ips []n
 }
 
 func init() {
-	dialer := &net.Dialer{Timeout: time.Second * 10}
+	// fix-transport-degrade: TCP keep-alive 30s — half-dead коннекты (умерший
+// маршрут/NAT при живом сокете) иначе не детектятся никогда: PUT/GET виснут
+// на трупе соединения вечно (живой кейс 18.12: аплоад 4MB за 1.5ч при
+// сыром PUT 8.78MB/s тем же путём). Пробы детектят труп ~60-90s и роняют
+// запрос — retry на свежем коннекте восстанавливает поток.
+	dialer := &net.Dialer{Timeout: time.Second * 10, KeepAlive: 30 * time.Second}
 	httpClient = &http.Client{
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
