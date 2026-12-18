@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/viki-org/dnscache"
@@ -148,12 +149,49 @@ func dialRandom(ctx context.Context, dialer *net.Dialer, network string, ips []n
 	return nil, lastErr
 }
 
+// fix-transport-degrade: TCP keep-alive 30s + per-connection max lifetime.
+// Half-dead connections (a dead route/NAT on a live socket) are otherwise
+// never detected: PUT/GET hang forever on a dead flow (live case 18.12:
+// a 4MB upload took 1.5h while a raw PUT through a fresh connection ran
+// at 8.78MB/s on the same path). Keep-alive probes drop a dead peer in
+// ~60-90s; the per-connection max lifetime (5 min) rotates connections
+// before the TCP window collapses to a trickle.
+const connMaxLifetime = 5 * time.Minute
+
+// lifetimeConn wraps net.Conn with an expiry timer: after connMaxLifetime
+// the connection is closed (the in-flight request errors and the SDK
+// retries on a fresh connection).
+type lifetimeConn struct {
+	net.Conn
+	deadline time.Time
+	once     sync.Once
+}
+
+func (c *lifetimeConn) Read(b []byte) (int, error) {
+	if time.Now().After(c.deadline) {
+		c.once.Do(c.expire)
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *lifetimeConn) Write(b []byte) (int, error) {
+	if time.Now().After(c.deadline) {
+		c.once.Do(c.expire)
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *lifetimeConn) expire() {
+	_ = c.Conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.Conn.Close()
+}
+
 func init() {
 	// fix-transport-degrade: TCP keep-alive 30s — half-dead коннекты (умерший
-// маршрут/NAT при живом сокете) иначе не детектятся никогда: PUT/GET виснут
-// на трупе соединения вечно (живой кейс 18.12: аплоад 4MB за 1.5ч при
-// сыром PUT 8.78MB/s тем же путём). Пробы детектят труп ~60-90s и роняют
-// запрос — retry на свежем коннекте восстанавливает поток.
+	// маршрут/NAT при живом сокете) иначе не детектятся никогда: PUT/GET виснут
+	// на трупе соединения вечно (живой кейс 18.12: аплоад 4MB за 1.5ч при
+	// сыром PUT 8.78MB/s тем же путём). Пробы детектят труп ~60-90s и роняют
+	// запрос — retry на свежем коннекте восстанавливает поток.
 	dialer := &net.Dialer{Timeout: time.Second * 10, KeepAlive: 30 * time.Second}
 	httpClient = &http.Client{
 		Transport: &http.Transport{
@@ -180,7 +218,12 @@ func init() {
 					return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 				}
 				ipv6, ipv4 := splitIPsByVersion(ips)
-				return dialParallel(ctx, dialer, network, ipv6, ipv4, port)
+				conn, derr := dialParallel(ctx, dialer, network, ipv6, ipv4, port)
+				if derr != nil {
+					return nil, derr
+				}
+				conn = &lifetimeConn{Conn: conn, deadline: time.Now().Add(connMaxLifetime)}
+				return conn, nil
 			},
 			DisableCompression: true,
 			TLSClientConfig:    &tls.Config{},
