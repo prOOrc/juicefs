@@ -28,6 +28,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +98,31 @@ func NewIndex(stateDir string) (*Index, error) {
 		return nil, fmt.Errorf("cfprovider: open journal %s: %w", jPath, err)
 	}
 	ix.jFile = f
+	return ix, nil
+}
+
+// OpenIndexReadOnly открывает индекс ТОЛЬКО НА ЧТЕНИЕ (change
+// add-cfapi-dehydrate-primitive, design.md B): загружает placeholders.journal
+// в память без создания каталога состояния и без append-хендла (jFile == nil —
+// Put/Delete/RenamePrefix меняют память, но не пишут в журнал). CLI-процесс
+// примитива дегидратации читает состояние движка параллельно живому serve и
+// ничего в каталоге состояния не пишет (инвариант I5). Отсутствующий журнал —
+// fs.ErrNotExist: у команды нет состояния движка, не «пустой индекс».
+func OpenIndexReadOnly(stateDir string) (*Index, error) {
+	if stateDir == "" {
+		return nil, fmt.Errorf("cfprovider: state directory is empty")
+	}
+	jPath := filepath.Join(stateDir, indexJournalName)
+	if _, err := os.Stat(jPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("cfprovider: index journal %s: %w", jPath, fs.ErrNotExist)
+		}
+		return nil, fmt.Errorf("cfprovider: stat journal %s: %w", jPath, err)
+	}
+	ix := &Index{byIno: make(map[uint64]string), byPath: make(map[string]uint64), jPath: jPath}
+	if err := ix.load(); err != nil {
+		return nil, err
+	}
 	return ix, nil
 }
 

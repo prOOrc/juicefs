@@ -20,7 +20,10 @@
 package cfprovider
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,6 +213,79 @@ func TestIndexLookupPath(t *testing.T) {
 	}
 	if _, ok := ix.LookupPath("/docs/other.pdf"); ok {
 		t.Error("LookupPath нашёл несуществующий путь")
+	}
+}
+
+// TestOpenIndexReadOnly — read-only загрузчик индекса (change
+// add-cfapi-dehydrate-primitive, задача 2.2, инвариант I5 «CLI-процесс не
+// пишет в каталог состояния»): записи загружаются, отсутствующий журнал —
+// fs.ErrNotExist без создания каталога, Put/Delete меняют только память
+// (после Close файл побайтно равен исходному).
+func TestOpenIndexReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	// Готовим журнал с двумя записями обычным NewIndex.
+	ix, err := NewIndex(dir)
+	if err != nil {
+		t.Fatalf("NewIndex: %v", err)
+	}
+	if err := ix.Put(42, "/docs/report.pdf"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := ix.Put(7, "/a/b"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := ix.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	jPath := filepath.Join(dir, indexJournalName)
+	before, err := os.ReadFile(jPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	// Read-only открытие: записи загружены (Path/LookupPath).
+	ro, err := OpenIndexReadOnly(dir)
+	if err != nil {
+		t.Fatalf("OpenIndexReadOnly: %v", err)
+	}
+	if p, ok := ro.Path(42); !ok || p != "/docs/report.pdf" {
+		t.Errorf("Path(42) = (%q, %v), ожидается /docs/report.pdf", p, ok)
+	}
+	if ino, ok := ro.LookupPath("/docs/report.pdf"); !ok || ino != 42 {
+		t.Errorf("LookupPath = (%d, %v), ожидается (42, true)", ino, ok)
+	}
+	// Put/Delete read-only индекса меняют память, но не журнал: после Close
+	// файл побайтно равен исходному.
+	if err := ro.Put(99, "/c/d"); err != nil {
+		t.Fatalf("Put read-only: %v", err)
+	}
+	if p, ok := ro.Path(99); !ok || p != "/c/d" {
+		t.Errorf("Put read-only не виден в памяти: (%q, %v)", p, ok)
+	}
+	if err := ro.Delete(42); err != nil {
+		t.Fatalf("Delete read-only: %v", err)
+	}
+	if _, ok := ro.Path(42); ok {
+		t.Error("Delete read-only не применился в памяти")
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	after, err := os.ReadFile(jPath)
+	if err != nil {
+		t.Fatalf("ReadFile после Close: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("журнал изменён read-only индексом:\nbefore: %q\nafter:  %q", before, after)
+	}
+
+	// Отсутствующий журнал — fs.ErrNotExist, каталог не создан.
+	missing := filepath.Join(dir, "no-such-state")
+	if _, err := OpenIndexReadOnly(missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("OpenIndexReadOnly без журнала: err = %v, ожидается fs.ErrNotExist", err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Errorf("каталог состояния создан read-only открытием: %v", err)
 	}
 }
 
