@@ -115,6 +115,10 @@ type Provider struct {
 	wholeFileMu       sync.Mutex
 	wholeFileInflight map[uint64]struct{}
 	wholeFileCh       chan wholeFileTask
+	// Отметки «требование прервано» по FileID (change
+	// fix-cfapi-whole-file-resume): под wholeFileMu; nil — отметок нет (до
+	// первой постановки и после Stop).
+	wholeFileInterrupted map[uint64]wholeFileInterrupt
 	// blockSelfImplicit — флаг подключения BlockSelfImplicitHydration
 	// (consts.go 0x8; change add-explicit-self-hydration, дизайн C5): с
 	// флагом serve --block-self-implicit-hydration фильтр блокирует
@@ -907,7 +911,8 @@ func (p *Provider) Stop() error {
 	// задачи, оставшиеся в wholeFileCh (до wholeFileQueueCap), исполнялись бы
 	// после повторного Start гидратациями прошлого запуска. Воркеров нет —
 	// канал и реестр никто не читает; дедуп снимается, следующее требование
-	// ставится заново.
+	// ставится заново. Отметки «требование прервано» (change
+	// fix-cfapi-whole-file-resume) очищаются здесь же: не переживают Stop.
 	p.wholeFileMu.Lock()
 	for {
 		select {
@@ -918,6 +923,7 @@ func (p *Provider) Stop() error {
 		break
 	}
 	p.wholeFileInflight = nil
+	p.wholeFileInterrupted = nil
 	p.wholeFileMu.Unlock()
 	// Сброс окон агрегации ПОСЛЕ остановки воркеров (change
 	// add-fetch-aggregator, T3: shutdown → resetAll): джобы не отвечаются,

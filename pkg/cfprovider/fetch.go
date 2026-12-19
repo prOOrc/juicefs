@@ -860,9 +860,21 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// нечем, сессия уже гидратирует, метка отвечает мгновенным отказом раньше;
 	// отвергнутый CfExecute (term.hrFail) до фильтра не дошёл — повторное
 	// чтение и гидратация были бы впустую (ревью).
+	// Продолжение прерванного требования (change fix-cfapi-whole-file-resume):
+	// после ухода потребителя платформа возобновляет прерванный transferKey
+	// ranged-запросами без нового требования; успешный ответ такого задания
+	// файла с живой отметкой «требование прервано» ставит задачу продолжения —
+	// та же очередь и дедуп, с базовым замером отметки. Гварды общие с веткой
+	// требования; на пути ответа — только чтение карты в памяти.
 	if status == cfapi.StatusSuccess && !term.hrFail && !broken && sess == nil && !job.Cancel.Load() &&
-		job.FileID != 0 && wholeFileRequirement(job) {
-		p.scheduleWholeFileHydration(job)
+		job.FileID != 0 {
+		if wholeFileRequirement(job) {
+			p.scheduleWholeFileHydration(job)
+		} else if wholeFileResumeJob(job) {
+			if m, live := p.wholeFileInterruptedLive(job.FileID, job.FileSize); live {
+				p.scheduleWholeFileResume(job, m)
+			}
+		}
 	}
 	// Детектор AV-stall (change fix-cfapi-av-scan-stall): наблюдение после
 	// ответа и снятия Complete (ревью итерации 2, п. 4: файловый I/O и лог

@@ -733,6 +733,10 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 	if e.p.fetchAgg != nil {
 		e.p.fetchAgg.resetByIno(ev.GetInode())
 	}
+	// Отметка «требование прервано» (change fix-cfapi-whole-file-resume,
+	// design.md D4): содержание записи заменено — продолжение не имеет
+	// предмета.
+	e.p.clearWholeFileInterrupted(ev.GetInode())
 	if !st.inSync {
 		// правленная запись: конфликтная копия (pinned уходит с ней —
 		// решение № 6), затем создание записи версии события
@@ -1039,6 +1043,9 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 	if e.p.fetchAgg != nil {
 		e.p.fetchAgg.resetByIno(ev.GetInode())
 	}
+	// Отметка «требование прервано» (change fix-cfapi-whole-file-resume,
+	// design.md D4): файл удалён или заменён — продолжение не имеет предмета.
+	e.p.clearWholeFileInterrupted(ev.GetInode())
 	local := localJoin(e.p.root, rel)
 	parentRel, name := splitEventPath(rel)
 	parentIno := e.parentInoOf(ctx, parentRel) // до мутации (design.md D6)

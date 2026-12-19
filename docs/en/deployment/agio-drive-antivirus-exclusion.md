@@ -149,6 +149,24 @@ The exclusion is recommended for two reasons:
   neutralized` per rejected request. A consumer that closes the file 45
   seconds or more after the requests were issued is not recognized: the
   next open waits out the file pause.
+- When the whole-file hydration is interrupted by the consumer, the platform
+  re-opens the file with ranged requests instead of a new whole-file request,
+  and the data of these requests is not written to disk. The engine
+  recognizes the continuation: the interrupted file is marked, and a
+  successfully answered ranged request of that file schedules the whole-file
+  hydration again. The task compares the on-disk size with the value recorded
+  in the mark: when they differ, another process has landed data (antivirus,
+  indexer, a lazy read, a working memory-mapped file) and the task ends
+  without hydration, re-recording the new value as the reference. When they
+  are equal, the task waits up to one second and then hydrates the file. The
+  engine cannot tell such a continuation from a read that lands nothing on
+  disk: on a marked file, a streaming read with `FILE_FLAG_SEQUENTIAL_SCAN`
+  hydrates the whole file once. The verbose serve log shows
+  `FETCH_WHOLE_RESUME … event=armed` at the interruption and
+  `FETCH_WHOLE_RESUME … event=trigger` when the continuation is recognized.
+  The mark lives 10 minutes from the interruption and is not kept across an
+  engine restart: a re-open after the mark has expired or after a restart
+  fails with a platform timeout as before.
 - A file deleted or moved while the engine still watches its landing is not
   reported: the watch is dropped and the engine writes a Debug line
   `av-stall: landing watch dropped, file gone`. A landing watch whose
