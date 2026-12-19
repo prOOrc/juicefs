@@ -176,8 +176,8 @@ Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — ф
 
 ### Requirement: Наблюдение посадки ограничено
 
-Наблюдение посадки SHALL сниматься без события, когда OnDiskDataSize не меньше размера файла, запись перестала быть плейсхолдером, STANDARD-запрос ответил, что пути файла нет, возраст наблюдения достиг AVScanLandMaxAge.
-STANDARD-запрос SHALL считаться ответившим «пути нет», когда его ошибка разворачивается в `fs.ErrNotExist`; ошибка иного рода SHALL NOT снимать наблюдение. Число файлов под наблюдением SHALL не превышать AVScanLandWatchLimit: файл сверх потолка не наблюдается.
+Наблюдение посадки SHALL сниматься без события, когда OnDiskDataSize не меньше размера файла, запись перестала быть плейсхолдером, пути файла нет либо по нему плейсхолдер с иной FileIdentity, возраст наблюдения достиг AVScanLandMaxAge.
+«Пути нет» SHALL означать ошибку STANDARD-запроса, разворачивающуюся в `fs.ErrNotExist`; ошибка иного рода SHALL NOT снимать наблюдение. Число файлов под наблюдением SHALL не превышать AVScanLandWatchLimit.
 
 #### Scenario: Потолок числа файлов
 
@@ -206,9 +206,14 @@ STANDARD-запрос SHALL считаться ответившим «пути �
 - **WHEN** во время замера, ответившего «пути нет», монолит того же `FileID` отвечен успешно и заменил запись наблюдения
 - **THEN** новое наблюдение остаётся в реестре, событий нет, Debug-записи снятия нет
 
+#### Scenario: По пути другой плейсхолдер
+
+- **WHEN** во время наблюдения STANDARD-запрос пути из снимка монолита ответил плейсхолдером с FileIdentity, отличной от FileID наблюдения
+- **THEN** наблюдение снято без события, счётчики `events` и `files` не изменились, выведена одна Debug-запись `av-stall: landing watch dropped, file replaced fileID=<FileID>`
+
 #### Scenario: Ошибка замера иного рода
 
-- **WHEN** STANDARD-запрос отказал ошибкой, отличной от «пути нет» (отказ доступа, занятость, отказ `CfGetPlaceholderInfo`)
+- **WHEN** STANDARD-запрос отказал ошибкой, отличной от «пути нет» (отказ доступа, занятость, отказ `CfGetPlaceholderInfo`, истечение потолка замера)
 - **THEN** наблюдение не снято, событий нет, выведена одна Debug-запись `av-stall: landing watch measure failed fileID=<FileID>` на наблюдение
 
 #### Scenario: Остановка serve
@@ -220,17 +225,35 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandWatchLimit [НО
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandMaxAgeAndNotPlaceholder [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandLoopStopsAndRestarts [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPathGone [НОВЫЙ ТЕСТ, итерация 4 — предикат «пути нет» по формам ошибки]
-Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandFileGone [НОВЫЙ ТЕСТ, итерация 4 — сценарии «Файл удалён или перемещён», «Запись заменена во время замера»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandFileGone [НОВЫЙ ТЕСТ, итерация 4 — сценарии «Файл удалён или перемещён», «Запись заменена во время замера»; итерация 5 — сценарий «По пути другой плейсхолдер»]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandMeasureUnavailable [НОВЫЙ ТЕСТ, итерация 4 — сценарий «Ошибка замера иного рода»]
+Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanClassifyFile [НОВЫЙ ТЕСТ, итерация 5 — правило «файл наблюдения на месте» по идентичности]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НОВЫЙ ТЕСТ, итерация 5 — сценарий «Ошибка замера иного рода» по истёкшему потолку]
 Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — файл исчез во время наблюдения посадки) — сценарий «Файл удалён или перемещён» [СТЕНД-ГЕЙТ]
+
+### Requirement: Замер посадки ограничен по времени
+
+Замер посадки цикла наблюдения и проверка пути при записи `FETCH_WHOLE_FILE … result=err` SHALL прерываться по истечении потолка STANDARD-запроса `stateQueryTimeout`. Истечение потолка SHALL трактоваться как ошибка замера иного рода, а не как «пути нет». Один зависший замер SHALL NOT останавливать замеры остальных файлов.
+
+#### Scenario: STANDARD-запрос завис
+
+- **WHEN** STANDARD-запрос пути файла под наблюдением не завершился за `stateQueryTimeout`
+- **THEN** замер считается отказавшим ошибкой иного рода: наблюдение не снято, событий нет, Debug-запись `av-stall: landing watch measure failed fileID=<FileID>` выведена один раз на наблюдение, замеры остальных файлов цикла продолжаются
+
+#### Scenario: Проверка пути зависла
+
+- **WHEN** STANDARD-запрос пути по записи `FETCH_WHOLE_FILE … result=err` не завершился за `stateQueryTimeout`
+- **THEN** событие сразу не фиксируется, наблюдение продолжается по правилам наблюдения посадки, выведена Debug-запись `av-stall: whole-file hydration failed, event deferred fileID=<FileID>`
+
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НОВЫЙ ТЕСТ, итерация 5]
 
 ### Requirement: Неудачная гидратация требования — событие AV-stall
 
-Когда наблюдение посадки файла живо, запись `FETCH_WHOLE_FILE … result=err` того же FileID SHALL фиксироваться как событие AV-stall сразу, не дожидаясь AVScanLandGrace. Отмена гидратации потребителем или другим процессом (код возврата в `avScanHydrateAbortCodes`) SHALL NOT давать события. Без живого наблюдения такая запись SHALL NOT давать события. Гидратация с исходом `result=skip` или `result=ok` SHALL NOT сама по себе давать события.
+При живом наблюдении посадки запись `FETCH_WHOLE_FILE … result=err` того же FileID SHALL фиксироваться как событие AV-stall сразу, если путь из снимка монолита ведёт к плейсхолдеру этого FileID либо к плейсхолдеру без определённой FileIdentity. Отмена гидратации (код из `avScanHydrateAbortCodes`), отсутствие наблюдения, исчезновение файла наблюдения и неопределённая проверка пути SHALL NOT давать события. Исходы `result=skip` и `result=ok` SHALL NOT давать события.
 
 #### Scenario: Гидратация не удалась
 
-- **WHEN** наблюдение посадки файла живо и задача гидратации требования завершилась ошибкой с кодом вне `avScanHydrateAbortCodes` — записью `FETCH_WHOLE_FILE … result=err`
+- **WHEN** наблюдение посадки файла живо, путь из снимка монолита ведёт к плейсхолдеру этого FileID и задача гидратации требования завершилась ошибкой с кодом вне `avScanHydrateAbortCodes` — записью `FETCH_WHOLE_FILE … result=err`
 - **THEN** сразу зафиксировано одно событие с `basis=whole-file-hydration-failed`, `timeout_off=-1`, `timeout_len=-1`
 
 #### Scenario: Отмена гидратации потребителем
@@ -248,9 +271,38 @@ Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — ф
 - **WHEN** запись `result=err` пришла для файла без живого наблюдения посадки
 - **THEN** события нет
 
+#### Scenario: Файл удалён во время гидратации
+
+- **WHEN** наблюдение посадки файла живо, задача гидратации требования завершилась ошибкой с кодом вне `avScanHydrateAbortCodes`, а STANDARD-запрос пути из снимка монолита ответил «пути нет»
+- **THEN** записей `FETCH_AV_STALL` и маркера нет, счётчики не изменились, наблюдение посадки снято, ожидание пары сохранено, выведена Debug-запись `av-stall: whole-file hydration failed, event suppressed fileID=<FileID> reason=path-gone`
+
+#### Scenario: По пути другая запись
+
+- **WHEN** наблюдение посадки файла живо, задача гидратации требования завершилась ошибкой с кодом вне `avScanHydrateAbortCodes`, а по пути из снимка монолита — обычная запись либо плейсхолдер с иной FileIdentity
+- **THEN** записей `FETCH_AV_STALL` и маркера нет, наблюдение снято, выведена Debug-запись `av-stall: whole-file hydration failed, event suppressed fileID=<FileID> reason=file-replaced`
+
+#### Scenario: Проверка пути не дала ответа
+
+- **WHEN** наблюдение посадки файла живо, задача гидратации требования завершилась ошибкой с кодом вне `avScanHydrateAbortCodes`, а STANDARD-запрос пути из снимка отказал ошибкой, отличной от «пути нет», либо не завершился за `stateQueryTimeout`
+- **THEN** событие сразу не фиксируется, наблюдение продолжается по правилам наблюдения посадки, выведена Debug-запись `av-stall: whole-file hydration failed, event deferred fileID=<FileID>`
+
+#### Scenario: Отложенный отказ фиксируется наблюдением
+
+- **WHEN** после отложенной записи `result=err` замеры восстановились, посадка не растёт и с последнего прогресса прошло AVScanLandGrace
+- **THEN** зафиксировано одно событие с `basis=whole-file-fetch-answered-no-landing`
+
+#### Scenario: Наблюдение снято во время проверки
+
+- **WHEN** во время STANDARD-запроса пути наблюдение снято (событие, снятие тиком, остановка serve) или заменено повторным монолитом
+- **THEN** запись `result=err` события не фиксирует, Debug-записи подавления нет
+
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandHydrateFailed [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestRunWholeFileHydrateErrNotifiesAVScan [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanHydrateAborted [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanHydrateFailedFileGone [НОВЫЙ ТЕСТ, итерация 5 — сценарии «Файл удалён во время гидратации», «По пути другая запись», «Проверка пути не дала ответа», «Отложенный отказ фиксируется наблюдением», «Наблюдение снято во время проверки»]
+Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanClassifyFile [НОВЫЙ ТЕСТ, итерация 5]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НОВЫЙ ТЕСТ, итерация 5 — сценарий «Проверка пути не дала ответа» по истёкшему потолку]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::12.5 (S12p — файл удалён во время гидратации требования) — сценарии «Файл удалён во время гидратации», «Проверка пути не дала ответа» [СТЕНД-ГЕЙТ]
 
 ### Requirement: Запись FETCH_AV_STALL и дедупликация
 

@@ -27,6 +27,10 @@
 // (задачи 11.2): предикат «пути файла нет» (avScanPathGone), снятие
 // наблюдения по исчезновению файла, событие «нет посадки» только при
 // успешном замере решающего тика; помощники landNotFoundErrors/landIdleTicks.
+// Итерация 5 (задачи 12.2): классификация файла наблюдения по идентичности
+// (D22), хук C со свежей проверкой пути снимка (TestAVScanHydrateFailedFileGone),
+// потолок замера STANDARD-запроса (TestAVScanMeasureTimeout, D24); помощники
+// landSetIdentity/landBlockingPathStore.
 // Харнесс — newFetchTestProvider/fetchJob/fakeStore/wholeFileStoreSet/
 // wholeFileOnDiskSet/standardOfCallsSnapshot/logCapture/wholeFileLogCapture
 // (Debug-строки цикла видны только через wholeFileLogCapture).
@@ -104,15 +108,29 @@ func landInfoHook(t *testing.T) *logCapture {
 	return hook
 }
 
+// landApplied — число завершённых тиков наблюдения (под mu): применение,
+// Debug-записи и эмиссия выполнены.
+func landApplied(p *Provider) uint64 {
+	p.avScan.mu.Lock()
+	defer p.avScan.mu.Unlock()
+	return p.avScan.applied
+}
+
 // landTicks — прогон n тиков цикла наблюдения: advance по одному + ожидание
-// замера (буфер канала срабатываний fakeClock конечен — подряд посланные
-// тики теряются; каждый тик цикла даёт один StandardInfoOf на файл).
-func landTicks(t *testing.T, fc *fakeClock, store *fakeStore, base, n int) {
+// замера И завершения тика (буфер канала срабатываний fakeClock конечен —
+// подряд посланные тики теряются; каждый тик цикла даёт один StandardInfoOf
+// на файл). Ожидание только замера — гонка: с потолком D24 замер идёт в
+// горутине, и «замер дошёл до store» раньше применения вердикта тика.
+func landTicks(t *testing.T, p *Provider, fc *fakeClock, store *fakeStore, base, n int) {
 	t.Helper()
+	a0 := landApplied(p)
 	for i := 1; i <= n; i++ {
 		fc.advance(AVScanLandPoll)
 		want := base + i
-		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= want })
+		wantA := a0 + uint64(i)
+		waitFor(t, func() bool {
+			return standardOfCallsSnapshot(store) >= want && landApplied(p) >= wantA
+		})
 	}
 }
 
@@ -155,6 +173,77 @@ func (b *landBlockingStore) StandardInfoOf(path string) (*cfapi.CFPlaceholderSta
 		<-b.release
 	})
 	return b.fakeStore.StandardInfoOf(path)
+}
+
+// landSetIdentity — плейсхолдер с заданной идентичностью по пути (итерация 5,
+// D22): под store.mu — сохранённая STANDARD-запись снимается, identities
+// содержит путь (в newFetchTestProvider карта nil), local помечает
+// плейсхолдер; StandardInfoOf отдаёт fakeStdInfoWithIdentity(ino).
+func landSetIdentity(store *fakeStore, path string, ino uint64) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	delete(store.standard, path)
+	store.identities = map[string]uint64{path: ino}
+	store.local[path] = true
+}
+
+// landBlockingPathStore — fakeStore, STANDARD-запросы которого по ОДНОМУ
+// пути блокируются до выпуска, прочие пути отвечают сразу (итерация 5, D24).
+// Существующий landBlockingStore не годится: его блокировка через sync.Once
+// держит и последующих вызывающих до возврата первой (Do не возвращает,
+// пока выполняется f), то есть заблокировала бы и второй файл. entered
+// закрывается при первом входе на блокируемый путь; зависший запрос до
+// fakeStore не доходит (модель CreateFile в pending-delete, U19) — счётчик
+// standardOfCalls растёт только после выпуска. blockAgain снова блокирует
+// путь новым затвором (повторное зависание на следующем тике); closeRelease
+// закрывает текущий затвор (идемпотентно — годится и для cleanup).
+type landBlockingPathStore struct {
+	*fakeStore
+	path    string
+	mu      sync.Mutex
+	gate    chan struct{} // текущий затвор: закрыт — ожидающие выпущены
+	entered chan struct{} // закрыт при первом входе на блокируемый путь
+	once    sync.Once
+}
+
+func newLandBlockingPathStore(store *fakeStore, path string) *landBlockingPathStore {
+	return &landBlockingPathStore{
+		fakeStore: store,
+		path:      path,
+		gate:      make(chan struct{}),
+		entered:   make(chan struct{}),
+	}
+}
+
+func (b *landBlockingPathStore) StandardInfoOf(path string) (*cfapi.CFPlaceholderStandardInfo, bool, error) {
+	if path == b.path {
+		b.once.Do(func() { close(b.entered) })
+		b.mu.Lock()
+		gate := b.gate
+		b.mu.Unlock()
+		<-gate // модель зависшего CreateFile: запрос ждёт выпуска, store не зовёт
+	}
+	return b.fakeStore.StandardInfoOf(path)
+}
+
+// closeRelease — выпустить ожидающих: закрыть текущий затвор (если ещё
+// открыт). Повторный вызов и вызов после blockAgain безопасны.
+func (b *landBlockingPathStore) closeRelease() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-b.gate:
+	default:
+		close(b.gate)
+	}
+}
+
+// blockAgain — снова блокировать путь (новый открытый затвор): следующий
+// STANDARD-запрос по нему зависнет до очередного closeRelease.
+func (b *landBlockingPathStore) blockAgain() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.gate = make(chan struct{})
 }
 
 // landWGDone — канал, закрытый по возврату p.wg.Wait() (все горутины
@@ -210,6 +299,15 @@ func landNotFoundErrors(path string) []error {
 		fmt.Errorf("open %s: %w", path, windows.ERROR_FILE_NOT_FOUND),
 		fmt.Errorf("open %s: %w", path, windows.ERROR_PATH_NOT_FOUND),
 	}
+}
+
+// landTickDone — один тик и ожидание его завершения (Warn, маркер, снятие —
+// выполнены): для тиков, эффект которых проверяется сразу после.
+func landTickDone(t *testing.T, p *Provider, fc *fakeClock) {
+	t.Helper()
+	a := landApplied(p)
+	fc.advance(AVScanLandPoll)
+	waitFor(t, func() bool { return landApplied(p) >= a+1 })
 }
 
 // landIdleTicks — тики без счётчика замеров: после снятия наблюдения реестр
@@ -392,7 +490,7 @@ func TestAVScanLandNoLanding(t *testing.T) {
 
 	// 29 тиков — льгота не истекла, событий нет.
 	base := standardOfCallsSnapshot(store)
-	landTicks(t, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)-1)
+	landTicks(t, p, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)-1)
 	if w := p.avScanSnapshotForTest(); w.Events != 0 {
 		t.Fatalf("за 29 тиков events=%d, ожидается 0", w.Events)
 	}
@@ -400,11 +498,10 @@ func TestAVScanLandNoLanding(t *testing.T) {
 		t.Fatalf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
 	}
 
-	// 30-й тик — льгота истекла (sinceProg = 30s): основа B. Ожидание
-	// Warn: счётчик событий растёт раньше эмиссии (тик снимает счётчики под
-	// mu и пишет Warn после снятия).
-	fc.advance(AVScanLandPoll)
-	waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
+	// 30-й тик — льгота истекла (sinceProg = 30s): основа B. Ждём завершения
+	// тика целиком (Warn и маркер записаны): ожидание одного Warn оставляло
+	// окно до записи маркера.
+	landTickDone(t, p, fc)
 	if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
 		t.Fatalf("после 30-го тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
 	}
@@ -446,7 +543,7 @@ func TestAVScanLandProgressQuiet(t *testing.T) {
 		base := standardOfCallsSnapshot(store)
 		for i := 1; i <= 60; i++ {
 			wholeFileOnDiskSet(store, path, int64(i+1)*(1<<20)) // рост к следующему замеру
-			landTicks(t, fc, store, base+i-1, 1)
+			landTicks(t, p, fc, store, base+i-1, 1)
 			if w := p.avScanSnapshotForTest(); w.Events != 0 {
 				t.Fatalf("тик %d: events=%d, ожидается 0 (посадка растёт)", i, w.Events)
 			}
@@ -468,7 +565,7 @@ func TestAVScanLandProgressQuiet(t *testing.T) {
 
 		base := standardOfCallsSnapshot(store)
 		wholeFileOnDiskSet(store, path, size) // читатель посадил всё
-		landTicks(t, fc, store, base, 1)
+		landTicks(t, p, fc, store, base, 1)
 		if _, inLand := landHold(p, 7); inLand {
 			t.Fatal("после завершённой посадки наблюдение не снято")
 		}
@@ -513,12 +610,12 @@ func TestAVScanLandFileGone(t *testing.T) {
 				p.noteAVScan(landMono(7, size, path))
 
 				base := standardOfCallsSnapshot(store)
-				landTicks(t, fc, store, base, 1) // один тик: замер посадки 250 МиБ
+				landTicks(t, p, fc, store, base, 1) // один тик: замер посадки 250 МиБ
 				store.mu.Lock()
 				store.standardOfErr = map[string]error{path: goneErr} // файл удалён вместе с каталогом
 				delete(store.standard, path)
 				store.mu.Unlock()
-				landTicks(t, fc, store, base+1, 1) // тик снятия
+				landTicks(t, p, fc, store, base+1, 1) // тик снятия
 				if _, inLand := landHold(p, 7); inLand {
 					t.Fatalf("после «пути нет» (%v) наблюдение не снято", goneErr)
 				}
@@ -562,12 +659,12 @@ func TestAVScanLandFileGone(t *testing.T) {
 		p.noteAVScan(landMono(7, size, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)-1) // 29 тиков без роста
+		landTicks(t, p, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)-1) // 29 тиков без роста
 		store.mu.Lock()
 		store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]} // файл удалён
 		delete(store.standard, path)
 		store.mu.Unlock()
-		landTicks(t, fc, store, base+29, 1) // 30-й тик: снятие, не Stall
+		landTicks(t, p, fc, store, base+29, 1) // 30-й тик: снятие, не Stall
 		if _, inLand := landHold(p, 7); inLand {
 			t.Fatal("на тике истечения льготы наблюдение не снято")
 		}
@@ -609,7 +706,7 @@ func TestAVScanLandFileGone(t *testing.T) {
 		p.noteAVScan(landMono(7, size, oldPath))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, 1) // первый замер по старому пути (посадка 0 — Wait)
+		landTicks(t, p, fc, store, base, 1) // первый замер по старому пути (посадка 0 — Wait)
 		// Файл перемещён: старый путь — «пути нет», по новому пути плейсхолдер
 		// с посадкой 0 (наблюдать его детектор не имеет права: путь — из
 		// снимка монолита, инвариант I3).
@@ -618,7 +715,7 @@ func TestAVScanLandFileGone(t *testing.T) {
 		delete(store.standard, oldPath)
 		store.mu.Unlock()
 		wholeFileStoreSet(store, newPath, 0)
-		landTicks(t, fc, store, base+1, 1) // тик снятия
+		landTicks(t, p, fc, store, base+1, 1) // тик снятия
 		if _, inLand := landHold(p, 7); inLand {
 			t.Fatal("после «пути нет» наблюдение не снято")
 		}
@@ -676,6 +773,79 @@ func TestAVScanLandFileGone(t *testing.T) {
 		}
 	})
 
+	// Итерация 5, D22: «файл наблюдения на месте» — по идентичности. По пути
+	// наблюдения другой плейсхолдер (переименование заняло имя) — мерить
+	// чужую запись детектор не имеет права: наблюдение снимается без события
+	// (отдельная Debug-запись «file replaced»), seen сохранён.
+	t.Run("по пути другой плейсхолдер — наблюдение снято", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		const size = int64(1) << 20
+		path := localJoin(p.root, "repl-id.bin")
+		landSetIdentity(store, path, 7) // плейсхолдер с identity этого FileID
+		p.WithAVScanStateFile(filepath.Join(t.TempDir(), AVScanStateName))
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, size, path))
+
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 1) // тик 1: замер того же плейсхолдера — Wait
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Fatal("тик 1: наблюдение плейсхолдера того же FileID снято")
+		}
+		landSetIdentity(store, path, 8)       // по пути теперь плейсхолдер с иной identity
+		landTicks(t, p, fc, store, base+1, 1) // тик 2: снятие без события
+		if _, inLand := landHold(p, 7); inLand {
+			t.Fatal("тик 2: наблюдение по чужому плейсхолдеру не снято")
+		}
+		landIdleTicks(fc, 35)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Errorf("events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if seen, _ := landHold(p, 7); !seen {
+			t.Errorf("seen файла не сохранён (парная основа доживает окно)")
+		}
+		if n := hook.count("av-stall: landing watch dropped, file replaced fileID=7"); n != 1 {
+			t.Errorf("Debug-записей «file replaced» = %d, ожидается 1 (%v)", n, hook.snapshotOf("landing watch"))
+		}
+		if n := hook.count("av-stall: landing watch dropped, file gone fileID=7"); n != 0 {
+			t.Errorf("Debug-записей «file gone» = %d, ожидается 0 (замена, не исчезновение)", n)
+		}
+	})
+
+	// Контроль того же правила (зелёный до и после итерации 5): плейсхолдер
+	// с identity этого FileID по пути — наблюдение живо, снятий нет.
+	t.Run("тот же плейсхолдер — наблюдение живо", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		const size = int64(1) << 20
+		path := localJoin(p.root, "same-id-tick.bin")
+		landSetIdentity(store, path, 7)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, size, path))
+
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 3)
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Fatal("наблюдение плейсхолдера того же FileID снято")
+		}
+		if n := hook.count("av-stall: landing watch dropped"); n != 0 {
+			t.Errorf("Debug-записей снятия = %d, ожидается 0", n)
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Errorf("events=%d, ожидается 0", w.Events)
+		}
+	})
+
 	t.Run("файл появился снова — наблюдение ставится заново", func(t *testing.T) {
 		p, _, store, _, _ := newFetchTestProvider(t)
 		fc := newFakeClock(time.Now())
@@ -693,7 +863,7 @@ func TestAVScanLandFileGone(t *testing.T) {
 		p.noteAVScan(landMono(7, size, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, 1) // снятие по «пути нет»
+		landTicks(t, p, fc, store, base, 1) // снятие по «пути нет»
 		// Файл появился снова: повторный монолит того же FileID ставит
 		// наблюдение заново — отсутствие посадки фиксируется событием, как
 		// прежде (детектор не онемел).
@@ -705,7 +875,7 @@ func TestAVScanLandFileGone(t *testing.T) {
 		if _, inLand := landHold(p, 7); !inLand {
 			t.Fatal("повторный монолит не поставил наблюдение заново")
 		}
-		landTicks(t, fc, store, base+1, int(AVScanLandGrace/AVScanLandPoll)) // 30 тиков
+		landTicks(t, p, fc, store, base+1, int(AVScanLandGrace/AVScanLandPoll)) // 30 тиков
 		waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
 		if n := hook.countWarn("timeout_off=-1 timeout_len=-1 elapsed=30s on_disk=0 events=1 files=1 basis=whole-file-fetch-answered-no-landing"); n != 1 {
 			t.Fatalf("Warn без фактов основы B: %v", hook.snapshotOf("FETCH_AV_STALL"))
@@ -734,7 +904,7 @@ func TestAVScanLandMeasureUnavailable(t *testing.T) {
 		p.noteAVScan(landMono(7, 1<<20, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, 31)
+		landTicks(t, p, fc, store, base, 31)
 		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
 			t.Fatalf("events=%d files=%d, ожидается 0/0 (замер недоступен — события нет)", w.Events, w.Files)
 		}
@@ -755,7 +925,7 @@ func TestAVScanLandMeasureUnavailable(t *testing.T) {
 		}
 		// Потолок возраста снимает запись без события (600 тиков от монолита).
 		ticks := int(AVScanLandMaxAge / AVScanLandPoll)
-		landTicks(t, fc, store, base+31, ticks-31)
+		landTicks(t, p, fc, store, base+31, ticks-31)
 		if _, inLand := landHold(p, 7); inLand {
 			t.Fatal("наблюдение не снято по возрасту")
 		}
@@ -780,13 +950,13 @@ func TestAVScanLandMeasureUnavailable(t *testing.T) {
 		p.noteAVScan(landMono(7, size, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, 1) // тик 1: замер 250 МиБ (Wait — замер первый)
+		landTicks(t, p, fc, store, base, 1) // тик 1: замер 250 МиБ (Wait — замер первый)
 		wholeFileOnDiskSet(store, path, int64(255)<<20)
-		landTicks(t, fc, store, base+1, 1) // тик 2: рост — Progress, льгота с этого тика
+		landTicks(t, p, fc, store, base+1, 1) // тик 2: рост — Progress, льгота с этого тика
 		store.mu.Lock()
 		store.standardOfErr = map[string]error{path: errFake("fake: query failed")}
 		store.mu.Unlock()
-		landTicks(t, fc, store, base+2, 31) // тики 3–33: отказ замера — Wait
+		landTicks(t, p, fc, store, base+2, 31) // тики 3–33: отказ замера — Wait
 		if w := p.avScanSnapshotForTest(); w.Events != 0 {
 			t.Fatalf("events=%d, ожидается 0 (отказ замера — не доказательство «посадки нет»)", w.Events)
 		}
@@ -805,7 +975,7 @@ func TestAVScanLandMeasureUnavailable(t *testing.T) {
 		delete(store.standardOfErr, path)
 		store.mu.Unlock()
 		wholeFileOnDiskSet(store, path, int64(255)<<20)
-		landTicks(t, fc, store, base+33, 1)
+		landTicks(t, p, fc, store, base+33, 1)
 		waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
 		if n := hook.countWarn("timeout_off=-1 timeout_len=-1 elapsed=34s on_disk=267386880 events=1 files=1 basis=whole-file-fetch-answered-no-landing"); n != 1 {
 			t.Fatalf("Warn без фактов тика решения: %v", hook.snapshotOf("FETCH_AV_STALL"))
@@ -829,11 +999,11 @@ func TestAVScanLandMeasureUnavailable(t *testing.T) {
 		p.noteAVScan(landMono(7, size, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)-1) // 29 тиков без роста
+		landTicks(t, p, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)-1) // 29 тиков без роста
 		store.mu.Lock()
 		store.standardOfErr = map[string]error{path: errFake("fake: query failed")}
 		store.mu.Unlock()
-		landTicks(t, fc, store, base+29, 1) // 30-й тик: отказ в тике решения — Wait
+		landTicks(t, p, fc, store, base+29, 1) // 30-й тик: отказ в тике решения — Wait
 		if w := p.avScanSnapshotForTest(); w.Events != 0 {
 			t.Fatalf("events=%d, ожидается 0 (отказ в тике решения — не событие)", w.Events)
 		}
@@ -848,8 +1018,8 @@ func TestAVScanLandMeasureUnavailable(t *testing.T) {
 		delete(store.standardOfErr, path)
 		store.mu.Unlock()
 		wholeFileOnDiskSet(store, path, 1<<20)
-		landTicks(t, fc, store, base+30, 1)  // 31-й тик — Progress
-		landTicks(t, fc, store, base+31, 30) // тики 32–61: без роста
+		landTicks(t, p, fc, store, base+30, 1)  // 31-й тик — Progress
+		landTicks(t, p, fc, store, base+31, 30) // тики 32–61: без роста
 		waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
 		if n := hook.countWarn("timeout_off=-1 timeout_len=-1 elapsed=61s on_disk=1048576 events=1 files=1 basis=whole-file-fetch-answered-no-landing"); n != 1 {
 			t.Fatalf("Warn без фактов (отсчёт льготы начат заново): %v", hook.snapshotOf("FETCH_AV_STALL"))
@@ -875,7 +1045,7 @@ func TestAVScanLandExplicitJobProgress(t *testing.T) {
 
 		base := standardOfCallsSnapshot(store)
 		for i := 1; i <= 60; i++ {
-			landTicks(t, fc, store, base+i-1, 1)
+			landTicks(t, p, fc, store, base+i-1, 1)
 			if i%10 == 0 {
 				p.noteAVScan(landExplicit(7))
 			}
@@ -898,7 +1068,7 @@ func TestAVScanLandExplicitJobProgress(t *testing.T) {
 		// 60 тиков с explicit-джобой каждые 10 тиков.
 		base := standardOfCallsSnapshot(store)
 		for i := 1; i <= 60; i++ {
-			landTicks(t, fc, store, base+i-1, 1)
+			landTicks(t, p, fc, store, base+i-1, 1)
 			if i%10 == 0 {
 				p.noteAVScan(landExplicit(7))
 			}
@@ -906,13 +1076,12 @@ func TestAVScanLandExplicitJobProgress(t *testing.T) {
 		// 29 тиков без explicit — льгота (30 с от последнего прогресса
 		// на 60-м тике) не истекла.
 		for i := 61; i <= 89; i++ {
-			landTicks(t, fc, store, base+i-1, 1)
+			landTicks(t, p, fc, store, base+i-1, 1)
 			if w := p.avScanSnapshotForTest(); w.Events != 0 {
 				t.Fatalf("тик %d: events=%d, ожидается 0", i, w.Events)
 			}
 		}
-		fc.advance(AVScanLandPoll)
-		waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
+		landTickDone(t, p, fc)
 		if n := hook.countWarn("basis=whole-file-fetch-answered-no-landing"); n != 1 {
 			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 1", n)
 		}
@@ -932,7 +1101,7 @@ func TestAVScanLandExplicitJobProgress(t *testing.T) {
 		other := landExplicit(8)                  // explicit другого файла — не признак
 		base := standardOfCallsSnapshot(store)
 		for i := 1; i <= 29; i++ {
-			landTicks(t, fc, store, base+i-1, 1)
+			landTicks(t, p, fc, store, base+i-1, 1)
 			if i == 10 {
 				p.noteAVScan(failed)
 			}
@@ -943,8 +1112,7 @@ func TestAVScanLandExplicitJobProgress(t *testing.T) {
 				t.Fatalf("тик %d: events=%d раньше срока", i, w.Events)
 			}
 		}
-		fc.advance(AVScanLandPoll)
-		waitFor(t, func() bool { return p.avScanSnapshotForTest().Events == 1 })
+		landTickDone(t, p, fc) // тик завершён (Warn и маркер записаны)
 		// elapsed=30s: последний прогресс — ответ монолита (explicit-джобы
 		// льготу не продлили).
 		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
@@ -1091,6 +1259,594 @@ func TestAVScanLandHydrateFailed(t *testing.T) {
 		p.noteAVScan(landMono(9, 1<<20, path))
 		if _, inLand := landHold(p, 9); !inLand {
 			t.Fatal("повторный монолит после отмены не поставлен под наблюдение")
+		}
+	})
+}
+
+// TestAVScanHydrateFailedFileGone — итерация 5, D20–D22 (детерминированная
+// репродукция S12p, спеки «Файл удалён во время гидратации», «По пути другая
+// запись», «Проверка пути не дала ответа», «Отложенный отказ фиксируется
+// наблюдением», «Наблюдение снято во время проверки»): хук C перед событием
+// свежей проверкой пути снимка монолита (вне мьютекса, с потолком) убеждается,
+// что файл наблюдения на месте: «пути нет» или по пути другая запись (обычная
+// либо плейсхолдер с иной identity) — события нет, наблюдение снято, seen
+// сохранён, Debug-запись подавления; файл на месте (identity того же FileID) —
+// истинное событие C без изменений; проверка не дала ответа (access denied,
+// delete pending) — событие отложено за циклом наблюдения; наблюдение, снятое
+// или заменённое во время проверки, вердиктом по старому снимку не трогается.
+func TestAVScanHydrateFailedFileGone(t *testing.T) {
+	t.Run("файл удалён во время гидратации — события нет (S12p)", func(t *testing.T) {
+		for i, goneErr := range landNotFoundErrors("s12p.bin") {
+			t.Run(fmt.Sprintf("форма %d", i), func(t *testing.T) {
+				p, _, store, _, _ := newFetchTestProvider(t)
+				fc := newFakeClock(time.Now())
+				p.clock = fc
+				path := localJoin(p.root, "s12p.bin")
+				wholeFileStoreSet(store, path, 0) // посадка 0
+				p.WithAVScanStateFile(filepath.Join(t.TempDir(), AVScanStateName))
+				hook := wholeFileLogCapture(t)
+				t.Cleanup(p.avScan.stopLanding)
+				p.noteAVScan(landMono(7, 1<<20, path))
+
+				base := standardOfCallsSnapshot(store)
+				landTicks(t, p, fc, store, base, 1) // один тик: замер посадки 0
+				store.mu.Lock()
+				store.standardOfErr = map[string]error{path: goneErr} // файл удалён во время гидратации
+				delete(store.standard, path)
+				store.mu.Unlock()
+				p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+
+				if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+					t.Fatalf("events=%d files=%d, ожидается 0/0 (файл удалён — события нет)", w.Events, w.Files)
+				}
+				if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+					t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+				}
+				if n := hook.count("[progress] av-stall:"); n != 0 {
+					t.Errorf("маркеров = %d, ожидается 0", n)
+				}
+				seen, inLand := landHold(p, 7)
+				if !seen || inLand {
+					t.Errorf("ожидания файла: seen=%t land=%t, ожидается true/false (seen сохранён, наблюдение снято)", seen, inLand)
+				}
+				if n := hook.count("av-stall: whole-file hydration failed, event suppressed fileID=7 reason=path-gone hresult=0x80070185"); n != 1 {
+					t.Errorf("Debug-записей подавления (path-gone) = %d, ожидается 1 (%v)", n, hook.snapshotOf("event suppressed"))
+				}
+				if n := hook.count("event deferred"); n != 0 {
+					t.Errorf("Debug-записей отложения = %d, ожидается 0", n)
+				}
+				if n := hook.count("av-stall: landing watch dropped"); n != 0 {
+					t.Errorf("Debug-записей снятия тиком = %d, ожидается 0", n)
+				}
+				if _, err := os.Stat(p.avScan.stateFile); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("файла состояния быть не должно (событий нет), os.Stat = %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("по пути обычная запись", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "repl-real.bin")
+		wholeFileStoreSet(store, path, 0)
+		p.WithAVScanStateFile(filepath.Join(t.TempDir(), AVScanStateName))
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 1) // один тик: замер посадки 0
+		store.mu.Lock()
+		store.localReal[path] = true // по пути теперь обычная запись
+		delete(store.standard, path)
+		store.mu.Unlock()
+		p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0 (по пути другая запись — события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		seen, inLand := landHold(p, 7)
+		if !seen || inLand {
+			t.Errorf("ожидания файла: seen=%t land=%t, ожидается true/false", seen, inLand)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event suppressed fileID=7 reason=file-replaced hresult=0x80070185"); n != 1 {
+			t.Errorf("Debug-записей подавления (file-replaced) = %d, ожидается 1 (%v)", n, hook.snapshotOf("event suppressed"))
+		}
+		if n := hook.count("event deferred"); n != 0 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: landing watch dropped"); n != 0 {
+			t.Errorf("Debug-записей снятия тиком = %d, ожидается 0", n)
+		}
+		if _, err := os.Stat(p.avScan.stateFile); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("файла состояния быть не должно (событий нет), os.Stat = %v", err)
+		}
+	})
+
+	t.Run("по пути другой плейсхолдер", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "repl-ph.bin")
+		wholeFileStoreSet(store, path, 0)
+		p.WithAVScanStateFile(filepath.Join(t.TempDir(), AVScanStateName))
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 1) // один тик: замер посадки 0
+		landSetIdentity(store, path, 8)     // по пути плейсхолдер с иной identity
+		p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0 (по пути другой плейсхолдер — события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		seen, inLand := landHold(p, 7)
+		if !seen || inLand {
+			t.Errorf("ожидания файла: seen=%t land=%t, ожидается true/false", seen, inLand)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event suppressed fileID=7 reason=file-replaced hresult=0x80070185"); n != 1 {
+			t.Errorf("Debug-записей подавления (file-replaced) = %d, ожидается 1 (%v)", n, hook.snapshotOf("event suppressed"))
+		}
+		if n := hook.count("event deferred"); n != 0 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: landing watch dropped"); n != 0 {
+			t.Errorf("Debug-записей снятия тиком = %d, ожидается 0", n)
+		}
+		if _, err := os.Stat(p.avScan.stateFile); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("файла состояния быть не должно (событий нет), os.Stat = %v", err)
+		}
+	})
+
+	// Контроль (зелёный до и после итерации 5): файл наблюдения на месте —
+	// плейсхолдер с identity того же FileID — истинное событие C сразу,
+	// дословный текст прежний (on_disk=-1 — замеров тика не было).
+	t.Run("по пути тот же плейсхолдер", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "same-id-hook.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		landSetIdentity(store, path, 7) // по пути плейсхолдер с той же identity
+		p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("events=%d files=%d, ожидается 1/1 (файл на месте — истинное событие C)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("timeout_off=-1 timeout_len=-1 elapsed=0s on_disk=-1 events=1 files=1 basis=whole-file-hydration-failed"); n != 1 {
+			t.Fatalf("Warn без фактов основы C: %v", hook.snapshotOf("FETCH_AV_STALL"))
+		}
+		if n := hook.count("[progress] av-stall: events=1 files=1"); n != 1 {
+			t.Errorf("маркеров = %d, ожидается 1", n)
+		}
+		if seen, inLand := landHold(p, 7); seen || inLand {
+			t.Errorf("после события ожидания файла не сняты: seen=%t land=%t", seen, inLand)
+		}
+		if n := hook.count("event suppressed"); n != 0 {
+			t.Errorf("Debug-записей подавления = %d, ожидается 0", n)
+		}
+		if n := hook.count("event deferred"); n != 0 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 0", n)
+		}
+	})
+
+	// deferredSetup — общее начало продолжений «отложено»: проверка пути хука
+	// отвечает access denied (delete pending) — событие отложено, наблюдение
+	// живёт, решение за циклом наблюдения (D21).
+	deferredSetup := func(t *testing.T) (*Provider, *fakeStore, *logCapture, string, *fakeClock) {
+		t.Helper()
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "deferred.bin")
+		wholeFileStoreSet(store, path, 0)
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: fmt.Errorf("open %s: %w", path, windows.ERROR_ACCESS_DENIED)}
+		store.mu.Unlock()
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+		if n := hook.count("av-stall: whole-file hydration failed, event deferred fileID=7"); n != 1 {
+			t.Fatalf("начало: Debug-записей отложения = %d, ожидается 1 (%v)", n, hook.snapshotOf("event deferred"))
+		}
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Fatal("начало: наблюдение снято (проверка не дала ответа — наблюдение живёт)")
+		}
+		return p, store, hook, path, fc
+	}
+
+	t.Run("проверка не дала ответа — событие отложено", func(t *testing.T) {
+		p, _, hook, _, _ := deferredSetup(t)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0 (событие сразу не фиксируется)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event deferred fileID=7 hresult=0x80070185"); n != 1 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 1 (%v)", n, hook.snapshotOf("event deferred"))
+		}
+		if n := hook.count("event suppressed"); n != 0 {
+			t.Errorf("Debug-записей подавления = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("отложено: путь исчез — тик снимает без события", func(t *testing.T) {
+		p, store, hook, path, fc := deferredSetup(t)
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]}
+		delete(store.standard, path)
+		store.mu.Unlock()
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 1) // один тик: снятие по «пути нет»
+		if _, inLand := landHold(p, 7); inLand {
+			t.Fatal("наблюдение по пути «пути нет» не снято")
+		}
+		if n := hook.count("av-stall: landing watch dropped, file gone fileID=7"); n != 1 {
+			t.Errorf("Debug-записей снятия = %d, ожидается 1", n)
+		}
+		landIdleTicks(fc, 35)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Errorf("events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("отложено: замер восстановился — основа B на 30-м тике", func(t *testing.T) {
+		p, store, hook, path, fc := deferredSetup(t)
+		// Отложенный отказ не теряется: наблюдение продолжает мерить, и по
+		// успешному замеру тика решения фиксируется основа B (симметрия D18).
+		store.mu.Lock()
+		delete(store.standardOfErr, path)
+		store.mu.Unlock()
+		wholeFileStoreSet(store, path, 0) // посадки нет
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, int(AVScanLandGrace/AVScanLandPoll)) // 30 тиков
+		waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
+		if n := hook.countWarn("timeout_off=-1 timeout_len=-1 elapsed=30s on_disk=0 events=1 files=1 basis=whole-file-fetch-answered-no-landing"); n != 1 {
+			t.Fatalf("Warn без фактов основы B (отложенный отказ не потерян): %v", hook.snapshotOf("FETCH_AV_STALL"))
+		}
+	})
+
+	t.Run("наблюдение снято во время проверки", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "stop-probe.bin")
+		wholeFileStoreSet(store, path, 0)
+		bs := &landBlockingStore{fakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		p.store = bs
+		p.WithAVScanStateFile(filepath.Join(t.TempDir(), AVScanStateName))
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		done := make(chan struct{})
+		go func() {
+			p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+			close(done)
+		}()
+		select {
+		case <-bs.entered: // проверка вошла в STANDARD-запрос и блокируется
+		case <-time.After(3 * time.Second):
+			t.Fatal("проверка пути не вошла в STANDARD-запрос за 3s")
+		}
+		p.avScan.stopLanding() // наблюдение снято во время проверки
+		close(bs.release)      // замер завершается
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("хук C не вернулся за 3s")
+		}
+		landWaitWG(t, p, "наблюдение снято во время проверки")
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Errorf("events=%d files=%d, ожидается 0/0 (наблюдение снято — вердикт не применяется)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event suppressed"); n != 0 {
+			t.Errorf("Debug-записей подавления = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event deferred"); n != 0 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("запись заменена во время проверки", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		gonePath := localJoin(p.root, "repl-probe-gone.bin")
+		livePath := localJoin(p.root, "repl-probe-live.bin")
+		wholeFileStoreSet(store, gonePath, 0)
+		wholeFileStoreSet(store, livePath, 0)
+		bs := &landBlockingStore{fakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		p.store = bs
+		p.WithAVScanStateFile(filepath.Join(t.TempDir(), AVScanStateName))
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, gonePath))
+
+		done := make(chan struct{})
+		go func() {
+			p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+			close(done)
+		}()
+		select {
+		case <-bs.entered: // проверка вошла в STANDARD-запрос по прежнему пути
+		case <-time.After(3 * time.Second):
+			t.Fatal("проверка пути не вошла в STANDARD-запрос за 3s")
+		}
+		p.noteAVScan(landMono(7, 1<<20, livePath)) // повторный монолит заменяет запись во время проверки
+		close(bs.release)                          // замер завершается
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("хук C не вернулся за 3s")
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Errorf("events=%d files=%d, ожидается 0/0 (вердикт по старому снимку новое наблюдение не трогает)", w.Events, w.Files)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed"); n != 0 {
+			t.Errorf("Debug-записей хука = %d, ожидается 0", n)
+		}
+		seen, inLand := landHold(p, 7)
+		if !inLand || !seen {
+			t.Errorf("новое наблюдение: seen=%t land=%t, ожидается true/true", seen, inLand)
+		}
+		p.avScan.stopLanding()
+		landWaitWG(t, p, "запись заменена во время проверки")
+	})
+}
+
+// TestAVScanMeasureTimeout — итерация 5, D24 (спека «Замер посадки ограничен
+// по времени»): STANDARD-запрос по записи в pending-delete блокируется в
+// CreateFile (U19) — замер посадки тика и проверка пути хука C ограничены
+// потолком p.stateQueryTimeout (50 мс, как ingest_test.go): зависший замер не
+// держит цикл наблюдения (одна горутина на все наблюдения — остальные файлы
+// меряются) и исполнителя гидратации. Останов между замерами — выход без
+// применения: остальные файлы не меряются, Stop не ждёт зависших замеров.
+// Истечение потолка — errStateQueryTimeout:
+// для тика это «замер иного рода» (Wait и первая Debug-запись measure failed,
+// D19 — одна на наблюдение), для хука C — avScanFileUnknown (событие
+// отложено). Поздний результат зависшего запроса отбрасывается.
+func TestAVScanMeasureTimeout(t *testing.T) {
+	t.Run("тик: замер завис — наблюдение живо, остальные файлы меряются", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		p.stateQueryTimeout = 50 * time.Millisecond
+		pathA := localJoin(p.root, "stuck-a.bin")
+		pathB := localJoin(p.root, "next-b.bin")
+		wholeFileStoreSet(store, pathA, 0) // посадка 0 по обоим путям
+		wholeFileStoreSet(store, pathB, 0)
+		bs := newLandBlockingPathStore(store, pathA) // путь A — блокируется
+		p.store = bs
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(func() {
+			bs.closeRelease()
+			p.avScan.stopLanding()
+		})
+		p.noteAVScan(landMono(7, 1<<20, pathA))
+		p.noteAVScan(landMono(8, 1<<20, pathB))
+
+		// Один тик: замер пути A зависает, пути B проходит — цикл не стоит.
+		fc.advance(AVScanLandPoll)
+		select {
+		case <-bs.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не вошёл в STANDARD-запрос зависшего пути за 3s")
+		}
+		waitFor(t, func() bool {
+			return hook.count("av-stall: landing watch measure failed fileID=7 err=cfprovider: state query timed out") == 1
+		})
+		if n := hook.count("av-stall: landing watch measure failed"); n != 1 {
+			t.Fatalf("Debug-записей отказа замера = %d, ожидается 1", n)
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Fatalf("events=%d, ожидается 0 (истечение потолка — не событие)", w.Events)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Error("наблюдение зависшего файла снято")
+		}
+		if _, inLand := landHold(p, 8); !inLand {
+			t.Error("наблюдение второго файла снято")
+		}
+		p.avScan.mu.Lock()
+		onDisk7 := p.avScan.land[7].onDisk
+		onDisk8 := p.avScan.land[8].onDisk
+		p.avScan.mu.Unlock()
+		if onDisk7 != -1 {
+			t.Errorf("land[7].onDisk = %d, ожидается -1 (замера не было)", onDisk7)
+		}
+		if onDisk8 != 0 {
+			t.Errorf("land[8].onDisk = %d, ожидается 0 (замер второго файла прошёл — зависший не остановил цикл)", onDisk8)
+		}
+		if got := standardOfCallsSnapshot(store); got != 1 {
+			t.Errorf("замеров дошло до store = %d, ожидается 1 (зависший запрос до store не дошёл)", got)
+		}
+
+		// Выпуск: поздний запрос доходит до store — результат отброшен
+		// (канал с буфером 1: avScanMeasureOf уже вернул таймаут).
+		bs.closeRelease()
+		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= 2 })
+		time.Sleep(20 * time.Millisecond)
+		p.avScan.mu.Lock()
+		onDisk7 = p.avScan.land[7].onDisk
+		p.avScan.mu.Unlock()
+		if onDisk7 != -1 {
+			t.Errorf("поздний результат применён: land[7].onDisk = %d, ожидается -1", onDisk7)
+		}
+		if n := hook.count("av-stall: landing watch measure failed"); n != 1 {
+			t.Errorf("Debug-записей отказа замера = %d, ожидается 1", n)
+		}
+
+		// Следующий тик: путь A блокируется снова — таймаут БЕЗ новой
+		// Debug-записи (failNoted: первая на наблюдение), путь B замерен.
+		bs.blockAgain()
+		fc.advance(AVScanLandPoll)
+		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= 3 })
+		time.Sleep(100 * time.Millisecond)
+		if n := hook.count("av-stall: landing watch measure failed"); n != 1 {
+			t.Errorf("Debug-записей отказа замера = %d, ожидается 1 (failNoted — одна на наблюдение)", n)
+		}
+		p.avScan.mu.Lock()
+		onDisk8 = p.avScan.land[8].onDisk
+		p.avScan.mu.Unlock()
+		if onDisk8 != 0 {
+			t.Errorf("land[8].onDisk = %d, ожидается 0 (путь B замерен)", onDisk8)
+		}
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Error("наблюдение файла 7 снято")
+		}
+		if _, inLand := landHold(p, 8); !inLand {
+			t.Error("наблюдение файла 8 снято")
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Errorf("events=%d, ожидается 0", w.Events)
+		}
+	})
+
+	t.Run("тик: останов между замерами — остальные файлы не меряются", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now()) // часы фиктивные: собственный тик цикла (через 1 с) не мешает
+		p.clock = fc
+		pathA := localJoin(p.root, "stop-a.bin")
+		pathB := localJoin(p.root, "stop-b.bin")
+		wholeFileStoreSet(store, pathA, 0) // посадка 0 по обоим путям
+		wholeFileStoreSet(store, pathB, 0)
+		bs := &landBlockingStore{fakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		p.store = bs
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, pathA))
+		p.noteAVScan(landMono(8, 1<<20, pathB))
+
+		// Один тик по каналу останова: первый замер зависает, затем — Stop и
+		// выпуск зависшего. Порядок проб из карты случайный, поэтому проверка
+		// по счётчику: до store должен дойти ровно один замер (зависший) —
+		// второй файл после останова не меряется.
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.avScanLandTick(stop)
+		}()
+		select {
+		case <-bs.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не вошёл в STANDARD-запрос зависшего пути за 3s")
+		}
+		close(stop)
+		close(bs.release)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не завершился за 3s после останова")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := standardOfCallsSnapshot(store); got != 1 {
+			t.Errorf("замеров дошло до store = %d, ожидается 1 (после останова тик не меряет остальные файлы)", got)
+		}
+		if n := hook.count("av-stall:"); n != 0 {
+			t.Errorf("Debug-записей av-stall = %d, ожидается 0 (тик не применялся)", n)
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Errorf("events=%d, ожидается 0", w.Events)
+		}
+	})
+
+	t.Run("хук C: проверка зависла — событие отложено", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		p.stateQueryTimeout = 50 * time.Millisecond
+		path := localJoin(p.root, "stuck-hook.bin")
+		wholeFileStoreSet(store, path, 0) // посадка 0
+		bs := newLandBlockingPathStore(store, path)
+		p.store = bs
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(func() {
+			bs.closeRelease()
+			p.avScan.stopLanding()
+		})
+		p.noteAVScan(landMono(7, 1<<20, path)) // монолит; тика нет
+
+		// Проверка пути хука зависает в STANDARD-запросе: хук вернулся не
+		// раньше потолка (50 мс) и не позже 3 с.
+		start := time.Now()
+		p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+		dur := time.Since(start)
+		if dur < 50*time.Millisecond {
+			t.Errorf("хук вернулся через %s, ожидается не раньше потолка 50ms", dur)
+		}
+		if dur > 3*time.Second {
+			t.Errorf("хук вернулся через %s, ожидается не позже 3s (потолок 50ms)", dur)
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0 (проверка не дала ответа — событие отложено)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Fatal("наблюдение снято (проверка не дала ответа — наблюдение живёт)")
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event deferred fileID=7 hresult=0x80070185 err=cfprovider: state query timed out"); n != 1 {
+			t.Fatalf("Debug-записей отложения = %d, ожидается 1 (%v)", n, hook.snapshotOf("event deferred"))
+		}
+		if n := hook.count("event suppressed"); n != 0 {
+			t.Errorf("Debug-записей подавления = %d, ожидается 0", n)
+		}
+
+		// Выпуск зависшего запроса; затем путь исчезает — тик снимает
+		// наблюдение без события (отложенный отказ не потерян).
+		bs.closeRelease()
+		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= 1 }) // поздний запрос дошёл до store
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]}
+		delete(store.standard, path)
+		store.mu.Unlock()
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 1)
+		if n := hook.count("av-stall: landing watch dropped, file gone fileID=7"); n != 1 {
+			t.Errorf("Debug-записей снятия = %d, ожидается 1", n)
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Errorf("events=%d, ожидается 0", w.Events)
 		}
 	})
 }
@@ -1249,7 +2005,7 @@ func TestAVScanLandOneRequirementOneEvent(t *testing.T) {
 		p.noteAVScan(landMono(7, 1<<20, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, int(AVScanLandGrace/AVScanLandPoll))
+		landTicks(t, p, fc, store, base, int(AVScanLandGrace/AVScanLandPoll))
 		waitFor(t, func() bool { return hook.countWarn("FETCH_AV_STALL") == 1 })
 		if w := p.avScanSnapshotForTest(); w.Events != 1 {
 			t.Fatalf("после 30 тиков events=%d, ожидается 1", w.Events)
@@ -1358,7 +2114,7 @@ func TestAVScanLandMaxAgeAndNotPlaceholder(t *testing.T) {
 		ticks := int(AVScanLandMaxAge / AVScanLandPoll) // 600
 		for i := 1; i <= ticks; i++ {
 			wholeFileOnDiskSet(store, path, int64(i)*(1<<20)) // рост, но меньше размера
-			landTicks(t, fc, store, base+i-1, 1)
+			landTicks(t, p, fc, store, base+i-1, 1)
 			if w := p.avScanSnapshotForTest(); w.Events != 0 {
 				t.Fatalf("тик %d: events=%d, ожидается 0", i, w.Events)
 			}
@@ -1396,7 +2152,7 @@ func TestAVScanLandMaxAgeAndNotPlaceholder(t *testing.T) {
 		p.noteAVScan(landMono(7, 1<<20, path))
 
 		base := standardOfCallsSnapshot(store)
-		landTicks(t, fc, store, base, 1)
+		landTicks(t, p, fc, store, base, 1)
 		if _, inLand := landHold(p, 7); inLand {
 			t.Fatal("наблюдение не снято: запись не плейсхолдер")
 		}
@@ -1497,13 +2253,13 @@ func TestAVScanLandLoopStopsAndRestarts(t *testing.T) {
 		t.Fatal("новая постановка не запустила цикл наблюдения")
 	}
 	base := standardOfCallsSnapshot(store)
-	landTicks(t, fc, store, base, 2)
+	landTicks(t, p, fc, store, base, 2)
 
 	// Пустой реестр — цикл вышел, landStop сброшен: посадка завершена на
 	// следующем тике, затем тик по пустому реестру завершает горутину.
 	wholeFileOnDiskSet(store, path2, 1<<20)
-	landTicks(t, fc, store, base+2, 1) // Done — реестр пуст, тик вернул true
-	fc.advance(AVScanLandPoll)         // тик по пустому реестру
+	landTicks(t, p, fc, store, base+2, 1) // Done — реестр пуст, тик вернул true
+	fc.advance(AVScanLandPoll)            // тик по пустому реестру
 	waitFor(t, func() bool {
 		p.avScan.mu.Lock()
 		defer p.avScan.mu.Unlock()
@@ -1591,7 +2347,7 @@ func TestAVScanLandLateMonolithAfterStop(t *testing.T) {
 		t.Fatal("после reset() новая постановка не запустила цикл наблюдения")
 	}
 	base := standardOfCallsSnapshot(store)
-	landTicks(t, fc, store, base, 1)
+	landTicks(t, p, fc, store, base, 1)
 }
 
 // TestAVScanLandConcurrent — конкурентность: 16 горутин noteAVScan
@@ -1782,6 +2538,9 @@ func TestAVScanLandStopControlsEmitWithoutStop(t *testing.T) {
 		if n := hook.countWarn("basis=whole-file-fetch-answered-no-landing"); n != 1 {
 			t.Fatalf("контроль: Warn основы B = %d, ожидается 1", n)
 		}
+		// Тик завершён (маркер записан): очистка хука не спорит с циклом
+		// наблюдения, дописывающим записи после Warn.
+		waitFor(t, func() bool { return landApplied(p) >= 1 })
 	})
 	t.Run("hook_c_control", func(t *testing.T) {
 		p, _, store, _, _ := newFetchTestProvider(t)

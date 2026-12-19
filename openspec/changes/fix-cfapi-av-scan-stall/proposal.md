@@ -68,15 +68,31 @@
   успешный замер. Контроль — та же правка без удаления: события нет. Для
   пользователя — ложный «AV stall» в `status` и трее; критерий S11 «нет
   ложных событий при рабочей гидратации» нарушен.
+- **F31 (итерация 5, стенд 2026-12-19 18:08–18:12, Integration #2, проба S12p,
+  сборка 1.5.0+20261219.6ac4a1ff без итерации 4, Defender исключён, serve
+  --verbose) — ложное событие основы C на файле, удалённом во время
+  гидратации требования.** Правка холодного 256 МиБ; после ответа монолита
+  редактор убит и файл удалён через 0,3 с — во время гидратации задачи «весь
+  файл». Движок распространил удаление (`ACK_DELETE status=0x0` в
+  18:10:59.018), явные джобы не открыли файл в backend (`errno=2`), гидратация
+  завершилась ошибкой `FETCH_WHOLE_FILE … result=err … CfHydratePlaceholder:
+  HRESULT 0x80070185` (ERROR_CLOUD_FILE_UNSUCCESSFUL — общий отказ платформы,
+  об удалении не говорит); в 18:10:59.071 — `FETCH_AV_STALL … elapsed=1s
+  on_disk=0 events=1 files=1 basis=whole-file-hydration-failed` и маркер, хотя
+  путь файла к этому моменту уже не существовал. Хук основы C различает
+  только отмену гидратации и не проверяет наличие файла наблюдения — то, что
+  итерация 4 (D17) дала циклу наблюдения для основы B. Для пользователя —
+  ложный «AV stall» в `status` и трее после его же удаления файла.
 
 Следствия: чинить плейсхолдер или способ дегидратации не нужно — нужно (1)
 видеть AV-stall в движке и сообщать remedy, (2) закрыть защищённые хендлы по
 документации API, (3) зафиксировать AV-исключение sync root как условие
 развёртывания (итерация 2: как рекомендацию, а не как причину stall), (4)
-  дать админ-команду ремонта «зомби», (5) основать событие детектора также на
-  посадке данных, а не только на паре джоб (итерация 3). Прежний дизайн этого
-  change (пересоздание в serve, named-pipe канал) снят premis'ами F22–F26 —
-  таблица «почему отвергнуто» в design.md.
+дать админ-команду ремонта «зомби», (5) основать событие детектора также на
+посадке данных, а не только на паре джоб (итерация 3), (6) не сообщать о
+stall по файлу наблюдения, которого уже нет (итерации 4 и 5). Прежний дизайн
+этого change (пересоздание в serve, named-pipe канал) снят premis'ами F22–F26
+— таблица «почему отвергнуто» в design.md.
 
 ## What Changes
 
@@ -116,6 +132,23 @@
   первая на наблюдение `av-stall: landing watch measure failed fileID=…
   err=…`. Формат записи `FETCH_AV_STALL`, счётчики, маркер, `status` и файл
   состояния не меняются.
+  **Итерация 5 (F31):** событие «неудачная гидратация требования»
+  фиксируется только если файл наблюдения на месте — перед записью хук
+  проверяет путь из снимка монолита тем же STANDARD-запросом, что и цикл
+  наблюдения (вне мьютекса, с повторной проверкой записи): пути нет либо по
+  нему другая запись (обычный файл или плейсхолдер с иной FileIdentity) —
+  наблюдение снято без события; проверка не дала определённого ответа (отказ
+  доступа, удаление ещё в полёте, истечение потолка) — событие сразу не
+  фиксируется, решение остаётся за циклом наблюдения. То же правило «другая
+  запись по пути» — в цикле наблюдения. Замер посадки и проверка пути
+  получают потолок времени `stateQueryTimeout` (3 с — тот же, что у роутера
+  ingest): STANDARD-запрос по записи в pending-delete блокируется в CreateFile.
+  Debug-записи (verbose): `av-stall: whole-file hydration failed, event
+  suppressed fileID=… reason=path-gone|file-replaced …`, `av-stall:
+  whole-file hydration failed, event deferred fileID=… err=…`, `av-stall:
+  landing watch dropped, file replaced fileID=…`. Текст истинного события
+  `whole-file-hydration-failed`, формат записи, счётчики, маркер, `status` и
+  файл состояния не меняются.
 - **Защищённые хендлы закрываются `CfCloseHandle`.** Биндинг `cfapi.CfCloseHandle`
   `[НОВЫЙ]`; гейт дегидратации (`cloudDriveDehydrateGate.Close`) и остальные
   места, где значение `CfOpenFileWithOplock` «закрывалось» kernel `CloseHandle`
@@ -164,9 +197,18 @@ update-дегидратации, формат `FETCH_JOB`.
 - Итерация 4: НЕ менять `pkg/cfapi` (предикат «пути нет» — `avScanPathGone` в
   `avstall.go`, `errors.Is(err, fs.ErrNotExist)`); НЕ разрешать путь файла
   повторно по индексу при исчезновении; НЕ менять блокировки цикла наблюдения,
-  константы `AVScanLand*`, основы A и C и хук `noteAVScanHydrateFailed` (окно
-  R17 design.md — проба S12, не правка); НЕ вводить счётчик отказавших
+  константы `AVScanLand*` и основы A и C (окно R17 design.md — проба, не
+  правка итерации 4; закрыто итерацией 5); НЕ вводить счётчик отказавших
   тиков (событие B требует замера в самом тике решения).
+- Итерация 5: НЕ менять `pkg/cfapi` (правило «файл наблюдения на месте» —
+  `avScanClassifyFile` в `avstall.go`, по `InodeIdentity()`); НЕ менять
+  гидратацию требования (`osStore.Hydrate`, `runWholeFileHydrate`,
+  `wholeFileOnDisk`), ingest и обработку `NOTIFY_FILE_DELETED` (второй сигнал
+  об удалении не вводится — остаток R21 design.md); НЕ вводить состояние
+  «отложено» с таймером (решение — за циклом наблюдения); НЕ менять текст
+  истинного события `whole-file-hydration-failed`, счётчики, маркер,
+  `status`, файл состояния, константы `AVScanLand*` и значение
+  `stateQueryTimeout` (используется существующий потолок роутера ingest).
 - НЕ настраивать Defender из движка (исключения требуют прав администратора —
   решение об автоматизации за инсталлятором/приложением, вне этого change).
 - НЕ добавлять Prometheus-реестр в `cmd` (его там нет — cmd/clouddrive.go:1608);
@@ -219,7 +261,8 @@ result=err` и переключатель тега сборки — точки �
   перечитывает состояние на эксклюзивном хендле»; `## ADDED Requirements` —
   «Защищённые хендлы освобождаются CfCloseHandle», «Детектор AV-stall
   распознаёт паттерн по данным фильтра», «Детектор AV-stall распознаёт
-  отсутствие посадки данных», «Наблюдение посадки ограничено», «Неудачная
+  отсутствие посадки данных», «Наблюдение посадки ограничено», «Замер посадки
+  ограничен по времени» (итерация 5), «Неудачная
   гидратация требования — событие AV-stall», «Запись FETCH_AV_STALL и
   дедупликация», «Запись FETCH_AV_STALL различает основы события», «Маркер
   AV-stall для приложения», «Состояние детектора AV-stall в status»,
@@ -249,7 +292,12 @@ result=err` и переключатель тега сборки — точки �
   `avScanLand.failNoted`, `avScanLandGone`, `avScanPathGone`; ветки
   `avScanLandClassify` и `avScanLandTick` — design.md «Итерация 4»);
   `pkg/cfapi`, `fetch.go`, `fetch_wholefile.go`, `provider.go` и
-  `cmd/clouddrive.go` итерацией 4 не меняются.
+  `cmd/clouddrive.go` итерацией 4 не меняются. Итерация 5: только
+  `pkg/cfprovider/avstall.go` (`avScanFileState`, `avScanClassifyFile`,
+  `avScanMeasureOf`, две фазы `noteAVScanHydrateFailed`, ветка `file replaced`
+  тика — design.md «Итерация 5»); `pkg/cfapi`, `fetch.go`,
+  `fetch_wholefile.go`, `hydration.go`, `ingest.go`, `provider.go` и
+  `cmd/clouddrive.go` итерацией 5 не меняются.
 - Тесты: `pkg/cfapi/cfapi_test.go`, `pkg/cfprovider/avstall_test.go`,
   `pkg/cfprovider/inconsistent_cli_test.go`, `cmd/clouddrive_repair_inconsistent_test.go`,
   `cmd/clouddrive_status_test.go` `[НОВЫЙ]`; правки
@@ -262,6 +310,11 @@ result=err` и переключатель тега сборки — точки �
   `TestAVScanLandFileGone`, `TestAVScanLandMeasureUnavailable`; случаи
   `gone_*` и `measure_unavailable_*_wait` в `TestAVScanLandClassify`;
   подтест «отказ STANDARD-запроса» `TestAVScanLandProgressQuiet` перенесён).
+  Итерация 5: правки `pkg/cfprovider/avstall_land_test.go`
+  (`TestAVScanHydrateFailedFileGone`, `TestAVScanMeasureTimeout`, помощники
+  `landSetIdentity` и `landBlockingPathStore`; подтесты в
+  `TestAVScanLandFileGone`) и `pkg/cfprovider/avstall_test.go`
+  (`TestAVScanClassifyFile`).
 - Контракт приложения: argv и маркеры существующих команд не меняются; новые
   `[progress] av-stall:` (serve) и `[progress] repair-inconsistent:` (команда
   ремонта). Итерация 3: в записи `FETCH_AV_STALL` добавлен ключ `on_disk=`,
@@ -273,6 +326,9 @@ result=err` и переключатель тега сборки — точки �
   S11 — на финальной. Замена бинарника и рестарт движка — только по объявлению.
   Итерация 4: S12 (группа 11) — повтор W5k с удалением файла, контроль без
   удаления, S10 на тест-сборке с итерацией 4; полный S11 — на итоговой сборке.
+  Итерация 5: S12p (группа 12) — удаление файла во время гидратации
+  требования; регрессия S12a/S12b, S10 на тест-сборке с итерацией 5 и полный
+  S11 — на итоговой сборке.
 - `docs/en/deployment/agio-drive-antivirus-exclusion.md` `[НОВЫЙ]` (итерация 4 —
-  один пункт Limits).
+  один пункт Limits; итерация 5 — ещё один пункт Limits).
 - `pkg/meta`, `pkg/fs`, `pkg/chunk`, gRPC-контракты, метасервис — без изменений.

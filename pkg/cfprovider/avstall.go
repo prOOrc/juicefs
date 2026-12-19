@@ -18,25 +18,30 @@
  */
 
 // Детектор AV-stall (change fix-cfapi-av-scan-stall, design.md «Детектор
-// AV-stall», «Итерация 2», «Итерация 3», «Итерация 4»): распознавание
-// неудовлетворённого требования платформы «весь файл» по данным фильтра —
-// не зависит от антивируса (воспроизводится и при исключённом Defender).
-// Событие — по одной из ТРЁХ основ (basis=): (A) пара джоб одного файла —
-// FETCH_DATA «весь файл» (RequiredOffset == 0, RequiredLength == FileSize),
-// успешный whole-file запрос, не explicit, вне сеанса явной гидратации;
-// затем в течение AVScanPairWindow другая джоба того же файла отвергнута
-// CfExecute с 0x8007018e без предшествовавшего CANCEL_FETCH_DATA; (B) нет
-// посадки данных — после успешного монолитного ответа файл ставится под
-// наблюдение посадки (цикл AVScanLandPoll замеряет OnDiskDataSize), и если
-// за AVScanLandGrace ни роста посадки, ни успешной explicit-джобы того же
-// файла — событие (не позднее AVScanLandGrace + AVScanLandPoll); событие —
-// только по успешному замеру тика решения (итерация 4): отказ замера — не
-// доказательство «посадки нет», а «пути нет» (файл удалён или перемещён)
-// снимает наблюдение без события;
+// AV-stall», «Итерация 2», «Итерация 3», «Итерация 4», «Итерация 5»):
+// распознавание неудовлетворённого требования платформы «весь файл» по
+// данным фильтра — не зависит от антивируса (воспроизводится и при
+// исключённом Defender). Событие — по одной из ТРЁХ основ (basis=): (A) пара
+// джоб одного файла — FETCH_DATA «весь файл» (RequiredOffset == 0,
+// RequiredLength == FileSize), успешный whole-file запрос, не explicit, вне
+// сеанса явной гидратации; затем в течение AVScanPairWindow другая джоба
+// того же файла отвергнута CfExecute с 0x8007018e без предшествовавшего
+// CANCEL_FETCH_DATA; (B) нет посадки данных — после успешного монолитного
+// ответа файл ставится под наблюдение посадки (цикл AVScanLandPoll замеряет
+// OnDiskDataSize), и если за AVScanLandGrace ни роста посадки, ни успешной
+// explicit-джобы того же файла — событие (не позднее AVScanLandGrace +
+// AVScanLandPoll); событие — только по успешному замеру тика решения
+// (итерация 4): отказ замера — не доказательство «посадки нет», а «пути нет»
+// (файл удалён или перемещён) снимает наблюдение без события;
 // (C) неудачная гидратация требования — FETCH_WHOLE_FILE … result=err того
-// же файла при живом наблюдении (отмена гидратации потребителем или другим
-// процессом — не событие: чистый предикат avScanHydrateAborted по таблице
-// avScanHydrateAbortCodes, Debug-запись). Событие по любой основе снимает
+// же файла при живом наблюдении, но только когда файл наблюдения на месте
+// (итерация 5): свежая проверка пути снимка монолита (STANDARD-запрос с
+// потолком stateQueryTimeout, вне мьютекса) — «пути нет» либо по пути другая
+// запись — события нет, наблюдение снято (Debug-запись); проверка не дала
+// определённого ответа — событие отложено за циклом наблюдения
+// (Debug-запись). Отмена гидратации потребителем или другим процессом —
+// не событие: чистый предикат avScanHydrateAborted по таблице
+// avScanHydrateAbortCodes, Debug-запись. Событие по любой основе снимает
 // ожидания того же файла по остальным основам — одно требование платформы
 // даёт не более одного события. Движок видит только диапазон запроса ядра
 // и размер данных на диске (whole-file запросы приходят и от mmap-секций) —
@@ -270,6 +275,79 @@ func avScanPathGone(err error) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
+// avScanFileState — состояние файла наблюдения по пути снимка монолита
+// (итерация 5): основа C фиксируется только при Present.
+type avScanFileState int
+
+const (
+	avScanFilePresent  avScanFileState = iota // плейсхолдер этого FileID либо плейсхолдер без определённой идентичности
+	avScanFileGone                            // пути нет (avScanPathGone) — файл удалён или перемещён
+	avScanFileReplaced                        // по пути обычная запись либо плейсхолдер с иной FileIdentity
+	avScanFileUnknown                         // проверка не дала определённого ответа
+)
+
+// avScanClassifyFile — чистая функция: состояние файла наблюдения по ответу
+// STANDARD-запроса пути из снимка. Идентичность записи — inode (первые 8
+// байт FileIdentity, InodeIdentity), FileID джоб — те же 8 байт (fileIDOf):
+// плейсхолдер с иной ненулевой идентичностью — другая запись под тем же
+// именем. Идентичность не определена (нет или короче 8 байт — плейсхолдер
+// вне договорённости движка, или ответ без структуры) — льготно Present:
+// событие по файлу, который не доказано исчез, честнее молчания. Ошибка
+// иного рода (отказ доступа, в том числе delete pending, занятость, отказ
+// CfGetPlaceholderInfo, истечение потолка замера) — Unknown: определённого
+// ответа нет.
+func avScanClassifyFile(info *cfapi.CFPlaceholderStandardInfo, isPlaceholder bool, err error, fileID uint64) avScanFileState {
+	identity := uint64(0)
+	if info != nil {
+		identity = info.InodeIdentity()
+	}
+	switch {
+	case err != nil && avScanPathGone(err):
+		return avScanFileGone
+	case err != nil:
+		return avScanFileUnknown
+	case !isPlaceholder:
+		return avScanFileReplaced
+	case identity != 0 && identity != fileID:
+		return avScanFileReplaced
+	}
+	return avScanFilePresent
+}
+
+// avScanMeasureOf — замер посадки с потолком времени (итерация 5, D24).
+// STANDARD-запрос по записи в pending-delete (rm пользователя в полёте до
+// ACK_DELETE движка) блокируется в CreateFile (ingest.go stateQueryTimeout,
+// U19): зависший замер не должен держать цикл наблюдения (одна горутина на
+// все наблюдения) и исполнителя гидратации. Потолок — p.stateQueryTimeout;
+// по истечении — errStateQueryTimeout: для тика это «замер иного рода»
+// (Wait и Debug-запись measure failed), для хука C — avScanFileUnknown
+// (событие отложено). Поздний результат теряется: канал с буфером 1 —
+// горутина запроса завершается сама при ближайшем возврате из syscall.
+func (p *Provider) avScanMeasureOf(path string) (*cfapi.CFPlaceholderStandardInfo, bool, error) {
+	timeout := p.stateQueryTimeout
+	if timeout <= 0 {
+		timeout = stateQueryTimeout
+	}
+	type measure struct {
+		info          *cfapi.CFPlaceholderStandardInfo
+		isPlaceholder bool
+		err           error
+	}
+	ch := make(chan measure, 1)
+	go func() {
+		info, isPlaceholder, err := p.store.StandardInfoOf(path)
+		ch <- measure{info: info, isPlaceholder: isPlaceholder, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case m := <-ch:
+		return m.info, m.isPlaceholder, m.err
+	case <-timer.C:
+		return nil, false, errStateQueryTimeout
+	}
+}
+
 // avScanState — снимок счётчиков детектора для файла состояния (одна
 // JSON-строка; times — RFC3339, UTC, до секунд).
 type avScanState struct {
@@ -300,6 +378,7 @@ type avScanWatch struct {
 	last      time.Time
 	lastWarn  time.Time
 	stateFile string
+	applied   uint64 // завершённые тики наблюдения (под mu; растёт последним, после применения, Debug-записей и эмиссии) — ждут тесты: с потолком D24 замер идёт в горутине
 }
 
 func newAVScanWatch() *avScanWatch {
@@ -540,7 +619,8 @@ func (p *Provider) avScanLandLoop(stop <-chan struct{}) {
 	}
 }
 
-// avScanLandTick — один проход реестра: снимок под mu, I/O (StandardInfoOf)
+// avScanLandTick — один проход реестра: снимок под mu, I/O (StandardInfoOf
+// через avScanMeasureOf — с потолком stateQueryTimeout, итерация 5, D24)
 // вне мьютекса и вне пути ответа FETCH (инвариант I1), применение под mu со
 // свежим снимком времени и прогресса (замеры могут идти долго; успешная
 // explicit-джоба, пришедшая во время замеров, продлевает льготу —
@@ -549,8 +629,11 @@ func (p *Provider) avScanLandLoop(stop <-chan struct{}) {
 // повторным монолитом во время замера. Отказ замера — не прогресс и не
 // доказательство «посадки нет»: основа B — только по успешному замеру тика
 // решения (итерация 4, D18); «пути нет» (avScanPathGone) снимает наблюдение
-// без события (D17), первая на наблюдение запись отказа иного рода — Debug
-// (D19). false — реестр пуст (цикл завершается, landStop сбрасывается).
+// без события (D17), по пути плейсхолдер с иной FileIdentity — тоже
+// (итерация 5, D22, Debug «file replaced»), первая на наблюдение запись
+// отказа иного рода — Debug (D19). Останов (stop) между замерами — выход
+// без применения: Stop не ждёт зависших замеров. false — реестр пуст (цикл
+// завершается, landStop сбрасывается).
 func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	w := p.avScan
 	w.mu.Lock()
@@ -568,6 +651,7 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		size       int64
 		prevOnDisk int64
 		err        error // ошибка StandardInfoOf; avScanPathGone(err) — файла по пути нет (итерация 4)
+		replaced   bool  // по пути плейсхолдер с иной FileIdentity (итерация 5, D22)
 		sample     avScanLandSample
 	}
 	now := p.clock.Now()
@@ -581,14 +665,30 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	}
 	w.mu.Unlock()
 	for i := range probes {
+		// Останов между замерами (Provider.Stop): остальные замеры
+		// пропускаются (замер, уже ушедший в syscall на момент останова,
+		// всё равно ждётся до stateQueryTimeout); применять тик не нужно
+		// (stopLanding очистил реестр), цикл завершается по stop.
+		select {
+		case <-stop:
+			return true
+		default:
+		}
 		pr := &probes[i]
-		info, isPlaceholder, err := p.store.StandardInfoOf(pr.fsPath)
+		info, isPlaceholder, err := p.avScanMeasureOf(pr.fsPath) // с потолком (D24)
 		if err != nil {
 			pr.err = err
 			if avScanPathGone(err) {
 				pr.sample.gone = true // файла по пути нет: снятие — в применении тика, под mu, после проверки записи
 			}
 			continue // замера нет: placeholder=true, measured=false — не прогресс и не доказательство (Stall требует measured)
+		}
+		if isPlaceholder && avScanClassifyFile(info, isPlaceholder, nil, pr.id) == avScanFileReplaced {
+			// По пути — плейсхолдер с иной FileIdentity: наблюдать нечего (D22);
+			// снятие — в применении тика, под mu, после проверки записи.
+			pr.replaced = true
+			pr.sample.gone = true
+			continue
 		}
 		pr.sample.placeholder = isPlaceholder
 		pr.sample.measured = isPlaceholder
@@ -599,7 +699,7 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	w.mu.Lock()
 	now = p.clock.Now() // свежий снимок времени: замеры за пределами мьютекса могли идти долго
 	var emissions []avScanEmission
-	var dropped, failed []*probe // Debug-записи снятия и первого отказа замера — после снятия mu
+	var dropped, replaced, failed []*probe // Debug-записи снятия и первого отказа замера — после снятия mu
 	for i := range probes {
 		pr := &probes[i]
 		l, ok := w.land[pr.id]
@@ -623,12 +723,17 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		case avScanLandProgress:
 			l.lastProgress = now
 		case avScanLandGone:
-			// Файл удалён или перемещён во время наблюдения (итерация 4, D17):
-			// наблюдать нечего — снять без события, счётчики не меняются (I2).
-			// seen не трогается — как у Done/Drop/Expired: парная основа того же
-			// FileID доживает окно AVScanPairWindow.
+			// Файл удалён или перемещён во время наблюдения (итерация 4, D17),
+			// либо по пути теперь плейсхолдер с иной FileIdentity (итерация 5,
+			// D22): наблюдать нечего — снять без события, счётчики не меняются
+			// (I2). seen не трогается — как у Done/Drop/Expired: парная основа
+			// того же FileID доживает окно AVScanPairWindow.
 			delete(w.land, pr.id)
-			dropped = append(dropped, pr)
+			if pr.replaced {
+				replaced = append(replaced, pr)
+			} else {
+				dropped = append(dropped, pr)
+			}
 		case avScanLandDone, avScanLandDrop, avScanLandExpired:
 			delete(w.land, pr.id)
 		case avScanLandStall:
@@ -649,12 +754,20 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	for _, pr := range dropped {
 		logger.Debugf("av-stall: landing watch dropped, file gone fileID=%d err=%v", pr.id, pr.err)
 	}
+	for _, pr := range replaced {
+		logger.Debugf("av-stall: landing watch dropped, file replaced fileID=%d", pr.id)
+	}
 	for _, pr := range failed {
 		logger.Debugf("av-stall: landing watch measure failed fileID=%d err=%v", pr.id, pr.err)
 	}
 	for _, e := range emissions {
 		p.emitAVScanStall(e.rec, e.emit) // Warn + маркер — только при emit
 	}
+	// Тик завершён целиком: применение под mu, Debug-записи и эмиссия — счётчик
+	// растёт последним (тесты ждут его, а не момента «замер дошёл до store»).
+	w.mu.Lock()
+	w.applied++
+	w.mu.Unlock()
 	return true // реестр мог опустеть — цикл проверит это под mu на следующем тике
 }
 
@@ -681,10 +794,13 @@ func (w *avScanWatch) stopLanding() {
 	w.land = make(map[uint64]*avScanLand)
 }
 
-// noteAVScanHydrateFailed — основа C (итерация 3): FETCH_WHOLE_FILE …
+// noteAVScanHydrateFailed — основа C (итерация 3, 5): FETCH_WHOLE_FILE …
 // result=err при живом наблюдении — событие сразу, не дожидаясь льготного
-// периода; отмена гидратации (avScanHydrateAborted) и отсутствие наблюдения
-// — без события (design.md «Точки встраивания», D16).
+// периода, но только если файл наблюдения на месте: проверка пути снимка
+// (D20, D22) вне мьютекса и с потолком (D24); файл исчез или заменён — без
+// события, наблюдение снято; проверка не дала ответа — без события, решение
+// за циклом наблюдения (D21). Отмена гидратации (avScanHydrateAborted) и
+// отсутствие наблюдения — без события (design.md «Точки встраивания», D16).
 func (p *Provider) noteAVScanHydrateFailed(fileID uint64, err error) {
 	w := p.avScan
 	if w == nil || fileID == 0 {
@@ -697,14 +813,49 @@ func (p *Provider) noteAVScanHydrateFailed(fileID uint64, err error) {
 		return
 	}
 	if avScanHydrateAborted(err) {
-		// Отмена потребителем или другим процессом: требование снято —
-		// наблюдение посадки и ожидание пары снимаются без события,
-		// счётчики не меняются (I2); без имени FETCH_AV_STALL в записи —
-		// его ищут по имени (design.md «Отмена гидратации — не событие»).
+		// Отмена потребителя — как в итерации 3: путь не проверяется, seen и
+		// land снимаются, Debug-запись отмены прежняя.
 		delete(w.land, fileID)
 		delete(w.seen, fileID)
 		w.mu.Unlock()
 		logger.Debugf("av-stall: whole-file hydration canceled, event suppressed fileID=%d hresult=%#x", fileID, avScanHResultOf(err))
+		return
+	}
+	fsPath, ptr := l.seen.fsPath, l
+	w.mu.Unlock()
+
+	// Проверка файла наблюдения — вне мьютекса и вне пути ответа FETCH (I1),
+	// с потолком; путь — только из снимка монолита (I3).
+	info, isPlaceholder, probeErr := p.avScanMeasureOf(fsPath)
+	fileState := avScanClassifyFile(info, isPlaceholder, probeErr, fileID)
+	hresult := avScanHResultOf(err)
+
+	w.mu.Lock()
+	// Повторная проверка записи: за время проверки наблюдение могло быть снято
+	// (тик, Stop, reset) или заменено повторным монолитом — вердикт по старому
+	// снимку его не трогает (как в применении тика).
+	if l, ok = w.land[fileID]; !ok || l != ptr {
+		w.mu.Unlock()
+		return
+	}
+	switch fileState {
+	case avScanFileGone, avScanFileReplaced:
+		// Файл удалён, перемещён или заменён другой записью: событие по нему
+		// ничего не говорит пользователю — снять без события (I2); seen не
+		// трогать (D17: парная основа доживает окно AVScanPairWindow).
+		delete(w.land, fileID)
+		w.mu.Unlock()
+		if fileState == avScanFileGone {
+			logger.Debugf("av-stall: whole-file hydration failed, event suppressed fileID=%d reason=path-gone hresult=%#x err=%v", fileID, hresult, probeErr)
+		} else {
+			logger.Debugf("av-stall: whole-file hydration failed, event suppressed fileID=%d reason=file-replaced hresult=%#x", fileID, hresult)
+		}
+		return
+	case avScanFileUnknown:
+		// Проверка не дала определённого ответа: события сразу нет, наблюдение
+		// живёт — решение за циклом (D21).
+		w.mu.Unlock()
+		logger.Debugf("av-stall: whole-file hydration failed, event deferred fileID=%d hresult=%#x err=%v", fileID, hresult, probeErr)
 		return
 	}
 	now := p.clock.Now()

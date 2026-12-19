@@ -31,13 +31,16 @@ package cfprovider
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
@@ -155,6 +158,55 @@ func TestAVScanClassify(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := avScanClassify(tc.cand, tc.seen, now); got != tc.want {
 				t.Fatalf("avScanClassify = %v, ожидается %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAVScanClassifyFile — таблица чистой классификации файла наблюдения
+// (итерация 5, D20–D22): «пути нет» (обе производственные формы ошибки —
+// landNotFoundErrors) → Gone; иная ошибка (отказ запроса, access denied обеих
+// форм — в том числе delete pending, sharing violation, HRESULT-форма отказа
+// CfGetPlaceholderInfo) → Unknown; обычная запись по пути (не плейсхолдер) и
+// плейсхолдер с иной ненулевой identity → Replaced; плейсхолдер этого FileID,
+// плейсхолдер без определённой identity (нет или короче 8 байт — вне
+// договорённости движка) и ответ без структуры → Present (льготно).
+func TestAVScanClassifyFile(t *testing.T) {
+	const fileID = uint64(7)
+	// Идентичность короче 8 байт — InodeIdentity() = 0 (плейсхолдер вне
+	// договорённости движка); буфер с запасом за структурой — как
+	// fakeStdInfoWithIdentity: FileIdentity — хвост переменной длины.
+	buf := make([]byte, unsafe.Sizeof(cfapi.CFPlaceholderStandardInfo{})+4)
+	short := (*cfapi.CFPlaceholderStandardInfo)(unsafe.Pointer(&buf[0]))
+	short.FileIdentityLength = 4
+	type classifyCase struct {
+		name          string
+		info          *cfapi.CFPlaceholderStandardInfo
+		isPlaceholder bool
+		err           error
+		want          avScanFileState
+	}
+	cases := []classifyCase{}
+	for i, err := range landNotFoundErrors("gone.bin") {
+		cases = append(cases, classifyCase{fmt.Sprintf("пути нет (форма %d)", i), nil, false, err, avScanFileGone})
+	}
+	cases = append(cases,
+		classifyCase{"отказ запроса", nil, false, errFake("fake: query failed"), avScanFileUnknown},
+		classifyCase{"access denied (os.Lstat)", nil, false, &fs.PathError{Op: "GetFileAttributesEx", Path: "x.bin", Err: windows.ERROR_ACCESS_DENIED}, avScanFileUnknown},
+		classifyCase{"access denied (open — delete pending)", nil, false, fmt.Errorf("open x.bin: %w", windows.ERROR_ACCESS_DENIED), avScanFileUnknown},
+		classifyCase{"sharing violation (open)", nil, false, fmt.Errorf("open x.bin: %w", windows.ERROR_SHARING_VIOLATION), avScanFileUnknown},
+		classifyCase{"HRESULT 0x80070002", nil, false, hrOf(0x80070002), avScanFileUnknown},
+		classifyCase{"обычная запись", nil, false, nil, avScanFileReplaced},
+		classifyCase{"плейсхолдер этого FileID", fakeStdInfoWithIdentity(7), true, nil, avScanFilePresent},
+		classifyCase{"плейсхолдер с иной identity", fakeStdInfoWithIdentity(8), true, nil, avScanFileReplaced},
+		classifyCase{"плейсхолдер без identity", &cfapi.CFPlaceholderStandardInfo{}, true, nil, avScanFilePresent},
+		classifyCase{"identity короче 8 байт", short, true, nil, avScanFilePresent},
+		classifyCase{"ответ без структуры (nil)", nil, true, nil, avScanFilePresent},
+	)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := avScanClassifyFile(tc.info, tc.isPlaceholder, tc.err, fileID); got != tc.want {
+				t.Fatalf("avScanClassifyFile = %v, ожидается %v", got, tc.want)
 			}
 		})
 	}
