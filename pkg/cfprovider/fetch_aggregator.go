@@ -89,35 +89,65 @@ const (
 	// фронте — hit-поток вместо монолитов), дальше — монолит. Завершения
 	// фона ожидание не превышает (цель I4 сохранена).
 	fetchAggFillWait = 2 * time.Second
+
+	// fetchAggFirstTouchBytes — first-touch чанк (change
+	// fix-cfapi-readahead-stale-stream, design.md D3): объём синхронного
+	// чтения при второй подряд-идущей мелкой джобе окна. Холодный Pread стоит
+	// запрос, а не байты (290–500 мс и на 4 КиБ, и на блок — стенд 19.12),
+	// поэтому чанк равен intent-порогу: 16 холодных чтений по 4 КиБ до порога
+	// (~5 с) заменяются двумя.
+	fetchAggFirstTouchBytes = int64(64) << 10
+
+	// fetchAggFirstTouchMaxJob — граница «мелкой» джобы first-touch: его
+	// получают джобы, которым до intent-порога нужно больше четырёх чтений
+	// (4 КиБ, 8 КиБ). Джобы от 16 КиБ first-touch не получают — порог и так
+	// близко, а разовые чтения заголовков не должны платить 64 КиБ лишних.
+	fetchAggFirstTouchMaxJob = fetchAggIntentBytes / 4
+
+	// fetchAggRewindCooldown — минимальный интервал между переносами потока
+	// одного файла (design.md D2): не чаще одного переноса в секунду на файл —
+	// защита от пинг-понга двух последовательных потоков в одном файле.
+	fetchAggRewindCooldown = time.Second
+
+	// fetchAggRewindLogInterval — минимальный интервал Info-записей о переносе
+	// потока одного файла (design.md D7): первый перенос серии виден на стенде
+	// сразу, повторные — счётчиком сводки; без шторма.
+	fetchAggRewindLogInterval = 30 * time.Second
 )
 
 // aggOptions — параметры агрегатора (design.md D4/D5); дефолты — константы
 // выше и DefaultFetchAggWindows (provider.go). Тесты уменьшают лимиты/TTL
 // для детерминизма.
 type aggOptions struct {
-	maxWindows  int           // глобальный лимит живых окон (I1)
-	windowBytes int64         // B — размер окна и буфера
-	fillPortion int64         // порция фон/intent-заполнения
-	intentBytes int64         // intent-порог последовательного чтения
-	maxPerFile  int           // лимит окон на файл (I2)
-	fillSlots   int           // глобальный лимит фон-горутин
-	ttl         time.Duration // TTL неактивности файла
-	sweepEvery  time.Duration // интервал свипов (TTL + сводка)
-	fillWait    time.Duration // бюджет ожидания фронта заполнения своего окна
+	maxWindows      int           // глобальный лимит живых окон (I1)
+	windowBytes     int64         // B — размер окна и буфера
+	fillPortion     int64         // порция фон/intent-заполнения
+	intentBytes     int64         // intent-порог последовательного чтения
+	maxPerFile      int           // лимит окон на файл (I2)
+	fillSlots       int           // глобальный лимит фон-горутин
+	ttl             time.Duration // TTL неактивности файла
+	sweepEvery      time.Duration // интервал свипов (TTL + сводка)
+	fillWait        time.Duration // бюджет ожидания фронта заполнения своего окна
+	firstTouchBytes int64         // first-touch чанк (design.md D3)
+	rewindCooldown  time.Duration // минимальный интервал переносов потока файла (D2)
+	rewindLogEvery  time.Duration // минимальный интервал Info-записей о переносе (D7)
 }
 
 // defaultAggOptions — производственные параметры (D4/D5/D8).
 func defaultAggOptions() aggOptions {
 	return aggOptions{
-		maxWindows:  DefaultFetchAggWindows,
-		windowBytes: fetchAggWindowBytes,
-		fillPortion: fetchAggFillPortion,
-		intentBytes: fetchAggIntentBytes,
-		maxPerFile:  fetchAggMaxPerFile,
-		fillSlots:   fetchAggFillGoroutines,
-		ttl:         fetchAggTTL,
-		sweepEvery:  fetchAggSweepInterval,
-		fillWait:    fetchAggFillWait,
+		maxWindows:      DefaultFetchAggWindows,
+		windowBytes:     fetchAggWindowBytes,
+		fillPortion:     fetchAggFillPortion,
+		intentBytes:     fetchAggIntentBytes,
+		maxPerFile:      fetchAggMaxPerFile,
+		fillSlots:       fetchAggFillGoroutines,
+		ttl:             fetchAggTTL,
+		sweepEvery:      fetchAggSweepInterval,
+		fillWait:        fetchAggFillWait,
+		firstTouchBytes: fetchAggFirstTouchBytes,
+		rewindCooldown:  fetchAggRewindCooldown,
+		rewindLogEvery:  fetchAggRewindLogInterval,
 	}
 }
 
@@ -140,7 +170,8 @@ const (
 // extends — продления окон, misses — джобы, ушедшие монолитом после вызова
 // serve, syncReadBytes — синхронно прочитанные байты (хвост джобы + intent-
 // чанк), fillBytes — байты фон-заполнения, fillErrors — ошибки заполнения,
-// evictions — вытеснения файлов по глобальному лимиту.
+// evictions — вытеснения файлов по глобальному лимиту, firstTouches —
+// first-touch чанки (design.md D3), rewinds — переносы потока (design.md D2).
 type aggStats struct {
 	Hits          int64
 	HitBytes      int64
@@ -151,6 +182,8 @@ type aggStats struct {
 	FillBytes     int64
 	FillErrors    int64
 	Evictions     int64
+	FirstTouches  int64 // first-touch чанки (design.md D3)
+	Rewinds       int64 // переносы потока (design.md D2)
 }
 
 // Причины сбросов/вытеснений — значения reason= записи FETCH_AGG (D9).
@@ -160,9 +193,15 @@ const (
 	aggResetFileChange = "file-change" // событие изменения/удаления файла (events)
 	aggResetTTL        = "ttl"         // TTL неактивности (sweep)
 	aggResetShutdown   = "shutdown"    // Stop провайдера после остановки воркеров
+	aggResetDehydrate  = "dehydrate"   // NOTIFY_DEHYDRATE файла (change fix-cfapi-readahead-stale-stream)
 	aggEvictReason     = "lru"         // вытеснение по глобальному лимиту окон
 	aggEvictTrain      = "train"       // перестройка поезда: окно файла позади курсора уступает место новому (итерация 3)
 )
+
+// aggRewindBackward — причина переноса потока (не сброс): значение reason=
+// записи FETCH_AGG event=stream-rewind (change
+// fix-cfapi-readahead-stale-stream, design.md D2/D7).
+const aggRewindBackward = "backward-stream"
 
 // errAggHandleClosed — попытка чтения через закрытый хэндл (гвард I7;
 // сериализация Pread/Close мьютексом делает его недостижимым в штатных
@@ -238,6 +277,17 @@ type aggWindow struct {
 	eof    bool          // окно обрезано по фактическому концу данных (EOF)
 	err    error         // ошибка заполнения — окно инертно (джобы монолитом)
 	dead   bool          // вытеснено/сброшено — публикации и фон игнорируют
+	// seqEnd — фронтир последовательных чтений окна (change
+	// fix-cfapi-readahead-stale-stream, design.md D2): конец последней
+	// обслуженной джобы, начавшейся не позади фронтира (-1 — окно ещё не
+	// обслуживалось). Джоба с off == w.seqEnd — продолжение потока: основание
+	// first-touch чанка и переноса потока. Под a.mu; обновление — noteSeq по
+	// каждой обслуженной джобе (попадание, продление, якорь) и по джобе-
+	// продолжению, ушедшей монолитом из serveCovered (её обслуживает монолитный
+	// путь — продолжение потока не теряется; итерация ревью 2).
+	seqEnd int64
+	// touched — first-touch чанк окна выполнен (не более одного на окно, D3).
+	touched bool
 }
 
 // aggFile — пер-файловое состояние агрегатора (design.md D10): окна, кэш
@@ -266,6 +316,11 @@ type aggFile struct {
 	cursor       int64              // furthest обслуженная позиция (окна позади — фон не читает)
 	lastUsed     time.Time          // последняя обслуженная джоба (TTL/LRU)
 	dead         bool               // файл вытеснен/сброшен — новые окна и фон запрещены
+	// rewoundAt — момент последнего переноса потока (кулдаун, design.md D2;
+	// нулевое значение — переносов не было).
+	rewoundAt time.Time
+	// rewindLoggedAt — момент последней Info-записи о переносе потока (D7).
+	rewindLoggedAt time.Time
 }
 
 // windowCovering — окно, целиком покрывающее диапазон [off, off+length)
@@ -375,6 +430,8 @@ type fetchAggregator struct {
 	fillBytes     atomic.Int64
 	fillErrors    atomic.Int64
 	evictions     atomic.Int64
+	firstTouches  atomic.Int64
+	rewinds       atomic.Int64
 }
 
 // newFetchAggregator — агрегатор с опциями opt (нормализация бессмысленных
@@ -394,6 +451,15 @@ func newFetchAggregator(opt aggOptions) *fetchAggregator {
 	}
 	if opt.fillSlots < 1 {
 		opt.fillSlots = 1
+	}
+	if opt.firstTouchBytes <= 0 {
+		opt.firstTouchBytes = fetchAggFirstTouchBytes
+	}
+	if opt.rewindCooldown < 0 {
+		opt.rewindCooldown = fetchAggRewindCooldown
+	}
+	if opt.rewindLogEvery < 0 {
+		opt.rewindLogEvery = fetchAggRewindLogInterval
 	}
 	return &fetchAggregator{
 		opt:     opt,
@@ -417,6 +483,8 @@ func (a *fetchAggregator) snapshot() aggStats {
 		FillBytes:     a.fillBytes.Load(),
 		FillErrors:    a.fillErrors.Load(),
 		Evictions:     a.evictions.Load(),
+		FirstTouches:  a.firstTouches.Load(),
+		Rewinds:       a.rewinds.Load(),
 	}
 }
 
@@ -467,10 +535,71 @@ func (a *fetchAggregator) serve(ctx context.Context, key int64, ino uint64, file
 	return a.serveAnchor(ctx, f, off, length, fileSize, dst, open)
 }
 
+// noteSeq — продвижение фронтира последовательных чтений окна (под a.mu;
+// change fix-cfapi-readahead-stale-stream, design.md D2): джоба, начавшаяся
+// не позади фронтира, двигает его к своему концу; джоба позади фронтира
+// (повторное чтение, чтение с перекрытием) фронтир не двигает. Продолжение
+// потока — off == w.seqEnd — проверяется ДО вызова.
+func noteSeq(w *aggWindow, off, length int64) {
+	if off >= w.seqEnd {
+		w.seqEnd = off + length
+	}
+}
+
+// rewindDueLocked — основание переноса потока (под a.mu; change
+// fix-cfapi-readahead-stale-stream, design.md D2): джоба — продолжение
+// последовательного чтения окна (off == w.seqEnd), окно целиком позади курсора
+// файла и кулдаун переносов истёк.
+func (a *fetchAggregator) rewindDueLocked(f *aggFile, w *aggWindow, off int64, now time.Time) bool {
+	return off == w.seqEnd && w.off+w.size <= f.cursor && now.Sub(f.rewoundAt) >= a.opt.rewindCooldown
+}
+
+// rewindLocked — перенос потока файла назад (под a.mu; design.md D2): курсор —
+// к концу джобы-продолжения, окна файла впереди её окна выводятся из оборота
+// (dead; буферы незапиненных — в free-list, запиненных — за их владельцами,
+// протокол итерации 3 design.md add-fetch-aggregator). Хэндл файла живёт,
+// фон не отменяется (I12): живая горутина фона выходит по dead-окну сама либо
+// переключается на окно потока. Возвращает отложенную Info-запись (эмиссия —
+// после Unlock) или nil, когда запись ограничена интервалом rewindLogEvery.
+func (a *fetchAggregator) rewindLocked(f *aggFile, w *aggWindow, to int64, now time.Time) *aggLogItem {
+	from := f.cursor
+	f.cursor = to
+	f.rewoundAt = now
+	a.rewinds.Add(1)
+	dropped := 0
+	live := f.windows[:0]
+	for _, x := range f.windows {
+		if x != w && !x.dead && x.off > w.off {
+			x.dead = true
+			dropped++
+			if x.refs > 0 || x.buf == nil {
+				continue // буфер за живым владельцем: releaseWindow/unpinWindow
+			}
+			a.putBufLocked(x.buf)
+			x.buf = nil
+			continue
+		}
+		live = append(live, x)
+	}
+	f.windows = live
+	if now.Sub(f.rewindLoggedAt) < a.opt.rewindLogEvery {
+		return nil
+	}
+	f.rewindLoggedAt = now
+	item := aggLogItem{text: fetchAggStreamRewindText(f.ino, aggRewindBackward, from, to, dropped)}
+	return &item
+}
+
 // serveCovered — джоба в спане существующего окна (a.mu ЗАДЕРЖАН, все пути
-// Unlock): попадание в опубликованный префикс — буфер (I3); вне префикса при
-// активном фон-заполнении — монолит без ожидания (I4); иначе — синхронное
-// продление окна (D2/D6).
+// Unlock): попадание в опубликованный префикс — буфер (I3) и intent по
+// попаданию (change fix-cfapi-readahead-stale-stream, design.md D4); вне
+// префикса при активном фон-заполнении — монолит без ожидания (I4), кроме
+// продолжения в окне, целиком позади курсора, с истёкшим кулдауном — перенос
+// потока (D2) и синхронное продление; иначе — синхронное продление окна (D2/D6
+// add-fetch-aggregator). Джоба-продолжение, ушедшая монолитом из живого окна,
+// двигает фронтир последовательных чтений окна (noteSeq): монолитный путь
+// обслуживает её читателю, продолжение потока не теряется (итерация ревью 2,
+// I8).
 func (a *fetchAggregator) serveCovered(ctx context.Context, f *aggFile, w *aggWindow, off, length int64, dst []byte, open aggOpen) aggOutcome {
 	localEnd := off + length - w.off
 	// Ограниченное ожидание фронта заполнения СВОЕГО окна (итерация 3, спека
@@ -481,6 +610,9 @@ func (a *fetchAggregator) serveCovered(ctx context.Context, f *aggFile, w *aggWi
 	// read-ahead и завершения фона по-прежнему запрещены).
 	if w.err == nil && !w.eof && localEnd > w.filled && f.filling && f.fillWin == w {
 		if !a.awaitFillFront(ctx, f, w, localEnd) {
+			if off == w.seqEnd {
+				noteSeq(w, off, length) // продолжение ушло монолитом — фронтир двигается (I8)
+			}
 			a.misses.Add(1)
 			a.mu.Unlock()
 			return aggMiss
@@ -492,6 +624,7 @@ func (a *fetchAggregator) serveCovered(ctx context.Context, f *aggFile, w *aggWi
 		copy(dst, w.buf[off-w.off:localEnd])
 		a.hits.Add(1)
 		a.hitBytes.Add(length)
+		noteSeq(w, off, length)
 		if localEnd > w.high {
 			w.high = localEnd
 		}
@@ -499,22 +632,58 @@ func (a *fetchAggregator) serveCovered(ctx context.Context, f *aggFile, w *aggWi
 			f.cursor = off + length
 		}
 		closes, logs := a.maybeReadAheadLocked(f, w, off+length)
+		// Intent по попаданию (design.md D4): порог, достигнутый джобами из
+		// буфера, запускает фон без синхронного чанка — данные этой джобе уже
+		// выданы.
+		due, _ := a.fillDueLocked(f, w)
 		a.mu.Unlock()
 		a.closeHandles(closes)
 		emitAggLogs(logs)
+		if due {
+			a.startFill(f)
+		}
 		return aggHit
 	}
-	if w.err != nil || f.filling {
-		// Инертное окно или фон-заполнение того же файла: монолит БЕЗ
-		// ожидания фона (спека «Ответ не ждёт чужой read-ahead», I4).
+	if w.err != nil {
+		// Инертное окно — монолит.
 		a.misses.Add(1)
 		a.mu.Unlock()
 		return aggMiss
+	}
+	var rewound *aggLogItem
+	if f.filling {
+		// Фон-заполнение того же файла: монолит БЕЗ ожидания фона (спека
+		// «Ответ не ждёт чужой read-ahead», I4) — кроме продолжения в окне,
+		// целиком позади курсора, с истёкшим кулдауном переносов: перенос
+		// потока (design.md D2) выводит из оборота чужие окна впереди, и джоба
+		// обслуживается синхронным продлением; живой фон сам выходит по
+		// dead-окнам либо переключается на окно потока.
+		now := time.Now()
+		if !a.rewindDueLocked(f, w, off, now) {
+			// Монолит (I4) обслужит джобу. Продолжение потока (off == seqEnd)
+			// и за монолитом остаётся продолжением: фронтир двигается той же
+			// noteSeq, что у обслуженной джобы. Без этого первый монолит в
+			// кулдауне оставлял seqEnd позади потока (следующие джобы — уже
+			// не продолжения: ни переноса, ни first-touch), и до выхода
+			// чужого фона поток читал монолитом по 4 КиБ (итерация ревью 2,
+			// I8). Джоба с разрывом фронтир не двигает: чужое чтение в спане
+			// окна не отбирает продолжение у потока.
+			if off == w.seqEnd {
+				noteSeq(w, off, length)
+			}
+			a.misses.Add(1)
+			a.mu.Unlock()
+			return aggMiss
+		}
+		rewound = a.rewindLocked(f, w, off+length, now)
 	}
 	// Синхронное продление (D2/D6): пин окна, затем busy+хэндл вне a.mu.
 	w.refs++
 	h, opening, openHere := a.prepareHandleLocked(f)
 	a.mu.Unlock()
+	if rewound != nil {
+		emitAggLogs([]aggLogItem{*rewound})
+	}
 
 	h, ok := a.awaitHandle(ctx, f, h, opening, openHere, open)
 	if !ok {
@@ -702,11 +871,15 @@ func (a *fetchAggregator) openHandle(ctx context.Context, open aggOpen) (*aggHan
 	return &aggHandle{f: fx}, nil
 }
 
-// extendWindow — синхронное продление окна до конца джобы (design.md D2):
-// под busy хвост [filled, off+length) читается через кэш-хэндл в буфер окна,
-// префикс публикуется; окно запинено вызывающим (refs>0) — вытеснение и сброс
-// буфер не переиспользуют. Возврат false — джоба монолитом (мёртвое окно,
-// ошибка backend, EOF/короткое чтение не покрыли диапазон).
+// extendWindow — синхронное продление окна до конца джобы (design.md D2), с
+// переносом потока и first-touch чанком (change
+// fix-cfapi-readahead-stale-stream, design.md D2/D3): под busy хвост
+// [filled, readEnd) читается через кэш-хэндл в буфер окна, префикс
+// публикуется; readEnd — конец джобы, а для второй подряд-идущей мелкой джобы
+// — first-touch чанк (fetchAggFirstTouchBytes, не дальше конца окна). Окно
+// запинено вызывающим (refs>0) — вытеснение и сброс буфер не переиспользуют.
+// Возврат false — джоба монолитом (мёртвое окно, ошибка backend, EOF/короткое
+// чтение не покрыли диапазон).
 func (a *fetchAggregator) extendWindow(ctx context.Context, f *aggFile, w *aggWindow, h *aggHandle, off, length int64, dst []byte) bool {
 	select {
 	case w.busy <- struct{}{}:
@@ -729,6 +902,7 @@ func (a *fetchAggregator) extendWindow(ctx context.Context, f *aggFile, w *aggWi
 		copy(dst, w.buf[off-w.off:localEnd])
 		a.hits.Add(1)
 		a.hitBytes.Add(length)
+		noteSeq(w, off, length)
 		if localEnd > w.high {
 			w.high = localEnd
 		}
@@ -739,12 +913,35 @@ func (a *fetchAggregator) extendWindow(ctx context.Context, f *aggFile, w *aggWi
 		return true
 	}
 	start := w.filled
+	// Продолжение потока (design.md D2): джоба начинается ровно на фронтире
+	// последовательных чтений окна. Фронтир обновляется по завершённым джобам
+	// под a.mu ДО отпускания busy — здесь видны все ранее обслуженные джобы
+	// окна. Продолжение в окне, целиком позади курсора, — перенос потока.
+	now := time.Now()
+	var rewound *aggLogItem
+	if a.rewindDueLocked(f, w, off, now) {
+		rewound = a.rewindLocked(f, w, off+length, now)
+	}
+	// First-touch чанк (design.md D3): вторая подряд-идущая мелкая джоба окна
+	// при недостигнутом intent-пороге читает одним Pread firstTouchBytes от
+	// префикса (не дальше конца окна) — не более одного на окно.
+	readEnd := localEnd
+	if off == w.seqEnd && !w.touched && length < fetchAggFirstTouchMaxJob && w.high < a.opt.intentBytes && !w.eof {
+		w.touched = true
+		a.firstTouches.Add(1)
+		if ft := start + a.opt.firstTouchBytes; ft > readEnd && ft <= w.size {
+			readEnd = ft
+		}
+	}
 	// Срез буфера захватывается под a.mu: с пином (refs>0) и busy retire
 	// буфер не трогает — срез жив до завершения pread (владелец отпускает
 	// буфер только в releaseWindow после завершения всех обращений).
-	buf := w.buf[start:localEnd]
+	buf := w.buf[start:readEnd]
 	bufOff := w.off + start
 	a.mu.Unlock() // I/O строго вне a.mu (D1/D6)
+	if rewound != nil {
+		emitAggLogs([]aggLogItem{*rewound})
+	}
 
 	mctx := meta.WrapWithCancel(ctx, uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
 	defer mctx.Cancel()
@@ -782,6 +979,7 @@ func (a *fetchAggregator) extendWindow(ctx context.Context, f *aggFile, w *aggWi
 	if localEnd > w.high {
 		w.high = localEnd
 	}
+	noteSeq(w, off, length)
 	if off+length > f.cursor {
 		f.cursor = off + length
 	}
@@ -839,29 +1037,50 @@ func (a *fetchAggregator) maybeReadAheadLocked(f *aggFile, w *aggWindow, jobEnd 
 	return closes, logs
 }
 
+// fillDueLocked — требуется ли запуск фон-заполнения после обслуженной джобы
+// окна w (под a.mu; change fix-cfapi-readahead-stale-stream, design.md D4).
+// Окно живо, не инертно, не завершено и не целиком позади курсора (иначе его
+// не возьмёт nextFillTarget), фон файла не живёт. due=true — фон запускает
+// вызывающий после Unlock; withChunk=true — intent подтверждён этой джобой
+// (порог high-water): до запуска фона синхронный чанк >= 1 МиБ. Уже
+// подтверждённый intent (w.intent) перезапускает фон без чанка: окно,
+// оставшееся без фона позади курсора, после переноса потока снова цель.
+func (a *fetchAggregator) fillDueLocked(f *aggFile, w *aggWindow) (due, withChunk bool) {
+	if f.filling || f.dead || w.dead || w.err != nil || w.eof || w.filled >= w.size || w.off+w.size <= f.cursor {
+		return false, false
+	}
+	if w.intent {
+		return true, false
+	}
+	if w.high < a.opt.intentBytes {
+		return false, false
+	}
+	w.intent = true
+	return true, true
+}
+
 // afterServed — пост-обработка обслуженной джобы (D4): intent-порог (64 КиБ
 // последовательного чтения из окна) — синхронный чанк ≥1 МиБ + фон-горутина;
-// RA-окно вперёд при попадании во вторую половину ведущего окна. I/O — вне
-// a.mu.
+// окно с подтверждённым intent без фона — перезапуск фона; RA-окно вперёд при
+// попадании во вторую половину ведущего окна. I/O — вне a.mu.
 func (a *fetchAggregator) afterServed(ctx context.Context, f *aggFile, w *aggWindow, h *aggHandle, off, length int64) {
 	a.mu.Lock()
-	needChunk := false
-	if w.high >= a.opt.intentBytes && !w.intent && !w.eof && w.err == nil && w.filled < w.size && !f.filling {
-		w.intent = true
-		needChunk = true
-	}
+	due, withChunk := a.fillDueLocked(f, w)
 	closes, logs := a.maybeReadAheadLocked(f, w, off+length)
 	a.mu.Unlock()
 	a.closeHandles(closes)
 	emitAggLogs(logs)
-	if needChunk {
+	if !due {
+		return
+	}
+	if withChunk {
 		a.mu.Lock()
 		w.refs++ // пин на время синхронного чанка (вытеснение не трогает)
 		a.mu.Unlock()
 		a.syncFillChunk(ctx, f, w, h)
 		a.unpinWindow(w)
-		a.startFill(f)
 	}
+	a.startFill(f)
 }
 
 // syncFillChunk — синхронный intent-чанк ≥1 МиБ (design.md D4): при
@@ -1130,10 +1349,11 @@ func (a *fetchAggregator) newWindowLocked(f *aggFile, off, size int64) (*aggWind
 		buf = a.takeBufLocked()
 	}
 	w := &aggWindow{
-		off:  off,
-		size: size,
-		buf:  buf,
-		busy: make(chan struct{}, 1),
+		off:    off,
+		size:   size,
+		buf:    buf,
+		busy:   make(chan struct{}, 1),
+		seqEnd: -1,
 	}
 	f.windows = append(f.windows, w)
 	a.opens.Add(1)
@@ -1277,6 +1497,14 @@ func (a *fetchAggregator) resetFile(key int64, reason string) {
 // изменения/удаления файла приходят с backend-inode; окна файла с прежним
 // содержимым устаревают.
 func (a *fetchAggregator) resetByIno(ino uint64) {
+	a.resetIno(ino, aggResetFileChange)
+}
+
+// resetIno — сброс по inode с причиной записи FETCH_AGG (change
+// fix-cfapi-readahead-stale-stream, design.md D5): все состояния файла с этим
+// inode (обычно одно) сбрасываются через resetFile; для inode без состояния —
+// no-op без записи.
+func (a *fetchAggregator) resetIno(ino uint64, reason string) {
 	a.mu.Lock()
 	var keys []int64
 	for k, f := range a.files {
@@ -1286,7 +1514,7 @@ func (a *fetchAggregator) resetByIno(ino uint64) {
 	}
 	a.mu.Unlock()
 	for _, k := range keys {
-		a.resetFile(k, aggResetFileChange)
+		a.resetFile(k, reason)
 	}
 }
 
