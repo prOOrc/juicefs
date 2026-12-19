@@ -136,7 +136,8 @@ Questions O1); для лечения оно не нужно.
 | pkg/cfprovider/fetch.go | `serveFetchJob`, ветка RESTART (:600-643) | изменён | Отказ RESTART → обслуживание данными (D3, D4) |
 | pkg/cfprovider/fetch.go | комментарий блока сессии (:571-578) | изменён (только комментарий) | — |
 | pkg/cfprovider/fetch_diagnostics.go | `fetchRestartRejectedText` | `[НОВЫЙ]` | Чистая функция Warn-записи `FETCH_RESTART_REJECTED` (D4) |
-| pkg/cfprovider/fetch_run.go, fetch_lanes.go, avstall.go, fetch_wholefile.go, fetch_aggregator.go, placeholders.go, events_apply.go | — | без изменений | Инварианты I6, I7 |
+| pkg/cfprovider/fetch_run.go, fetch_lanes.go, avstall.go, fetch_aggregator.go | — | без изменений | Инварианты I6, I7 |
+| pkg/cfprovider/fetch_wholefile.go, placeholders.go, events_apply.go | — | код без изменений (только комментарии, задача 1.8 — решение оркестратора по O3) | Инварианты I6, I7 |
 | pkg/cfapi | — | без изменений | — |
 | pkg/cfprovider/fetch_restart_rejected_test.go | 7 тестов | `[НОВЫЙ]` | Якоря MODIFIED/ADDED-требований |
 | pkg/cfprovider/placeholders_test.go | `fakeStore.restartErr` | изменён (тест) | Инъекция отказа `RestartHydration` |
@@ -399,8 +400,11 @@ func (f *fakeStore) RestartHydration(…) error {
 - **I5** — счётчики прогресса и `noteFetchOutcome` учитываются ровно один раз
   на задание — по финальному ответу; отказ RESTART сам по себе не меняет
   `hydrateFailed` и паузу файла.
-- **I6** — `fetch_run.go`, `fetch_lanes.go`, `avstall.go`, `fetch_wholefile.go`,
-  `fetch_aggregator.go`, `fetch_wholefile_on.go`, `pkg/cfapi` не правятся.
+- **I6** — код `fetch_run.go`, `fetch_lanes.go`, `avstall.go`,
+  `fetch_wholefile.go`, `fetch_aggregator.go`, `fetch_wholefile_on.go`,
+  `pkg/cfapi` не правится; правка устаревших комментариев «сессия widening'а»
+  в `fetch_wholefile.go` — задача 1.8 (решение оркестратора по O3, только
+  комментарии — поведение и инвариант не меняются).
 - **I7** — форматы `FETCH_JOB`, `FETCH_RESTART`, `FETCH_AV_STALL`,
   `FETCH_WHOLE_FILE` без изменений; `HYDRATE_SUMMARY` — те же ключи, новое
   значение `widening=na`.
@@ -443,7 +447,7 @@ func (f *fakeStore) RestartHydration(…) error {
 | `TestFetchExplicitSessionSmallJobServedWithoutRestart` | «Сессия явной гидратации движка» | Сессия `p.hydration.add(fileKey, 0, 64 МиБ, W)` (как `osStore.Hydrate`); explicit-джобы `[0, +11182080)` и `[11182080, +11182080)` (флаг `CallbackFetchDataFlagExplicitHydration`, backend 24 МиБ): 0 RESTART; порции `[off, off+8388608)`, `[off+8388608, off+11182080)` с данными байт-в-байт; терминал `FETCH_JOB … session=on explicit=1 phase=completed … hresult=0x0`, записей `phase=restarted` нет; `hydrateDone=1`, `hydrateFailed=0`, `bufs.Busy()==0`. Таблица: поддиапазон 48 МиБ/F = 8388608 = P — один `TRANSFER_DATA` (монолит) | красный (1 RESTART, 0 ответов) → зелёный |
 | `TestHydrationSessionWideningOnlyOnTheFly` | он же | `newHydrationRegistry().add(…)`-сессия: `widening(0, 4096)` и `widening(11182080, 11182080)` → false; `summaryState` → `restarts=0`, `na`. `addOnTheFly`-сессия: `widening(0, 4096)` → `(true, W)`; `summaryState` → `on` | красный → зелёный |
 | `TestFetchExplicitSessionDisablesOnTheFlyWidening` | он же (перекрытие) | Реестр: `addOnTheFly(fileKey, 0, 64 МиБ, W)`, затем `add(fileKey, 0, 64 МиБ, W)`; у сессии-на-лету `widening(0, 4096)` → false, `summaryState` → `off`; explicit-джоба `lookup` находит сессию-на-лету, 0 RESTART, данные ровно диапазона; ожидание одного pin-наблюдателя | красный (RESTART через сессию-на-лету) → зелёный |
-| `TestFetchRestartRejectedServesData` | «Отказ рестарта в сессии-на-лету» | Сессия-на-лету (`onTheFlyFile`, Pinned; `p.hydration.addOnTheFly`), `store.restartErr = &cfapi.HRESULTError{Call: "CfExecute", Code: cfapi.HRESULT(0x8007017c)}`; джоба 4096 на off 0: 1 вызов `RestartHydration`; ровно один `TRANSFER_DATA` SUCCESS `[0, 4096)` с данными; Warn `FETCH_RESTART_REJECTED … off=0 len=4096 block=33554432 hresult=0x8007017c`; терминал `phase=completed … status=0x0 respLen=4096 hresult=0x0`, `phase=restarted` нет; `hydrateDone=1`, `hydrateFailed=0`; нет `worker released` / `fetch-first-byte`; `handleFetchData` = nil | красный (0 ответов, `hydrateFailed=1`) → зелёный |
+| `TestFetchRestartRejectedServesData` | «Отказ рестарта в сессии-на-лету» | Сессия-на-лету (`onTheFlyFile`, Pinned; `p.hydration.addOnTheFly`), `store.restartErr = &cfapi.HRESULTError{Call: "CfExecute", Code: cfapi.HRESULT(-2147024516)}`; джоба 4096 на off 0: 1 вызов `RestartHydration`; ровно один `TRANSFER_DATA` SUCCESS `[0, 4096)` с данными; Warn `FETCH_RESTART_REJECTED … off=0 len=4096 block=33554432 hresult=0x8007017c`; терминал `phase=completed … status=0x0 respLen=4096 hresult=0x0`, `phase=restarted` нет; `hydrateDone=1`, `hydrateFailed=0`; нет `worker released` / `fetch-first-byte`; `handleFetchData` = nil | красный (0 ответов, `hydrateFailed=1`) → зелёный |
 | `TestFetchRestartRejectedDisablesWideningAndKeepsServing` | «Расширение отключено после отказа» | Продолжение: джоба 4096 на off 4096 — вызовов RESTART по-прежнему 1, ответ `[4096, 8192)` с данными; `summaryState` сессии → `off`; два pin-наблюдателя | красный (второй RESTART) → зелёный |
 | `TestFetchRestartRejectedRearmsFirstByteClock` | «Часы взведены после отказа» | `WithFetchFirstByteTimeout(50ms)`, `p.fbackend = &stalledFetchBackend{inner, release}` (fetch_test.go:1211); отказ RESTART → `handleFetchData` = `errFetchAbandoned`; один `TRANSFER_DATA` со статусом отмены `[0, 4096)` без данных; `hook.count("fetch-first-byte")==1`; терминал `phase=canceled cause=watchdog`; `FETCH_RESTART_REJECTED` — 1 | красный (nil, 0 ответов) → зелёный |
 | `TestFetchRestartRejectedLaneOutcomeFollowsFinalAnswer` | «Удержание полос по финальному ответу» | Полосы (`WithFetchLanes(true, "")`, `newFetchLanesIfEnabled`, `fetchLanesPtr.Store` — fetch_run_test.go:775-777): (а) отказ RESTART + успешный `TRANSFER_DATA` — записи `backoff[fileID]` нет; (б) `transferFailStore` (fetch_wholefile_test.go:186) + отказ RESTART — одна попытка `TRANSFER_DATA`, запись `backoff[fileID]` есть, терминал несёт `hresult` отказа | красный (а: пауза есть) → зелёный; (б) — якорь худшего случая |

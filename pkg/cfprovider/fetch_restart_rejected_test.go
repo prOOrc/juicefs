@@ -163,11 +163,13 @@ func TestFetchExplicitSessionSmallJobServedWithoutRestart(t *testing.T) {
 	}
 }
 
-// TestHydrationSessionWideningOnlyOnTheFly — якорь D1/D3/D5 (чистый реестр):
+// TestHydrationSessionWideningOnlyOnTheFly — якорь D1/D5 (чистый реестр):
 // widening-решение сессии osStore.Hydrate — всегда «нет» (RESTART не выдаётся,
 // summaryState — restarts=0 widening=na), сессии-на-лету — по прежним
-// guard'ам (спека «Session-on-the-fly»); wideningOff на уже отключённой
-// сессии — no-op (одна Debug-запись).
+// guard'ам (спека «Session-on-the-fly»); wideningOff здесь — механизм гашения
+// расширения D2/D3, сам сценарий D3 (обслуживание после отказа) не
+// выполняется — он в TestFetchRestartRejected*; повтор wideningOff на уже
+// отключённой сессии — no-op (одна Debug-запись).
 func TestHydrationSessionWideningOnlyOnTheFly(t *testing.T) {
 	reg := newHydrationRegistry()
 
@@ -261,6 +263,43 @@ func TestFetchExplicitSessionDisablesOnTheFlyWidening(t *testing.T) {
 	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
 }
 
+// TestHydrationRegistryAddDisjointKeepsWidening — негативный контроль D2
+// (чистый реестр): открытие сессии явной гидратации НЕПЕРЕКРЫВАЮЩЕГОСЯ
+// диапазона того же файла widening сессии-на-лету не гасит (мутант «add
+// гасит widening всех сессий-на-лету файла без проверки перекрытия» —
+// красный); перекрывающийся диапазон гасит — wideningOff (одна Debug-запись).
+func TestHydrationRegistryAddDisjointKeepsWidening(t *testing.T) {
+	hook := captureOnTheFlyLog(t)
+	reg := newHydrationRegistry()
+	otf := reg.addOnTheFly(1, 0, 4<<20, hydrationBlock)
+
+	// Неперекрывающаяся сессия явной гидратации [8, 12 МиБ) того же файла:
+	// сессия-на-лету [0, 4 МиБ) продолжает расширять.
+	reg.add(1, 8<<20, 12<<20, hydrationBlock)
+	if ok, n := otf.widening(0, 4096); !ok || n != 4<<20 {
+		t.Fatalf("widening сессии-на-лету после add [8,12 МиБ) = (%v,%d), ожидается (true, 4 МиБ — остаток сессии)", ok, n)
+	}
+	if _, _, widening := otf.summaryState(); widening != "on" {
+		t.Fatalf("summaryState сессии-на-лету = %s, ожидается on", widening)
+	}
+	if n := hook.count("widening disabled"); n != 0 {
+		t.Errorf("Debug-записей widening disabled = %d, ожидается 0 (диапазоны не перекрываются)", n)
+	}
+
+	// Перекрывающаяся сессия [2, 3 МиБ) гасит widening сессии-на-лету до её
+	// конца.
+	reg.add(1, 2<<20, 3<<20, hydrationBlock)
+	if ok, _ := otf.widening(4096, 4096); ok {
+		t.Fatal("widening сессии-на-лету прошёл после add перекрывающегося диапазона")
+	}
+	if _, _, widening := otf.summaryState(); widening != "off" {
+		t.Fatalf("summaryState сессии-на-лету = %s, ожидается off", widening)
+	}
+	if n := hook.count("widening disabled"); n != 1 {
+		t.Errorf("Debug-записей widening disabled = %d, ожидается 1 (перекрытие — wideningOff)", n)
+	}
+}
+
 // TestFetchRestartRejectedServesData — спека «Отказ рестарта в сессии-на-лету»
 // (страховка D3): CfExecute(RESTART) отвергнут — джоба НЕ бросается:
 // расширение сессии отключено, Warn FETCH_RESTART_REJECTED с HRESULT отказа,
@@ -292,7 +331,7 @@ func TestFetchRestartRejectedServesData(t *testing.T) {
 	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != 4096 {
 		t.Fatalf("ответов = %d (%+v), ожидается ровно один SUCCESS [0, 4096)", len(calls), calls)
 	}
-	if !bytes.Equal(calls[0].data, patternBytes(int(size))[:4096]) {
+	if !bytes.Equal(calls[0].data, backend.files["/rejected.bin"][:4096]) {
 		t.Error("ответ не совпал с backend (данные байт-в-байт)")
 	}
 	if n := hook.countWarn("FETCH_RESTART_REJECTED"); n != 1 {

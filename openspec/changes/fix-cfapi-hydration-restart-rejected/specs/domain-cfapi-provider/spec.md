@@ -8,10 +8,10 @@
 
 Когда FETCH_DATA приходит для файла с активной сессией-на-лету, Length < W и
 Offset + Length < конец сессии, движок SHALL отвечать `CfExecute` типа
-`CF_OPERATION_TYPE_RESTART_HYDRATION` (Flags = None, FileIdentity — эхо колбэка,
-без TransferData-данных); размер повторных запросов определяет платформа. Для
-сессии потока `osStore.Hydrate` и перекрытой ею сессии-на-лету движок SHALL NOT
-выпускать RESTART_HYDRATION при любом Length и Offset. Guard'ы — в сценариях.
+`CF_OPERATION_TYPE_RESTART_HYDRATION` (Flags = None, FsMetadata/FileIdentity — как в
+ответе, БЕЗ TransferData-данных в этом вызове); размер повторных запросов определяет
+платформа. Для сессии потока `osStore.Hydrate` и перекрытой ею сессии-на-лету движок
+SHALL NOT выпускать RESTART_HYDRATION при любом Length и Offset. Guard'ы — в сценариях.
 
 #### Scenario: Мелкий fetch в сессии
 - **WHEN** сессия-на-лету покрывает [0, 216 МиБ) и FETCH_DATA пришёл с Offset 0, Length 4096

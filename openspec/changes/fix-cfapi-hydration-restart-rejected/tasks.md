@@ -123,7 +123,7 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
 - [x] 2.4 Тот же файл: `TestFetchRestartRejectedServesData` —
       `onTheFlyFile(…, PinStatePinned)`, `p.hydration.addOnTheFly(fileKey, 0,
       size, hydrationBlock)`, `store.restartErr = &cfapi.HRESULTError{Call:
-      "CfExecute", Code: cfapi.HRESULT(0x8007017c)}`; хук лога — один
+      "CfExecute", Code: cfapi.HRESULT(-2147024516)}`; хук лога — один
       `captureOnTheFlyLog` (уровень Debug: видны и Debug-терминал, и Warn);
       джоба 4096 на off 0:
       `restartCalls` — 1 (flags NONE); `transferCalls` — 1: SUCCESS, off 0,
