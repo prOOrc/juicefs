@@ -485,25 +485,53 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 	return nil
 }
 
-// HydrateRangeByPath — CfHydratePlaceholder одного диапазона по пути
-// (change add-fetch-worker-release-antihang, design.md D10; задача 6.1):
-// CfOpenFileWithOplock → CfHydratePlaceholder → закрытие хендла
-// CfCloseHandle (ProtectedHandle — kernel CloseHandle его не закрывает,
-// change fix-cfapi-av-scan-stall). Примитив
-// пакетной гидрации подкоманды `clouddrive hydrate` (диапазоны 8 МиБ = один
-// FETCH явной гидрации HIGH-полосы, профиль «Скачать сейчас» приложения).
-// Вызывается из CLI-процесса — ВНЕ пула воркеров serve (спека «Изоляция
-// пула гидратации»); блокирует до завершения гидрации диапазона.
-func HydrateRangeByPath(path string, off, length int64) error {
+// HydrateHandle — защищённый хендл записи, открытый на время явной
+// гидратации всех её диапазонов (change fix-cfapi-cancel-key-aliasing):
+// одно CfOpenFileWithOplock на файл, все CfHydratePlaceholder на этом
+// хендле, одно CfCloseHandle после последнего диапазона либо при выходе до
+// него. Прежний примитив «гидратация одного диапазона по пути» закрывал
+// хендл на каждом стыке диапазонов — последнее закрытие рвало внутренний
+// запрос передачи, и поздняя отмена платформы попадала в уже выставленные
+// запросы следующего диапазона (факты F30/F33 proposal). Вызывается из
+// CLI-процесса — ВНЕ пула воркеров serve (спека «Изоляция пула
+// гидратации»).
+type HydrateHandle struct {
+	h      syscall.Handle
+	path   string
+	closed bool
+}
+
+// OpenHydrateHandle открывает запись sync root защищённым хендлом
+// (CfOpenFileWithOplock) для гидратации всех её диапазонов. Хендл закрывается
+// Close (ProtectedHandle — kernel CloseHandle его не закрывает, change
+// fix-cfapi-av-scan-stall).
+func OpenHydrateHandle(path string) (*HydrateHandle, error) {
 	var h syscall.Handle
 	if err := CfOpenFileWithOplock(path, OpenFileFlagNone, &h); err != nil {
-		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
+		return nil, fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
-	defer func() {
-		_ = CfCloseHandle(h)
-	}()
-	if err := CfHydratePlaceholder(h, off, length, HydrateFlagNone, 0); err != nil {
-		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): %w", path, off, off+length, err)
+	return &HydrateHandle{h: h, path: path}, nil
+}
+
+// Range — CfHydratePlaceholder диапазона [off, off+length) на открытом
+// хендле (диапазоны 8 МиБ = один FETCH явной гидрации HIGH-полосы, профиль
+// «Скачать сейчас» приложения); блокирует до завершения гидрации диапазона.
+// Тексты ошибок — прежние (примитив «гидратация одного диапазона по пути»).
+func (s *HydrateHandle) Range(off, length int64) error {
+	if s.closed {
+		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): handle closed", s.path, off, off+length)
+	}
+	if err := CfHydratePlaceholder(s.h, off, length, HydrateFlagNone, 0); err != nil {
+		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): %w", s.path, off, off+length, err)
 	}
 	return nil
+}
+
+// Close — закрыть хендл одним CfCloseHandle; повторный вызов — no-op.
+func (s *HydrateHandle) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return CfCloseHandle(s.h)
 }

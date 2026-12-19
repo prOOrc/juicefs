@@ -24,8 +24,10 @@
 // Parallel исполнителей (дефолт 2), внутри файла диапазоны HydrateChunk
 // (8 МиБ = HighLenMax: один диапазон — один FETCH явной гидрации,
 // HIGH-полоса — тот же профиль нагрузки, что у «Скачать сейчас»)
-// СТРОГО последовательно, один CfHydratePlaceholder на диапазон
-// (ops.Range — CfOpenFileWithOplock → CfHydratePlaceholder → CloseHandle).
+// СТРОГО последовательно, один CfHydratePlaceholder на диапазон; файл
+// открыт одним защищённым хендлом всю гидратацию (ops.Open —
+// CfOpenFileWithOplock, закрытие ops.Close после последнего диапазона —
+// change fix-cfapi-cancel-key-aliasing).
 // Отказ диапазона — state=failed code=hydrate_failed для файла, соседние
 // файлы продолжаются; проверка отмены контекста — перед каждым диапазоном
 // и каждым файлом (ctx.Err() — останов без строки-итога: приложение
@@ -75,9 +77,22 @@ type HydrateOps interface {
 	// OnDisk — OnDiskDataSize плейсхолдера (STANDARD-запрос); не
 	// плейсхолдер — ошибка (классификация даёт skip not_placeholder).
 	OnDisk(path string) (onDisk int64, err error)
+	// Open — открыть файл для гидратации всех его диапазонов одним
+	// защищённым хендлом (CfOpenFileWithOplock; change
+	// fix-cfapi-cancel-key-aliasing).
+	Open(path string) (HydrateFile, error)
+}
+
+// HydrateFile — открытый для гидратации файл: диапазоны строго
+// последовательно, хендл живёт до конца файла (один CfCloseHandle на файл,
+// change fix-cfapi-cancel-key-aliasing).
+type HydrateFile interface {
 	// Range — CfHydratePlaceholder диапазона [off, off+length); блокирует
 	// до завершения гидрации диапазона.
-	Range(path string, off, length int64) error
+	Range(off, length int64) error
+	// Close — закрыть хендл ровно одним CfCloseHandle; вызывается один раз
+	// при любом выходе.
+	Close() error
 }
 
 // HydrateOptions — параметры запуска RunHydrate.
@@ -283,12 +298,30 @@ func RunHydrate(ctx context.Context, ops HydrateOps, opt HydrateOptions) int {
 
 // runHydrateFile — гидрация одного файла диапазонами HydrateChunk строго
 // последовательно (одна горутина на файл — диапазоны никогда не параллельны,
-// спека «hydrate гидрирует файл диапазонами по 8 МиБ»). Отказ диапазона —
+// спека «hydrate гидрирует файл диапазонами по 8 МиБ»). Файл открывается
+// одним защищённым хендлом ДО цикла диапазонов и закрывается один раз при
+// любом выходе (change fix-cfapi-cancel-key-aliasing: закрытие хендла на
+// каждом стыке диапазонов рвало внутренний запрос передачи — платформа
+// отменяла уже выставленные запросы следующего диапазона). Отказ диапазона —
 // state=failed code=hydrate_failed, следующие диапазоны файла не
-// выполняются, прочие файлы продолжаются. Отменённый контекст на границе
-// диапазона — останов БЕЗ маркера файла и без учёта ok/failed (D10:
-// «останов без строки»).
+// выполняются, прочие файлы продолжаются; отказ открытия — тот же маркер без
+// вызовов диапазонов. Отменённый контекст на границе диапазона — останов
+// БЕЗ маркера файла и без учёта ok/failed (D10: «останов без строки»).
 func runHydrateFile(ctx context.Context, ops HydrateOps, o *hydrateOut, e hydrateEntry, okCount, failCount *atomic.Int64, lastProgressNs *atomic.Int64) {
+	if ctx.Err() != nil {
+		return // проверка отмены перед файлом: открытий нет
+	}
+	f, err := ops.Open(e.path)
+	if err != nil {
+		failCount.Add(1)
+		o.printf("[progress] hydrate-tree: file index=%d state=failed code=hydrate_failed size=%d path=%s\n", e.index, e.size, e.path)
+		return
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			logger.Warnf("hydrate-tree %s: close hydrate handle: %v", e.path, cerr)
+		}
+	}()
 	failed := false
 	aborted := false
 	for off := int64(0); off < e.size; off += HydrateChunk {
@@ -300,7 +333,7 @@ func runHydrateFile(ctx context.Context, ops HydrateOps, o *hydrateOut, e hydrat
 		if off+length > e.size {
 			length = e.size - off
 		}
-		if rerr := ops.Range(e.path, off, length); rerr != nil {
+		if rerr := f.Range(off, length); rerr != nil {
 			failed = true
 			failCount.Add(1)
 			o.printf("[progress] hydrate-tree: file index=%d state=failed code=hydrate_failed size=%d path=%s\n", e.index, e.size, e.path)

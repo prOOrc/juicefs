@@ -59,7 +59,7 @@ func IsInconsistentPlaceholder(size, onDisk, alloc int64) bool {
 // InconsistentOps — операции команды ремонта (точка подмены в тестах;
 // реальные операции — cloudDriveInconsistentOps в cmd/clouddrive.go).
 // Чтения (Lstat, StandardInfo, AllocSize, LookupIndex, BackendList) — до
-// первой мутации; мутации (HydrateRange, Dehydrate) — только с --apply.
+// первой мутации; мутации (HydrateOpen/Range, Dehydrate) — только с --apply.
 type InconsistentOps interface {
 	// Lstat — атрибуты, логический размер и тип записи без открытия файла.
 	Lstat(path string) (attrs uint32, size int64, isDir bool, err error)
@@ -74,9 +74,10 @@ type InconsistentOps interface {
 	LookupIndex(path string) (ino uint64, fsPath string, ok bool, err error)
 	// BackendList — листинг каталога backend (совпадает с backendLister).
 	BackendList(ctx context.Context, dir string) ([]BackendEntry, error)
-	// HydrateRange — явная гидратация одного диапазона из ЭТОГО процесса
-	// (cfapi.HydrateRangeByPath, вне пула воркеров serve).
-	HydrateRange(path string, off, length int64) error
+	// HydrateOpen — открыть файл для гидратации всех его диапазонов одним
+	// защищённым хендлом из ЭТОГО процесса (как HydrateOps.Open, change
+	// fix-cfapi-cancel-key-aliasing; вне пула воркеров serve).
+	HydrateOpen(path string) (HydrateFile, error)
 	// BackendSHA256 — SHA-256 содержимого файла backend (`clouddrive hash`).
 	BackendSHA256(ctx context.Context, fsPath string) (string, error)
 	// LocalSHA256 — SHA-256 гидратированной локальной записи потоком.
@@ -132,7 +133,8 @@ const (
 // STANDARD-запросу и размеру выделения; 3) identity из индекса; 4)
 // синхронность и отсутствие правок; 5) запись backend — та же версия; 6)
 // без --apply — отчёт без мутаций (инвариант I7); 7-11) с --apply —
-// гидратация диапазонами HydrateChunk, верификация OnDiskDataSize, сверка
+// гидратация диапазонами HydrateChunk (файл одним защищённым хендлом,
+// change fix-cfapi-cancel-key-aliasing), верификация OnDiskDataSize, сверка
 // SHA-256 с backend, дегидратация примитивом (кроме --keep-hydrated) и
 // проверка пост-состояния. Любой отказ после гидратации оставляет файл
 // гидратированным (данные на диске — ничего не отброшено); записи backend
@@ -211,20 +213,44 @@ func RepairInconsistent(ctx context.Context, ops InconsistentOps, req Inconsiste
 		return InconsistentResult{Verb: "report", Size: size, OnDisk: onDisk, Alloc: alloc}
 	}
 	// 7. Явная гидратация диапазонами HydrateChunk по порядку (тот же
-	// профиль, что `clouddrive hydrate`); отказ — hydrated= печатает
-	// фактически измеренное состояние (ревью итерации 2, п. 8): при падении
-	// первого диапазона данные на диске отсутствуют — true правомерен
-	// только по STANDARD-ответу с полным объёмом.
+	// профиль, что `clouddrive hydrate`); файл — один защищённый хендл на
+	// всю гидратацию, закрываемый ровно одним Close на любом выходе — сразу
+	// после последнего диапазона или при отказе диапазона, но всегда ДО
+	// последующих шагов: NONE-oplock-хендл гидратации в этом же процессе
+	// сломал бы эксклюзивное CfOpenFileWithOplock гейта дегидратации (шаг 10;
+	// 0x80070020, add-cfapi-dehydrate-primitive design.md D2); отказ
+	// открытия или диапазона — hydrated= печатает фактически измеренное
+	// состояние (ревью итерации 2, п. 8): при падении первого диапазона
+	// данные на диске отсутствуют — true правомерен только по
+	// STANDARD-ответу с полным объёмом.
+	hf, err := ops.HydrateOpen(req.Path)
+	if err != nil {
+		logger.Warnf("repair-inconsistent %s: hydrate open: %v", req.Path, err)
+		return InconsistentResult{Verb: "error", Code: inconsistentCodeHydrateFailed, Size: size, OnDisk: onDisk, Alloc: alloc, HashVerified: hydrationMeasured(ops, req.Path, size)}
+	}
+	closed := false
+	closeHandle := func() {
+		if closed {
+			return
+		}
+		closed = true
+		if cerr := hf.Close(); cerr != nil {
+			logger.Warnf("repair-inconsistent %s: hydrate close: %v", req.Path, cerr)
+		}
+	}
+	defer closeHandle() // страховка: любой выход после открытия закрывает хендл
 	for off := int64(0); off < size; off += HydrateChunk {
 		length := HydrateChunk
 		if rest := size - off; rest < length {
 			length = rest
 		}
-		if err := ops.HydrateRange(req.Path, off, length); err != nil {
+		if err := hf.Range(off, length); err != nil {
 			logger.Warnf("repair-inconsistent %s: hydrate [%d,%d): %v", req.Path, off, off+length, err)
+			closeHandle()
 			return InconsistentResult{Verb: "error", Code: inconsistentCodeHydrateFailed, Size: size, OnDisk: onDisk, Alloc: alloc, HashVerified: hydrationMeasured(ops, req.Path, size)}
 		}
 	}
+	closeHandle() // после последнего диапазона — до шагов 8–11 (дегидратация)
 	// 8. Верификация гидратации: OnDiskDataSize == size (STANDARD-запрос).
 	hydrated, isPh, err := ops.StandardInfo(req.Path)
 	if err != nil || !isPh || hydrated == nil || int64(hydrated.OnDiskDataSize) != size {
