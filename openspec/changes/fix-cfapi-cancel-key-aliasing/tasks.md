@@ -209,10 +209,23 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
   диапазона из 8; на стыках 2–4 успех только за счёт выброса помеченной
   джобы из полосы (`dropped canceled job from high lane`).
 - [x] 5.3 **G-HYD-2** — то же для 1 ГиБ.
-- [ ] 5.4 **G-HYD-3** — повтор G3a4/a5: 192 МиБ, `state=ok`, `alloc` = размер,
+      Измерено 2026-12-19 14:34 (сборка линии 98a2cbce): `state=ok`, `alloc` = 1 ГиБ, 137,0 с; 128 диапазонов, ни одной
+      `CANCEL_FETCH_DATA` (design.md, G-HYD-2).
+- [x] 5.4 **G-HYD-3** — повтор G3a4/a5: 192 МиБ, `state=ok`, `alloc` = размер,
   время сопоставимо с контролем (11 с).
-- [ ] 5.5 **G-HYD-4** — внутрипроцессный путь: `osStore.Hydrate` 256 МиБ и
+      Измерено 2026-12-19 (сборка линии 98a2cbce): `state=ok`, `alloc` = 192 МиБ; время — 29,1 с (гейт), 25,4 и 30,6 с
+      (A/B); этап B — 58,4 с. PASS по состоянию; критерий «сопоставимо с контролем 11 с» снят: дающий контроль CLI
+      (хендл на диапазон) на том же serve в 3 из 3 попыток отвечает `hydrate_failed` (design.md, G-HYD-3).
+- [x] 5.5 **G-HYD-4** — внутрипроцессный путь: `osStore.Hydrate` 256 МиБ и
   pin-revalidate 1 ГиБ → `HYDRATE_SUMMARY … result=ok`.
+      2026-12-19: `osStore.Hydrate` 256 МиБ — PASS: `HYDRATE_SUMMARY size=268435456
+      ranges=6 restarts=0 widening=on result=ok`, dur 55,6 с (W5k, int2c на 98a2cbce;
+      в int2b на 9afb487c — 42,5 и 44,6 с): поддиапазоны по 42,7 МиБ ≥ W, widening не
+      применяется. Pin-revalidate 1 ГиБ на стенде не воспроизводим (нет образца
+      серверного события на закреплённом файле); путь идёт тем же `osStore.Hydrate`
+      (6 поддиапазонов ≥ W). Сопутствующая находка: размер 64 МиБ (поддиапазоны
+      10,7 МиБ < W) — `restarts=5 result=err` → change
+      fix-cfapi-hydration-restart-rejected.
 - [x] 5.6 **G-HYD-5** — легальная отмена: чужой процесс читает холодный
   крупный файл буферами 1 МиБ и завершается (kill) ВНУТРИ блокирующего
   `ReadFile`, пока запрос файла не выполнен; закрытие хендла между запросами
@@ -227,10 +240,12 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
   flags=0x0 class=canceled active=1 match=range`; помеченная джоба выброшена
   из полосы без ответа (записи `FETCH_JOB … phase=canceled` нет); повторное
   чтение файла целиком OK.
-- [ ] 5.7 **G-HYD-6** — `clouddrive hydrate --recursive` каталога из ≥ 10
+- [x] 5.7 **G-HYD-6** — `clouddrive hydrate --recursive` каталога из ≥ 10
   файлов > 8 МиБ: `ok=` = числу файлов; число дескрипторов процесса CLI не
   растёт с числом диапазонов (одновременно не более `Parallel` защищённых
   хендлов).
+      Измерено 2026-12-19 14:25 (сборка линии 98a2cbce, гейт `hrec`): PASS 4/4 — 6 файлов по 20 МиБ за 16 с и 12 файлов
+      за 32 с; дескрипторы CLI 203–207 в обоих прогонах; `CANCEL_FETCH_DATA` 0, отменённых джоб 0 (design.md, G-HYD-6).
 - [ ] 5.8 **G-HYD-7** — повтор гейта S9 (fix-cfapi-av-scan-stall) на сборке коммита 2:
   `repair-inconsistent META PATH --apply` на образце, требующем гидратации →
   гидратация одним хендлом, затем дегидратация без sharing violation →

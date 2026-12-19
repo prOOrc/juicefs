@@ -205,7 +205,10 @@
       Примечание исполнителя: TestEventsRunDegradedRunsFullWalk флаки pre-existing
       (~20% на чистой базе 86c1b2ba — 2/10 прогонов; на дереве с change — тот же
       порядок); в матричном прогоне 7.2 — ok.
-- [ ] 7.3 Линт (недоступен: golangci-lint нет в PATH — пропущен по указанию
+- [x] 7.3 Линт (недоступен: golangci-lint нет в PATH — пропущен по указанию
+      Выполнено 2026-12-19 (golangci-lint v2.1.6 доступен): `golangci-lint run --build-tags T
+      --new-from-rev=7f687aae ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` по всей волне — 0 замечаний
+      (полный прогон — 21 пре-существующее замечание вне строк change).
       оркестратора): `golangci-lint run --build-tags T ./pkg/cfprovider/... ./pkg/cfapi/...`
       (конфигурация `.golangci.yml`). Проверка: новых замечаний по изменённым файлам нет.
 - [x] 7.4 Сличение имён: `grep -n "Verified-by" openspec/changes/fix-cfapi-replay-idempotency/specs/domain-cfapi-provider/spec.md`
