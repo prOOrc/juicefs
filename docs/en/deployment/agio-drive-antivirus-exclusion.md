@@ -170,6 +170,17 @@ The exclusion is recommended for two reasons:
   `av-stall: landing watch dropped, file replaced`). Landing measurements are
   limited by the same 3 second limit: a measurement that did not finish counts
   as a failed measurement (`av-stall: landing watch measure failed`).
+- The same rule applies to the pair basis (`whole-file-fetch-answered-then-request-timeout`).
+  When the filter rejects a request of the file after an answered whole-file
+  request, the engine does not record the event at once: the landing watch checks
+  within one or two seconds that the placeholder is still at the path from the
+  snapshot of the answered monolith. A deleted, moved or replaced file is not
+  reported (Debug line `av-stall: request timeout pair, event suppressed` with
+  `reason=path-gone` or `reason=file-replaced`). When the check gives no definite
+  answer, the pair waits for the next check (Debug line
+  `av-stall: request timeout pair, event deferred`) for at most the 10 minute pair
+  window and is then dropped without an event (Debug line
+  `av-stall: request timeout pair, event dropped`).
 - On engine builds without whole-file hydration, a whole file read with a
   single streaming request is reported as `basis=…-no-landing` although no
   operation stalls.

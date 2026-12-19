@@ -30,7 +30,12 @@
 // Итерация 5 (задачи 12.2): классификация файла наблюдения по идентичности
 // (D22), хук C со свежей проверкой пути снимка (TestAVScanHydrateFailedFileGone),
 // потолок замера STANDARD-запроса (TestAVScanMeasureTimeout, D24); помощники
-// landSetIdentity/landBlockingPathStore.
+// landSetIdentity/landBlockingPathStore. Итерация 6 (задачи 13.2): событие
+// пары основы A подтверждается наличием файла — реестр avScanWatch.pair и
+// Debug-записи пары (TestAVScanPair*, репродукция S12p-2 — файл удалён до
+// отвергнутой джобы: события нет); помощник landPairHold, отвергнутая джоба
+// с заданным диапазоном landRejectOff и явной сеансной гидратации
+// landRejectExplicitSession.
 // Харнесс — newFetchTestProvider/fetchJob/fakeStore/wholeFileStoreSet/
 // wholeFileOnDiskSet/standardOfCallsSnapshot/logCapture/wholeFileLogCapture
 // (Debug-строки цикла видны только через wholeFileLogCapture).
@@ -92,6 +97,22 @@ func landReject(fileID uint64) avScanCandidate {
 	return avScanCandidate{fileID: fileID, off: 65536, leng: 4096, fileSize: -1, hrFail: true, hresult: hresultCancelResponseRejected}
 }
 
+// landRejectOff — отвергнутая джоба с заданным диапазоном (итерация 6:
+// различение первой и второй пары в тестах замены и повтора).
+func landRejectOff(fileID uint64, off, leng int64) avScanCandidate {
+	return avScanCandidate{fileID: fileID, off: off, leng: leng, fileSize: -1, hrFail: true, hresult: hresultCancelResponseRejected}
+}
+
+// landRejectExplicitSession — отвергнутая джоба явной сеансной гидратации
+// (итерация 6, сценарий «Отвергнутая джоба явной гидратации»: ограничение
+// по флагу explicit и сеансу действует только для первой половины пары).
+func landRejectExplicitSession(fileID uint64) avScanCandidate {
+	c := landReject(fileID)
+	c.explicit = true
+	c.inSession = true
+	return c
+}
+
 // landInfoHook — хук лога на уровне Info (как avstall_test.go: Warn и
 // маркер). Debug-строки цикла (итерация 4) этим хуком не видны — только
 // через wholeFileLogCapture. Восстановление — по Cleanup.
@@ -141,6 +162,15 @@ func landHold(p *Provider, fileID uint64) (seen, inLand bool) {
 	_, seen = p.avScan.seen[fileID]
 	_, inLand = p.avScan.land[fileID]
 	return seen, inLand
+}
+
+// landPairHold — пара основы A числится в реестре ожидания подтверждения
+// под мьютексом (итерация 6, D28: реестр avScanWatch.pair).
+func landPairHold(p *Provider, fileID uint64) bool {
+	p.avScan.mu.Lock()
+	defer p.avScan.mu.Unlock()
+	_, ok := p.avScan.pair[fileID]
+	return ok
 }
 
 // landDrainClock — слив отставших срабатываний таймера fakeClock: буфер
@@ -2031,17 +2061,20 @@ func TestAVScanLandOneRequirementOneEvent(t *testing.T) {
 		t.Cleanup(p.avScan.stopLanding)
 		p.noteAVScan(landMono(7, 1<<20, path))
 		p.noteAVScan(landReject(7))
-		if w := p.avScanSnapshotForTest(); w.Events != 1 {
-			t.Fatalf("после пары events=%d, ожидается 1", w.Events)
+		// Итерация 6: пара ставится в реестр подтверждения — событие
+		// фиксирует тик цикла наблюдения, не воркер FETCH.
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Fatalf("после пары events=%d, ожидается 0 (событие фиксирует тик)", w.Events)
 		}
 		if _, inLand := landHold(p, 7); inLand {
 			t.Fatal("после пары наблюдение посадки не снято")
 		}
-		// Тики за льготный период: файла в реестре нет — замеров и событий нет.
-		for i := 0; i < int(AVScanLandGrace/AVScanLandPoll)+2; i++ {
-			fc.advance(AVScanLandPoll)
-			time.Sleep(time.Millisecond)
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 {
+			t.Fatalf("после тика events=%d, ожидается 1", w.Events)
 		}
+		// Тики за льготный период: файла в реестре нет — замеров и событий нет.
+		landIdleTicks(fc, int(AVScanLandGrace/AVScanLandPoll)+2)
 		if w := p.avScanSnapshotForTest(); w.Events != 1 {
 			t.Fatalf("после тиков events=%d, ожидается 1 (второго события нет)", w.Events)
 		}
@@ -2053,13 +2086,15 @@ func TestAVScanLandOneRequirementOneEvent(t *testing.T) {
 
 // TestAVScanLandWatchLimit — спека «Потолок числа файлов»: 256 файлов под
 // наблюдением, монолит 257-го не ставится (len(land) == 256), парная
-// основа для него сохраняется — отвергнутая джоба даёт событие основы A.
+// основа для него сохраняется — отвергнутая джоба даёт событие основы A
+// (итерация 6: тиком подтверждения пары — путь 257-го файла замеряется).
 func TestAVScanLandWatchLimit(t *testing.T) {
-	p, _, _, _, _ := newFetchTestProvider(t)
+	p, _, store, _, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc
 	const size = int64(1 << 20)
-	// Пути замеров не нужны (тиков нет), реестр — только постановкой.
+	// Пути 256 файлов не регистрируются (замеры тика отвечают отказом —
+	// наблюдения пережидают его в Wait), реестр — только постановкой.
 	for i := uint64(1); i <= AVScanLandWatchLimit; i++ {
 		p.noteAVScan(landMono(i, size, localJoin(p.root, fmt.Sprintf("lim%d.bin", i))))
 	}
@@ -2070,7 +2105,9 @@ func TestAVScanLandWatchLimit(t *testing.T) {
 		t.Fatalf("len(land) = %d, ожидается %d", got, AVScanLandWatchLimit)
 	}
 	// 257-й монолит: сверх потолка наблюдение не ставится.
-	p.noteAVScan(landMono(1000, size, localJoin(p.root, "lim-over.bin")))
+	overPath := localJoin(p.root, "lim-over.bin")
+	wholeFileStoreSet(store, overPath, 0) // путь замера пары 257-го файла
+	p.noteAVScan(landMono(1000, size, overPath))
 	p.avScan.mu.Lock()
 	got = len(p.avScan.land)
 	_, seenOver := p.avScan.seen[1000]
@@ -2082,12 +2119,17 @@ func TestAVScanLandWatchLimit(t *testing.T) {
 	if !seenOver {
 		t.Fatal("монолит 257-го файла не запомнен — парная основа потеряна")
 	}
-	// Парная основа для 257-го жива: отвергнутая джоба даёт событие.
+	// Парная основа для 257-го жива: отвергнутая джоба ставит пару, событие
+	// фиксирует тик подтверждения (итерация 6).
 	hook := landInfoHook(t)
 	t.Cleanup(p.avScan.stopLanding)
 	p.noteAVScan(landReject(1000))
+	if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+		t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+	}
+	landTickDone(t, p, fc)
 	if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
-		t.Fatalf("events=%d files=%d, ожидается 1/1 (пара 257-го файла)", w.Events, w.Files)
+		t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (пара 257-го файла)", w.Events, w.Files)
 	}
 	if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
 		t.Errorf("Warn основы A = %d, ожидается 1", n)
@@ -2352,8 +2394,9 @@ func TestAVScanLandLateMonolithAfterStop(t *testing.T) {
 
 // TestAVScanLandConcurrent — конкурентность: 16 горутин noteAVScan
 // (монолиты, explicit-джобы и отвергнутые джобы разных файлов) параллельно
-// с тиками цикла наблюдения и остановкой; каждый файл даёт ровно одно
-// событие (пара, если отвергнутая джоба застала seen, иначе — нет посадки),
+// с тиками цикла наблюдения и остановкой; каждая отвергнутая джоба застает
+// seen своего монолита — событие по паре, подтверждаемое тиками цикла
+// (итерация 6: доводка тиками подтверждает пары), по событию на файл;
 // паник и взаимоблокировок нет.
 func TestAVScanLandConcurrent(t *testing.T) {
 	p, _, store, _, _ := newFetchTestProvider(t)
@@ -2413,15 +2456,19 @@ func TestAVScanLandConcurrent(t *testing.T) {
 }
 
 // TestAVScanLandLatePairAfterStopNoEvent — ревью итерации 3, поздняя ПАРА
-// (монолит + отвергнутая джоба) после stopLanding: основа A не завязана на
-// цикл наблюдения, поэтому без раннего выхода в noteAVScan пара давала бы
-// событие (events=1, Warn FETCH_AV_STALL, маркер) после останова serve.
-// Ранний выход по landHalt: детектор после останова не фиксирует ничего ни
-// по одной основе; reset() при следующем Start снимает останов — обычная
-// пара снова даёт событие (детектор жив).
+// (монолит + отвергнутая джоба) после stopLanding: с итерации 6 основа A
+// тоже завязана на цикл наблюдения, поэтому без раннего выхода в noteAVScan
+// поздняя пара воркеров, дорабатывающих in-flight джобы после Stop,
+// ставилась бы в реестр пар и перезапускала цикл с p.wg.Add — awaitWorkers
+// ждал бы горутину весь stopWait (ложный Warn о срыве потолка), а
+// подтверждение и событие (events=1, Warn FETCH_AV_STALL, маркер) шли бы
+// уже после останова serve. Ранний выход по landHalt: детектор после
+// останова не фиксирует ничего ни по одной основе; reset() при следующем
+// Start снимает останов — обычная пара снова даёт событие (детектор жив).
 func TestAVScanLandLatePairAfterStopNoEvent(t *testing.T) {
-	p, _, _, _, _ := newFetchTestProvider(t)
-	p.clock = newFakeClock(time.Now())
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
 	path := localJoin(p.root, "pair-late.bin")
 	hook := landInfoHook(t)
 	t.Cleanup(p.avScan.stopLanding)
@@ -2443,6 +2490,9 @@ func TestAVScanLandLatePairAfterStopNoEvent(t *testing.T) {
 	if seen, inLand := landHold(p, 7); seen || inLand {
 		t.Errorf("после останова ожидания файла не пусты: seen=%t land=%t", seen, inLand)
 	}
+	if landPairHold(p, 7) {
+		t.Errorf("после останова пара не снята с реестра ожидания подтверждения")
+	}
 	p.avScan.mu.Lock()
 	stopped := p.avScan.landStop == nil
 	p.avScan.mu.Unlock()
@@ -2451,10 +2501,14 @@ func TestAVScanLandLatePairAfterStopNoEvent(t *testing.T) {
 	}
 
 	// Рестарт serve на том же Provider: reset() снимает останов — обычная
-	// пара снова даёт основу A.
+	// пара снова даёт основу A (событие — тиком подтверждения, итерация 6).
 	p.avScan.reset()
-	p.noteAVScan(landMono(8, 1<<20, localJoin(p.root, "pair-restart.bin")))
+	restartPath := localJoin(p.root, "pair-restart.bin")
+	wholeFileStoreSet(store, restartPath, 0)
+	p.noteAVScan(landMono(8, 1<<20, restartPath))
 	p.noteAVScan(landReject(8))
+	fc.advance(AVScanLandPoll)
+	waitFor(t, func() bool { return hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout") == 1 })
 	if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
 		t.Fatalf("пара после reset(): events=%d files=%d, ожидается 1/1 (детектор жив)", w.Events, w.Files)
 	}
@@ -2555,4 +2609,929 @@ func TestAVScanLandStopControlsEmitWithoutStop(t *testing.T) {
 			t.Fatalf("контроль: Warn основы C = %d, ожидается 1", n)
 		}
 	})
+}
+
+// TestAVScanPairFileGone — итерация 6, D27–D29 (новое требование спеки
+// «Событие пары подтверждается наличием файла», репродукция S12p-2):
+// классификация пары не фиксирует событие сразу — пара ставится в реестр
+// ожидания подтверждения (avScanWatch.pair, D28), и тик цикла наблюдения
+// фиксирует основу A только когда плейсхолдер файла на месте по пути из
+// снимка монолита. Файл удалён или заменён — пара снята без события
+// (Debug-запись подавления); проверка не дала определённого ответа — пара
+// ждёт следующего тика (Debug «deferred» один раз на пару) и снимается без
+// события по истечении AVScanPairWindow (Debug «dropped»); снимок монолита
+// без пути — событие без подтверждения (защитная ветка D27); наблюдение,
+// снятое тиком до отвергнутой джобы, не мешает — классификация пары
+// перезапускает цикл (D30); повторный монолит не снимает пару, повторная
+// пара заменяет ожидающую.
+func TestAVScanPairFileGone(t *testing.T) {
+	t.Run("файл удалён до отвергнутой джобы — события нет (S12p-2)", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-gone.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		// Файл удалён из хранилища между ответом монолита и отвергнутой
+		// джобой (репродукция S12p-2: ACK_DELETE до старта явных джоб).
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]}
+		delete(store.standard, path)
+		store.mu.Unlock()
+		p.noteAVScan(landReject(7))
+
+		// Сразу: событий нет, наблюдение посадки снято, пара в реестре.
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+		}
+		if _, inLand := landHold(p, 7); inLand {
+			t.Fatal("после отвергнутой джобы наблюдение посадки не снято")
+		}
+		if !landPairHold(p, 7) {
+			t.Fatal("пара не в реестре ожидания подтверждения")
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("до тика Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+
+		// Один тик: файла по пути снимка нет — событие подавлено.
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (файл удалён — события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: request timeout pair, event suppressed fileID=7 reason=path-gone timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Errorf("Debug-записей подавления пары = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после подавления пара не снята с реестра")
+		}
+	})
+
+	t.Run("по пути другой плейсхолдер — подавление", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-repl.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		landSetIdentity(store, path, 8) // по пути плейсхолдер с иной FileIdentity
+		p.noteAVScan(landReject(7))
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (по пути другая запись — события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: request timeout pair, event suppressed fileID=7 reason=file-replaced timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Errorf("Debug-записей подавления (file-replaced) = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+		if n := hook.count("reason=path-gone"); n != 0 {
+			t.Errorf("Debug-записей «path-gone» = %d, ожидается 0 (замена, не исчезновение)", n)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после подавления пара не снята с реестра")
+		}
+	})
+
+	t.Run("файл на месте — событие тиком (контроль)", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-live.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		fc.advance(2 * time.Second) // часы +2 с между монолитом и джобой
+		p.noteAVScan(landReject(7))
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("до тика events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("до тика Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (файл на месте)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("timeout_off=65536 timeout_len=4096 elapsed=2s on_disk=-1 events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
+			t.Fatalf("Warn без фактов основы A: %v", hook.snapshotOf("FETCH_AV_STALL"))
+		}
+		if n := hook.count("[progress] av-stall: events=1 files=1"); n != 1 {
+			t.Fatalf("маркеров = %d, ожидается 1", n)
+		}
+		if seen, inLand := landHold(p, 7); seen || inLand {
+			t.Errorf("после события ожидания файла не сняты: seen=%t land=%t", seen, inLand)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после события пара не снята с реестра")
+		}
+	})
+
+	t.Run("проверка не дала ответа — пара ждёт, событие после восстановления", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-unkn.bin")
+		wholeFileStoreSet(store, path, 0)
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: errFake("fake: query failed")}
+		store.mu.Unlock()
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+
+		// До тика: событий нет (событие фиксирует тик, не воркер FETCH).
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("до тика events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("до тика Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+
+		// Тик 1: проверка не дала определённого ответа — пара живёт, одна
+		// Debug-запись отложения, событий нет.
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (проверка не дала ответа)", w.Events, w.Files)
+		}
+		if n := hook.count("av-stall: request timeout pair, event deferred fileID=7 timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Fatalf("Debug-записей отложения = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+		if !landPairHold(p, 7) {
+			t.Fatal("пара снята при неопределённой проверке")
+		}
+
+		// Тик 2: повторной записи отложения нет (одна на пару).
+		landTickDone(t, p, fc)
+		if n := hook.count("av-stall: request timeout pair, event deferred fileID=7 timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 1 (одна на пару)", n)
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 {
+			t.Errorf("после второго тика events=%d, ожидается 0", w.Events)
+		}
+
+		// Путь восстановлен: тик подтверждает пару — событие A одно.
+		store.mu.Lock()
+		delete(store.standardOfErr, path)
+		store.mu.Unlock()
+		wholeFileStoreSet(store, path, 0)
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после восстановления пути events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		}
+		if n := hook.countWarn("timeout_off=65536 timeout_len=4096 elapsed=0s on_disk=-1 events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
+			t.Fatalf("Warn без фактов основы A: %v", hook.snapshotOf("FETCH_AV_STALL"))
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после события пара не снята с реестра")
+		}
+	})
+
+	t.Run("проверка упёрлась в потолок — deferred по таймауту", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		p.stateQueryTimeout = 50 * time.Millisecond
+		path := localJoin(p.root, "pair-stuck.bin")
+		wholeFileStoreSet(store, path, 0)
+		bs := newLandBlockingPathStore(store, path) // STANDARD-запрос пути пары зависает
+		p.store = bs
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(func() {
+			bs.closeRelease()
+			p.avScan.stopLanding()
+		})
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+
+		// До тика: событий нет (событие фиксирует тик, не воркер FETCH).
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("до тика events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("до тика Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (потолок — не ответ «пути нет»)", w.Events, w.Files)
+		}
+		if n := hook.count("av-stall: request timeout pair, event deferred fileID=7 timeout_off=65536 timeout_len=4096 err=cfprovider: state query timed out"); n != 1 {
+			t.Fatalf("Debug-записей отложения = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if !landPairHold(p, 7) {
+			t.Errorf("пара снята при зависшем замере")
+		}
+	})
+
+	t.Run("окно пары истекло в ожидании — снята без события", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-window.bin")
+		wholeFileStoreSet(store, path, 0)
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: errFake("fake: query failed")}
+		store.mu.Unlock()
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+
+		// До тика: событий нет (событие фиксирует тик, не воркер FETCH).
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("до тика events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("до тика Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+
+		// Часы за окно пары при неопределённой проверке: тик снимает пару
+		// без события (Debug dropped), событий нет.
+		fc.advance(AVScanPairWindow + AVScanLandPoll)
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (окно истекло — снято без события)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: request timeout pair, event dropped fileID=7 reason=unconfirmed timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Errorf("Debug-записей снятия (unconfirmed) = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+		if n := hook.count("event deferred"); n != 0 {
+			t.Errorf("Debug-записей отложения = %d, ожидается 0 (окно истекло к первому тику)", n)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("пара не снята по истечении окна")
+		}
+	})
+
+	t.Run("явная сеансная джоба — вторая половина пары", func(t *testing.T) {
+		t.Run("файл удалён — подавление", func(t *testing.T) {
+			p, _, store, _, _ := newFetchTestProvider(t)
+			fc := newFakeClock(time.Now())
+			p.clock = fc
+			path := localJoin(p.root, "pair-expl-gone.bin")
+			wholeFileStoreSet(store, path, 0)
+			hook := wholeFileLogCapture(t)
+			t.Cleanup(p.avScan.stopLanding)
+			p.noteAVScan(landMono(7, 1<<20, path))
+			store.mu.Lock()
+			store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]}
+			delete(store.standard, path)
+			store.mu.Unlock()
+			p.noteAVScan(landRejectExplicitSession(7))
+			if !landPairHold(p, 7) {
+				t.Fatal("отвергнутая сеансная джоба не образовала пару")
+			}
+			landTickDone(t, p, fc)
+			if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+				t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (файл удалён — события нет)", w.Events, w.Files)
+			}
+			if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+				t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+			}
+			if n := hook.count("av-stall: request timeout pair, event suppressed fileID=7 reason=path-gone timeout_off=65536 timeout_len=4096"); n != 1 {
+				t.Errorf("Debug-записей подавления пары = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+			}
+		})
+
+		t.Run("файл на месте — событие", func(t *testing.T) {
+			p, _, store, _, _ := newFetchTestProvider(t)
+			fc := newFakeClock(time.Now())
+			p.clock = fc
+			path := localJoin(p.root, "pair-expl-live.bin")
+			wholeFileStoreSet(store, path, 0)
+			hook := wholeFileLogCapture(t)
+			t.Cleanup(p.avScan.stopLanding)
+			p.noteAVScan(landMono(7, 1<<20, path))
+			p.noteAVScan(landRejectExplicitSession(7))
+			// Итог — одно событие A с параметрами отвергнутой сеансной джобы
+			// (тик подтверждения; контроль зелёный до и после итерации 6).
+			fc.advance(AVScanLandPoll)
+			waitFor(t, func() bool { return hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout") == 1 })
+			if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+				t.Fatalf("events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+			}
+			if n := hook.countWarn("timeout_off=65536 timeout_len=4096 elapsed=0s on_disk=-1 events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
+				t.Fatalf("Warn без фактов основы A: %v", hook.snapshotOf("FETCH_AV_STALL"))
+			}
+		})
+	})
+
+	t.Run("снимок без пути — событие сразу", func(t *testing.T) {
+		p, _, _, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		// Снимок монолита без пути готовится напрямую под mu (защитная
+		// ветка, D27: монолитным классифицируется только кандидат с путём).
+		p.avScan.mu.Lock()
+		p.avScan.seen[7] = avScanSeen{at: fc.Now(), length: 1 << 20, fsPath: "", fileSize: 1 << 20}
+		p.avScan.mu.Unlock()
+		// Раунд ревью 2026-12-20: заранее положенная под mu пара того же
+		// FileID (остаток прежнего требования) — событие защитной ветки
+		// снимает и её (инвариант I2); без delete(w.pair) устаревшая пара
+		// осталась бы в реестре до подтверждения тиком (второе событие).
+		p.avScan.mu.Lock()
+		p.avScan.pair[7] = &avScanPair{rec: avScanStallRecord{fileID: 7, basis: avScanBasisPair}, seenAt: fc.Now()}
+		p.avScan.mu.Unlock()
+		p.noteAVScan(landReject(7))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("снимок без пути: events=%d files=%d, ожидается 1/1 (событие без подтверждения)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
+			t.Errorf("Warn основы A = %d, ожидается 1", n)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("пара (заранее положенная и добавленная веткой) не снята с реестра ожидания подтверждения")
+		}
+	})
+
+	t.Run("наблюдение снято тиком до джобы — цикл перезапущен", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-restart2.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		// Тик по исчезнувшему пути: наблюдение посадки снято (seen сохранён),
+		// Debug-запись снятия посадки.
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]}
+		delete(store.standard, path)
+		store.mu.Unlock()
+		base := standardOfCallsSnapshot(store)
+		landTicks(t, p, fc, store, base, 1)
+		if n := hook.count("av-stall: landing watch dropped, file gone fileID=7"); n != 1 {
+			t.Fatalf("Debug-записей снятия посадки = %d, ожидается 1", n)
+		}
+		if seen, _ := landHold(p, 7); !seen {
+			t.Fatal("seen файла снят тиком (парная основа потеряна)")
+		}
+		// Тик по пустому реестру: цикл вышел (landStop сброшен).
+		landIdleTicks(fc, 1)
+		waitFor(t, func() bool {
+			p.avScan.mu.Lock()
+			defer p.avScan.mu.Unlock()
+			return p.avScan.landStop == nil
+		})
+
+		// Отвергнутая джоба: пара ставится в реестр и перезапускает цикл
+		// (D30) — без этого подтверждения пары не наступило бы никогда.
+		p.noteAVScan(landReject(7))
+		if !landPairHold(p, 7) {
+			t.Fatal("пара не в реестре ожидания подтверждения")
+		}
+		p.avScan.mu.Lock()
+		running := p.avScan.landStop != nil
+		p.avScan.mu.Unlock()
+		if !running {
+			t.Fatal("классификация пары не перезапустила цикл наблюдения (D30)")
+		}
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (файл удалён — события нет)", w.Events, w.Files)
+		}
+		if n := hook.count("av-stall: request timeout pair, event suppressed fileID=7 reason=path-gone timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Errorf("Debug-записей подавления пары = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+	})
+
+	t.Run("повторный монолит до подтверждения — одно событие (контроль)", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-remono.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+		// Повторный монолит до подтверждения: seen и land поставлены заново,
+		// пара доживает (её заменяет только повторная пара, D28).
+		p.noteAVScan(landMono(7, 1<<20, path))
+		if _, inLand := landHold(p, 7); !inLand {
+			t.Fatal("повторный монолит не поставил наблюдение посадки заново")
+		}
+		if !landPairHold(p, 7) {
+			t.Fatal("повторный монолит снял ожидающую пару")
+		}
+
+		// Тик подтверждения: одно событие; ожидания того же файла сняты и
+		// те, что поставлены повторным монолитом (I2).
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (одно требование — одно событие)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
+			t.Errorf("Warn основы A = %d, ожидается 1", n)
+		}
+		if seen, inLand := landHold(p, 7); seen || inLand {
+			t.Errorf("после подтверждения пары ожидания файла не сняты: seen=%t land=%t", seen, inLand)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после события пара не снята с реестра")
+		}
+	})
+
+	t.Run("повторная пара заменяет ожидающую", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-twice.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landRejectOff(7, 65536, 4096))
+		// Повторный монолит — новое требование; вторая отвергнутая джоба
+		// образует новую пару: она заменяет ожидающую (D28).
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landRejectOff(7, 131072, 4096))
+		if !landPairHold(p, 7) {
+			t.Fatal("вторая пара не в реестре ожидания подтверждения")
+		}
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (заменившая пара даёт одно событие)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("timeout_off=131072 timeout_len=4096"); n != 1 {
+			t.Fatalf("Warn без параметров новой пары: %v", hook.snapshotOf("FETCH_AV_STALL"))
+		}
+		if n := hook.countWarn("timeout_off=65536"); n != 0 {
+			t.Errorf("Warn первой (заменённой) пары = %d, ожидается 0", n)
+		}
+	})
+}
+
+// TestAVScanPairOneRequirementOneEvent — инвариант I2 для пары (итерация 6):
+// хук C не спорит с парой — после классификации пары он наблюдения не
+// находит и события не фиксирует (итог один — по правилу наличия файла);
+// событие C на живом файле снимает seen — отвергнутая джоба пары не
+// образует; хук C, подавивший событие C на исчезнувшем файле (seen сохранён,
+// D17), оставляет решение за парой — отвергнутая джоба ставит пару, тик
+// снимает её без события; пара, заменённая во время замера, не даёт события
+// по устаревшей пробе — одно событие по новой паре; событие другой основы
+// (C или B) до подтверждения пары — при повторном монолите, снова поставившем
+// seen/land — снимает и ожидающую пару: одно событие, второго (основы A)
+// нет.
+func TestAVScanPairOneRequirementOneEvent(t *testing.T) {
+	t.Run("хук C после классификации пары (контроль)", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-hookc-after.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+		before := p.avScanSnapshotForTest().Events
+
+		// Хук C после классификации пары: наблюдения нет (снято
+		// классификацией) — запись result=err события не фиксирует и
+		// Debug-записей не выводит.
+		p.noteAVScanHydrateFailed(7, errFake("fake: backend недоступен"))
+		if w := p.avScanSnapshotForTest(); w.Events != before {
+			t.Fatalf("хук C после классификации пары изменил счётчик: было %d, стало %d", before, w.Events)
+		}
+		if n := hook.count("av-stall: whole-file hydration"); n != 0 {
+			t.Errorf("Debug-записей хука C = %d, ожидается 0", n)
+		}
+
+		// Итог один — по правилу наличия файла: тик подтверждает пару.
+		fc.advance(AVScanLandPoll)
+		waitFor(t, func() bool { return hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout") == 1 })
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		}
+		waitFor(t, func() bool { return hook.count("[progress] av-stall:") == 1 })
+	})
+
+	t.Run("хук C до отвергнутой джобы (контроль)", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-hookc-before.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		// Событие C на живом файле: seen и land сняты.
+		p.noteAVScanHydrateFailed(7, errFake("fake: backend недоступен"))
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("событие C: events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-hydration-failed"); n != 1 {
+			t.Fatalf("Warn основы C = %d, ожидается 1", n)
+		}
+
+		// Отвергнутая джоба того же файла пары не образует: seen снят
+		// событием C — вторая половина пары не с чем сопоставить.
+		p.noteAVScan(landReject(7))
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 1/1 (второго события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 0 {
+			t.Errorf("Warn основы A = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("хук C: пути нет, затем отвергнутая джоба", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-hookc-gone.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+
+		// Файл удалён во время гидратации: хук C подавляет событие C
+		// (наблюдение снято, seen сохранён — D17).
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: landNotFoundErrors(path)[0]}
+		delete(store.standard, path)
+		store.mu.Unlock()
+		p.noteAVScanHydrateFailed(7, hrOf(0x80070185))
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после хука C events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if n := hook.count("av-stall: whole-file hydration failed, event suppressed fileID=7 reason=path-gone hresult=0x80070185"); n != 1 {
+			t.Fatalf("Debug-записей подавления хука C = %d, ожидается 1 (%v)", n, hook.snapshotOf("event suppressed"))
+		}
+		seen, inLand := landHold(p, 7)
+		if !seen || inLand {
+			t.Fatalf("ожидания файла: seen=%t land=%t, ожидается true/false (D17)", seen, inLand)
+		}
+
+		// Затем джоба отвергнута: пара ставится в реестр, тик снимает её
+		// без события (файла нет) — по событию тишина.
+		p.noteAVScan(landReject(7))
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("Warn FETCH_AV_STALL после отвергнутой джобы = %d, ожидается 0 (событие фиксирует тик)", n)
+		}
+		if !landPairHold(p, 7) {
+			t.Fatal("пара не в реестре ожидания подтверждения")
+		}
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 0/0 (файл удалён — события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if n := hook.count("av-stall: request timeout pair, event suppressed fileID=7 reason=path-gone timeout_off=65536 timeout_len=4096"); n != 1 {
+			t.Errorf("Debug-записей подавления пары = %d, ожидается 1 (%v)", n, hook.snapshotOf("request timeout pair"))
+		}
+		if n := hook.count("event suppressed"); n != 2 {
+			t.Errorf("Debug-записей подавления всего = %d, ожидается 2 (хук C + пара)", n)
+		}
+	})
+
+	t.Run("запись заменена во время замера пары", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-swap.bin")
+		wholeFileStoreSet(store, path, 0)
+		bs := &landBlockingStore{fakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		p.store = bs
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landRejectOff(7, 65536, 4096))
+
+		// Тик входит в замер пары и блокируется в STANDARD-запросе.
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.avScanLandTick(stop)
+		}()
+		select {
+		case <-bs.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не вошёл в замер пары за 3s")
+		}
+
+		// Во время замера: повторный монолит и вторая отвергнутая джоба —
+		// новая пара заменяет ожидающую.
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landRejectOff(7, 131072, 4096))
+		close(bs.release) // замер завершается: устаревшая проба пропускается
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не завершился за 3s после выпуска")
+		}
+
+		// Событие — по новой паре на следующем тике, одно.
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (событие по новой паре)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("timeout_off=131072 timeout_len=4096"); n != 1 {
+			t.Fatalf("Warn без параметров новой пары: %v", hook.snapshotOf("FETCH_AV_STALL"))
+		}
+		if n := hook.countWarn("timeout_off=65536"); n != 0 {
+			t.Errorf("Warn устаревшей пары = %d, ожидается 0", n)
+		}
+	})
+
+	// Порядки из ревью итерации 6 (инвариант I2 в полном виде): повторный
+	// монолит того же FileID после классификации пары и до её подтверждения
+	// снова ставит seen/land, и событие другой основы (C или B) фиксируется
+	// раньше подтверждения пары. Событие по любой основе снимает ВСЕ
+	// ожидания того же FileID — включая ожидающую пару: второго события A
+	// нет (events=1 files=1).
+	t.Run("событие C до подтверждения пары", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-eventc-first.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+		if !landPairHold(p, 7) {
+			t.Fatal("пара не в реестре ожидания подтверждения")
+		}
+
+		// Повторный монолит до подтверждения: seen и land поставлены заново —
+		// хук C находит наблюдение. Тик до хука не доходит (его не звали):
+		// пара всё ещё в реестре.
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScanHydrateFailed(7, errFake("fake: backend недоступен"))
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("событие C: events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-hydration-failed"); n != 1 {
+			t.Fatalf("Warn основы C = %d, ожидается 1", n)
+		}
+
+		// Тики: событие C сняло и ожидающую пару — подтверждать нечего, цикл
+		// завершается на первом тике по пустым реестрам (p.wg свободен);
+		// второго события A нет (одно требование — одно событие).
+		fc.advance(AVScanLandPoll)
+		fc.advance(AVScanLandPoll)
+		landWaitWG(t, p, "событие C до подтверждения пары")
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (второго события A нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 0 {
+			t.Errorf("Warn основы A = %d, ожидается 0", n)
+		}
+		if seen, inLand := landHold(p, 7); seen || inLand {
+			t.Errorf("после события C ожидания файла: seen=%t land=%t, ожидается false/false", seen, inLand)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после события C ожидающая пара не снята")
+		}
+	})
+
+	t.Run("основы B и пары за один тик", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-landb-same-tick.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+		if !landPairHold(p, 7) {
+			t.Fatal("пара не в реестре ожидания подтверждения")
+		}
+
+		// Повторный монолит до подтверждения: seen и land поставлены заново
+		// (льгота — с момента монолита). Проверки пары 30 с не дают
+		// определённого ответа (отказ замера иного рода — Unknown, пара
+		// ждёт), замеры посадки тем же путём отвечают тем же отказом — Wait.
+		p.noteAVScan(landMono(7, 1<<20, path))
+		store.mu.Lock()
+		store.standardOfErr = map[string]error{path: errFake("fake: query failed")}
+		store.mu.Unlock()
+		landTickDone(t, p, fc)
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("на отказах замера events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if n := hook.count("av-stall: request timeout pair, event deferred fileID=7"); n != 1 {
+			t.Fatalf("Debug-записей event deferred = %d, ожидается 1 (пара ждёт)", n)
+		}
+
+		// Отказ снят, часы за льготный период: в одном тике замер посадки
+		// успешен (прогресса нет дольше AVScanLandGrace — событие B) и
+		// проверка пары успешна (Present). Событие B снимает и ожидающую
+		// пару — подтверждения пары в том же тике нет.
+		store.mu.Lock()
+		store.standardOfErr = nil
+		store.mu.Unlock()
+		fc.advance(AVScanLandGrace)
+		landTickDone(t, p, fc)
+		landIdleTicks(fc, 2)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1 (одно событие — основа B)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-no-landing"); n != 1 {
+			t.Fatalf("Warn основы B = %d, ожидается 1", n)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 0 {
+			t.Errorf("Warn основы A = %d, ожидается 0", n)
+		}
+		if seen, inLand := landHold(p, 7); seen || inLand {
+			t.Errorf("после события B ожидания файла: seen=%t land=%t, ожидается false/false", seen, inLand)
+		}
+		if landPairHold(p, 7) {
+			t.Errorf("после события B ожидающая пара не снята")
+		}
+	})
+}
+
+// TestAVScanPairStopNoEmission — спека «Остановка serve во время
+// подтверждения» (итерация 6): stopLanding снимает ожидающую пару — после
+// останова ни тиков с замерами, ни событий, ни Warn, ни маркера; тик,
+// застрявший в замере пары во время останова, не применяет устаревший
+// вердикт; reset() при следующем Start сбрасывает реестр пар — событий по
+// паре прошлого запуска нет.
+func TestAVScanPairStopNoEmission(t *testing.T) {
+	t.Run("останов при ожидающей паре", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-stop.bin")
+		wholeFileStoreSet(store, path, 0)
+		hook := wholeFileLogCapture(t)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+		if !landPairHold(p, 7) {
+			t.Fatal("пара не в реестре ожидания подтверждения")
+		}
+
+		// Остановка serve: пара снята, цикл завершён.
+		p.avScan.stopLanding()
+		landWaitWG(t, p, "останов при ожидающей паре")
+		if landPairHold(p, 7) {
+			t.Fatalf("после останова пара не снята с реестра")
+		}
+
+		// Тики после останова: замеров нет, событий, Warn и маркера нет.
+		base := standardOfCallsSnapshot(store)
+		landIdleTicks(fc, 3)
+		if got := standardOfCallsSnapshot(store); got != base {
+			t.Errorf("замеров после останова = %d, ожидается %d", got, base)
+		}
+		landAssertSilent(t, p, hook, "останов при ожидающей паре")
+
+		// Подтекст reset: счётчики и реестры сброшены стартом serve при
+		// ожидающей паре — событий по той паре нет.
+		t.Run("reset", func(t *testing.T) {
+			p2, _, store2, _, _ := newFetchTestProvider(t)
+			fc2 := newFakeClock(time.Now())
+			p2.clock = fc2
+			path2 := localJoin(p2.root, "pair-reset.bin")
+			wholeFileStoreSet(store2, path2, 0)
+			hook2 := wholeFileLogCapture(t)
+			t.Cleanup(p2.avScan.stopLanding)
+			p2.noteAVScan(landMono(9, 1<<20, path2))
+			p2.noteAVScan(landReject(9))
+			if !landPairHold(p2, 9) {
+				t.Fatal("пара не в реестре ожидания подтверждения")
+			}
+			p2.avScan.reset()
+			// Тик по пустым реестрам: цикл вышел, замеров и событий нет.
+			fc2.advance(AVScanLandPoll)
+			waitFor(t, func() bool {
+				p2.avScan.mu.Lock()
+				defer p2.avScan.mu.Unlock()
+				return p2.avScan.landStop == nil
+			})
+			time.Sleep(5 * time.Millisecond)
+			if got := standardOfCallsSnapshot(store2); got != 0 {
+				t.Errorf("замеров после reset = %d, ожидается 0", got)
+			}
+			if w := p2.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+				t.Errorf("после reset events=%d files=%d, ожидается 0/0 (события по сброшенной паре нет)", w.Events, w.Files)
+			}
+			if n := hook2.countWarn("FETCH_AV_STALL"); n != 0 {
+				t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+			}
+			if n := hook2.count("[progress] av-stall:"); n != 0 {
+				t.Errorf("маркеров = %d, ожидается 0", n)
+			}
+		})
+	})
+
+	t.Run("останов во время замера пары", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "pair-stop-io.bin")
+		wholeFileStoreSet(store, path, 0)
+		bs := &landBlockingStore{fakeStore: store, entered: make(chan struct{}), release: make(chan struct{})}
+		p.store = bs
+		hook := wholeFileLogCapture(t)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteAVScan(landReject(7))
+
+		// Тик входит в замер пары и блокируется; останов во время замера —
+		// применение тика видит снятые записи (стоп не ждёт зависших замеров).
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.avScanLandTick(stop)
+		}()
+		select {
+		case <-bs.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не вошёл в замер пары за 3s")
+		}
+		p.avScan.stopLanding()
+		close(bs.release)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("тик не завершился за 3s после останова")
+		}
+		landWaitWG(t, p, "останов во время замера пары")
+		landAssertSilent(t, p, hook, "останов во время замера пары")
+		if landPairHold(p, 7) {
+			t.Errorf("после останова пара не снята с реестра")
+		}
+	})
+}
+
+// TestAVScanPairNoSyncIOOnAnswerPath — спека «Проверка вне пути ответа»
+// (итерация 6, инвариант I1): между монолитом и отвергнутой джобой
+// STANDARD-запросов нет (noteAVScan без I/O — проверка пути пары только
+// тиком цикла наблюдения, вне пула FETCH); один тик даёт ровно один
+// STANDARD-запрос и фиксирует событие.
+func TestAVScanPairNoSyncIOOnAnswerPath(t *testing.T) {
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	path := localJoin(p.root, "pair-noio.bin")
+	wholeFileStoreSet(store, path, 0)
+	t.Cleanup(p.avScan.stopLanding)
+	p.noteAVScan(landMono(7, 1<<20, path))
+	base := standardOfCallsSnapshot(store)
+
+	p.noteAVScan(landReject(7))
+	if got := standardOfCallsSnapshot(store); got != base {
+		t.Fatalf("STANDARD-запросов на пути ответа (монолит → отвергнутая джоба) = %d, ожидается %d", got, base)
+	}
+	if !landPairHold(p, 7) {
+		t.Fatal("пара не в реестре ожидания подтверждения")
+	}
+
+	landTickDone(t, p, fc)
+	if got := standardOfCallsSnapshot(store); got != base+1 {
+		t.Errorf("STANDARD-запросов после тика = %d, ожидается %d (запрос пути — только тик)", got, base+1)
+	}
+	if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+		t.Fatalf("после тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+	}
 }

@@ -1162,6 +1162,224 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, provider.go, cmd не меняются.
   5, задача 9.7 — `on_disk=0 elapsed=30s`: замер тика решения успешен, текст
   не меняется), полный S11 (задача 9.8; код HRESULT отмены — в отчёт, O12).
 
+## Group 13. Итерация 6 — файл исчез до отвергнутой джобы: основа A
+
+Основание: находка S12p-2 (Integration #2, сессия int2i, 2026-12-19
+22:34:30–22:34:32, сборка v5 линии
+`1.5.0+20261219.64b58a1c` — включает итерацию 5 `e4c13966`; замена
+бинарника перед сеансом 22:14 объявлена), Defender исключён; журналы
+`serve-int2i.log.err`, `integration-2-results.md`, FileID 121887): правка
+холодного 256 МиБ, монолит отвечен в 22:34:30.550, через 0,84 с редактор
+закрыт и файл удалён (`ACK_DELETE status=0x0` в 22:34:31.854); задача «весь
+файл» стартовала, её явные джобы платформа отвергла — три с `CfExecute: HRESULT
+0x8007018e` без CANCEL_FETCH_DATA, две с `status=0xc0000034`; `FETCH_WHOLE_FILE
+… result=err waited=1251ms dur=157ms` (`CfHydratePlaceholder: HRESULT
+0x80070185`); в 22:34:31.963 детектор зафиксировал ЛОЖНОЕ событие основы A —
+`FETCH_AV_STALL … timeout_off=134221824 timeout_len=44736512 elapsed=1s
+on_disk=-1 events=1 files=1
+basis=whole-file-fetch-answered-then-request-timeout` и маркер `[progress]
+av-stall: events=1 files=1`: пользователь сам удалил файл, а приложение
+увидело «AV stall» (третья проверка S11 «status → none» — FAIL на остаточных
+счётчиках).
+
+Корень по коду (pkg/cfprovider/avstall.go, HEAD с итерацией 5): ветка основы A
+— `noteAVScan`, `case avScanStall` (:492-510) — фиксирует событие сразу, без
+проверки, существует ли ещё файл по пути снимка; проверка есть только у основ
+B (тик, итерация 4) и C (хук, итерация 5). Хук C двухфазный и в этой трассе
+следа не оставил: к его повторной проверке `w.land[fileID] == ptr`
+(:837-840) ветка пары уже сняла `land` (:499), либо он пришёл после
+классификации — тихий выход по `!ok`. Вторая половина пары — явные сеансные
+джобы задачи «весь файл»: `avScanClassify` (:157-161) ограничивает флагами
+только первую половину; `c.cancelled` ложен (CANCEL_FETCH_DATA до джоб не
+дошёл), NT-статус не отличает (`0xc0000185` — как у истинной пары).
+Подробности, решения D27–D30 и риски R27–R31 — design.md «Итерация 6».
+Меняются только pkg/cfprovider/avstall.go и существующие тестовые файлы
+(pkg/cfprovider/avstall_land_test.go, pkg/cfprovider/avstall_test.go);
+pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
+меняются. Порядок захватов прежний (только `mu`; эмиссия — `stateMu` → `mu`).
+Классификатор `avScanClassify`, хук C, текст записи `FETCH_AV_STALL`, маркер,
+`status` и файл состояния не меняются; новых констант и маркеров нет.
+Комментарии — на русском, фигурные скобки всегда.
+
+- [x] 13.1 Код — pkg/cfprovider/avstall.go (эскизы целиком — design.md
+      «Итерация 6», «Код итерации 6»; решения D27–D30):
+  - тип `avScanPair` (`rec avScanStallRecord`, `seenAt time.Time`, `noted
+    bool`) и поле `pair map[uint64]*avScanPair` в `avScanWatch`;
+    `newAVScanWatch` инициализирует `pair` (единственный литерал
+    `avScanWatch{...}` — внутри конструктора, avstall.go:385; вызов —
+    provider.go:476);
+  - `noteAVScan`, `case avScanStall`: `delete(w.seen)`, `delete(w.land)` — как
+    прежде; запись `avScanStallRecord` строится здесь (`elapsed` — от ответа
+    монолита до отвергнутой джобы, `onDisk=-1`, `events`/`files` не заполнены);
+    `seen.fsPath == ""` — защитная ветка: учёт и эмиссия сразу, как прежде;
+    иначе — `w.pair[fileID] = &avScanPair{rec: rec, seenAt: seenAt}` (повторная
+    пара заменяет ожидающую) и `ensureAVScanLandLoopLocked()`; на этом пути нет
+    ни `accountStallLocked`, ни `emitAVScanStall`, ни I/O;
+  - `avScanLandTick`: условие выхода — `len(w.land) == 0 && len(w.pair) == 0`;
+    снимок пар — под тем же захватом `mu`, после снимка посадки; замеры пар —
+    после замеров посадки, вне мьютекса, через `p.avScanMeasureOf`, с
+    проверкой `stop` перед каждым замером (D25); применение — после применения
+    посадки, под `mu`, с повторной проверкой `w.pair[id] == ptr`;
+    `avScanFilePresent` — снять пару, `seen` и `land`, учёт, эмиссия
+    сохранённой записи; `avScanFileGone`/`avScanFileReplaced` — снять пару,
+    Debug подавления; `avScanFileUnknown` — пара живёт, Debug `deferred` один
+    раз на пару (`noted`), по истечении `AVScanPairWindow` от `seenAt` — снять,
+    Debug `dropped`; `applied++` — по-прежнему последний шаг тика;
+  - Debug-записи (после снятия `mu`; без имени `FETCH_AV_STALL` и префикса
+    `[progress]` — их ищут гейты):
+    `av-stall: request timeout pair, event suppressed fileID=%d
+    reason=path-gone timeout_off=%d timeout_len=%d err=%v`,
+    `av-stall: request timeout pair, event suppressed fileID=%d
+    reason=file-replaced timeout_off=%d timeout_len=%d`,
+    `av-stall: request timeout pair, event deferred fileID=%d
+    timeout_off=%d timeout_len=%d err=%v`,
+    `av-stall: request timeout pair, event dropped fileID=%d
+    reason=unconfirmed timeout_off=%d timeout_len=%d err=%v`;
+  - `stopLanding` и `reset`: `w.pair = make(map[uint64]*avScanPair)` рядом с
+    очисткой `land`;
+  - комментарии: заголовок файла (правило «файл наблюдения на месте» — для
+    всех трёх основ), `noteAVScan`, `avScanLandTick`, `stopLanding`.
+  Неотделимо: реестр `pair` и перезапуск цикла (D28/D30) — без них
+  подтверждению негде храниться либо оно не наступает. Отделимо (сверх
+  запроса, design.md «Что добавлено сверх запрошенного объёма»): защитная
+  ветка «снимок без пути», срок жизни пары, ключи `timeout_off`/`timeout_len`
+  в Debug-записях. Файлы: pkg/cfprovider/avstall.go. Проверка: BUILD, VET,
+  BUILD-T, VET-T, DET. Выполнено 2026-12-20 (плюс раунд ревью — 13.7).
+- [x] 13.2 Тесты (красный-до → зелёный-после; до 13.1 красные все, кроме
+      подтестов, помеченных контрольными; таблицы — design.md «Тесты
+      итерации 6»):
+  - pkg/cfprovider/avstall_land_test.go, новые (часы — `fakeClock`; помощник
+    `landPairHold(p, fileID) bool` — пара числится в реестре под `mu`):
+    `TestAVScanPairFileGone` — «файл удалён до отвергнутой джобы» (репродукция
+    S12p-2: путь удалён из хранилища между монолитом и джобой; сразу events=0,
+    `land` снят, пара в реестре; тик — событий, Warn и маркера нет, Debug
+    `… event suppressed fileID=7 reason=path-gone timeout_off=65536
+    timeout_len=4096` ровно одна, реестр пар пуст), «по пути другой
+    плейсхолдер», «файл на месте» (контроль: `elapsed=2s` при тике на третьей
+    секунде), «проверка не дала ответа» (deferred одна, событие после
+    восстановления пути), «проверка упёрлась в потолок»
+    (`landBlockingPathStore`, `p.stateQueryTimeout = 50ms`, `err=cfprovider:
+    state query timed out`), «окно пары истекло в ожидании», «явная сеансная
+    джоба — вторая половина пары», «снимок без пути», «наблюдение снято тиком
+    до джобы» (цикл перезапущен), «повторный монолит до подтверждения»
+    (контроль), «повторная пара заменяет ожидающую»;
+    `TestAVScanPairOneRequirementOneEvent` — «хук C: пути нет, затем
+    отвергнутая джоба», «хук C после классификации пары» (контроль), «хук C до
+    отвергнутой джобы» (контроль), «запись заменена во время замера пары»;
+    `TestAVScanPairStopNoEmission` — «останов при ожидающей паре» (с подтестом
+    `reset`), «останов во время замера пары»;
+    `TestAVScanPairNoSyncIOOnAnswerPath` — `standardOfCalls` не растёт между
+    монолитом и отвергнутой джобой, растёт ровно на 1 после тика;
+  - существующие (ожидания конечного состояния без изменений; меняется время
+    проверки — событие A после тика — и подготовка пути): адаптировать
+    `TestAVScanLandOneRequirementOneEvent` («пара, затем тики без события»),
+    `TestAVScanLandWatchLimit`, `TestAVScanLandLatePairAfterStopNoEvent`,
+    `TestServeFetchJobNotifiesAVScan` (avstall_test.go);
+    `TestAVScanLandConcurrent` — ожидается без правки ожиданий (обновить
+    комментарий); `TestAVScanEmissionDedup` — без правок (`avMono` без пути —
+    защитная ветка).
+  Красный-до: `landPairHold` не компилируется; сценарии «события нет» красные
+  по Warn `FETCH_AV_STALL` основы A и маркеру; адаптируемые тесты красные по
+  «events=0 до тика». Зелёный-после: DET, RACE ×10, TEST; мутации M1–M14
+  (design.md) — каждая краснит указанный тест; `mutate_test_job_number` у
+  файлов прежние (62, 28). Выполнено 2026-12-20 (плюс раунд ревью — 13.7).
+- [x] 13.3 Runbook — docs/en/deployment/agio-drive-antivirus-exclusion.md:
+      пункт раздела Limits дословно по design.md «Runbook итерации 6», после
+      пункта итерации 5. Файл правится и change'ом fix-cfapi-whole-file-resume
+      (пункт Limits продолжения) — правка отдельным коммитом, при конфликте
+      сохранить оба пункта (R31). Проверка: `grep -n "request timeout pair"
+      docs/en/deployment/agio-drive-antivirus-exclusion.md` — непусто; новых
+      маркеров `[progress]` нет. Выполнено 2026-12-20.
+- [x] 13.4 Сверить дельту спеки, proposal.md и design.md с кодом после
+      13.1–13.3: имена (`avScanPair`, `avScanWatch.pair`), дословные тексты
+      Debug-записей, сценарий «Проверка пары зависла». Проверка: `openspec
+      validate fix-cfapi-av-scan-stall --strict` (лимит валидатора — 500
+      символов на текст требования: «Детектор AV-stall распознаёт паттерн по
+      данным фильтра» — около 483, новое «Событие пары подтверждается наличием
+      файла» — около 456; при превышении — сжимать текст, не сценарии).
+      Выполнено 2026-12-20 (validate — valid, см. 13.7).
+- [ ] 13.5 **S12p (редакция итерации 6, строгий) — файл удалён после ответа
+      монолита, явные джобы задачи отвергнуты: события нет**
+  (сценарии «Файл удалён до отвергнутой джобы», «Проверка пары зависла»;
+  Verified-by спеки). Оркестратор, стенд Windows 26300, Defender исключён,
+  финальная сборка линии с итерацией 6 (без тега), serve `--verbose`, СВЕЖИЙ
+  serve (счётчики с нуля). Замена бинарника и рестарт движка — только по
+  объявлению.
+  Сценарий — как проба 22:34:30 на сборке с итерацией 5: правка холодного
+  256 МиБ (Open RW → запись); дождаться ответа монолита (`FETCH_JOB
+  fileID=<FileID> … phase=completed`); убить редактор и удалить файл через
+  0,5–1,0 с после ответа (допущение O21: к старту явных джоб в +1,25 с
+  удаление ещё не подтверждено — `ACK_DELETE` позже); наблюдать ≥ 90 с после
+  `FETCH_WHOLE_FILE … result=err`.
+  PASS (строгий): (1) сценарий S12p-2 воспроизведён — в журнале есть
+  отвергнутая явная джоба того FileID (`FETCH_JOB fileID=<FileID> …
+  explicit=1 … phase=failed … hresult=0x8007018e`) и Debug-запись пары
+  (`av-stall: request timeout pair,`); (2) ни одной записи `FETCH_AV_STALL`
+  любой основы и ни одного `[progress] av-stall:`; `clouddrive status` →
+  последняя строка `AV stall:   none`; (3) Debug-запись подавления пары ровно
+  одна: `av-stall: request timeout pair, event suppressed fileID=<FileID>
+  reason=path-gone timeout_off=<…> timeout_len=<…> err=<текст>` (ожидается)
+  либо `… reason=file-replaced …`; допускается пара «`av-stall: request
+  timeout pair, event deferred fileID=<FileID> … err=<…>` + одна запись
+  suppressed» — проверка упёрлась в pending-delete дольше потолка 3 с;
+  допускается не более одной записи хука C `av-stall: whole-file hydration
+  failed, event suppressed fileID=<FileID> reason=path-gone
+  hresult=0x80070185 err=<…>` (хук C успел до классификации пары — гонка);
+  тексты `err=` в отчёт; (4) по FileID нет записи `event dropped` и нет
+  второй записи suppressed; (5) форматы `FETCH_JOB`, `FETCH_WHOLE_FILE`,
+  `HYDRATE_SUMMARY` прежние.
+  FAIL: любая запись `FETCH_AV_STALL` или маркер; `status` ≠ `none`;
+  `av-stall: request timeout pair, event dropped`.
+  Не засчитывается (повторить, сдвигая момент удаления к +0,8 с): отвергнутых
+  джоб нет — удаление завершилось до старта явных джоб (`FETCH_WHOLE_FILE …
+  dur=0ms`, как в PASS-прогоне S12p 20:57) либо записи `result=err` нет (как
+  `delwatch`) — сценарий S12p-2 не воспроизведён.
+  Красный-до — записан: тот же сценарий на сборке с итерацией 5, 19.12
+  22:34:31 (`serve-int2i.log.err` :10939–10940): Warn `FETCH_AV_STALL …
+  basis=whole-file-fetch-answered-then-request-timeout` и маркер.
+  Контроль истинной пары на живом файле — юнит-тесты 13.2 («файл на месте»);
+  детектор не онемел — S10 на тест-сборке `nowholefile` (задача 9.7).
+- [ ] 13.6 **Регрессия на сборках с итерацией 6** (критерии без изменений):
+      S12p — базовый сценарий итерации 5 (удаление сразу после ответа,
+      задача 12.5), S12a/S12b (задача 11.5), S12c ≡ S10 (тест-сборка
+      `nowholefile` с итерацией 6, задача 9.7 — `on_disk=0 elapsed=30s`: замер
+      тика решения успешен, текст не меняется), S1/S2 (в редакции групп 8–11:
+      S1-noV2/S2-noV2 на тест-сборке, S1V/S2V на финальной — по назначению
+      оркестратора), полный S11 — 3/3 (задача 9.8) на СВЕЖЕМ serve (остаточные
+      счётчики события S12p-2 дают третью проверку «status → none» FAIL).
+      Если критерий гейта называет время появления события пары — не позднее
+      двух тиков после терминала отвергнутой джобы (R30).
+- [x] 13.7 Раунд ревью итерации 6 (2026-12-20, minor ревьюера — снятие
+      ожидающей пары при событиях основ B/C): инвариант I2 в полном виде —
+      событие по любой основе снимает ВСЕ ожидания того же `FileID`, включая
+      ожидающую пару, поставленную повторным монолитом до подтверждения
+      (предусловие ревью). pkg/cfprovider/avstall.go — `delete(w.pair, …)` в
+      трёх местах учёта события: `case avScanLandStall` (основа B,
+      `avScanLandTick`), Present-ветка хука C (`noteAVScanHydrateFailed`),
+      защитная ветка «снимок без пути» основы A (`noteAVScan` — найдено при
+      проверке симметрии: без снятия старая пара того же `FileID`
+      подтверждалась бы тиком вторым событием); подтверждение пары в тике
+      снимало все три реестра и прежде. Комментарии синхронизированы
+      (заголовок — инвариант I2, `avScanLandTick`, ветки учёта).
+      pkg/cfprovider/avstall_land_test.go: подтесты
+      `TestAVScanPairOneRequirementOneEvent` «событие C до подтверждения
+      пары» (порядок C → A: повторный монолит → событие C → тик) и «основы B
+      и пары за один тик» (порядок B + A: повторный монолит → два тика с
+      отказами замеров посадки и проверок пары (`event deferred` одна) →
+      прыжок часов на `AVScanLandGrace` → тик с успешным замером посадки и
+      успешной проверкой пары); красный-до без `delete(w.pair)` —
+      оба `events=2 files=1`, зелёный-после — `events=1 files=1`;
+      комментарий `TestAVScanLandLatePairAfterStopNoEvent` приведён к
+      итерации 6 (основа A завязана на цикл наблюдения). design.md: таблица
+      порядков (+2 строки, правило снятия пары), «Тесты итерации 6»
+      (ячейки «снимок без пути», «повторный монолит до подтверждения», +2
+      строки подтестов), мутации (M2, M15–M17), инварианты I2/I3.
+      Ограничения: тексты/уровни диагностических записей и
+      `mutate_test_job_number` не менялись. Проверка: BUILD `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .`, VET `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/` и `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/`, DET `AVScan` (все PASS),
+      RACE ×3 (DATA RACE = 0), TEST `./pkg/cfprovider/ ./pkg/cfapi/`,
+      gofmt (LF-копии — пусто), golangci-lint `--new-from-rev=HEAD` (0
+      issues), `openspec validate fix-cfapi-av-scan-stall --strict` (valid).
+
 ## Definition of Done
 
 - [x] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
@@ -1206,3 +1424,4 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, provider.go, cmd не меняются.
   -c "errStateQueryTimeout"` — 2; Debug-записи без `FETCH_AV_STALL` /
   `[progress]` — 0; `grep -n "os.IsNotExist"` — пусто; красный-до — задача
   12.2; S12p, S12a/S12b/S12c и полный S11 — задачи 12.5, 12.6.
+- [ ] Итерация 6 (группа 13): `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'AVScan' -count=1 ./pkg/cfprovider/` — зелёные (включая `TestAVScanPairFileGone`, `TestAVScanPairOneRequirementOneEvent`, `TestAVScanPairStopNoEmission`, `TestAVScanPairNoSyncIOOnAnswerPath`); `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/...` и `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...` — без замечаний; `grep -c "p.store.StandardInfoOf" pkg/cfprovider/avstall.go` — ровно 1 (подтверждение пары — в тике через `avScanMeasureOf`, не на воркере FETCH); `grep -c "avScanClassifyFile" pkg/cfprovider/avstall.go` — не менее 5 (определение, хук C, тик посадки, тик пар); `grep -c "w.accountStallLocked(" pkg/cfprovider/avstall.go` — ровно 4 вызова (хук C, тик посадки, ветка «снимок без пути», тик пар); `grep -n "request timeout pair" pkg/cfprovider/avstall.go | grep -c "FETCH_AV_STALL\|\[progress\]"` — 0 (Debug-записи не несут имён, по которым гейты ищут событие); `grep -n "avScanClassify(" pkg/cfprovider/avstall.go` — определение и вызов в `noteAVScan`; тело классификатора без изменений по диффу задачи 13.1; `grep -n "avScanWatch{" -r pkg/` — только конструктор `newAVScanWatch`; тесты 13.2 показаны красными до 13.1 (кроме подтестов, помеченных контрольными); стенд-гейт S12p в редакции итерации 6 (задача 13.5), регрессия S12a/S12b, S10, S1/S2 и полный S11 (задача 13.6) пройдены.
