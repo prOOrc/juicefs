@@ -18,21 +18,28 @@
  */
 
 // Детектор AV-stall (change fix-cfapi-av-scan-stall, design.md «Детектор
-// AV-stall», «Итерация 2», «Итерация 3», «Итерация 4», «Итерация 5»):
-// распознавание неудовлетворённого требования платформы «весь файл» по
-// данным фильтра — не зависит от антивируса (воспроизводится и при
-// исключённом Defender). Событие — по одной из ТРЁХ основ (basis=): (A) пара
-// джоб одного файла — FETCH_DATA «весь файл» (RequiredOffset == 0,
+// AV-stall», «Итерация 2», «Итерация 3», «Итерация 4», «Итерация 5»,
+// «Итерация 6»): распознавание неудовлетворённого требования платформы
+// «весь файл» по данным фильтра — не зависит от антивируса (воспроизводится
+// и при исключённом Defender). Событие — по одной из ТРЁХ основ (basis=):
+// (A) пара джоб одного файла — FETCH_DATA «весь файл» (RequiredOffset == 0,
 // RequiredLength == FileSize), успешный whole-file запрос, не explicit, вне
 // сеанса явной гидратации; затем в течение AVScanPairWindow другая джоба
 // того же файла отвергнута CfExecute с 0x8007018e без предшествовавшего
-// CANCEL_FETCH_DATA; (B) нет посадки данных — после успешного монолитного
-// ответа файл ставится под наблюдение посадки (цикл AVScanLandPoll замеряет
-// OnDiskDataSize), и если за AVScanLandGrace ни роста посадки, ни успешной
-// explicit-джобы того же файла — событие (не позднее AVScanLandGrace +
-// AVScanLandPoll); событие — только по успешному замеру тика решения
-// (итерация 4): отказ замера — не доказательство «посадки нет», а «пути нет»
-// (файл удалён или перемещён) снимает наблюдение без события;
+// CANCEL_FETCH_DATA; событие пары фиксирует не воркер FETCH, а цикл
+// наблюдения — после проверки по пути из снимка монолита, что плейсхолдер
+// файла на месте (итерация 6, D27 — то же правило «файл наблюдения на
+// месте», что у основ B и C): удалённый, перемещённый или заменённый файл —
+// пара снята без события; проверка не дала определённого ответа — пара ждёт
+// следующего замера не дольше AVScanPairWindow от ответа монолита; снимок
+// монолита без пути — событие без подтверждения; (B) нет посадки данных —
+// после успешного монолитного ответа файл ставится под наблюдение посадки
+// (цикл AVScanLandPoll замеряет OnDiskDataSize), и если за AVScanLandGrace
+// ни роста посадки, ни успешной explicit-джобы того же файла — событие
+// (не позднее AVScanLandGrace + AVScanLandPoll); событие — только по
+// успешному замеру тика решения (итерация 4): отказ замера — не
+// доказательство «посадки нет», а «пути нет» (файл удалён или перемещён)
+// снимает наблюдение без события;
 // (C) неудачная гидратация требования — FETCH_WHOLE_FILE … result=err того
 // же файла при живом наблюдении, но только когда файл наблюдения на месте
 // (итерация 5): свежая проверка пути снимка монолита (STANDARD-запрос с
@@ -42,21 +49,23 @@
 // (Debug-запись). Отмена гидратации потребителем или другим процессом —
 // не событие: чистый предикат avScanHydrateAborted по таблице
 // avScanHydrateAbortCodes, Debug-запись. Событие по любой основе снимает
-// ожидания того же файла по остальным основам — одно требование платформы
-// даёт не более одного события. Движок видит только диапазон запроса ядра
+// все ожидания того же файла — половину пары (seen), наблюдение посадки
+// (land) и ожидающую пару основы A (событие B или C снимает и её;
+// инвариант I2) — одно требование платформы даёт не более одного события
+// при любом порядке основ. Движок видит только диапазон запроса ядра
 // и размер данных на диске (whole-file запросы приходят и от mmap-секций) —
 // Warn-запись FETCH_AV_STALL говорит это прямо (basis=/note=).
 //
 // Наблюдение, не вмешательство (инвариант I1): точки встраивания —
 // serveFetchJob строит avScanCandidateOf после lookup сеанса и вызывает
 // noteAVScan после построения term; статус ответа, данные и бюджеты
-// FETCH_DATA не меняются; замеры посадки — только в цикле наблюдения
-// (одна горутина на провайдера, вне пула FETCH и вне пути ответа). Эмиссия
-// дедуплицирована (Warn и маркер — не чаще AVScanWarnInterval; инвариант
-// I4), счётчики events/files учитывают каждое событие и пишутся в файл
-// состояния <state-dir>/av-stall.txt (одна JSON-строка, tmp + rename) при
-// старте serve (нули) и на каждом событии. Часы — p.clock (injectable, как
-// markSelfEvent).
+// FETCH_DATA не меняются; замеры посадки и проверка наличия файла пары —
+// только в цикле наблюдения (одна горутина на провайдера, вне пула FETCH
+// и вне пути ответа). Эмиссия дедуплицирована (Warn и маркер — не чаще
+// AVScanWarnInterval; инвариант I4), счётчики events/files учитывают каждое
+// событие и пишутся в файл состояния <state-dir>/av-stall.txt (одна
+// JSON-строка, tmp + rename) при старте serve (нули) и на каждом событии.
+// Часы — p.clock (injectable, как markSelfEvent).
 package cfprovider
 
 import (
@@ -137,6 +146,17 @@ type avScanSeen struct {
 	length   int64
 	fsPath   string
 	fileSize int64
+}
+
+// avScanPair — пара основы A, ожидающая подтверждения (итерация 6, D27):
+// классификатор распознал «монолит отвечен → джоба того же файла отвергнута
+// фильтром без отмены», но событие ещё не зафиксировано: до учёта цикл
+// наблюдения проверяет по пути из снимка монолита, что плейсхолдер этого
+// файла на месте (то же правило, что у хука C — avScanClassifyFile).
+type avScanPair struct {
+	rec    avScanStallRecord // запись события: всё, кроме events/files — их заполняет учёт при эмиссии
+	seenAt time.Time         // момент ответа монолита: срок жизни пары — AVScanPairWindow от него
+	noted  bool              // Debug-запись «event deferred» по этой паре уже была
 }
 
 // avScanClass — классификация джобы классификатором (design.md).
@@ -370,6 +390,7 @@ type avScanWatch struct {
 	stateMu   sync.Mutex
 	seen      map[uint64]avScanSeen
 	land      map[uint64]*avScanLand // файлы под наблюдением посадки (итерация 3)
+	pair      map[uint64]*avScanPair // пары основы A, ожидающие подтверждения (итерация 6)
 	landStop  chan struct{}          // остановка цикла наблюдения; nil — цикл не запущен
 	landHalt  bool                   // остановлено stopLanding: постановки наблюдения запрещены до reset (Start)
 	events    int64
@@ -385,6 +406,7 @@ func newAVScanWatch() *avScanWatch {
 	return &avScanWatch{
 		seen:  make(map[uint64]avScanSeen),
 		land:  make(map[uint64]*avScanLand),
+		pair:  make(map[uint64]*avScanPair),
 		files: make(map[uint64]bool),
 	}
 }
@@ -462,10 +484,13 @@ func (p *Provider) noteAVScan(av avScanCandidate) {
 	w.mu.Lock()
 	// Ранний выход по останову (ревью итерации 3): landHalt держится до
 	// reset() при следующем Start — детектор не фиксирует ничего ни по
-	// одной основе, до любой записи в seen/land и учёта. Основа A не
-	// завязана на цикл наблюдения, поэтому без этого выхода поздняя пара
+	// одной основе, до любой записи в seen/land/pair и учёта. Основы B и C
+	// и подтверждение пары A (итерация 6) завязаны на цикл наблюдения, и
+	// постановки после останова запрещены: без этого выхода поздняя пара
 	// (монолит + отвергнутая джоба) воркеров, дорабатывающих in-flight
-	// джобы после Stop, давала бы событие после останова serve.
+	// джобы после Stop, ставила бы пару и перезапускала цикл с p.wg.Add —
+	// awaitWorkers ждал бы горутину весь stopWait (ложный Warn о срыве
+	// потолка), а подтверждение шло бы уже после останова serve.
 	if w.landHalt {
 		w.mu.Unlock()
 		return
@@ -490,24 +515,43 @@ func (p *Provider) noteAVScan(av avScanCandidate) {
 		}
 		w.mu.Unlock()
 	case avScanStall:
-		// Основа A: после успешного монолита отвергнутая джоба того же
+		// Основа A: после успешного монолита отвергнута джоба того же
 		// файла. Одно требование — одно событие (инвариант I2): ожидания
-		// того же файла по всем основам сняты до учёта; on_disk=-1 — у
-		// пары замеров посадки нет (design.md «Формат записи»).
+		// того же файла сняты до учёта — первая половина пары израсходована,
+		// наблюдение посадки снято (решение по требованию — за парой).
+		// on_disk=-1 — у пары замеров посадки нет (design.md «Формат
+		// записи»).
+		// Итерация 6, D27: событие фиксирует не воркер FETCH, а цикл
+		// наблюдения — после проверки, что файл снимка на месте (S12p-2:
+		// файл удалён, а явные джобы задачи «весь файл» платформа отвергла
+		// тем же кодом — без CANCEL_FETCH_DATA). Проверка —
+		// STANDARD-запрос, поэтому только в тике, не здесь (инвариант I1).
 		elapsed := now.Sub(seenAt)
 		delete(w.seen, av.fileID)
 		delete(w.land, av.fileID)
-		state, emit := w.accountStallLocked(av.fileID, now)
-		// Warn строится из снимка монолита (ревью итерации 2, п. 1):
-		// у отвергнутой ranged-джобы путь и размер не читаются — путь
-		// и размер файла несёт avScanSeen первой половины пары
-		// (инвариант I3: путь файла — только в записи).
+		// Warn строится из снимка монолита (ревью итерации 2, п. 1;
+		// инвариант I3: путь файла — только в записи).
 		rec := avScanStallRecord{fileID: av.fileID, fsPath: seen.fsPath, size: seen.fileSize,
 			monolithLen: seen.length, timeoutOff: av.off, timeoutLen: av.leng, onDisk: -1,
-			elapsed: elapsed, events: state.Events, files: state.Files,
-			basis: avScanBasisPair, note: avScanNotePair, root: p.root}
+			elapsed: elapsed, basis: avScanBasisPair, note: avScanNotePair, root: p.root}
+		if seen.fsPath == "" {
+			// Снимка пути нет — подтвердить нечего: событие без проверки
+			// (файл не доказано исчез — честнее события, чем молчания, D22).
+			// Инвариант I2 и здесь полный: ожидающая пара того же FileID
+			// (от монолита с путём, заменённого этим) снята — тик её не
+			// подтвердит вторым событием.
+			delete(w.pair, av.fileID)
+			state, emit := w.accountStallLocked(av.fileID, now)
+			rec.events, rec.files = state.Events, state.Files
+			w.mu.Unlock()
+			p.emitAVScanStall(rec, emit)
+			return
+		}
+		// Повторная пара того же FileID до подтверждения заменяет ожидающую
+		// (новое требование — новая пара).
+		w.pair[av.fileID] = &avScanPair{rec: rec, seenAt: seenAt}
+		p.ensureAVScanLandLoopLocked() // цикл мог выйти: наблюдение снято тиком до джобы
 		w.mu.Unlock()
-		p.emitAVScanStall(rec, emit)
 	default:
 		// Итерация 3: успешная explicit-джоба файла под наблюдением —
 		// признак прогресса посадки (гидратация требования идёт: задача
@@ -631,13 +675,19 @@ func (p *Provider) avScanLandLoop(stop <-chan struct{}) {
 // решения (итерация 4, D18); «пути нет» (avScanPathGone) снимает наблюдение
 // без события (D17), по пути плейсхолдер с иной FileIdentity — тоже
 // (итерация 5, D22, Debug «file replaced»), первая на наблюдение запись
-// отказа иного рода — Debug (D19). Останов (stop) между замерами — выход
-// без применения: Stop не ждёт зависших замеров. false — реестр пуст (цикл
-// завершается, landStop сбрасывается).
+// отказа иного рода — Debug (D19). Пары основы A (итерация 6, D27/D30) идут
+// тем же порядком после посадки: снимок пар под тем же захватом mu, замеры
+// после замеров посадки с той же проверкой останова между ними (D25),
+// применение после применения посадки с повторной проверкой записи;
+// подтверждённая пара и событие B снимают все ожидания того же файла —
+// seen, land и ожидающую пару (инвариант I2).
+// Останов (stop) между замерами — выход без применения: Stop не ждёт
+// зависших замеров. false — оба реестра пусты (цикл завершается, landStop
+// сбрасывается).
 func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	w := p.avScan
 	w.mu.Lock()
-	if len(w.land) == 0 {
+	if len(w.land) == 0 && len(w.pair) == 0 { // итерация 6: цикл жив, пока есть пара без подтверждения
 		if w.landStop == stop {
 			w.landStop = nil
 		}
@@ -662,6 +712,20 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		pr.sample.sinceProg = now.Sub(l.lastProgress)
 		pr.sample.age = now.Sub(l.seen.at)
 		probes = append(probes, pr)
+	}
+	// Снимок пар основы A — под тем же захватом mu (итерация 6, D30); путь
+	// проверки — из записи события пары (инвариант I3).
+	type pairProbe struct {
+		id            uint64
+		ptr           *avScanPair
+		fsPath        string
+		info          *cfapi.CFPlaceholderStandardInfo
+		isPlaceholder bool
+		err           error
+	}
+	pairs := make([]pairProbe, 0, len(w.pair))
+	for id, pr := range w.pair {
+		pairs = append(pairs, pairProbe{id: id, ptr: pr, fsPath: pr.rec.fsPath})
 	}
 	w.mu.Unlock()
 	for i := range probes {
@@ -696,10 +760,24 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 			pr.sample.onDisk = info.OnDiskDataSize // не плейсхолдер — размер не читается
 		}
 	}
+	// Пары основы A — после посадки: тот же потолок (D24) и та же проверка
+	// останова между замерами (D25); avScanMeasureOf остаётся единственным
+	// вызовом STANDARD-запроса в файле, вне мьютекса и вне пула FETCH
+	// (инвариант I1).
+	for i := range pairs {
+		select {
+		case <-stop:
+			return true
+		default:
+		}
+		pp := &pairs[i]
+		pp.info, pp.isPlaceholder, pp.err = p.avScanMeasureOf(pp.fsPath)
+	}
 	w.mu.Lock()
 	now = p.clock.Now() // свежий снимок времени: замеры за пределами мьютекса могли идти долго
 	var emissions []avScanEmission
-	var dropped, replaced, failed []*probe // Debug-записи снятия и первого отказа замера — после снятия mu
+	var dropped, replaced, failed []*probe                                 // Debug-записи снятия и первого отказа замера — после снятия mu
+	var pairGone, pairReplaced, pairDeferred, pairUnconfirmed []*pairProbe // подавления и отложения пар — после снятия mu (итерация 6)
 	for i := range probes {
 		pr := &probes[i]
 		l, ok := w.land[pr.id]
@@ -739,15 +817,61 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		case avScanLandStall:
 			// Основа B (design.md «Основы события»): замер этого тика успешен,
 			// прогресса нет дольше льготы. Одно требование — одно событие (I2) —
-			// ожидания того же файла сняты до учёта.
+			// ожидания того же файла сняты до учёта, включая ожидающую пару
+			// основы A (повторный монолит до её подтверждения): событие по
+			// любой основе снимает все ожидания того же FileID.
 			rec := avScanStallRecord{fileID: pr.id, fsPath: l.seen.fsPath, size: l.seen.fileSize,
 				monolithLen: l.seen.length, timeoutOff: -1, timeoutLen: -1, onDisk: l.onDisk,
 				elapsed: now.Sub(l.seen.at), basis: avScanBasisNoLanding, note: avScanNoteNoLanding, root: p.root}
 			delete(w.land, pr.id)
 			delete(w.seen, pr.id)
+			delete(w.pair, pr.id)
 			state, emit := w.accountStallLocked(pr.id, now)
 			rec.events, rec.files = state.Events, state.Files
 			emissions = append(emissions, avScanEmission{rec: rec, emit: emit})
+		}
+	}
+	// Пары основы A — после применения посадки (итерация 6, D30): с
+	// повторной проверкой, что пара не снята (Stop/reset) и не заменена
+	// повторной парой во время замера.
+	for i := range pairs {
+		pp := &pairs[i]
+		pr, ok := w.pair[pp.id]
+		if !ok || pr != pp.ptr {
+			continue // снято (Stop/reset) или заменено повторной парой во время замера
+		}
+		fileState := avScanClassifyFile(pp.info, pp.isPlaceholder, pp.err, pp.id)
+		switch fileState {
+		case avScanFilePresent:
+			// Файл наблюдения на месте — основа A фиксируется. Одно
+			// требование — одно событие (I2): ожидания того же файла сняты
+			// классификацией пары; подтверждение снимает и те, что
+			// поставлены повторным монолитом до подтверждения.
+			delete(w.pair, pp.id)
+			delete(w.seen, pp.id)
+			delete(w.land, pp.id)
+			state, emit := w.accountStallLocked(pp.id, now)
+			pr.rec.events, pr.rec.files = state.Events, state.Files
+			emissions = append(emissions, avScanEmission{rec: pr.rec, emit: emit})
+		case avScanFileGone, avScanFileReplaced:
+			// Файл удалён, перемещён или заменён другой записью: событие по
+			// нему ничего не говорит пользователю — снять без события (I2).
+			delete(w.pair, pp.id)
+			if fileState == avScanFileGone {
+				pairGone = append(pairGone, pp)
+			} else {
+				pairReplaced = append(pairReplaced, pp)
+			}
+		case avScanFileUnknown:
+			// Проверка не дала определённого ответа (отказ доступа, потолок):
+			// пара ждёт следующего тика — не дольше окна пары (D29).
+			if now.Sub(pr.seenAt) > AVScanPairWindow {
+				delete(w.pair, pp.id)
+				pairUnconfirmed = append(pairUnconfirmed, pp)
+			} else if !pr.noted {
+				pr.noted = true
+				pairDeferred = append(pairDeferred, pp)
+			}
 		}
 	}
 	w.mu.Unlock()
@@ -759,6 +883,26 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	}
 	for _, pr := range failed {
 		logger.Debugf("av-stall: landing watch measure failed fileID=%d err=%v", pr.id, pr.err)
+	}
+	// Записи пар основы A (итерация 6): подавление по исчезновению/замене,
+	// отложенная проверка — одна на пару, снятие по истечении окна пары
+	// (D29). Без имени FETCH_AV_STALL и префикса маркера [progress] — их
+	// ищут гейты стенда.
+	for _, pp := range pairGone {
+		logger.Debugf("av-stall: request timeout pair, event suppressed fileID=%d reason=path-gone timeout_off=%d timeout_len=%d err=%v",
+			pp.id, pp.ptr.rec.timeoutOff, pp.ptr.rec.timeoutLen, pp.err)
+	}
+	for _, pp := range pairReplaced {
+		logger.Debugf("av-stall: request timeout pair, event suppressed fileID=%d reason=file-replaced timeout_off=%d timeout_len=%d",
+			pp.id, pp.ptr.rec.timeoutOff, pp.ptr.rec.timeoutLen)
+	}
+	for _, pp := range pairDeferred {
+		logger.Debugf("av-stall: request timeout pair, event deferred fileID=%d timeout_off=%d timeout_len=%d err=%v",
+			pp.id, pp.ptr.rec.timeoutOff, pp.ptr.rec.timeoutLen, pp.err)
+	}
+	for _, pp := range pairUnconfirmed {
+		logger.Debugf("av-stall: request timeout pair, event dropped fileID=%d reason=unconfirmed timeout_off=%d timeout_len=%d err=%v",
+			pp.id, pp.ptr.rec.timeoutOff, pp.ptr.rec.timeoutLen, pp.err)
 	}
 	for _, e := range emissions {
 		p.emitAVScanStall(e.rec, e.emit) // Warn + маркер — только при emit
@@ -778,10 +922,11 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 // p.wg.Add — иначе awaitWorkers ждёт такой горутине канал весь stopWait
 // (ложный Warn о срыве потолка), а цикл утекает до AVScanLandMaxAge с
 // событиями и записью файла состояния после останова. Очистка реестров
-// seen/land закрывает и поздние эмиссии: применение тика видит снятые
-// записи (основа B после стопа невозможна), хук C не находит наблюдения,
-// а ранний выход noteAVScan по landHalt закрывает основу A — поздняя пара
-// (монолит + отвергнутая джоба) после останова не фиксируется.
+// seen/land/pair закрывает и поздние эмиссии, и подтверждение пары после
+// останова: применение тика видит снятые записи (основа B после стопа
+// невозможна), хук C не находит наблюдения, а ранний выход noteAVScan по
+// landHalt закрывает основу A — поздняя пара (монолит + отвергнутая
+// джоба) после останова не ставится и не подтверждается.
 func (w *avScanWatch) stopLanding() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -792,6 +937,7 @@ func (w *avScanWatch) stopLanding() {
 	w.landHalt = true
 	w.seen = make(map[uint64]avScanSeen)
 	w.land = make(map[uint64]*avScanLand)
+	w.pair = make(map[uint64]*avScanPair)
 }
 
 // noteAVScanHydrateFailed — основа C (итерация 3, 5): FETCH_WHOLE_FILE …
@@ -862,8 +1008,12 @@ func (p *Provider) noteAVScanHydrateFailed(fileID uint64, err error) {
 	rec := avScanStallRecord{fileID: fileID, fsPath: l.seen.fsPath, size: l.seen.fileSize,
 		monolithLen: l.seen.length, timeoutOff: -1, timeoutLen: -1, onDisk: l.onDisk,
 		elapsed: now.Sub(l.seen.at), basis: avScanBasisHydrateFailed, note: avScanNoteHydrateFailed, root: p.root}
+	// Одно требование — одно событие (I2): событие C снимает все ожидания
+	// того же FileID, включая ожидающую пару основы A (повторный монолит
+	// до её подтверждения снова ставил land — хук C нашёл наблюдение).
 	delete(w.land, fileID)
 	delete(w.seen, fileID)
+	delete(w.pair, fileID)
 	state, emit := w.accountStallLocked(fileID, now)
 	rec.events, rec.files = state.Events, state.Files
 	w.mu.Unlock()
@@ -912,6 +1062,7 @@ func (w *avScanWatch) reset() {
 	defer w.mu.Unlock()
 	w.seen = make(map[uint64]avScanSeen)
 	w.land = make(map[uint64]*avScanLand)
+	w.pair = make(map[uint64]*avScanPair)
 	w.files = make(map[uint64]bool)
 	w.events = 0
 	w.first = time.Time{}

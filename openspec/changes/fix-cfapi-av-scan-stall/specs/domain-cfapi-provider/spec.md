@@ -129,6 +129,7 @@ Verified-by: pkg/cfprovider/avstall_test.go::TestServeFetchJobNotifiesAVScan [Н
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanProbeSizeReadsPathAndSize [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandOneRequirementOneEvent [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairFileGone [НОВЫЙ ТЕСТ, итерация 6 — сценарий «Отвергнутая джоба явной гидратации», контроль «файл на месте»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairOneRequirementOneEvent [НОВЫЙ ТЕСТ, итерация 6, раунд ревью 2026-12-20 — подтесты «событие C до подтверждения пары» (порядок C → A) и «основы B и пары за один тик» (порядок B + A): одно событие на требование, сценарий «Одно требование — одно событие»]
 
 ### Requirement: Событие пары подтверждается наличием файла
 
@@ -334,7 +335,7 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairFileGone [НОВ
 #### Scenario: Отмена гидратации потребителем
 
 - **WHEN** наблюдение посадки файла живо и задача гидратации требования завершилась с кодом отмены: ERROR_OPERATION_ABORTED, ERROR_REQUEST_ABORTED, ERROR_CLOUD_FILE_REQUEST_ABORTED, ERROR_CLOUD_FILE_REQUEST_CANCELED или их NT-формой
-- **THEN** записи `FETCH_AV_STALL` и маркера нет, счётчики не изменились, наблюдение посадки и ожидание пары того же FileID сняты
+- **THEN** записи `FETCH_AV_STALL` и маркера нет, счётчики не изменились, наблюдение посадки и запомненный ответ монолита (половина пары) того же FileID сняты, новая пара не образуется; ожидающая пара подтверждения не снимается
 
 #### Scenario: Гидратация успешна
 

@@ -1187,7 +1187,7 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
 `status` и файл состояния не меняются; новых констант и маркеров нет.
 Комментарии — на русском, фигурные скобки всегда.
 
-- [ ] 13.1 Код — pkg/cfprovider/avstall.go (эскизы целиком — design.md
+- [x] 13.1 Код — pkg/cfprovider/avstall.go (эскизы целиком — design.md
       «Итерация 6», «Код итерации 6»; решения D27–D30):
   - тип `avScanPair` (`rec avScanStallRecord`, `seenAt time.Time`, `noted
     bool`) и поле `pair map[uint64]*avScanPair` в `avScanWatch`;
@@ -1230,8 +1230,8 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
   запроса, design.md «Что добавлено сверх запрошенного объёма»): защитная
   ветка «снимок без пути», срок жизни пары, ключи `timeout_off`/`timeout_len`
   в Debug-записях. Файлы: pkg/cfprovider/avstall.go. Проверка: BUILD, VET,
-  BUILD-T, VET-T, DET.
-- [ ] 13.2 Тесты (красный-до → зелёный-после; до 13.1 красные все, кроме
+  BUILD-T, VET-T, DET. Выполнено 2026-12-20 (плюс раунд ревью — 13.7).
+- [x] 13.2 Тесты (красный-до → зелёный-после; до 13.1 красные все, кроме
       подтестов, помеченных контрольными; таблицы — design.md «Тесты
       итерации 6»):
   - pkg/cfprovider/avstall_land_test.go, новые (часы — `fakeClock`; помощник
@@ -1268,21 +1268,22 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
   по Warn `FETCH_AV_STALL` основы A и маркеру; адаптируемые тесты красные по
   «events=0 до тика». Зелёный-после: DET, RACE ×10, TEST; мутации M1–M14
   (design.md) — каждая краснит указанный тест; `mutate_test_job_number` у
-  файлов прежние (62, 28).
-- [ ] 13.3 Runbook — docs/en/deployment/agio-drive-antivirus-exclusion.md:
+  файлов прежние (62, 28). Выполнено 2026-12-20 (плюс раунд ревью — 13.7).
+- [x] 13.3 Runbook — docs/en/deployment/agio-drive-antivirus-exclusion.md:
       пункт раздела Limits дословно по design.md «Runbook итерации 6», после
       пункта итерации 5. Файл правится и change'ом fix-cfapi-whole-file-resume
       (пункт Limits продолжения) — правка отдельным коммитом, при конфликте
       сохранить оба пункта (R31). Проверка: `grep -n "request timeout pair"
       docs/en/deployment/agio-drive-antivirus-exclusion.md` — непусто; новых
-      маркеров `[progress]` нет.
-- [ ] 13.4 Сверить дельту спеки, proposal.md и design.md с кодом после
+      маркеров `[progress]` нет. Выполнено 2026-12-20.
+- [x] 13.4 Сверить дельту спеки, proposal.md и design.md с кодом после
       13.1–13.3: имена (`avScanPair`, `avScanWatch.pair`), дословные тексты
       Debug-записей, сценарий «Проверка пары зависла». Проверка: `openspec
       validate fix-cfapi-av-scan-stall --strict` (лимит валидатора — 500
       символов на текст требования: «Детектор AV-stall распознаёт паттерн по
       данным фильтра» — около 483, новое «Событие пары подтверждается наличием
       файла» — около 456; при превышении — сжимать текст, не сценарии).
+      Выполнено 2026-12-20 (validate — valid, см. 13.7).
 - [ ] 13.5 **S12p (редакция итерации 6, строгий) — файл удалён после ответа
       монолита, явные джобы задачи отвергнуты: события нет**
   (сценарии «Файл удалён до отвергнутой джобы», «Проверка пары зависла»;
@@ -1334,6 +1335,35 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
       счётчики события S12p-2 дают третью проверку «status → none» FAIL).
       Если критерий гейта называет время появления события пары — не позднее
       двух тиков после терминала отвергнутой джобы (R30).
+- [x] 13.7 Раунд ревью итерации 6 (2026-12-20, minor ревьюера — снятие
+      ожидающей пары при событиях основ B/C): инвариант I2 в полном виде —
+      событие по любой основе снимает ВСЕ ожидания того же `FileID`, включая
+      ожидающую пару, поставленную повторным монолитом до подтверждения
+      (предусловие ревью). pkg/cfprovider/avstall.go — `delete(w.pair, …)` в
+      трёх местах учёта события: `case avScanLandStall` (основа B,
+      `avScanLandTick`), Present-ветка хука C (`noteAVScanHydrateFailed`),
+      защитная ветка «снимок без пути» основы A (`noteAVScan` — найдено при
+      проверке симметрии: без снятия старая пара того же `FileID`
+      подтверждалась бы тиком вторым событием); подтверждение пары в тике
+      снимало все три реестра и прежде. Комментарии синхронизированы
+      (заголовок — инвариант I2, `avScanLandTick`, ветки учёта).
+      pkg/cfprovider/avstall_land_test.go: подтесты
+      `TestAVScanPairOneRequirementOneEvent` «событие C до подтверждения
+      пары» (порядок C → A: повторный монолит → событие C → тик) и «основы B
+      и пары за один тик» (порядок B + A: повторный монолит → 30 с
+      неопределённых проверок пары → тик за льготой с успешным замером
+      посадки и успешной проверкой пары); красный-до без `delete(w.pair)` —
+      оба `events=2 files=1`, зелёный-после — `events=1 files=1`;
+      комментарий `TestAVScanLandLatePairAfterStopNoEvent` приведён к
+      итерации 6 (основа A завязана на цикл наблюдения). design.md: таблица
+      порядков (+2 строки, правило снятия пары), «Тесты итерации 6»
+      (ячейки «снимок без пути», «повторный монолит до подтверждения», +2
+      строки подтестов), мутации (M2, M15–M17), инварианты I2/I3.
+      Ограничения: тексты/уровни диагностических записей и
+      `mutate_test_job_number` не менялись. Проверка: BUILD `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .`, VET `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/` и `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/`, DET `AVScan` (все PASS),
+      RACE ×3 (DATA RACE = 0), TEST `./pkg/cfprovider/ ./pkg/cfapi/`,
+      gofmt (LF-копии — пусто), golangci-lint `--new-from-rev=HEAD` (0
+      issues), `openspec validate fix-cfapi-av-scan-stall --strict` (valid).
 
 ## Definition of Done
 

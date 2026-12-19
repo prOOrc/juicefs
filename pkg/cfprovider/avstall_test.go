@@ -23,7 +23,11 @@
 // fakeClock — injectable, как markSelfEvent), round-trip файла состояния,
 // строка `AV stall:` и встраивание в serveFetchJob (хук noteAVScan один раз
 // на джобу с фактами term; на возвращаемое значение и статус ответа не
-// влияет — инвариант I1).
+// влияет — инвариант I1). Итерация 6 (задача 13.2): событие пары основы A
+// фиксирует тик подтверждения (путь замера зарегистрирован в store;
+// TestServeFetchJobNotifiesAVScan), снимок монолита без пути — событие
+// без подтверждения, защитная ветка D27 (TestAVScanEmissionDedup — без
+// правок ожиданий).
 //
 // mutate_test_job_number: 28
 package cfprovider
@@ -467,14 +471,18 @@ func (s *avRejectStore) TransferData(conn cfapi.ConnectionKey, transferKey cfapi
 // «Пара джоб одного файла», инвариант I1): первая джоба «весь файл»
 // отвечена успешно и запомнена как первая половина пары (ровно одна запись
 // на джобу, длина — факты term) и ставится под наблюдение посадки
-// (итерация 3); вторая джоба того же файла отвергнута 0x8007018e — одно
-// событие (наблюдение снято), Warn FETCH_AV_STALL, маркер; статус ответа
-// фильтра обеих джоб детектором не меняется; джоба «весь файл» на
-// подключении движка (ConnectionKey == ownConnKey) классифицируется
-// monolith (итерация 2 — гварда инициатора нет).
+// (итерация 3); вторая джоба того же файла отвергнута 0x8007018e — пара
+// ставится в реестр подтверждения, и событие фиксирует тик цикла наблюдения
+// (итерация 6): Warn FETCH_AV_STALL, маркер, счётчики; наблюдение посадки
+// снято (одно требование — одно событие, I2); статус ответа фильтра обеих
+// джоб детектором не меняется; джоба «весь файл» на подключении движка
+// (ConnectionKey == ownConnKey) классифицируется monolith (итерация 2 —
+// гварда инициатора нет).
 func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	t.Cleanup(p.avScan.stopLanding)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
 	data := patternBytes(1 << 20)
 	backend.files["/file.bin"] = data
 	if err := idx.Put(7, "/file.bin"); err != nil {
@@ -484,6 +492,7 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	store.mu.Lock()
 	store.stats = map[string]fakeStat{local: {size: int64(len(data))}}
 	store.mu.Unlock()
+	wholeFileStoreSet(store, local, 0) // путь замера пары (событие — тиком, итерация 6)
 	rejects := &avRejectStore{fakeStore: store, rejects: map[int64]uint32{65536: hresultCancelResponseRejected}}
 	p.store = rejects
 
@@ -522,14 +531,19 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	}
 
 	// Джоба 2: ranged-джоба того же файла, CfExecute отвергнут 0x8007018e —
-	// событие: Warn FETCH_AV_STALL, маркер, счётчики; наблюдение посадки
-	// снято (одно требование — одно событие, I2).
+	// пара в реестре, событий до тика нет (итерация 6); тик подтверждения
+	// фиксирует событие: Warn FETCH_AV_STALL, маркер, счётчики.
 	if err := handleFetchData(context.Background(), p, fetchJob(7, 65536, 4096)); err != nil {
 		t.Fatalf("handleFetchData(reject): %v", err)
 	}
 	w = p.avScanSnapshotForTest()
+	if w.Events != 0 || w.Files != 0 {
+		t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 0/0 (событие фиксирует тик)", w.Events, w.Files)
+	}
+	landTickDone(t, p, fc)
+	w = p.avScanSnapshotForTest()
 	if w.Events != 1 || w.Files != 1 {
-		t.Fatalf("после пары events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		t.Fatalf("после тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
 	}
 	if n := hook.countWarn("FETCH_AV_STALL"); n != 1 {
 		t.Fatalf("Warn FETCH_AV_STALL = %d, ожидается 1", n)
