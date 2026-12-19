@@ -124,8 +124,11 @@ serve `--verbose`, Defender исключён (лог
   отвергнутого `TRANSFER_DATA` (Length=0, 0x8007018e) и ответов отмены.
 - НЕ добавлять поля в `FETCH_JOB` и `FETCH_RESTART`; НЕ менять формат
   `HYDRATE_SUMMARY` (ключи те же, меняется значение `widening=`).
-- НЕ менять `avstall.go`, `fetch_wholefile*.go`, `fetch_lanes.go`,
-  `fetch_aggregator.go`, `pkg/cfapi`, `pkg/cfapi/dispatcher.go`.
+- НЕ менять код `avstall.go`, `fetch_wholefile*.go`, `fetch_lanes.go`,
+  `fetch_aggregator.go`, `pkg/cfapi`, `pkg/cfapi/dispatcher.go`; правка
+  устаревших комментариев «сессия widening'а» (`fetch_wholefile.go`,
+  `placeholders.go`, `events_apply.go`) — задача 1.8, только комментарии
+  (решение оркестратора по O3 design.md).
 - НЕ вводить флаг конфигурации или переключатель отката — откат revert'ом
   коммита.
 - НЕ выяснять правило cldflt, по которому отклонён RESTART (design.md, Open
@@ -181,7 +184,10 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
   `hydrationRegistry.add`, комментарии заголовка и `Hydrate`),
   `pkg/cfprovider/fetch.go` (ветка RESTART в `serveFetchJob`, комментарий
   блока сессии), `pkg/cfprovider/fetch_diagnostics.go`
-  (`fetchRestartRejectedText` `[НОВЫЙ]` — чистая функция текста записи).
+  (`fetchRestartRejectedText` `[НОВЫЙ]` — чистая функция текста записи),
+  `pkg/cfprovider/fetch_wholefile.go`, `pkg/cfprovider/placeholders.go`,
+  `pkg/cfprovider/events_apply.go` — только комментарии (задача 1.8,
+  решение оркестратора по O3 design.md).
 - Тесты: `pkg/cfprovider/fetch_restart_rejected_test.go` `[НОВЫЙ]`
   (`// mutate_test_job_number: 65`); правки `pkg/cfprovider/fetch_widen_test.go`
   (сессии widening-сценариев — на-лету), `pkg/cfprovider/fetch_run_test.go`

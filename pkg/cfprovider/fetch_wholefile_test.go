@@ -191,7 +191,7 @@ func (f *transferFailStore) TransferData(conn cfapi.ConnectionKey, transferKey c
 	if err := f.fakeStore.TransferData(conn, transferKey, requestKey, status, offset, length, buf); err != nil {
 		return err
 	}
-	return &cfapi.HRESULTError{Call: "CfExecute", Code: cfapi.HRESULT(-2147478498)} // 0x8007018e
+	return &cfapi.HRESULTError{Call: "CfExecute", Code: cfapi.HRESULT(-2147478498)} // 0x8000141e
 }
 
 // TestWholeFileSpecConstants — литералы констант спеки (ревью: оракул «не

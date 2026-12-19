@@ -186,6 +186,40 @@ func TestFetchWideningOnePerOffset(t *testing.T) {
 	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 2 })
 }
 
+// TestHydrationSessionWideningOnePerOffsetGuard — изолированный guard «один
+// restart на offset» на уровне реестра (без backend и fetch-пути): повторное
+// widening-решение на том же offset не выдаёт второй RESTART (мутант без
+// s.restarted[off] — красный). Повтор длиной ровно W/2 — guard
+// неэффективности (len < W/2) не включает: отказ именно от guard'а offset'а.
+func TestHydrationSessionWideningOnePerOffsetGuard(t *testing.T) {
+	s := newHydrationRegistry().addOnTheFly(1, 0, 216<<20, hydrationBlock)
+	if ok, n := s.widening(0, 4096); !ok || n != hydrationBlock {
+		t.Fatalf("widening(0,4096) = (%v,%d), ожидается (true, W)", ok, n)
+	}
+	// observe с len = W/2 (НЕ < W/2) расширение не отключает.
+	s.observe(0, hydrationBlock/2)
+	if _, _, widening := s.summaryState(); widening != "on" {
+		t.Fatalf("summaryState после observe(0, W/2) = %s, ожидается on (неэффективности нет)", widening)
+	}
+	if ok, _ := s.widening(0, hydrationBlock/2); ok {
+		t.Fatal("второй RESTART на том же offset выдан (guard «один на offset» не сработал)")
+	}
+}
+
+// TestHydrationSessionWideningLargeJobGuard — изолированный guard «уже
+// крупный fetch» на уровне реестра (без backend): джоба длиной ровно W
+// сессии [0, 64 МиБ) не расширяется (мутант без length >= s.block —
+// красный), джоба длиной W/2 того же offset расширяется.
+func TestHydrationSessionWideningLargeJobGuard(t *testing.T) {
+	s := newHydrationRegistry().addOnTheFly(1, 0, 64<<20, hydrationBlock)
+	if ok, _ := s.widening(0, hydrationBlock); ok {
+		t.Fatal("джоба длиной W расширена (guard length >= W не сработал)")
+	}
+	if ok, n := s.widening(0, hydrationBlock/2); !ok || n != hydrationBlock {
+		t.Fatalf("widening(0, W/2) = (%v,%d), ожидается (true, W)", ok, n)
+	}
+}
+
 // TestFetchWideningCanceledJob — спека «Отмена гидратации» (SoT
 // domain-cfapi-provider) на сессионном пути: отменённая джоба активной
 // сессии получает cancel-ответ (запрошенный диапазон без данных), а НЕ

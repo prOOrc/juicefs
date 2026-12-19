@@ -175,7 +175,7 @@ func TestHydrateExplicitBeforeRead(t *testing.T) {
 	// Сессия открыта в момент каждого вызова (fetch'и гидратации видны реестру).
 	for i, in := range h.recordedInSession() {
 		if !in {
-			t.Errorf("вызов %d вне сессии widening'а (сессия обязана быть открыта ДО вызовов)", i)
+			t.Errorf("вызов %d вне сессии явной гидратации (сессия обязана быть открыта ДО вызовов)", i)
 		}
 	}
 	// Сессия снята после потока (реестр пуст).
@@ -309,7 +309,9 @@ func TestHydrationSummaryLog(t *testing.T) {
 		}
 	}
 
-	// Ошибочный поток: ровно ещё одна запись, result=err и текст ошибки.
+	// Ошибочный поток: ровно ещё одна запись, result=err и текст ошибки; тот
+	// же набор ключей, что у успешной записи (поток osStore.Hydrate:
+	// restarts=0, widening=na).
 	h.callErr = errors.New("fake: summary failure")
 	if err := s.Hydrate(path); err == nil {
 		t.Fatal("второй Hydrate должен вернуть ошибку")
@@ -317,6 +319,19 @@ func TestHydrationSummaryLog(t *testing.T) {
 	errLines := fetchLines(hook, "HYDRATE_SUMMARY", "result=err")
 	if len(errLines) != 1 {
 		t.Fatalf("HYDRATE_SUMMARY result=err записей = %d, ожидается 1", len(errLines))
+	}
+	for _, key := range []string{
+		"size=100663296", // S_p
+		"ranges=2",       // поддиапазоны F=2
+		"dur=",           // длительность
+		"jobs=0",         // обслуженных джобов (в юните fetch'ей нет)
+		"restarts=0",     // RESTART'ов
+		"widening=na",    // расширение к потоку osStore.Hydrate неприменимо (change fix-cfapi-hydration-restart-rejected)
+		"result=err",     // результат
+	} {
+		if !strings.Contains(errLines[0], key) {
+			t.Errorf("summary ошибки без %q: %s", key, errLines[0])
+		}
 	}
 	if !strings.Contains(errLines[0], "fake: summary failure") {
 		t.Errorf("summary ошибки без err=текста: %s", errLines[0])
