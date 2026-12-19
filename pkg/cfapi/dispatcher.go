@@ -93,22 +93,41 @@ func DefaultQueueOptions() QueueOptions {
 	}
 }
 
-// fetchJobKey — ключ реестра активных заданий гидратации: пара
-// (TransferKey, RequestKey). Контракт этапа 3 (design.md D7): при двух
-// конкурентных FETCH_DATA по одному файлу (общий TransferKey, разные
-// RequestKey) отмена адресуется по RequestKey — реестр только по
-// TransferKey доходит отменой лишь до последнего задания.
-type fetchJobKey struct {
+// fetchEcho — запись кольца эха: задание передачи, снятое с учёта в момент at
+// (change fix-cfapi-cancel-key-aliasing, D5). Отмена, диапазон которой равен
+// диапазону задания, снятого с учёта менее cancelEchoWindow назад, — эхо
+// ответа платформы, а не адрес живому запросу: на платформе RequestKey у всех
+// запросов равен CF_REQUEST_KEY_DEFAULT, и единственный адрес в колбэке
+// отмены — диапазон.
+type fetchEcho struct {
 	transfer TransferKey
-	request  RequestKey
+	off, len int64
+	at       time.Time
 }
+
+// cancelMatch — класс исхода адресации CANCEL_FETCH_DATA (поле match=
+// записи CANCEL_FETCH_DATA; change fix-cfapi-cancel-key-aliasing).
+type cancelMatch string
+
+const (
+	cancelMatchNone        cancelMatch = "none"        // активных заданий передачи нет
+	cancelMatchUnaddressed cancelMatch = "unaddressed" // нет ни диапазона, ни RequestKey — адресата не угадываем (D3)
+	cancelMatchEcho        cancelMatch = "echo"        // диапазон равен диапазону задания, снятого с учёта в пределах окна (D5)
+	cancelMatchStale       cancelMatch = "stale"       // среди активных заданий передачи нет равного диапазона (D2)
+	cancelMatchRequestKey  cancelMatch = "request-key" // RequestKey совпал ровно с одним заданием (D7)
+	cancelMatchRange       cancelMatch = "range"       // равный обязательный диапазон (D2)
+
+	cancelEchoWindow = 10 * time.Second // срок, в котором отмена снятого задания — эхо ответа (D5)
+	cancelEchoRing   = 256              // число последних снятых заданий в кольце эха (D5)
+)
 
 // Dispatcher — реализация CallbackDispatcher на буферизованных очередях:
 // thunk'и ставят задания, воркеры движка разбирают по каналам-геттерам.
-// Отмена: реестр активных заданий по паре (TransferKey, RequestKey) —
-// CANCEL_* ставит флаг Cancel на задании, воркер проверяет его между
-// порциями (design.md D7). I/O (hub, диск, CfExecute) в Dispatcher
-// отсутствует — только очереди и счётчики.
+// Отмена: реестр хранит ВСЕ активные задания передачи в порядке регистрации
+// (change fix-cfapi-cancel-key-aliasing) — CANCEL_* адресуется по RequestKey
+// либо по равенству обязательного диапазона и ставит флаг Cancel не более
+// чем одному заданию, воркер проверяет флаг между порциями. I/O (hub, диск,
+// CfExecute) в Dispatcher отсутствует — только очереди и счётчики.
 type Dispatcher struct {
 	fetchData         chan *FetchDataJob
 	fetchDataOverflow chan *FetchDataJob
@@ -122,8 +141,12 @@ type Dispatcher struct {
 	directoryDeleted  chan *NotifyDirectoryDeletedJob
 
 	mu               sync.Mutex
-	activeFetch      map[fetchJobKey]*FetchDataJob         // ключ — (TransferKey, RequestKey)
+	activeFetch      map[TransferKey][]*FetchDataJob       // активные задания передачи, в порядке регистрации
+	activeFetchCount int                                   // всего активных заданий гидратации (по всем передачам)
 	activePopulation map[TransferKey]*FetchPlaceholdersJob // ключ — TransferKey
+	echoes           [cancelEchoRing]fetchEcho             // кольцо последних снятых заданий (эхо-гвард D5)
+	echoNext         int                                   // следующий слот кольца echoes
+	now              func() time.Time                      // часы адресации отмены (дефолт time.Now; тесты подменяют)
 
 	enqueued  atomic.Int64 // принятых заданий
 	dropped   atomic.Int64 // отброшено при переполнении очередей
@@ -150,9 +173,39 @@ func NewDispatcher(opts QueueOptions) *Dispatcher {
 		directoryCreated:  make(chan *NotifyDirectoryCreatedJob, minCap(opts.DirectoryCreated)),
 		directoryRenamed:  make(chan *NotifyDirectoryRenamedJob, minCap(opts.DirectoryRenamed)),
 		directoryDeleted:  make(chan *NotifyDirectoryDeletedJob, minCap(opts.DirectoryDeleted)),
-		activeFetch:       make(map[fetchJobKey]*FetchDataJob),
+		activeFetch:       make(map[TransferKey][]*FetchDataJob),
 		activePopulation:  make(map[TransferKey]*FetchPlaceholdersJob),
+		now:               time.Now,
 	}
+}
+
+// addActiveLocked — регистрация задания гидратации в реестре активных
+// (вызывается под d.mu). Реестр хранит ВСЕ задания передачи — поздняя отмена
+// на уже отвеченный запрос не должна находить в слоте чужое задание
+// (change fix-cfapi-cancel-key-aliasing, root cause).
+func (d *Dispatcher) addActiveLocked(job *FetchDataJob) {
+	d.activeFetch[job.TransferKey] = append(d.activeFetch[job.TransferKey], job)
+	d.activeFetchCount++
+}
+
+// removeActiveLocked снимает с учёта именно это задание (идентичность
+// указателя; вызывается под d.mu); false — задания в реестре уже нет.
+func (d *Dispatcher) removeActiveLocked(job *FetchDataJob) bool {
+	jobs := d.activeFetch[job.TransferKey]
+	for i, j := range jobs {
+		if j != job {
+			continue
+		}
+		jobs = append(jobs[:i], jobs[i+1:]...)
+		if len(jobs) == 0 {
+			delete(d.activeFetch, job.TransferKey)
+		} else {
+			d.activeFetch[job.TransferKey] = jobs
+		}
+		d.activeFetchCount--
+		return true
+	}
+	return false
 }
 
 // Геттеры очередей — воркеры движка читают из них.
@@ -200,9 +253,8 @@ func (d *Dispatcher) DirectoryDeleted() <-chan *NotifyDirectoryDeletedJob { retu
 // thunk'а). Если и она переполнена, задание теряется окончательно — фильтр
 // завершит запрос по собственному таймауту.
 func (d *Dispatcher) OnFetchData(job *FetchDataJob) error {
-	key := fetchJobKey{transfer: job.TransferKey, request: job.RequestKey}
 	d.mu.Lock()
-	d.activeFetch[key] = job // регистрация до постановки: отмена возможна сразу
+	d.addActiveLocked(job) // регистрация до постановки: отмена возможна сразу
 	d.mu.Unlock()
 	// Точка отсчёта ожидания очереди (change cfapi-filter-timeout-diagnostics,
 	// задача 1.2): воркер логирует время от постановки в канал до взятия.
@@ -213,9 +265,7 @@ func (d *Dispatcher) OnFetchData(job *FetchDataJob) error {
 		return nil
 	default:
 		d.mu.Lock()
-		if cur, ok := d.activeFetch[key]; ok && cur == job {
-			delete(d.activeFetch, key)
-		}
+		d.removeActiveLocked(job) // отброшенное снято с учёта: отмены его не адресуют
 		d.mu.Unlock()
 		select {
 		case d.fetchDataOverflow <- job:
@@ -226,42 +276,83 @@ func (d *Dispatcher) OnFetchData(job *FetchDataJob) error {
 	}
 }
 
-// OnCancelFetchData ставит флаг отмены активному заданию с парой ключей
-// (TransferKey, RequestKey) — контракт этапа 3 (design.md D7: конкурентные
-// FETCH_DATA одного файла различаются RequestKey).
-//
-// Семантика RequestKey в CANCEL-колбэке живьём не подтверждена (проба U13
-// этапа 3), поэтому при точном промахе применяется запас: ровно одно
-// активное задание с этим TransferKey отменяется (однозначный случай —
-// один читатель файла); при нескольких активных заданиях никто не отменяется
-// — угадывание отменяло бы чужой пользовательский запрос. Задание с
-// незнакомым TransferKey (завершено или не было) — не ошибка: фильтр может
-// прислать отмену после завершения.
-func (d *Dispatcher) OnCancelFetchData(job *CancelFetchDataJob) error {
-	// След отмены гидрации с классом (change cfapi-filter-timeout-diagnostics,
-	// задачи 1.1/1.2): единственная точка, где видны cancel-флаги (IOTimeout —
-	// таймаут фильтра, IOAborted — отмена читающего процесса) — воркеру
-	// провайдера доходит только булев флаг job.Cancel. I/O нет — только лог.
-	dispatcherLogger.Debugf("CANCEL_FETCH_DATA: transferKey=%d requestKey=%d flags=%#x class=%s", job.TransferKey, job.RequestKey, job.Flags, ClassifyCancelFlags(job.Flags))
-	d.mu.Lock()
-	key := fetchJobKey{transfer: job.TransferKey, request: job.RequestKey}
-	if active, ok := d.activeFetch[key]; ok {
-		active.Cancel.Store(true)
-	} else {
-		var single *FetchDataJob
-		matches := 0
-		for k, j := range d.activeFetch {
-			if k.transfer == job.TransferKey {
-				matches++
-				single = j
+// matchCancelFetchData — чистая функция адресации CANCEL_FETCH_DATA: выбирает
+// не более одного активного задания передачи (change
+// fix-cfapi-cancel-key-aliasing, D2–D7). candidates — активные задания
+// передачи в порядке регистрации, echoes — кольцо последних снятых заданий.
+// Адрес — непустой RequestKey (уникальное совпадение) либо равный
+// обязательный диапазон; отмена без диапазона (Length <= 0), с диапазоном,
+// которого нет среди активных заданий, и эхо снятого задания не применяется
+// ни к одному заданию; пересечение диапазоном адресом не считается. nil —
+// флаг не ставится никому.
+func matchCancelFetchData(candidates []*FetchDataJob, echoes []fetchEcho, job *CancelFetchDataJob, now time.Time) (*FetchDataJob, cancelMatch) {
+	if len(candidates) == 0 {
+		return nil, cancelMatchNone
+	}
+	if job.RequestKey != RequestKey(RequestKeyDefault) {
+		var byKey []*FetchDataJob
+		for _, j := range candidates {
+			if j.RequestKey == job.RequestKey {
+				byKey = append(byKey, j)
 			}
 		}
-		if matches == 1 {
-			single.Cancel.Store(true)
+		if len(byKey) == 1 {
+			return byKey[0], cancelMatchRequestKey
 		}
+		if len(byKey) > 1 {
+			candidates = byKey // сузить круг; диапазон — среди совпавших по ключу
+		}
+	}
+	if job.Length <= 0 {
+		return nil, cancelMatchUnaddressed
+	}
+	var hit *FetchDataJob
+	for _, j := range candidates {
+		if j.RequiredOffset == job.FileOffset && j.RequiredLength == job.Length {
+			hit = j // первое зарегистрированное (D4: один колбэк — один флаг)
+			break
+		}
+	}
+	if hit == nil {
+		return nil, cancelMatchStale
+	}
+	for i := range echoes {
+		e := &echoes[i]
+		if e.transfer == job.TransferKey && e.off == job.FileOffset && e.len == job.Length && now.Sub(e.at) < cancelEchoWindow {
+			return nil, cancelMatchEcho
+		}
+	}
+	return hit, cancelMatchRange
+}
+
+// OnCancelFetchData адресует отмену одному активному заданию передачи
+// (change fix-cfapi-cancel-key-aliasing): по RequestKey (непустой,
+// уникальное совпадение) либо по равенству обязательного диапазона задания
+// диапазону отмены. Отмена без диапазона, с чужим диапазоном и эхо
+// снятого задания (менее cancelEchoWindow назад) не применяется ни к одному
+// заданию — платформа вправе прислать отмену после ответа поставщика
+// (закрытие последнего protected-хендла рвёт внутренний запрос), и такая
+// отмена обязана быть проигнорирована. Один колбэк — не более одного флага;
+// могильного камня нет: задание, зарегистрированное после отмены, флага не
+// получает. Задание с незнакомым TransferKey (завершено или не было) — не
+// ошибка.
+func (d *Dispatcher) OnCancelFetchData(job *CancelFetchDataJob) error {
+	d.mu.Lock()
+	candidates := d.activeFetch[job.TransferKey]
+	active := len(candidates)
+	hit, match := matchCancelFetchData(candidates, d.echoes[:], job, d.now())
+	if hit != nil {
+		hit.Cancel.Store(true)
 	}
 	d.mu.Unlock()
 	d.cancelled.Add(1)
+	// След отмены гидрации с классом (change cfapi-filter-timeout-diagnostics,
+	// задачи 1.1/1.2): единственная точка, где видны cancel-флаги (IOTimeout —
+	// таймаут фильтра, IOAborted — отмена читающего процесса) — воркеру
+	// провайдера доходит только булев флаг job.Cancel. Вне mu: форматирование
+	// записи не держит реестр. I/O нет — только лог.
+	dispatcherLogger.Debugf("CANCEL_FETCH_DATA: transferKey=%d requestKey=%d off=%d len=%d flags=%#x class=%s active=%d match=%s",
+		job.TransferKey, job.RequestKey, job.FileOffset, job.Length, job.Flags, ClassifyCancelFlags(job.Flags), active, match)
 	return nil
 }
 
@@ -391,11 +482,15 @@ func (d *Dispatcher) OnNotifyDirectoryDeleted(job *NotifyDirectoryDeletedJob) er
 
 // Complete снимает задание гидратации с учёта — движок вызывает после
 // завершения обработки (ровно один CfExecute на задание, design.md).
+// Идемпотентен: при фактическом снятии диапазон задания записывается в
+// кольцо эха (D5) — отмена того же диапазона в пределах cancelEchoWindow
+// признаётся эхом ответа и не применяется (change
+// fix-cfapi-cancel-key-aliasing).
 func (d *Dispatcher) Complete(job *FetchDataJob) {
 	d.mu.Lock()
-	key := fetchJobKey{transfer: job.TransferKey, request: job.RequestKey}
-	if cur, ok := d.activeFetch[key]; ok && cur == job {
-		delete(d.activeFetch, key)
+	if d.removeActiveLocked(job) {
+		d.echoes[d.echoNext] = fetchEcho{transfer: job.TransferKey, off: job.RequiredOffset, len: job.RequiredLength, at: d.now()}
+		d.echoNext = (d.echoNext + 1) % len(d.echoes)
 	}
 	d.mu.Unlock()
 }
@@ -418,11 +513,12 @@ func (d *Dispatcher) Dropped() int64 { return d.dropped.Load() }
 // Cancelled — всего обработанных отмен.
 func (d *Dispatcher) Cancelled() int64 { return d.cancelled.Load() }
 
-// ActiveFetch — число заданий гидратации в реестре активных (очередь + воркеры).
+// ActiveFetch — число заданий гидратации в реестре активных (очередь +
+// воркеры; все задания передачи, change fix-cfapi-cancel-key-aliasing).
 func (d *Dispatcher) ActiveFetch() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return len(d.activeFetch)
+	return d.activeFetchCount
 }
 
 // QueueCapacity — ёмкости очередей диспетчера (диагностика; ёмкость канала
