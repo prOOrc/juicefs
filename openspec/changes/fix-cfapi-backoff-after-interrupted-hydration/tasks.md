@@ -361,9 +361,13 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       пункт docs (`grep -o "FETCH_BACKOFF" … | wc -l` — 2); в новых
       текстах нет `FETCH_AV_STALL`, `[progress]`, `fetch-watchdog`,
       `fetch-first-byte`; формат `CANCEL_FETCH_DATA` без изменений.
-- [ ] 3.5 Сверить design.md (Architectural Context, Component Map, Testing)
+- [x] 3.5 Сверить design.md (Architectural Context, Component Map, Testing)
       с кодом после коммита; перенести результаты гейтов группы 5 в design.md
       «Stand Gates» и Open Questions O1/O2.
+      Сверено 19.12: Architectural Context, Component Map и Testing
+      соответствуют коду после коммитов 09a8d8c1 и 29a661db (два прохода
+      ревью); результаты гейтов группы 5 — в design.md «Stand Gates»
+      (таблица «Результаты»), возрасты — в Open Questions O1/O2.
 
 ## Group 4. Runbook и документация
 
@@ -414,24 +418,66 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
       TransferKey файла после их постановки; нет `dropped canceled job from
       low lane` файла; серия `[progress] queue: … low=4 active=0` длиннее
       10 с не возникает.
-- [ ] 5.2 **G-B2 — W5k** (`-Only W5k`): оба Check — PASS, как прежде; за
+      Результат (int2i, v5 `1.5.0+20261219.64b58a1c`, 22:24:53–22:30:25,
+      FileID 121866): Check 1 PASS; по журналу: `consumer gone mark set
+      (cancel age=3383ms flags=0x0)` ×4; `rejected outcome neutralized` ×5
+      — по числу терминалов `phase=failed … hresult=0x8007018e`; `worker
+      picked job after queue wait 0s` ×4 (джобы повторной правки);
+      `CANCEL_FETCH_DATA … class=timeout` после их постановки — 0;
+      `dropped canceled job` файла — 0; серий `low=4 active=0` нет
+      (`[progress] queue: … active=4`). **Check 2 FAIL**: Flush 120 426 мс
+      → «The operation was canceled», allocEnd = 16 МиБ + 64 КиБ. Корень
+      №2 — вне этого change: платформа не выдаёт новое требование «весь
+      файл», данные ranged-запросов повторной правки доставляются, но не
+      сажаются; заведён change `fix-cfapi-whole-file-resume`.
+- [x] 5.2 **G-B2 — W5k** (`-Only W5k`): оба Check — PASS, как прежде; за
       записью `CANCEL_FETCH_DATA … match=stale` (остаток порционной доставки)
       следует `FETCH_BACKOFF … consumer gone mark set (cancel age=≈11…ms
       flags=0x0)` — 1 и одна запись `rejected outcome neutralized` по
       монолиту.
-- [ ] 5.3 **G-B3 — pinmix (G-R7)**: критерии G-R7 без изменений; записей
+      Результат (int2i, v5, FileID 121864): оба Check PASS (операция
+      завершается, `FETCH_AV_STALL` 0, watchdog 0; повторная правка Flush
+      140 302 мс ≤ 160 с, allocEnd = 256 МиБ); `CANCEL_FETCH_DATA …
+      match=stale off=150994944 len=117440512` → `consumer gone mark set
+      (cancel age=11418ms flags=0x0)` — 1; `rejected outcome neutralized`
+      — 1 по монолиту.
+- [x] 5.3 **G-B3 — pinmix (G-R7)**: критерии G-R7 без изменений; записей
       `FETCH_BACKOFF` по файлу нет.
+      Результат (int2i, `int2c-int2i-pinmix-223229.log`, 27 с): PASS
+      12/12, критерии G-R7 без изменений (9 джоб `session=off explicit=1
+      phase=completed`, 7,2 с); записей `FETCH_BACKOFF` по файлу нет.
 - [ ] 5.4 **G-B4 — S11 и полный S12** (S12a/S12b/S12p): критерии без
       изменений; ложных `FETCH_AV_STALL` нет.
-- [ ] 5.5 **G-B5 (опционально)** — W5ka с поздним закрытием (пауза скрипта
+      Результат (int2i, v5): s11 PASS 2/3 — шаги и гидратация без событий;
+      третий Check («status: AV stall none») красный из-за персистентного
+      ложного события основы A из s12p (S12p-2); s12 PASS 8/9 — S12a 4/5
+      (порог задержки Debug-записи: дефект разрешения времени в скрипте,
+      `delaySec=-0.1` при записи в ту же секунду, что удаление;
+      исправлен), S12b 3/3, S12p 1/1. Часть «ложных `FETCH_AV_STALL` нет»
+      НЕ выполнена: одно ложное событие основы A в сценарии s12p (файл
+      удалён сразу после ответа монолита; находка S12p-2, пре-существующая
+      — есть и на v3), из-за него же третий Check S11; не связано с паузой
+      backoff; кандидат — итерация 6 av-scan-stall (guard path-gone для
+      основы A).
+- [x] 5.5 **G-B5 (опционально)** — W5ka с поздним закрытием (пауза скрипта
       после ответа монолита 20 с вместо 4 с): те же критерии, в записи
       отметки `age=≈20000ms`. Не выполнялся — отметить с причиной.
-- [ ] 5.6 Серверный сценарий 17.12 (permanently зависшие meta-Read, таймаут
+      Не выполнялся (опциональный): после снятия корня №1 Check 2 остаётся
+      красным по корню №2 (change `fix-cfapi-whole-file-resume`); G-B5
+      переносится в приёмку того change.
+- [x] 5.6 Серверный сценарий 17.12 (permanently зависшие meta-Read, таймаут
       фильтра раньше часов движка) — «НЕ ВЫПОЛНЯЛСЯ: на стенде невоспроизводим»;
       неизменность закреплена юнит-тестами 2.3, 2.5, 2.7 и прежними тестами
       серии. Записать в design.md «Stand Gates».
-- [ ] 5.7 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
+      НЕ ВЫПОЛНЯЛСЯ: на стенде невоспроизводим (постоянно зависшие
+      meta-Read 17.12 на стенде не воспроизводятся). Неизменность серии
+      без отметки закреплена юнит-тестами 2.3, 2.5, 2.7 и прежними тестами
+      серии; записано в design.md «Stand Gates» (таблица «Результаты»).
+- [x] 5.7 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
       Gates»; возрасты из записей отметки — в Open Questions O1/O2.
+      Результат: этот раздел и design.md «Stand Gates» (таблица
+      «Результаты») заполнены 19.12 по сессии int2i; возрасты в записях
+      отметки — 3383 мс (W5ka) и 11418 мс (W5k) — в Open Questions O1/O2.
 
 ## Definition of Done
 
