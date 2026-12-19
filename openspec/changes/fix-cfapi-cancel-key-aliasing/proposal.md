@@ -91,12 +91,20 @@ done=8388608 …` → `state=failed code=hydrate_failed`, exit 1, `alloc` = 8 М
   интерфейс `HydrateFile` `[НОВЫЙ]`; `InconsistentOps.HydrateRange` →
   `InconsistentOps.HydrateOpen`. Применяется в `clouddrive hydrate`
   (`runHydrateFile`) и `clouddrive repair-inconsistent --apply` (шаг 7).
+- **Закрытие защищённых хендлов без результата** (коммит 3, дефект
+  Integration #2): `cfapi.CfCloseHandle` — вызов без результата (контракт
+  платформы `STDAPI_(VOID)`, cfapi.h:786-789; регистр возврата не трактуется
+  как HRESULT — на стенде успешное закрытие даёт `0x00000001`, обёртка
+  прочитала его как отказ); ветки «отказ закрытия» (Warn) удалены в
+  `runHydrateFile`, шаге 7 `RepairInconsistent` и `Close` гейта дегидратации;
+  `(*HydrateHandle).Close` всегда возвращает nil.
 
 Не меняется: код `pkg/cfprovider/fetch.go` (ответ фильтру, статусы, порционная
 доставка, `FETCH_JOB` / `FETCH_CANCEL` / `FETCH_CANCEL_REJECTED`; правится
 только комментарий заголовка пакета),
 `osStore.Hydrate` / `hydrateRanges` / `defaultHydrateRange` (внутрипроцессный
-путь), планировщик полос и выброс отменённых джоб при выборке, агрегатор,
+путь; в `defaultHydrateRange` меняется только форма вызова закрытия — `_ =`
+убрано), планировщик полос и выброс отменённых джоб при выборке, агрегатор,
 сессии widening, размеры диапазонов `HydrateChunk`, грамматика маркеров
 `[progress] hydrate-tree:` и `[progress] repair-inconsistent:`, argv команд.
 
@@ -109,7 +117,9 @@ done=8388608 …` → `state=failed code=hydrate_failed`, exit 1, `alloc` = 8 М
 - НЕ менять внутрипроцессный путь гидратации: `osStore.Hydrate`,
   `hydrateRanges` (параллельные поддиапазоны), `rangeHydrator`,
   `defaultHydrateRange` (хендл на поддиапазон) — путь рабочий и становится
-  основным механизмом change `fix-cfapi-write-cold-placeholder`.
+  основным механизмом change `fix-cfapi-write-cold-placeholder`. Единственное
+  касание — форма вызова закрытия в `defaultHydrateRange`: `_ =` убрано, так
+  как у `CfCloseHandle` больше нет результата; поведение то же.
 - НЕ вводить могильный камень (запоминание отмены для будущих заданий с тем же
   ключом или диапазоном); НЕ отвечать фильтру на джобы, выброшенные полосой
   как отменённые (требование «Отменённые ядром джобы ДОЛЖНЫ выбрасываться при
@@ -141,7 +151,7 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
 | Гидратация по требованию | spec.md:201 | Ответ фильтру не меняется |
 | Диагностика таймаутов фильтра и FETCH | spec.md:601 | Запись `CANCEL_FETCH_DATA:` получает диапазон и класс исхода |
 | fetch-job-diagnostics | spec.md:1819 | `FETCH_CANCEL` / `FETCH_CANCEL_REJECTED` без изменений |
-| Защищённые хендлы освобождаются CfCloseHandle (не архивирован) | openspec/changes/fix-cfapi-av-scan-stall/specs/domain-cfapi-provider/spec.md:53 | Хендл CLI-гидрации закрывается после последнего диапазона файла, а не после каждого диапазона |
+| Защищённые хендлы освобождаются CfCloseHandle (не архивирован) | openspec/changes/fix-cfapi-av-scan-stall/specs/domain-cfapi-provider/spec.md:53 | Хендл CLI-гидрации закрывается после последнего диапазона файла, а не после каждого диапазона; `CfCloseHandle` — без результата (сценарий «Отказ закрытия гейта» заменён сценарием «Закрытие без результата») |
 | hydrate гидрирует файл диапазонами по 8 МиБ (не архивирован) | openspec/changes/add-fetch-worker-release-antihang/specs/clouddrive-hydrate/spec.md:62 | Диапазоны и порядок те же; хендл файла один |
 | Отменённые ядром джобы ДОЛЖНЫ выбрасываться при выборке (не архивирован) | openspec/changes/add-fetch-priority-lanes/specs/fetch-priority-lanes/spec.md:89 | Не меняется; выброс теперь происходит только для адресованных отмен |
 
@@ -160,9 +170,11 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
 
 ### Modified Capabilities
 
-- `domain-cfapi-provider`: `## MODIFIED Requirements` — «Отмена гидратации»;
-  `## ADDED Requirements` — «Запись CANCEL_FETCH_DATA несёт диапазон и класс
-  исхода», «CLI-гидрация держит один защищённый хендл на файл».
+- `domain-cfapi-provider`: `## MODIFIED Requirements` — «Отмена гидратации»,
+  «Защищённые хендлы освобождаются CfCloseHandle» (сценарий «Закрытие без
+  результата» вместо «Отказ закрытия гейта»); `## ADDED Requirements` —
+  «Запись CANCEL_FETCH_DATA несёт диапазон и класс исхода», «CLI-гидрация
+  держит один защищённый хендл на файл».
 
 ## Impact
 
@@ -173,23 +185,40 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
   `HydrateFile` `[НОВЫЙ]`, `runHydrateFile`), `pkg/cfprovider/inconsistent_cli.go`
   (`InconsistentOps.HydrateOpen`, шаг 7 `RepairInconsistent`),
   `cmd/clouddrive.go` (`cloudDriveHydrateOps.Open`,
-  `cloudDriveInconsistentOps.HydrateOpen`).
+  `cloudDriveInconsistentOps.HydrateOpen`). Коммит 3: `pkg/cfapi/operations.go`
+  (`CfCloseHandle` без результата; `SetInSyncStateByPath`, `SetPinStateByPath`,
+  `(*HydrateHandle).Close`), `pkg/cfprovider/hydration.go` (`defaultHydrateRange`
+  — форма вызова закрытия), `pkg/cfprovider/hydrate_cli.go` (`runHydrateFile` —
+  `defer f.Close()`), `pkg/cfprovider/inconsistent_cli.go` (`closeHandle`),
+  `cmd/clouddrive.go` (`cloudDriveCfCloseHandle` — `func(syscall.Handle)`,
+  `(*cloudDriveDehydrateGate).Close`).
 - Тесты: `pkg/cfapi/dispatcher_cancel_test.go` `[НОВЫЙ]`,
   `pkg/cfprovider/hydrate_handle_test.go` `[НОВЫЙ]`; правки
   `pkg/cfapi/dispatcher_test.go` (два теста адресации отмены),
   `pkg/cfprovider/hydrate_cli_test.go` (фейк `Open`/`HydrateFile`),
-  `pkg/cfprovider/inconsistent_cli_test.go` (фейк `HydrateOpen`).
+  `pkg/cfprovider/inconsistent_cli_test.go` (фейк `HydrateOpen`). Коммит 3:
+  `cmd/clouddrive_dehydrate_test.go`
+  (`TestClouddriveDehydrateGateClosedWithCfCloseHandle` — сценарий «отказ —
+  Warn» заменён на «закрытие без результата»); новых тест-файлов нет, тесты
+  pkg/cfprovider групп 3–4 без правки.
 - Контракт приложения: argv и маркеры `hydrate-tree` / `repair-inconsistent`
   не меняются.
 - Стенд (Windows 26300): гейты G-HYD-0 … G-HYD-7 и повтор G3a4/a5 (tasks.md,
-  группа «Стенд»). Замена бинарника и рестарт движка — только по объявлению.
+  группа «Стенд»); повтор гейта S7 (`gates-avstall.ps1`) на сборке коммита 3 —
+  ожидание `errors=0` (tasks.md, задача 7.8). Замена бинарника и рестарт
+  движка — только по объявлению.
 - Требование «Защищённые хендлы освобождаются CfCloseHandle» не редактируется в
   дельте `fix-cfapi-av-scan-stall` (решение основной сессии по ревью итерации 2
   того change: чужие хунки в чужой дельте ломают `--strict` и описывают код,
   которого в линии ещё нет). Оговорка несётся ЗДЕСЬ собственной MODIFIED-дельтой
   (spec.md «Защищённые хендлы освобождаются CfCloseHandle»): `HydrateRangeByPath`
   заменён на `OpenHydrateHandle`, хендл CLI-гидрации закрывается после последнего
-  диапазона файла. Порядок архивации: `fix-cfapi-av-scan-stall` — раньше этого
+  диапазона файла; коммит 3 — `CfCloseHandle` без результата (сценарий «Отказ
+  закрытия гейта» удалён: модель неверна, у `CfCloseHandle` нет результата —
+  design.md «Дефект Integration #2», D12; заменён сценарием «Закрытие без
+  результата»). Порядок архивации: `fix-cfapi-av-scan-stall` — раньше этого
   change (до того `openspec validate --strict` показывает INFO «Archive would
-  refuse this delta» по этому заголовку — известный артефакт порядка).
+  refuse this delta» по этому заголовку — известный артефакт порядка); при
+  архивации этого change его MODIFIED-дельта перекрывает сценарий «Отказ
+  закрытия гейта» дельты `fix-cfapi-av-scan-stall`, которая не правится.
 - `pkg/meta`, `pkg/fs`, `pkg/chunk`, gRPC-контракты, метасервис — без изменений.

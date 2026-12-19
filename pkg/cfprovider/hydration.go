@@ -507,7 +507,7 @@ func defaultHydrateRange(path string, off, length int64) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = cfapi.CfCloseHandle(h)
+		cfapi.CfCloseHandle(h)
 	}()
 	if err := cfapi.CfHydratePlaceholder(h, off, length, cfapi.HydrateFlagNone, 0); err != nil {
 		return fmt.Errorf("CfHydratePlaceholder(%s, %d, %d): %w", path, off, length, err)

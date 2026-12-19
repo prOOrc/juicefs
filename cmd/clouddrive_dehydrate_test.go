@@ -27,7 +27,6 @@
 package cmd
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -102,11 +101,12 @@ func TestClouddriveDehydrateGateSnapshotUsesQueryHandle(t *testing.T) {
 	}
 }
 
-// TestClouddriveDehydrateGateClosedWithCfCloseHandle — спека «Закрытие
-// гейта» (change fix-cfapi-av-scan-stall): хендл гейта закрывается
+// TestClouddriveDehydrateGateClosedWithCfCloseHandle — спека «Закрытие без
+// результата» (change fix-cfapi-cancel-key-aliasing): хендл гейта закрывается
 // CfCloseHandle ровно один раз, windows.CloseHandle к значению гейта не
-// применяется (ProtectedHandle — F25); отказ CfCloseHandle — Warn с путём
-// цели, исход цели Close не меняет (он и не возвращает результата).
+// применяется (ProtectedHandle — F25); у CfCloseHandle нет результата
+// (STDAPI_(VOID)) — исход цели определён операцией, а не закрытием, ни одной
+// Warn-записи о закрытии; повторный Close — no-op.
 func TestClouddriveDehydrateGateClosedWithCfCloseHandle(t *testing.T) {
 	prev := cloudDriveCfCloseHandle
 	t.Cleanup(func() { cloudDriveCfCloseHandle = prev })
@@ -114,10 +114,9 @@ func TestClouddriveDehydrateGateClosedWithCfCloseHandle(t *testing.T) {
 	const gateHandle syscall.Handle = 0x1234
 	calls := 0
 	var closed syscall.Handle
-	cloudDriveCfCloseHandle = func(h syscall.Handle) error {
+	cloudDriveCfCloseHandle = func(h syscall.Handle) {
 		calls++
 		closed = h
-		return nil
 	}
 	gate := &cloudDriveDehydrateGate{h: gateHandle, path: `C:\root\target.bin`}
 	gate.Close()
@@ -136,7 +135,8 @@ func TestClouddriveDehydrateGateClosedWithCfCloseHandle(t *testing.T) {
 		t.Fatalf("повторный Close вызвал CfCloseHandle ещё раз (вызовов %d), ожидается 1", calls)
 	}
 
-	// Отказ CfCloseHandle — Warn с путём цели, без паники и без второго вызова.
+	// У закрытия нет результата: второй гейт закрыт одним вызовом, в логе нет
+	// ни одной записи с путём цели (прежняя Warn «отказ закрытия» удалена).
 	hook := &metricsLabelsLogCapture{}
 	prevHooks, prevLevel := logger.Hooks, logger.Level
 	logger.AddHook(hook)
@@ -145,19 +145,19 @@ func TestClouddriveDehydrateGateClosedWithCfCloseHandle(t *testing.T) {
 		logger.Hooks = prevHooks
 		logger.SetLevel(prevLevel)
 	})
-	cloudDriveCfCloseHandle = func(h syscall.Handle) error {
-		calls++
-		return fmt.Errorf("HRESULT 0x80070006")
-	}
-	gate2 := &cloudDriveDehydrateGate{h: gateHandle, path: `C:\root\target2.bin`}
+	const gateHandle2 syscall.Handle = 0x5678
+	gate2 := &cloudDriveDehydrateGate{h: gateHandle2, path: `C:\root\target2.bin`}
 	gate2.Close()
 	if calls != 2 {
-		t.Fatalf("вызовов CfCloseHandle = %d, ожидается 2 (успех + отказ)", calls)
+		t.Fatalf("вызовов CfCloseHandle = %d, ожидается 2 (по одному на гейт)", calls)
 	}
-	if !hook.contains("CfCloseHandle(dehydrate gate C:\\root\\target2.bin)") {
-		t.Fatalf("отказ CfCloseHandle не залогирован Warn с путём цели: %v", hook.messages)
+	if closed != gateHandle2 {
+		t.Fatalf("закрыт хендл %#x, ожидается %#x (значение CfOpenFileWithOplock)", closed, gateHandle2)
 	}
 	if gate2.h != 0 {
 		t.Fatalf("хендл второго гейта не обнулён: %#x", gate2.h)
+	}
+	if hook.contains(`C:\root\target2.bin`) {
+		t.Fatalf("Close залогировал запись о закрытии, хотя у CfCloseHandle нет результата: %v", hook.messages)
 	}
 }

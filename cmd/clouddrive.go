@@ -1407,10 +1407,11 @@ func (o cloudDriveDehydrateOps) Convert(path string, identity []byte, flags uint
 
 // cloudDriveCfCloseHandle — закрытие защищённого хендла гейта (точка
 // подмены в тестах, образец — placeholderQueryCreateFile в pkg/cfapi:
-// тесты фиксируют ровно один вызов CfCloseHandle и его отказ; в проде
-// переменная не переопределяется, поведение совпадает с прямым
-// cfapi.CfCloseHandle).
-var cloudDriveCfCloseHandle = cfapi.CfCloseHandle
+// тесты фиксируют ровно один вызов CfCloseHandle; в проде переменная не
+// переопределяется, поведение совпадает с прямым cfapi.CfCloseHandle).
+// Результата у закрытия нет — CfCloseHandle объявлен STDAPI_(VOID)
+// (change fix-cfapi-cancel-key-aliasing, design.md D12).
+var cloudDriveCfCloseHandle = cfapi.CfCloseHandle // func(syscall.Handle)
 
 // cloudDriveDehydrateGate — DehydrateGate над хендлом cfapi.OpenDehydrateGate
 // (design.md D1/D2 change fix-cfapi-dehydrate-lazy-open): хендл гейта —
@@ -1445,17 +1446,16 @@ func (g *cloudDriveDehydrateGate) UpdateDehydrate() error {
 	return cfapi.UpdatePlaceholderDehydrate(g.h, cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
 }
 
-// Close — закрыть хендл гейта CfCloseHandle (спека «Закрытие гейта»
-// change fix-cfapi-av-scan-stall: ровно один вызов, windows.CloseHandle к
-// значению CfOpenFileWithOplock не применяется). Отказ закрытия — Warn с
-// путём цели; исход цели не меняет (спека «Отказ закрытия гейта»).
+// Close — закрыть хендл гейта CfCloseHandle ровно один раз (windows.
+// CloseHandle к значению CfOpenFileWithOplock не применяется — спека
+// «Закрытие без результата» change fix-cfapi-cancel-key-aliasing): у
+// закрытия нет результата, исход цели определён операцией, а не закрытием;
+// повторный вызов — no-op.
 func (g *cloudDriveDehydrateGate) Close() {
 	if g.h == 0 {
 		return
 	}
-	if err := cloudDriveCfCloseHandle(g.h); err != nil {
-		logger.Warnf("CfCloseHandle(dehydrate gate %s): %v", g.path, err)
-	}
+	cloudDriveCfCloseHandle(g.h)
 	g.h = 0
 }
 
