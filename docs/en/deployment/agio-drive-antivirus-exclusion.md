@@ -138,6 +138,17 @@ The exclusion is recommended for two reasons:
   Only known cancellation codes are recognized; any other code is reported
   as `basis=whole-file-hydration-failed` — the code is in the adjacent
   `FETCH_WHOLE_FILE … err=` line.
+- A hydration interrupted by the consumer (the file is closed or the
+  process is killed while the engine is still hydrating it) does not
+  delay the next open of the file: a cancel callback that addresses a
+  request issued less than 45 seconds ago, or cancels the undelivered
+  remainder of such a request, marks the file as left by the consumer,
+  and the rejected answers of the requests issued before the mark do not
+  start the file pause. The verbose serve log shows `FETCH_BACKOFF …
+  consumer gone mark set` and one `FETCH_BACKOFF … rejected outcome
+  neutralized` per rejected request. A consumer that closes the file 45
+  seconds or more after the requests were issued is not recognized: the
+  next open waits out the file pause.
 - A file deleted or moved while the engine still watches its landing is not
   reported: the watch is dropped and the engine writes a Debug line
   `av-stall: landing watch dropped, file gone`. A landing watch whose

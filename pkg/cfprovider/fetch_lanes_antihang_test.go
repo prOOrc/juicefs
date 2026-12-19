@@ -24,13 +24,22 @@
 // ждёт гиганта), снятие блокировки после abandon, backoff файла после
 // abandon/отвергнутых ответов (2/4/8 с, сброс по completed, TTL 10 мин,
 // отказ чтения паузу не начинает), компенсация yielding при abandon.
+// Отметка «потребитель ушёл» и нейтрализация отвергнутых ответов после
+// ухода потребителя (change fix-cfapi-backoff-after-interrupted-hydration):
+// предикат и тексты записей, наблюдатель отмены, регистрация при старте
+// пула, серия Rejected под отметкой и её контроли.
 // Паттерны — fetch_lanes_test.go (фейковые часы, acquireAsync); cldapi.dll
 // не вызывается.
 package cfprovider
 
 import (
+	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
@@ -171,11 +180,11 @@ func TestFetchLanesBackoffHoldsAndResets(t *testing.T) {
 		l.admit(job, 8*MiB, true, false)
 		waiter := acquireAsync(l, false)
 		// В паузе воркер не занимает (до срока — блокировка).
-		clock.now = clock.now.Add(want - time.Second)
+		clock.set(l, clock.now.Add(want-time.Second))
 		l.tick(clock.now)
 		assertBlockedAcquire(t, waiter, 100*time.Millisecond)
 		// После срока джоба берётся тем же паркующимся воркером.
-		clock.now = clock.now.Add(2 * time.Second)
+		clock.set(l, clock.now.Add(2*time.Second))
 		l.tick(clock.now)
 		select {
 		case r := <-waiter:
@@ -487,5 +496,802 @@ func TestFetchLanesBackoffLongCapBeatsIdleTTL(t *testing.T) {
 	l.mu.Unlock()
 	if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
 		t.Fatalf("после тишины: attempts=%d пауза=%s, ожидается новая серия 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+	}
+}
+
+// attachLogCapture — хук журнала на Debug-уровне (как в avstall_test.go):
+// восстановление Hooks/Level в t.Cleanup.
+func attachLogCapture(t *testing.T) *logCapture {
+	t.Helper()
+	hook := &logCapture{}
+	prevHooks, prevLevel := logger.Hooks, logger.Level
+	logger.AddHook(hook)
+	logger.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() {
+		logger.Hooks = prevHooks
+		logger.SetLevel(prevLevel)
+	})
+	return hook
+}
+
+// warnLines — Warn-записи хука с подстрокой, целиком (проверка деталей
+// терминальной FETCH_JOB: фаза и HRESULT).
+func warnLines(h *logCapture, substr string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for i, m := range h.messages {
+		if h.levels[i] == logrus.WarnLevel && strings.Contains(m, substr) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// backoffOf — снимок записи паузы файла под l.mu (ok — запись есть).
+func backoffOf(l *fetchLanes, fileID uint64) (fetchBackoff, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.backoff[fileID]
+	return b, ok
+}
+
+// consumerGoneOf — момент отметки «потребитель ушёл» под l.mu (ok — отметка
+// есть).
+func consumerGoneOf(l *fetchLanes, fileID uint64) (time.Time, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	at, ok := l.consumerGone[fileID]
+	return at, ok
+}
+
+// TestConsumerGoneCancel — чистый предикат отметки «потребитель ушёл»
+// (сценарии «Отметка по отмене молодого задания», «Отметка не ставится по
+// таймауту фильтра») и литералы констант: порог 45 с = 3/4 таймаута
+// фильтра, срок отметки — 2 минуты.
+func TestConsumerGoneCancel(t *testing.T) {
+	if fetchConsumerGoneMaxAge != 45*time.Second {
+		t.Fatalf("fetchConsumerGoneMaxAge = %s, ожидается 45 с", fetchConsumerGoneMaxAge)
+	}
+	if fetchConsumerGoneTTL != 2*time.Minute {
+		t.Fatalf("fetchConsumerGoneTTL = %s, ожидается 2 минуты", fetchConsumerGoneTTL)
+	}
+	cases := []struct {
+		name  string
+		age   time.Duration
+		flags uint32
+		want  bool
+	}{
+		{"молодая отмена без флага", 3400 * time.Millisecond, 0, true},
+		{"молодая отмена с флагом IO aborted", 10 * time.Second, 0x2, true},
+		{"на 1 нс моложе порога", fetchConsumerGoneMaxAge - time.Nanosecond, 0, true},
+		{"ровно порог", fetchConsumerGoneMaxAge, 0, false},
+		{"таймаут фильтра без флага", 60 * time.Second, 0, false},
+		{"таймаут фильтра с флагом IO timeout", 60 * time.Second, 0x1, false},
+		{"флаг IO timeout при молодом задании", 3 * time.Second, 0x1, false},
+		{"флаги IO timeout и IO aborted", 3 * time.Second, 0x1 | 0x2, false},
+		{"отрицательный возраст", -time.Second, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := consumerGoneCancel(tc.age, tc.flags); got != tc.want {
+				t.Fatalf("consumerGoneCancel(%s, %#x) = %t, ожидается %t", tc.age, tc.flags, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFetchBackoffRecordTexts — золотые строки двух Debug-записей
+// (design.md «Integration Points»): отметка и нейтрализация.
+func TestFetchBackoffRecordTexts(t *testing.T) {
+	if got := fetchBackoffMarkText(117795, 3375*time.Millisecond, 0); got != "FETCH_BACKOFF fileID=117795: consumer gone mark set (cancel age=3375ms flags=0x0)" {
+		t.Fatalf("текст отметки = %q", got)
+	}
+	if got := fetchBackoffNeutralizedText(117795, 8050*time.Millisecond); got != "FETCH_BACKOFF fileID=117795: rejected outcome neutralized (consumer gone mark set 8.05s ago)" {
+		t.Fatalf("текст нейтрализации = %q", got)
+	}
+}
+
+// TestFetchLanesConsumerGoneObserver — сценарии «Отметка по отмене молодого
+// задания» и «Отметка не ставится по таймауту фильтра» на уровне наблюдателя:
+// молодая отмена с флагами 0x0/0x2 ставит отметку и пишет одну Debug-запись;
+// отмена 60-секундного задания, флаг IO timeout, задания без FileID или без
+// момента постановки и снятый планировщик отметки не ставят.
+func TestFetchLanesConsumerGoneObserver(t *testing.T) {
+	setup := func(t *testing.T) (*Provider, *fetchLanes, func(*cfapi.FetchDataJob, *cfapi.CancelFetchDataJob), *logCapture) {
+		t.Helper()
+		p, _, _, _, _ := newFetchTestProvider(t)
+		p.WithFetchLanes(true, "")
+		lanes := p.newFetchLanesIfEnabled()
+		if lanes == nil {
+			t.Fatal("планировщик полос не создан")
+		}
+		p.fetchLanesPtr.Store(lanes)
+		return p, lanes, p.fetchLanesOnCancel(lanes), attachLogCapture(t)
+	}
+
+	t.Run("молодая отмена без флага ставит отметку", func(t *testing.T) {
+		_, lanes, observe, hook := setup(t)
+		hit := fetchJob(95, 0, 1<<20)
+		hit.QueuedAt = time.Now().Add(-3400 * time.Millisecond)
+		observe(hit, &cfapi.CancelFetchDataJob{Flags: 0})
+		if _, marked := consumerGoneOf(lanes, 95); !marked {
+			t.Fatal("молодая отмена без флага не поставила отметку")
+		}
+		if n := hook.count("FETCH_BACKOFF fileID=95: consumer gone mark set"); n != 1 {
+			t.Fatalf("записей отметки = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("молодая отмена с флагом IO aborted ставит отметку", func(t *testing.T) {
+		_, lanes, observe, _ := setup(t)
+		hit := fetchJob(95, 0, 1<<20)
+		hit.QueuedAt = time.Now().Add(-10 * time.Second)
+		observe(hit, &cfapi.CancelFetchDataJob{Flags: cfapi.CallbackCancelFlagIOAborted})
+		if _, marked := consumerGoneOf(lanes, 95); !marked {
+			t.Fatal("молодая отмена с флагом IO aborted не поставила отметку")
+		}
+	})
+
+	t.Run("отмена 60-секундного задания отметки не ставит", func(t *testing.T) {
+		_, lanes, observe, hook := setup(t)
+		hit := fetchJob(95, 0, 1<<20)
+		hit.QueuedAt = time.Now().Add(-60 * time.Second)
+		observe(hit, &cfapi.CancelFetchDataJob{Flags: 0})
+		observe(hit, &cfapi.CancelFetchDataJob{Flags: cfapi.CallbackCancelFlagIOTimeout})
+		if _, marked := consumerGoneOf(lanes, 95); marked {
+			t.Fatal("отмена 60-секундного задания поставила отметку")
+		}
+		if n := hook.count("consumer gone mark set"); n != 0 {
+			t.Fatalf("записей отметки = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("флаг IO timeout отметки не даёт при молодом задании", func(t *testing.T) {
+		_, lanes, observe, _ := setup(t)
+		hit := fetchJob(95, 0, 1<<20)
+		hit.QueuedAt = time.Now().Add(-3 * time.Second)
+		observe(hit, &cfapi.CancelFetchDataJob{Flags: cfapi.CallbackCancelFlagIOTimeout})
+		if _, marked := consumerGoneOf(lanes, 95); marked {
+			t.Fatal("отмена с флагом IO timeout поставила отметку")
+		}
+	})
+
+	t.Run("без FileID или без момента постановки отметки нет", func(t *testing.T) {
+		_, lanes, observe, _ := setup(t)
+		noFile := fetchJob(95, 0, 1<<20)
+		noFile.FileID = 0
+		noFile.QueuedAt = time.Now().Add(-3 * time.Second)
+		observe(noFile, &cfapi.CancelFetchDataJob{Flags: 0})
+		noQueue := fetchJob(95, 0, 1<<20)
+		observe(noQueue, &cfapi.CancelFetchDataJob{Flags: 0})
+		if _, marked := consumerGoneOf(lanes, 95); marked {
+			t.Fatal("отметка поставлена заданию без FileID или без момента постановки")
+		}
+	})
+
+	t.Run("снятый планировщик отметки не ставит", func(t *testing.T) {
+		p, lanes, observe, _ := setup(t)
+		p.fetchLanesPtr.Store(nil) // Stop: указателя нет
+		hit := fetchJob(95, 0, 1<<20)
+		hit.QueuedAt = time.Now().Add(-3400 * time.Millisecond)
+		observe(hit, &cfapi.CancelFetchDataJob{Flags: 0})
+		if _, marked := consumerGoneOf(lanes, 95); marked {
+			t.Fatal("наблюдатель пережил остановку пула и поставил отметку")
+		}
+	})
+}
+
+// TestFetchLanesTimeoutCancelDoesNotMark — сценарий 17.12 без изменений
+// (якорь неизменности): таймаутная отмена (возраст 60 с, флаги 0x0 и 0x1)
+// отметки не ставит, и пять отвергнутых ответов без отметки строят прежнюю
+// серию 2/4/8/60/120 с.
+func TestFetchLanesTimeoutCancelDoesNotMark(t *testing.T) {
+	p, _, _, _, _ := newFetchTestProvider(t)
+	p.WithFetchLanes(true, "")
+	lanes := p.newFetchLanesIfEnabled()
+	p.fetchLanesPtr.Store(lanes)
+
+	hit := fetchJob(98, 0, 1<<20)
+	hit.QueuedAt = time.Now().Add(-60 * time.Second)
+	observe := p.fetchLanesOnCancel(lanes)
+	observe(hit, &cfapi.CancelFetchDataJob{Flags: 0})
+	observe(hit, &cfapi.CancelFetchDataJob{Flags: cfapi.CallbackCancelFlagIOTimeout})
+	if _, marked := consumerGoneOf(lanes, 98); marked {
+		t.Fatal("таймаутная отмена поставила отметку")
+	}
+
+	queued := time.Now().Add(-time.Second)
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 60 * time.Second, 120 * time.Second}
+	for i, w := range want {
+		lanes.noteOutcome(98, fetchOutcomeRejected, queued)
+		b, held := backoffOf(lanes, 98)
+		if !held {
+			t.Fatalf("исход #%d: запись паузы не создана (сценарий 17.12 должен остаться прежним)", i+1)
+		}
+		if b.attempts != i+1 {
+			t.Fatalf("исход #%d: attempts = %d, ожидается %d", i+1, b.attempts, i+1)
+		}
+		if got := b.until.Sub(b.lastFailure); got != w {
+			t.Fatalf("исход #%d: пауза = %s, ожидается %s", i+1, got, w)
+		}
+	}
+}
+
+// TestFetchLanesConsumerGoneNeutralizesRejectedSeries — сценарий «Серия
+// отвергнутых ответов после ухода потребителя» (таймлайн W5ka на фейковых
+// часах): отметка по отмене молодого задания, OK отменённой джобы, пять
+// отвергнутых ответов заданий, поставленных до отметки, — записи паузы нет,
+// каждая нейтрализация даёт одну Debug-запись; LOW-джоба повторного
+// открытия берётся сразу.
+func TestFetchLanesConsumerGoneNeutralizesRejectedSeries(t *testing.T) {
+	const MiB = int64(1) << 20
+	l, clock := newTestLanes(t, 2, nil)
+	hook := attachLogCapture(t)
+	// Резерв под интерактив истёк (как TestFetchLanesBackoffHoldsAndResets).
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+	base := clock.now // аналог 18:57:07.15 — постановка джоб эпизода
+
+	// 18:57:10.526 — отмена при возрасте джобы 3,4 с: отметка.
+	clock.now = base.Add(3400 * time.Millisecond)
+	l.noteConsumerGone(91, 3400*time.Millisecond, 0)
+	// 18:57:18.502 — отменённая джоба ответила отменой: исход OK.
+	clock.now = base.Add(11350 * time.Millisecond)
+	l.noteOutcome(91, fetchOutcomeOK, base)
+	// 18:57:18.576 … 18:57:19.361 — пять отвергнутых ответов заданий,
+	// поставленных в очередь до отметки.
+	for i := 1; i <= 5; i++ {
+		clock.now = base.Add(time.Duration(11350+i*171) * time.Millisecond)
+		l.noteOutcome(91, fetchOutcomeRejected, base)
+	}
+	clock.now = base.Add(12210 * time.Millisecond)
+
+	if b, held := backoffOf(l, 91); held {
+		t.Fatalf("запись backoff[91] с attempts=%d; acquireSync не вернул джобу за 3 с", b.attempts)
+	}
+	if n := hook.count("FETCH_BACKOFF fileID=91: rejected outcome neutralized"); n != 5 {
+		t.Fatalf("записей нейтрализации = %d, ожидается 5", n)
+	}
+	if n := hook.count("consumer gone mark set (cancel age="); n != 1 {
+		t.Fatalf("записей отметки = %d, ожидается 1", n)
+	}
+
+	// Повторное открытие (18:57:31.8): LOW-джоба файла берётся сразу.
+	clock.now = base.Add(24650 * time.Millisecond)
+	l.tick(clock.now)
+	job := fetchJob(91, 187346944, 36<<20)
+	job.RequestKey = cfapiRequestKeyOf(91)
+	l.admit(job, 36<<20, true, false)
+	lj := acquireSync(t, l, false)
+	if lj.job.FileID != 91 {
+		t.Fatalf("повторное открытие: получена джоба fileID=%d, ожидается 91", lj.job.FileID)
+	}
+	l.done(lj)
+}
+
+// TestFetchLanesRejectedSeriesWithoutMarkControl — сценарий «отвергнутый
+// ответ без отметки начинает паузу» (контроль по таймлайну стенда F2): та же
+// серия из пяти отвергнутых ответов БЕЗ отметки строит паузу 120 с;
+// LOW-джоба файла блокирована до конца паузы и взята после неё.
+func TestFetchLanesRejectedSeriesWithoutMarkControl(t *testing.T) {
+	const MiB = int64(1) << 20
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	for i := 0; i < 5; i++ {
+		l.noteOutcome(91, fetchOutcomeRejected)
+	}
+	b, held := backoffOf(l, 91)
+	if !held {
+		t.Fatal("серия отвергнутых ответов без отметки не создала запись паузы")
+	}
+	if b.attempts != 5 {
+		t.Fatalf("attempts = %d, ожидается 5", b.attempts)
+	}
+	if got := b.until.Sub(b.lastFailure); got != 120*time.Second {
+		t.Fatalf("пауза 5-го исхода = %s, ожидается 120 с", got)
+	}
+
+	// LOW-джоба файла: блокирована за 1 с до конца паузы, взята через 2 с
+	// после неё (по tick).
+	job := fetchJob(91, 64*MiB, 36<<20)
+	job.RequestKey = cfapiRequestKeyOf(91)
+	l.admit(job, 36<<20, true, false)
+	waiter := acquireAsync(l, false)
+	clock.set(l, b.until.Add(-time.Second))
+	l.tick(clock.now)
+	assertBlockedAcquire(t, waiter, 150*time.Millisecond)
+	clock.set(l, b.until.Add(2*time.Second))
+	l.tick(clock.now)
+	select {
+	case r := <-waiter:
+		if !r.ok || r.lj.job.FileID != 91 {
+			t.Fatalf("после паузы получено %+v, ожидается джоба fileID=91", r)
+		}
+		l.done(r.lj)
+	case <-time.After(3 * time.Second):
+		t.Fatal("джоба не взята после истечения паузы")
+	}
+}
+
+// TestFetchLanesConsumerGoneOnlyBeforeMark — сценарий «Отметка действует
+// только на задания до неё»: исход задания, поставленного в момент отметки,
+// нейтрален; на 1 нс позже — учитывается (пауза 2 с); нулевой queuedAt —
+// учитывается.
+func TestFetchLanesConsumerGoneOnlyBeforeMark(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	m := clock.now
+	l.noteConsumerGone(91, time.Second, 0)
+
+	// Ровно в момент отметки — нейтрален.
+	l.noteOutcome(91, fetchOutcomeRejected, m)
+	if b, held := backoffOf(l, 91); held {
+		t.Fatalf("нейтральных исходов нет: attempts=%d после первого исхода", b.attempts)
+	}
+
+	// На 1 нс позже отметки — учитывается: пауза 2 с.
+	l.noteOutcome(91, fetchOutcomeRejected, m.Add(time.Nanosecond))
+	b, held := backoffOf(l, 91)
+	if !held {
+		t.Fatal("исход задания после отметки не учтён")
+	}
+	if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+		t.Fatalf("после первого учтённого исхода: attempts=%d пауза=%s, ожидается 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+	}
+
+	// Нулевой queuedAt — учитывается (второй исход серии).
+	l.noteOutcome(91, fetchOutcomeRejected)
+	b, _ = backoffOf(l, 91)
+	if b.attempts != 2 {
+		t.Fatalf("исход с нулевым queuedAt не учтён: attempts=%d, ожидается 2", b.attempts)
+	}
+}
+
+// TestFetchLanesAbandonedSeriesUnchangedByMark — сценарий «Отметка не меняет
+// серию abandon» (якорь неизменности амендимента 17.12): при живой отметке
+// пять abandon'ов заданий до отметки строят прежнюю серию 2/4/8/60/120 с.
+func TestFetchLanesAbandonedSeriesUnchangedByMark(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	m := clock.now
+	l.noteConsumerGone(91, time.Second, 0)
+
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 60 * time.Second, 120 * time.Second}
+	before := m.Add(-time.Second)
+	for i, w := range want {
+		l.noteOutcome(91, fetchOutcomeAbandoned, before)
+		b, held := backoffOf(l, 91)
+		if !held {
+			t.Fatalf("abandon #%d: запись паузы не создана", i+1)
+		}
+		if b.attempts != i+1 {
+			t.Fatalf("abandon #%d: attempts = %d, ожидается %d", i+1, b.attempts, i+1)
+		}
+		if got := b.until.Sub(b.lastFailure); got != w {
+			t.Fatalf("abandon #%d: пауза = %s, ожидается %s", i+1, got, w)
+		}
+	}
+}
+
+// TestFetchLanesOKClearsPauseUnderMark — сценарий «Успех снимает паузу и
+// сохраняет отметку»: два abandon'а строят паузу; отметка; OK снимает запись
+// паузы целиком, отметка жива; отвергнутый ответ задания до отметки после OK
+// записи не создаёт (серия не начинается заново).
+func TestFetchLanesOKClearsPauseUnderMark(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	before := clock.now.Add(-time.Second)
+	l.noteOutcome(91, fetchOutcomeAbandoned, before)
+	l.noteOutcome(91, fetchOutcomeAbandoned, before)
+	if b, held := backoffOf(l, 91); !held || b.attempts != 2 {
+		t.Fatalf("серия двух abandon'ов: attempts=%d held=%t, ожидается 2/true", b.attempts, held)
+	}
+
+	l.noteConsumerGone(91, time.Second, 0)
+
+	// OK снимает запись паузы целиком; отметка сохранена.
+	l.noteOutcome(91, fetchOutcomeOK, before)
+	if _, held := backoffOf(l, 91); held {
+		t.Fatal("OK не снял запись паузы под отметкой")
+	}
+	if _, marked := consumerGoneOf(l, 91); !marked {
+		t.Fatal("OK снял отметку «потребитель ушёл»")
+	}
+
+	// Отвергнутый ответ задания до отметки — нейтрален: записи нет.
+	l.noteOutcome(91, fetchOutcomeRejected, before)
+	if _, held := backoffOf(l, 91); held {
+		t.Fatal("Rejected после OK создал запись")
+	}
+}
+
+// TestFetchLanesHighLaneNotHeldAfterMark — сценарий «Серия отвергнутых
+// ответов после ухода потребителя» (HIGH): после нейтрализованной серии
+// явная джоба файла берётся из HIGH сразу — удержание на файл не действует.
+func TestFetchLanesHighLaneNotHeldAfterMark(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+	base := clock.now
+
+	clock.now = base.Add(3400 * time.Millisecond)
+	l.noteConsumerGone(91, 3400*time.Millisecond, 0)
+	clock.now = base.Add(11350 * time.Millisecond)
+	l.noteOutcome(91, fetchOutcomeOK, base)
+	for i := 1; i <= 5; i++ {
+		clock.now = base.Add(time.Duration(11350+i*171) * time.Millisecond)
+		l.noteOutcome(91, fetchOutcomeRejected, base)
+	}
+
+	// Явная джоба файла 4 МиБ (explicit → HIGH) берётся сразу.
+	clock.now = base.Add(24650 * time.Millisecond)
+	l.tick(clock.now)
+	job := fetchJob(91, 0, 4<<20)
+	l.admit(job, 4<<20, true, false, true)
+	select {
+	case r := <-acquireAsync(l, false):
+		if !r.ok || r.lj.job.FileID != 91 {
+			t.Fatalf("получено %+v, ожидается явная джоба fileID=91", r)
+		}
+		l.done(r.lj)
+	case <-time.After(3 * time.Second):
+		t.Fatal("джоба HIGH удержана")
+	}
+}
+
+// TestFetchLanesConsumerGoneMarkTTL — сценарий «Срок отметки»: отвергнутый
+// ответ задания до отметки нейтрален, пока отметка моложе 2 минут; после
+// срока исход учитывается с базы, запись отметки вычищена.
+func TestFetchLanesConsumerGoneMarkTTL(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	m := clock.now
+	l.noteConsumerGone(91, time.Second, 0)
+	before := m.Add(-time.Second)
+
+	// За 1 с до срока отметки исход нейтрален.
+	clock.now = m.Add(fetchConsumerGoneTTL - time.Second)
+	l.noteOutcome(91, fetchOutcomeRejected, before)
+	if _, held := backoffOf(l, 91); held {
+		t.Fatal("исход до истечения срока учтён")
+	}
+
+	// Через 1 с после срока — учитывается с базы; отметка вычищена.
+	clock.now = m.Add(fetchConsumerGoneTTL + time.Second)
+	l.noteOutcome(91, fetchOutcomeRejected, before)
+	b, held := backoffOf(l, 91)
+	if !held {
+		t.Fatal("исход после истечения срока отметки не учтён")
+	}
+	if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+		t.Fatalf("после срока отметки: attempts=%d пауза=%s, ожидается 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+	}
+	if _, marked := consumerGoneOf(l, 91); marked {
+		t.Fatal("запись отметки не вычищена по TTL")
+	}
+}
+
+// TestFetchLanesNeutralOutcomeKeepsExistingPause — свойства нейтрального
+// исхода «не удлиняет и не снимает» (design.md D5, инвариант I3) на
+// СУЩЕСТВУЮЩЕЙ серии: два abandon'а строят attempts=2 и паузу 4 с, отметка,
+// затем отвергнутый ответ задания до отметки — запись на месте (ни удаления,
+// ни роста attempts, ни сдвига until/lastFailure); LOW-джоба файла ждёт до
+// прежнего until и берётся после него.
+func TestFetchLanesNeutralOutcomeKeepsExistingPause(t *testing.T) {
+	const MiB = int64(1) << 20
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	// Серия из двух abandon'ов: attempts=2, пауза 4 с.
+	before := clock.now.Add(-time.Second)
+	l.noteOutcome(99, fetchOutcomeAbandoned, before)
+	l.noteOutcome(99, fetchOutcomeAbandoned, before)
+	b0, held := backoffOf(l, 99)
+	if !held || b0.attempts != 2 || b0.until.Sub(b0.lastFailure) != 4*time.Second {
+		t.Fatalf("серия двух abandon'ов: attempts=%d пауза=%s held=%t, ожидается 2/4s/true", b0.attempts, b0.until.Sub(b0.lastFailure), held)
+	}
+
+	// Отметка (молодая отмена без флага IO timeout).
+	l.noteConsumerGone(99, time.Second, 0)
+
+	// Отвергнутый ответ задания до отметки — нейтрален относительно
+	// существующей серии.
+	l.noteOutcome(99, fetchOutcomeRejected, before)
+	b1, held := backoffOf(l, 99)
+	if !held {
+		t.Fatal("нейтральный исход снял существующую серию (мутация m25: delete)")
+	}
+	if b1.attempts != b0.attempts {
+		t.Fatalf("нейтральный исход нарастил серию: attempts=%d, ожидается %d (мутация m27: attempts++)", b1.attempts, b0.attempts)
+	}
+	if !b1.until.Equal(b0.until) {
+		t.Fatalf("нейтральный исход сдвинул паузу: until=%v, ожидается прежний %v", b1.until, b0.until)
+	}
+	if !b1.lastFailure.Equal(b0.lastFailure) {
+		t.Fatalf("нейтральный исход сдвинул момент последнего исхода: %v, ожидается прежний %v", b1.lastFailure, b0.lastFailure)
+	}
+
+	// LOW-джоба файла: блокирована до конца прежней паузы, взята после неё.
+	job := fetchJob(99, 0, 36<<20)
+	job.RequestKey = cfapiRequestKeyOf(99)
+	l.admit(job, 36<<20, true, false)
+	waiter := acquireAsync(l, false)
+	clock.set(l, b0.until.Add(-time.Second))
+	l.tick(clock.now)
+	assertBlockedAcquire(t, waiter, 150*time.Millisecond)
+	clock.set(l, b0.until.Add(2*time.Second))
+	l.tick(clock.now)
+	select {
+	case r := <-waiter:
+		if !r.ok || r.lj.job.FileID != 99 {
+			t.Fatalf("после паузы получено %+v, ожидается джоба fileID=99", r)
+		}
+		l.done(r.lj)
+	case <-time.After(3 * time.Second):
+		t.Fatal("джоба не взята после истечения прежней паузы")
+	}
+}
+
+// TestFetchLanesConsumerGoneMarkRefresh — семантика «обновить» (design.md
+// D4): повторная noteConsumerGone перезаписывает момент отметки, и
+// нейтральность с её сроком считаются от ВТОРОЙ отметки — задание,
+// поставленное между первой и второй отметками, нейтрально (поставлено не
+// позже второй), а TTL отметки истекает по второй.
+func TestFetchLanesConsumerGoneMarkRefresh(t *testing.T) {
+	l, clock := newTestLanes(t, 2, nil)
+	clock.now = clock.now.Add(61 * time.Second)
+	l.tick(clock.now)
+
+	m1 := clock.now
+	l.noteConsumerGone(99, time.Second, 0)
+	clock.set(l, clock.now.Add(30*time.Second))
+	m2 := clock.now
+	l.noteConsumerGone(99, time.Second, 0)
+	mark, marked := consumerGoneOf(l, 99)
+	if !marked || !mark.Equal(m2) {
+		t.Fatalf("момент отметки = %v, ожидается второй отметке %v", mark, m2)
+	}
+
+	// Задание между отметками: позже первой, но не позже второй — нейтрально
+	// именно от второй отметки (при отметке m1 исход был бы учтён).
+	queued := m1.Add(10 * time.Second)
+	l.noteOutcome(99, fetchOutcomeRejected, queued)
+	if _, held := backoffOf(l, 99); held {
+		t.Fatal("исход задания между отметками учтён — нейтральность не от второй отметки")
+	}
+
+	// Срок отметки — от второй: за 1 с до m2+TTL исход нейтрален.
+	clock.set(l, m2.Add(fetchConsumerGoneTTL-time.Second))
+	l.noteOutcome(99, fetchOutcomeRejected, queued)
+	if _, held := backoffOf(l, 99); held {
+		t.Fatal("исход до срока второй отметки учтён")
+	}
+	// Через 1 с после m2+TTL — учтён с базы, отметка вычищена.
+	clock.set(l, m2.Add(fetchConsumerGoneTTL+time.Second))
+	l.noteOutcome(99, fetchOutcomeRejected, queued)
+	b, held := backoffOf(l, 99)
+	if !held || b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+		t.Fatalf("исход после срока второй отметки: attempts=%d пауза=%s held=%t, ожидается 1/%s/true", b.attempts, b.until.Sub(b.lastFailure), held, fetchBackoffBase)
+	}
+	if _, marked := consumerGoneOf(l, 99); marked {
+		t.Fatal("запись отметки не вычищена по TTL от второй отметки")
+	}
+}
+
+// TestFetchRejectedTerminalNeutralizedAfterConsumerGone — сквозной путь
+// (handleFetchData → serveFetchJob → noteFetchOutcome): отвергнутый
+// CfExecute (0x8007018e) терминала джобы с отметкой не строит паузу и даёт
+// одну Debug-запись нейтрализации; контроль без отметки — пауза начата
+// с базы.
+func TestFetchRejectedTerminalNeutralizedAfterConsumerGone(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(1 << 20)
+	backend.files["/file.bin"] = data
+	if err := idx.Put(96, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	if err := idx.Put(97, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	p.store = &avRejectStore{fakeStore: store, rejects: map[int64]uint32{65536: hresultCancelResponseRejected}}
+	p.WithFetchLanes(true, "")
+	lanes := p.newFetchLanesIfEnabled()
+	p.fetchLanesPtr.Store(lanes)
+	hook := attachLogCapture(t)
+
+	// Отметка наблюдателем: джоба поставлена 3 с назад, отмена без флага.
+	job := fetchJob(96, 65536, 4096)
+	job.QueuedAt = time.Now().Add(-3 * time.Second)
+	p.fetchLanesOnCancel(lanes)(job, &cfapi.CancelFetchDataJob{Flags: 0})
+	if _, marked := consumerGoneOf(lanes, 96); !marked {
+		t.Fatal("наблюдатель не поставил отметку файла")
+	}
+
+	// Терминал: чтение успешно (монолит), CfExecute отверг ответ — Warn
+	// FETCH_JOB phase=completed hresult=0x8007018e; паузы нет.
+	if err := handleFetchData(context.Background(), p, job); err != nil {
+		t.Fatalf("handleFetchData: %v", err)
+	}
+	// Терминальная запись (design.md, Testing): ровно одна Warn FETCH_JOB с
+	// фазой completed (монолит, статус успеха) и кодом отвергнутого ответа.
+	jobWarns := warnLines(hook, "FETCH_JOB fileID=96")
+	if len(jobWarns) != 1 {
+		t.Fatalf("Warn-записей FETCH_JOB fileID=96 = %d, ожидается 1", len(jobWarns))
+	}
+	if !strings.Contains(jobWarns[0], "phase=completed") || !strings.Contains(jobWarns[0], "hresult=0x8007018e") {
+		t.Fatalf("терминал fileID=96 не содержит phase=completed и hresult=0x8007018e: %q", jobWarns[0])
+	}
+	if _, held := backoffOf(lanes, 96); held {
+		t.Fatal("отметка стоит, запись паузы появилась")
+	}
+	if n := hook.count("FETCH_BACKOFF fileID=96: rejected outcome neutralized"); n != 1 {
+		t.Fatalf("записей нейтрализации = %d, ожидается 1", n)
+	}
+
+	// Контроль без отметки: тот же отвергнутый терминал начинает серию.
+	jobCtrl := fetchJob(97, 65536, 4096)
+	jobCtrl.QueuedAt = time.Now().Add(-3 * time.Second)
+	if err := handleFetchData(context.Background(), p, jobCtrl); err != nil {
+		t.Fatalf("handleFetchData(контроль): %v", err)
+	}
+	b, held := backoffOf(lanes, 97)
+	if !held {
+		t.Fatal("контроль без отметки: запись паузы не создана")
+	}
+	if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+		t.Fatalf("контроль без отметки: attempts=%d пауза=%s, ожидается 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+	}
+
+	// Проба после ответа — fire-and-forget горутина (fetch.go: без
+	// NormalizedPath она завершается записью probe-ok). Дождаться финальных
+	// записей обеих проб до выхода: t.Cleanup восстанавливает logger.Hooks
+	// ПОСЛЕ последнего чтения хуков горутинами — без гонки под -race.
+	waitFor(t, func() bool {
+		return hook.count("fetch-phase=probe-ok")+hook.count("fetch-phase=probe-fail")+hook.count("fetch-phase=probe-skip") >= 2
+	})
+}
+
+// TestFetchLanesConsumerGoneRegisteredAtStart — регистрация наблюдателя при
+// старте пула (по образцу TestFetchLanesLegacyMode): адрес ровным диапазоном
+// и остаток порционной доставки (вложенный диапазон) ставят отметку (флаг
+// Cancel — только адресованной отмене), IO-таймаут отметки не даёт; в legacy
+// FIFO наблюдателя нет — та же отмена проходит без паники.
+func TestFetchLanesConsumerGoneRegisteredAtStart(t *testing.T) {
+	api := &fakeSyncRootAPI{registered: true}
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{"/": nil}}
+	store := &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}}
+	dataBackend := &fakeFetchBackend{files: map[string][]byte{
+		"/a.bin": patternBytes(64 << 10),
+		"/b.bin": patternBytes(64 << 10),
+		"/c.bin": patternBytes(64 << 10),
+	}}
+	idx, err := NewIndex(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewIndex: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	if err := idx.Put(92, "/a.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	if err := idx.Put(93, "/b.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	if err := idx.Put(94, "/c.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	p := New(t.TempDir(), "lanes-cgon-vol", api, cfapi.NewDispatcher(cfapi.QueueOptions{FetchData: 4}))
+	p.backend = backend
+	p.store = store
+	p.idx = idx
+	p.retryDelay = time.Millisecond
+	p.fetchWorkers = 2
+	p.WithFetchLanes(true, filepath.Join(t.TempDir(), "hydration-paused"))
+	release := make(chan struct{})
+	p.fbackend = &stalledFetchBackend{inner: dataBackend, release: release}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	lanes := p.fetchLanesPtr.Load()
+	if lanes == nil {
+		t.Fatal("планировщик полос не создан при старте пула")
+	}
+	d := p.dispatch.(*cfapi.Dispatcher)
+
+	// Файл 92: адресованная отмена ровным диапазоном молодого задания —
+	// отметка и флаг Cancel.
+	job92 := fetchJob(92, 0, 64<<10)
+	if err := d.OnFetchData(job92); err != nil {
+		t.Fatalf("OnFetchData(92): %v", err)
+	}
+	waitFor(t, func() bool { return dataBackend.opens() >= 1 })
+	if err := d.OnCancelFetchData(&cfapi.CancelFetchDataJob{TransferKey: job92.TransferKey, FileOffset: 0, Length: 64 << 10, Flags: 0}); err != nil {
+		t.Fatalf("OnCancelFetchData(92): %v", err)
+	}
+	if _, marked := consumerGoneOf(lanes, 92); !marked {
+		t.Fatal("отметки нет — наблюдатель не зарегистрирован")
+	}
+	if !job92.Cancel.Load() {
+		t.Fatal("адресованная отмена не поставила флаг Cancel")
+	}
+
+	// Файл 93: отмена остатком порционной доставки (диапазон вложен, не
+	// равен) — отметка есть, флаг Cancel не поставлен.
+	job93 := fetchJob(93, 0, 64<<10)
+	if err := d.OnFetchData(job93); err != nil {
+		t.Fatalf("OnFetchData(93): %v", err)
+	}
+	waitFor(t, func() bool { return dataBackend.opens() >= 2 })
+	if err := d.OnCancelFetchData(&cfapi.CancelFetchDataJob{TransferKey: job93.TransferKey, FileOffset: 8 << 10, Length: 56 << 10, Flags: 0}); err != nil {
+		t.Fatalf("OnCancelFetchData(93): %v", err)
+	}
+	if _, marked := consumerGoneOf(lanes, 93); !marked {
+		t.Fatal("отмена остатка порционной доставки не поставила отметку")
+	}
+	if job93.Cancel.Load() {
+		t.Fatal("вложенный диапазон поставил флаг Cancel (адресом не является)")
+	}
+
+	// Файл 94: отмена с флагом IO timeout — отметки нет.
+	job94 := fetchJob(94, 0, 64<<10)
+	if err := d.OnFetchData(job94); err != nil {
+		t.Fatalf("OnFetchData(94): %v", err)
+	}
+	if err := d.OnCancelFetchData(&cfapi.CancelFetchDataJob{TransferKey: job94.TransferKey, FileOffset: 0, Length: 64 << 10, Flags: cfapi.CallbackCancelFlagIOTimeout}); err != nil {
+		t.Fatalf("OnCancelFetchData(94): %v", err)
+	}
+	if _, marked := consumerGoneOf(lanes, 94); marked {
+		t.Fatal("отмена с флагом IO timeout поставила отметку")
+	}
+
+	close(release)
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// Legacy FIFO (полосы не включались): планировщика нет, та же отмена
+	// остатком порционной доставки — без паники.
+	p2 := New(t.TempDir(), "lanes-cgon-legacy-vol", &fakeSyncRootAPI{registered: true}, cfapi.NewDispatcher(cfapi.QueueOptions{FetchData: 4}))
+	p2.backend = &fakeBackend{dirs: map[string][]BackendEntry{"/": nil}}
+	p2.store = &fakeStore{local: map[string]bool{}, localReal: map[string]bool{}}
+	p2.idx = idx
+	p2.fbackend = &fakeFetchBackend{files: map[string][]byte{"/a.bin": patternBytes(64 << 10)}}
+	p2.retryDelay = time.Millisecond
+	p2.fetchWorkers = 1
+	if err := p2.Start(context.Background()); err != nil {
+		t.Fatalf("Start(legacy): %v", err)
+	}
+	if p2.fetchLanesPtr.Load() != nil {
+		t.Fatal("в legacy-режиме планировщик создан")
+	}
+	d2 := p2.dispatch.(*cfapi.Dispatcher)
+	jobL := fetchJob(92, 0, 64<<10)
+	if err := d2.OnFetchData(jobL); err != nil {
+		t.Fatalf("OnFetchData(legacy): %v", err)
+	}
+	if err := d2.OnCancelFetchData(&cfapi.CancelFetchDataJob{TransferKey: jobL.TransferKey, FileOffset: 8 << 10, Length: 56 << 10, Flags: 0}); err != nil {
+		t.Fatalf("OnCancelFetchData(legacy): %v", err)
+	}
+	if err := p2.Stop(); err != nil {
+		t.Fatalf("Stop(legacy): %v", err)
 	}
 }

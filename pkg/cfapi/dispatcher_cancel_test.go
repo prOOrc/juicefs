@@ -334,3 +334,210 @@ func TestDispatcherCancelLogFields(t *testing.T) {
 		t.Errorf("запись %q не найдена в журнале: %v", wantNone, hook.snapshot())
 	}
 }
+
+// cancelObserverCapture — запись вызовов наблюдателя отмены (change
+// fix-cfapi-backoff-after-interrupted-hydration): все вызовы с владельцами
+// и колбэками. Наблюдатель зовут на стеке колбэка, конкурентный подтест —
+// из горутин: блокировка под mu.
+type cancelObserverCapture struct {
+	mu      sync.Mutex
+	hits    []*FetchDataJob
+	cancels []*CancelFetchDataJob
+}
+
+func (c *cancelObserverCapture) observe(hit *FetchDataJob, cancel *CancelFetchDataJob) {
+	// Чтение момента постановки владельца — контракт D9: задание-владелец
+	// выбрано под d.mu, QueuedAt присвоен под тем же замком.
+	_ = hit.QueuedAt
+	c.mu.Lock()
+	c.hits = append(c.hits, hit)
+	c.cancels = append(c.cancels, cancel)
+	c.mu.Unlock()
+}
+
+func (c *cancelObserverCapture) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.hits)
+}
+
+func (c *cancelObserverCapture) lastOwner() *FetchDataJob {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.hits) == 0 {
+		return nil
+	}
+	return c.hits[len(c.hits)-1]
+}
+
+// TestContainFetchCancel — чистая функция атрибуции остатка (сценарий
+// «Остаток порционной доставки», «Отмена без задания отметки не даёт»):
+// вложенный и равный диапазон — задание; охват двух заданий, отмена без
+// диапазона, отрицательный offset, пустой список — nil; из двух содержащих —
+// первое по регистрации.
+func TestContainFetchCancel(t *testing.T) {
+	first := &FetchDataJob{TransferKey: 42, RequiredOffset: 0, RequiredLength: testMiB}
+	second := &FetchDataJob{TransferKey: 42, RequiredOffset: testMiB, RequiredLength: testMiB}
+	sameAsFirst := &FetchDataJob{TransferKey: 42, RequiredOffset: 0, RequiredLength: testMiB}
+	// negative — кандидат с диапазоном, начатым до нуля: арифметика вложенности
+	// для отмены [-4096, 0) сходится, владельца даёт только защитный guard
+	// containFetchCancel против отрицательного FileOffset.
+	negative := &FetchDataJob{TransferKey: 42, RequiredOffset: -8192, RequiredLength: 16384}
+	cases := []struct {
+		name       string
+		candidates []*FetchDataJob
+		job        *CancelFetchDataJob
+		want       *FetchDataJob
+	}{
+		{"строго внутри задания", []*FetchDataJob{first}, &CancelFetchDataJob{TransferKey: 42, FileOffset: testMiB / 2, Length: testMiB / 4}, first},
+		{"равен диапазону задания", []*FetchDataJob{first}, &CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: testMiB}, first},
+		{"охватывает два задания", []*FetchDataJob{first, second}, &CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: 2 * testMiB}, nil},
+		{"отмена без диапазона", []*FetchDataJob{first}, &CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: 0}, nil},
+		{"отрицательный FileOffset отмены при содержащем кандидате", []*FetchDataJob{negative}, &CancelFetchDataJob{TransferKey: 42, FileOffset: -4096, Length: 4096}, nil},
+		{"пустой список заданий", nil, &CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: 4096}, nil},
+		{"из двух содержащих — первое по регистрации", []*FetchDataJob{first, sameAsFirst}, &CancelFetchDataJob{TransferKey: 42, FileOffset: 4096, Length: 4096}, first},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := containFetchCancel(tc.candidates, tc.job); got != tc.want {
+				t.Fatalf("containFetchCancel = %v, ожидается %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDispatcherFetchCancelObserver — контракт наблюдателя отмены
+// (change fix-cfapi-backoff-after-interrupted-hydration, design.md D2/D6):
+// владелец — адресованное задание (match=range/request-key) либо задание,
+// чей диапазон содержит диапазон отмены остатка (match=stale); не
+// отнесённые отмены (none, unaddressed, echo, stale вне диапазонов) и
+// отсутствие наблюдателя владельца не дают; конкурентный подтест — гонка
+// постановки и отмены при наблюдателе, читающем QueuedAt (под -race).
+func TestDispatcherFetchCancelObserver(t *testing.T) {
+	d := NewDispatcher(DefaultQueueOptions())
+	obs := &cancelObserverCapture{}
+	d.SetOnFetchCancel(obs.observe)
+
+	rangeJob := &FetchDataJob{TransferKey: 42, RequiredOffset: 0, RequiredLength: testMiB}
+	keyJob := &FetchDataJob{TransferKey: 43, RequiredOffset: 0, RequiredLength: 4096, RequestKey: RequestKey(777)}
+	restJob := &FetchDataJob{TransferKey: 44, RequiredOffset: 0, RequiredLength: 64 << 10}
+	registerFetchJobs(t, d, rangeJob, keyJob, restJob)
+
+	// match=range: владелец — адресованное задание, флаг уже поставлен.
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: testMiB}); err != nil {
+		t.Fatalf("OnCancelFetchData(range): %v", err)
+	}
+	if n := obs.count(); n != 1 {
+		t.Fatalf("вызовов наблюдателя = %d, ожидается 1 (match=range)", n)
+	}
+	if owner := obs.lastOwner(); owner != rangeJob {
+		t.Fatalf("владелец при match=range — %v, ожидается само адресованное задание", owner)
+	}
+	if !rangeJob.Cancel.Load() {
+		t.Fatal("флаг Cancel адресованному заданию не поставлен до вызова наблюдателя")
+	}
+
+	// match=request-key: владелец — задание с совпавшим ключом.
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 43, RequestKey: RequestKey(777), FileOffset: 0, Length: 4096}); err != nil {
+		t.Fatalf("OnCancelFetchData(request-key): %v", err)
+	}
+	if n := obs.count(); n != 2 {
+		t.Fatalf("вызовов наблюдателя = %d, ожидается 2 (match=request-key)", n)
+	}
+	if owner := obs.lastOwner(); owner != keyJob {
+		t.Fatalf("владелец при match=request-key — %v, ожидается задание с ключом", owner)
+	}
+	if !keyJob.Cancel.Load() {
+		t.Fatal("флаг Cancel заданию по RequestKey не поставлен")
+	}
+
+	// match=stale с вложенным диапазоном: владелец — задание, чей диапазон
+	// содержит диапазон отмены; флаг не ставится.
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 44, FileOffset: 8 << 10, Length: 56 << 10}); err != nil {
+		t.Fatalf("OnCancelFetchData(stale остаток): %v", err)
+	}
+	if n := obs.count(); n != 3 {
+		t.Fatalf("вызовов наблюдателя = %d, ожидается 3 (stale остаток)", n)
+	}
+	if owner := obs.lastOwner(); owner != restJob {
+		t.Fatalf("владелец остатка — %v, ожидается задание с содержащим диапазоном", owner)
+	}
+	if restJob.Cancel.Load() {
+		t.Fatal("вложенный диапазон остатка поставил флаг Cancel")
+	}
+
+	// Не отнесённые отмены — наблюдателя нет: none (чужая передача),
+	// unaddressed (без диапазона), echo (повтор диапазона снятого задания),
+	// stale вне диапазонов заданий.
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 99, FileOffset: 0, Length: 4096}); err != nil {
+		t.Fatalf("OnCancelFetchData(none): %v", err)
+	}
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: 0}); err != nil {
+		t.Fatalf("OnCancelFetchData(unaddressed): %v", err)
+	}
+	echoBase := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	now := echoBase
+	d.now = func() time.Time { return now }
+	echoFirst := &FetchDataJob{TransferKey: 45, RequiredOffset: 0, RequiredLength: 4096}
+	echoSecond := &FetchDataJob{TransferKey: 45, RequiredOffset: 0, RequiredLength: 4096}
+	registerFetchJobs(t, d, echoFirst, echoSecond)
+	d.Complete(echoFirst) // снятие с учёта — запись эха диапазона [0,4096)
+	now = echoBase.Add(time.Second)
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 45, FileOffset: 0, Length: 4096}); err != nil {
+		t.Fatalf("OnCancelFetchData(echo): %v", err)
+	}
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 44, FileOffset: testMiB, Length: testMiB}); err != nil {
+		t.Fatalf("OnCancelFetchData(stale вне диапазонов): %v", err)
+	}
+	if n := obs.count(); n != 3 {
+		t.Fatalf("не отнесённые отмены вызвали наблюдателя: вызовов = %d, ожидается 3", n)
+	}
+
+	// Снятый наблюдатель — вызова нет; без наблюдателя — без паники.
+	d.SetOnFetchCancel(nil)
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 44, FileOffset: 8 << 10, Length: 56 << 10}); err != nil {
+		t.Fatalf("OnCancelFetchData без наблюдателя: %v", err)
+	}
+	if n := obs.count(); n != 3 {
+		t.Fatalf("nil-наблюдатель вызван: вызовов = %d, ожидается 3", n)
+	}
+	d2 := NewDispatcher(DefaultQueueOptions())
+	registerFetchJobs(t, d2, &FetchDataJob{TransferKey: 46, RequiredOffset: 0, RequiredLength: 4096})
+	if err := d2.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 46, FileOffset: 1024, Length: 2048}); err != nil {
+		t.Fatalf("OnCancelFetchData без наблюдателя (новый диспетчер): %v", err)
+	}
+
+	// Гонка постановки и отмены (под -race): наблюдатель читает QueuedAt
+	// владельца, выбранного под d.mu, — happens-before даёт блокировка
+	// диспетчера (design.md D9).
+	t.Run("гонка постановки и отмены", func(t *testing.T) {
+		d := NewDispatcher(DefaultQueueOptions())
+		obs := &cancelObserverCapture{}
+		d.SetOnFetchCancel(obs.observe)
+		const n = 300
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < n; i++ {
+				_ = d.OnFetchData(&FetchDataJob{TransferKey: 7, FileID: uint64(i%4 + 1), RequiredOffset: int64(i) * 4096, RequiredLength: 4096})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < n; i++ {
+				_ = d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 7, FileOffset: int64(i) * 4096, Length: 4096, Flags: CallbackCancelFlagNone})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < n; i++ {
+				_ = d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 7, FileOffset: int64(i)*4096 + 1024, Length: 2048, Flags: CallbackCancelFlagNone})
+			}
+		}()
+		wg.Wait()
+		if n := obs.count(); n == 0 {
+			t.Fatal("наблюдатель не вызван ни разу за гонку постановки и отмены")
+		}
+	})
+}

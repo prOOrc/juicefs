@@ -147,6 +147,16 @@ type Dispatcher struct {
 	echoes           [cancelEchoRing]fetchEcho             // кольцо последних снятых заданий (эхо-гвард D5)
 	echoNext         int                                   // следующий слот кольца echoes
 	now              func() time.Time                      // часы адресации отмены (дефолт time.Now; тесты подменяют)
+	// onFetchCancel — наблюдатель отмены, отнесённой к заданию (change
+	// fix-cfapi-backoff-after-interrupted-hydration): вызывается вне d.mu с
+	// заданием-владельцем отмены — адресованным (hit != nil) либо найденным
+	// по вложенности диапазона отмены (containFetchCancel, отмена остатка
+	// порционной доставки). Только уведомление: политик и I/O здесь нет —
+	// решение, означает ли отмена «потребитель ушёл», принимает владелец
+	// наблюдателя (pkg/cfprovider). nil — наблюдателя нет. Чтение и запись —
+	// под d.mu: поле публикуется при старте пула, когда колбэки фильтра уже
+	// приходят.
+	onFetchCancel func(hit *FetchDataJob, cancel *CancelFetchDataJob)
 
 	enqueued  atomic.Int64 // принятых заданий
 	dropped   atomic.Int64 // отброшено при переполнении очередей
@@ -246,6 +256,15 @@ func (d *Dispatcher) DirectoryRenamed() <-chan *NotifyDirectoryRenamedJob { retu
 // DirectoryDeleted — очередь удалений каталогов.
 func (d *Dispatcher) DirectoryDeleted() <-chan *NotifyDirectoryDeletedJob { return d.directoryDeleted }
 
+// SetOnFetchCancel — зарегистрировать наблюдатель отмены (change
+// fix-cfapi-backoff-after-interrupted-hydration); nil — снять. Наблюдатель
+// вызывается на стеке колбэка вне d.mu и не должен блокироваться на I/O.
+func (d *Dispatcher) SetOnFetchCancel(fn func(hit *FetchDataJob, cancel *CancelFetchDataJob)) {
+	d.mu.Lock()
+	d.onFetchCancel = fn
+	d.mu.Unlock()
+}
+
 // OnFetchData ставит задание гидратации в очередь; при переполнении
 // возвращает ErrQueueFull, не блокируя (дизайн D7, проба U13), а задание
 // переносится в очередь переполнения: воркер движка ответит на него
@@ -255,10 +274,13 @@ func (d *Dispatcher) DirectoryDeleted() <-chan *NotifyDirectoryDeletedJob { retu
 func (d *Dispatcher) OnFetchData(job *FetchDataJob) error {
 	d.mu.Lock()
 	d.addActiveLocked(job) // регистрация до постановки: отмена возможна сразу
-	d.mu.Unlock()
 	// Точка отсчёта ожидания очереди (change cfapi-filter-timeout-diagnostics,
-	// задача 1.2): воркер логирует время от постановки в канал до взятия.
+	// задача 1.2): воркер логирует время от постановки в канал до взятия —
+	// под d.mu: задание уже видно адресации отмены, и возраст задания
+	// наблюдатель отмены читает под тем же замком (change
+	// fix-cfapi-backoff-after-interrupted-hydration, design.md D9).
 	job.QueuedAt = time.Now()
+	d.mu.Unlock()
 	select {
 	case d.fetchData <- job:
 		d.enqueued.Add(1)
@@ -325,6 +347,27 @@ func matchCancelFetchData(candidates []*FetchDataJob, echoes []fetchEcho, job *C
 	return hit, cancelMatchRange
 }
 
+// containFetchCancel — первое (в порядке регистрации) активное задание
+// передачи, чей обязательный диапазон содержит диапазон отмены
+// [FileOffset, FileOffset+Length) (change fix-cfapi-backoff-after-
+// interrupted-hydration, design.md D6): так платформа отменяет недоставленный
+// остаток порционной доставки — диапазоном, не равным диапазону задания,
+// поэтому адресом для флага Cancel он не является (match=stale). Для отметки
+// файла вложенность достаточна: она не останавливает чужое задание. Отмена
+// без диапазона (Length <= 0) владельца не имеет. Вызывается под d.mu.
+func containFetchCancel(candidates []*FetchDataJob, job *CancelFetchDataJob) *FetchDataJob {
+	if job.Length <= 0 || job.FileOffset < 0 {
+		return nil
+	}
+	end := job.FileOffset + job.Length
+	for _, j := range candidates {
+		if j.RequiredOffset <= job.FileOffset && end <= j.RequiredOffset+j.RequiredLength {
+			return j
+		}
+	}
+	return nil
+}
+
 // OnCancelFetchData адресует отмену одному активному заданию передачи
 // (change fix-cfapi-cancel-key-aliasing): по RequestKey (непустой,
 // уникальное совпадение) либо по равенству обязательного диапазона задания
@@ -344,6 +387,17 @@ func (d *Dispatcher) OnCancelFetchData(job *CancelFetchDataJob) error {
 	if hit != nil {
 		hit.Cancel.Store(true)
 	}
+	// Задание-владелец для наблюдателя (change fix-cfapi-backoff-after-
+	// interrupted-hydration, design.md D2/D6): адресованное задание либо —
+	// для отмены с диапазоном, не совпавшей ни с одним заданием, — задание,
+	// чей диапазон содержит диапазон отмены. Флаг отмены ставится только
+	// строгому совпадению (hit); эхо, отмена без диапазона и передача без
+	// активных заданий владельца не получают.
+	owner := hit
+	if owner == nil && match == cancelMatchStale {
+		owner = containFetchCancel(candidates, job)
+	}
+	observe := d.onFetchCancel
 	d.mu.Unlock()
 	d.cancelled.Add(1)
 	// След отмены гидрации с классом (change cfapi-filter-timeout-diagnostics,
@@ -353,6 +407,14 @@ func (d *Dispatcher) OnCancelFetchData(job *CancelFetchDataJob) error {
 	// записи не держит реестр. I/O нет — только лог.
 	dispatcherLogger.Debugf("CANCEL_FETCH_DATA: transferKey=%d requestKey=%d off=%d len=%d flags=%#x class=%s active=%d match=%s",
 		job.TransferKey, job.RequestKey, job.FileOffset, job.Length, job.Flags, ClassifyCancelFlags(job.Flags), active, match)
+	// Вне d.mu (design.md D2, инварианты I8/I9): наблюдатель берёт mu
+	// планировщика полос, а из-под него вызывается d.Complete
+	// (fetchLanesOnDrop) — вложение d.mu → mu планировщика запрещено; порядок
+	// l.mu → d.mu уже есть через fetchLanesOnDrop, обратное вложение не
+	// возникает.
+	if owner != nil && observe != nil {
+		observe(owner, job)
+	}
 	return nil
 }
 
