@@ -370,15 +370,23 @@ func fetchAggFillErrorText(fileID uint64, off int64, errText string) string {
 }
 
 // fetchAggResetText — чистая сборка записи сброса состояния файла: причина
-// (session/cancel/file-change/ttl/shutdown) и число освобождённых окон.
+// (session/cancel/file-change/dehydrate/ttl/shutdown) и число освобождённых
+// окон.
 func fetchAggResetText(fileID uint64, reason string, windows int) string {
 	return fmt.Sprintf("FETCH_AGG fileID=%d event=reset reason=%s windows=%d", fileID, reason, windows)
 }
 
+// fetchAggStreamRewindText — чистая сборка записи переноса потока файла (change
+// fix-cfapi-readahead-stale-stream, design.md D7): файл, причина, прежний и
+// новый курсор, число выведенных из оборота окон впереди.
+func fetchAggStreamRewindText(fileID uint64, reason string, from, to int64, windows int) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=stream-rewind reason=%s from=%d to=%d windows=%d", fileID, reason, from, to, windows)
+}
+
 // fetchAggSummaryText — чистая сборка FETCH_AGG_SUMMARY (из sweep, ≤ 1/5 c,
-// design.md D9): счётчики попаданий/продлений/промахов/фона/вытеснений и
-// живые окна/файлы.
+// design.md D9): счётчики попаданий/продлений/промахов/фона/вытеснений,
+// first-touch и переносов потока, живые окна/файлы.
 func fetchAggSummaryText(st aggStats, windows, files int) string {
-	return fmt.Sprintf("FETCH_AGG_SUMMARY hits=%d hitBytes=%d opens=%d extends=%d misses=%d syncBytes=%d fillBytes=%d fillErrs=%d evictions=%d windows=%d files=%d",
-		st.Hits, st.HitBytes, st.Opens, st.Extends, st.Misses, st.SyncReadBytes, st.FillBytes, st.FillErrors, st.Evictions, windows, files)
+	return fmt.Sprintf("FETCH_AGG_SUMMARY hits=%d hitBytes=%d opens=%d extends=%d misses=%d syncBytes=%d fillBytes=%d fillErrs=%d evictions=%d windows=%d files=%d firstTouch=%d rewinds=%d",
+		st.Hits, st.HitBytes, st.Opens, st.Extends, st.Misses, st.SyncReadBytes, st.FillBytes, st.FillErrors, st.Evictions, windows, files, st.FirstTouches, st.Rewinds)
 }

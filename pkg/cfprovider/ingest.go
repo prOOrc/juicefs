@@ -2666,17 +2666,21 @@ func (p *Provider) deletePlaceholderCore(fsPath string, ino uint64, isDir bool, 
 // «placeholder dehydrate виснет навсегда»): дегидратация blocked-style —
 // фильтр блокирует вызывающий процесс CfDehydratePlaceholder до ACK_DEHYDRATE;
 // до регистрации этого callback'а провайдер не отвечал никогда и CLI вис
-// навсегда (расследование 29.11). Обработка тривиальна: РОВНО ОДИН
-// AnswerDehydrate (defer — инвариант) со StatusSuccess немедленно, БЕЗ
-// backend-действий. ACK безусловен — никаких веток readOnly/ib==nil (в
-// отличие от notifyDeletePath): фильтр дегидратацию выполняет сам, провайдеру
-// делать нечего даже в read-only (unpin не передаёт ничего в backend);
-// StatusSuccess семантически правилен без проверок — контент записи
+// навсегда (расследование 29.11). Ответ: РОВНО ОДИН AnswerDehydrate
+// (defer — инвариант) со StatusSuccess немедленно, без backend-действий НАД
+// ЗАПИСЬЮ. ACK безусловен — никаких веток readOnly/ib==nil (в отличие от
+// notifyDeletePath): фильтр дегидратацию выполняет сам, контент записи
+// провайдеру трогать нечего даже в read-only (unpin не передаёт ничего в
+// backend); StatusSuccess семантически правилен без проверок — контент записи
 // гарантированно в backend к моменту, когда она могла стать in-sync
 // (инвариант U18-α: Flush подтверждён до дегидратации/замены), а
 // validate-политика не включается (DehydrationPolicy не задаётся) — терять
 // нечего, отказ не нужен никогда. fsPathOf/индекс не нужны: никакой
-// распространяемой операции уведомление не несёт.
+// распространяемой операции уведомление не несёт. ЕДИНСТВЕННОЕ действие
+// провайдера — сброс состояния агрегации файла (change
+// fix-cfapi-readahead-stale-stream, design.md D5) ПОСЛЕ ACK (спека
+// «Границы и сброс состояния агрегации»): закрытие кэш-хэндла и ожидание
+// выхода фон-заполнения ответа фильтру не задерживают.
 func (p *Provider) notifyDehydrate(job *cfapi.NotifyDehydrateJob) {
 	// Трассировка U19: вход задания и исход ack — по ним ретест отличает
 	// «фильтр не вызвал callback» от «hang внутри обработки».
@@ -2685,6 +2689,13 @@ func (p *Provider) notifyDehydrate(job *cfapi.NotifyDehydrateJob) {
 		logger.Debugf("notify dehydrate %q: handled; ACK_DEHYDRATE status=0x%x", job.Path, status)
 		if err := p.istore.AnswerDehydrate(job.ConnectionKey, job.TransferKey, job.RequestKey, cfapi.OperationAckDehydrateFlagNone, status); err != nil {
 			logger.Warnf("ack dehydrate %q: %v", job.Path, err)
+		}
+		// Сброс состояния агрегации файла при дегидратации (change
+		// fix-cfapi-readahead-stale-stream, design.md D5) — ПОСЛЕ ACK:
+		// сброс закрывает хэндл и ждёт выхода фона, ответ фильтру не ждёт.
+		// Файл без состояния — no-op без записи.
+		if p.fetchAgg != nil {
+			p.fetchAgg.resetIno(job.FileID, aggResetDehydrate)
 		}
 	}()
 	logger.Debugf("notify dehydrate %q: fileID=%d flags=%#x reason=%d", job.Path, job.FileID, job.Flags, job.Reason)
