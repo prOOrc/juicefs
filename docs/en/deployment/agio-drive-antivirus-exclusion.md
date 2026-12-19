@@ -138,6 +138,13 @@ The exclusion is recommended for two reasons:
   Only known cancellation codes are recognized; any other code is reported
   as `basis=whole-file-hydration-failed` — the code is in the adjacent
   `FETCH_WHOLE_FILE … err=` line.
+- A file deleted or moved while the engine still watches its landing is not
+  reported: the watch is dropped and the engine writes a Debug line
+  `av-stall: landing watch dropped, file gone`. A landing watch whose
+  measurement keeps failing for another reason is not reported either: the
+  `…-no-landing` ground requires a successful measurement in the second the
+  event is recorded (the first failure — Debug line
+  `av-stall: landing watch measure failed`).
 - On engine builds without whole-file hydration, a whole file read with a
   single streaming request is reported as `basis=…-no-landing` although no
   operation stalls.
