@@ -43,14 +43,27 @@
   самый частый инициатор того же требования. `initiator=self` во всех строках
   трассы: все колбэки приходят на подключение движка, и детектор с гвардом
   `initiator != "self"` в проде инертен.
+- **F29 (итерация 3, Integration #2 этап A, 2026-12-19 10:48–11:01, Defender
+  исключён, движок без гидратации требования) — гейт S10 провален 0/5: парного
+  сигнала нет.** После успешного монолитного ответа (16 МиБ за 1.68 с)
+  платформа не присылает ни второй джобы, ни CANCEL, ни отказа `0x8007018e`:
+  потребитель 120.4 с ждёт и получает ошибку 426 при `alloc=0`; на открытии
+  холодного файла на запись — 120 с тишины и повтор того же запроса. Детектор
+  итерации 2 (пара) в этих условиях слеп. Посадка данных — единственный
+  наблюдаемый движком признак того, что требование «весь файл» удовлетворено:
+  на движке с гидратацией требования (change `fix-cfapi-write-cold-placeholder`,
+  влит в линию) данные сажает сам движок, парная основа не возникает вовсе, и
+  отказ самой гидратации (`FETCH_WHOLE_FILE … result=err`) остался бы без
+  записи `FETCH_AV_STALL`.
 
 Следствия: чинить плейсхолдер или способ дегидратации не нужно — нужно (1)
 видеть AV-stall в движке и сообщать remedy, (2) закрыть защищённые хендлы по
 документации API, (3) зафиксировать AV-исключение sync root как условие
 развёртывания (итерация 2: как рекомендацию, а не как причину stall), (4)
-дать админ-команду ремонта «зомби». Прежний дизайн этого change (пересоздание
-в serve, named-pipe канал) снят premis'ами F22–F26 — таблица «почему
-отвергнуто» в design.md.
+  дать админ-команду ремонта «зомби», (5) основать событие детектора также на
+  посадке данных, а не только на паре джоб (итерация 3). Прежний дизайн этого
+  change (пересоздание в serve, named-pipe канал) снят premis'ами F22–F26 —
+  таблица «почему отвергнуто» в design.md.
 
 ## What Changes
 
@@ -60,13 +73,26 @@
   отвечен успешно, затем поздняя джоба того же файла отвергнута фильтром с
   `0x8007018e`». Событие → Warn `FETCH_AV_STALL` с точным текстом remedy
   («the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in
-  the serve log); if the pair persists, add a Defender exclusion for <root>»),
+  the serve log); if the events persist, add a Defender exclusion for <root>»),
   не чаще 1 раза в 10 минут; счётчики событий и файлов; маркер
   приложения `[progress] av-stall: events=<N> files=<K> last=<unix>` (INFO, без
   путей); строка `AV stall:` в `clouddrive status`. Легальные whole-file запросы
   (mmap-секции) без таймаута событием не считаются; текст Warn прямо говорит,
   что движок видит только диапазон запроса ядра, и перечисляет известные
   источники пары (итерация 2).
+  **Итерация 3 (F29):** у события три основы, названные в `basis=` записи:
+  пара (сохранена); «монолитный whole-file запрос отвечен успешно, а посадка
+  данных не прогрессирует `AVScanLandGrace` (30 с)» — цикл наблюдения меряет
+  `OnDiskDataSize` каждые `AVScanLandPoll` (1 с), прогресс — рост
+  `OnDiskDataSize` или успешная explicit-джоба того же файла; «неудачная
+  гидратация требования» — `FETCH_WHOLE_FILE … result=err` при живом
+  наблюдении (сразу), кроме отмены гидратации потребителем или другим
+  процессом. Одно требование платформы — одно событие. Запись без
+  отвергнутой джобы несёт `timeout_off=-1 timeout_len=-1`; добавлен ключ
+  `on_disk=`; `remedy` оканчивается «if the events persist». Счётчики, маркер,
+  `status` и файл состояния не меняются. Для гейта S10 на сборке линии
+  (где гидратация требования уже лечит stall) — тег сборки `nowholefile`,
+  отключающий только постановку задачи гидратации требования.
 - **Защищённые хендлы закрываются `CfCloseHandle`.** Биндинг `cfapi.CfCloseHandle`
   `[НОВЫЙ]`; гейт дегидратации (`cloudDriveDehydrateGate.Close`) и остальные
   места, где значение `CfOpenFileWithOplock` «закрывалось» kernel `CloseHandle`
@@ -104,6 +130,14 @@ update-дегидратации, формат `FETCH_JOB`.
 - НЕ менять обработку FETCH_DATA: детектор только наблюдает; ответ фильтру
   (статус, данные, бюджеты watchdog) остаётся прежним; fail-fast ответ на
   «монолитный» FETCH не вводится.
+- Итерация 3: детектор НЕ гидрирует файл, НЕ ставит флаг отмены и НЕ трогает
+  постановку задачи гидратации требования в сборке без тега `nowholefile`;
+  НЕ менять `osStore.Hydrate`, `wholeFileSettle*`, формат и уровень Warn
+  записи `FETCH_WHOLE_FILE` в сборке по умолчанию; НЕ менять `pkg/cfapi`
+  (предикат отмены гидратации — в `avstall.go`). НЕ вводить переключатель env.
+  Тег сборки `nowholefile` — только тест-сборка гейта S10, в релизные сборки
+  не входит (решение о сборке — вне change). НЕ менять маркер `av-stall`,
+  строку `AV stall:` и формат файла `av-stall.txt`.
 - НЕ настраивать Defender из движка (исключения требуют прав администратора —
   решение об автоматизации за инсталлятором/приложением, вне этого change).
 - НЕ добавлять Prometheus-реестр в `cmd` (его там нет — cmd/clouddrive.go:1608);
@@ -133,7 +167,10 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
 Неархивированные changes этой ветки: порядок влития —
 `add-cfapi-dehydrate-primitive` → `fix-cfapi-dehydrate-lazy-open` → этот change
 → `fix-cfapi-write-cold-placeholder` (после его влития — стенд-гейт S11
-итерации 2).
+итерации 2). Гидратация требования «весь файл» (V2) влита в линию; итерация 3
+этого change выполняется поверх неё: хук исхода `FETCH_WHOLE_FILE …
+result=err` и переключатель тега сборки — точки соприкосновения в
+`pkg/cfprovider/fetch_wholefile.go`; гейты S10–S11 итерации 3 — после влития.
 Дельта `## MODIFIED` адресует требование follow-up-1 «Примитив дегидратации
 перечитывает состояние на эксклюзивном хендле» (способ закрытия гейта —
 `CfCloseHandle` вместо kernel `CloseHandle`; premis'а follow-up-1 «CfCloseHandle
@@ -152,8 +189,11 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
 - `domain-cfapi-provider`: `## MODIFIED Requirements` — «Примитив дегидратации
   перечитывает состояние на эксклюзивном хендле»; `## ADDED Requirements` —
   «Защищённые хендлы освобождаются CfCloseHandle», «Детектор AV-stall
-  распознаёт паттерн по данным фильтра», «Запись FETCH_AV_STALL и дедупликация»,
-  «Маркер AV-stall для приложения», «Состояние детектора AV-stall в status»,
+  распознаёт паттерн по данным фильтра», «Детектор AV-stall распознаёт
+  отсутствие посадки данных», «Наблюдение посадки ограничено», «Неудачная
+  гидратация требования — событие AV-stall», «Запись FETCH_AV_STALL и
+  дедупликация», «Запись FETCH_AV_STALL различает основы события», «Маркер
+  AV-stall для приложения», «Состояние детектора AV-stall в status»,
   «Исключение sync root из real-time антивируса рекомендуется», «Stall требования
   весь файл не зависит от антивируса».
 
@@ -167,15 +207,31 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
   `FileAllocationSize`, три by-path обёртки), `pkg/cfapi/gate.go` (комментарий),
   `cmd/clouddrive.go` (`cloudDriveDehydrateGate.Close`, строка `AV stall:` в
   `cloudDriveStatus`, подкоманда `repair-inconsistent`, вынос
-  `cloudDriveBackendSHA256` `[НОВЫЙ]`).
+  `cloudDriveBackendSHA256` `[НОВЫЙ]`). Итерация 3: `pkg/cfprovider/avstall.go`
+  (наблюдение посадки, основы «нет посадки» и «неудачная гидратация», предикат
+  отмены гидратации `avScanHydrateAborted`, единый текст записи),
+  `pkg/cfprovider/fetch_wholefile.go` (гвард тега `nowholefile` в
+  `scheduleWholeFileHydration`, вызов `noteAVScanHydrateFailed` с ошибкой
+  гидратации в ветке `result=err`), `pkg/cfprovider/fetch_wholefile_on.go`,
+  `pkg/cfprovider/fetch_wholefile_off.go` `[НОВЫЙ]`, `pkg/cfprovider/provider.go`
+  (`Stop`: `p.avScan.stopLanding()` до `awaitWorkers`); `pkg/cfprovider/fetch.go`
+  и `cmd/clouddrive.go` итерацией 3 не меняются.
 - Тесты: `pkg/cfapi/cfapi_test.go`, `pkg/cfprovider/avstall_test.go`,
   `pkg/cfprovider/inconsistent_cli_test.go`, `cmd/clouddrive_repair_inconsistent_test.go`,
   `cmd/clouddrive_status_test.go` `[НОВЫЙ]`; правки
-  `cmd/clouddrive_dehydrate_test.go`.
+  `cmd/clouddrive_dehydrate_test.go`. Итерация 3:
+  `pkg/cfprovider/avstall_land_test.go` `[НОВЫЙ]`; правки
+  `pkg/cfprovider/avstall_test.go` (золотой текст записи, остановка цикла
+  наблюдения в тестах), `pkg/cfprovider/fetch_wholefile_test.go` (аргумент
+  `reason` у `fetchWholeFileDropText`).
 - Контракт приложения: argv и маркеры существующих команд не меняются; новые
   `[progress] av-stall:` (serve) и `[progress] repair-inconsistent:` (команда
-  ремонта).
-- Стенд (Windows 26300): гейты S1–S11 (tasks.md, группы 8–9). Замена бинарника и
-  рестарт движка — только по объявлению.
+  ремонта). Итерация 3: в записи `FETCH_AV_STALL` добавлен ключ `on_disk=`,
+  значения `basis=` перечислены в спеке; маркер, `status` и коды выхода без
+  изменений.
+- Стенд (Windows 26300): гейты S1–S11 (tasks.md, группы 8–10). Итерация 3: одно
+  окно «Defender активен» — S1V/S2V на финальной сборке линии (с V2),
+  S1-noV2/S2-noV2 на тест-сборке с тегом `nowholefile`; S10 — на тест-сборке,
+  S11 — на финальной. Замена бинарника и рестарт движка — только по объявлению.
 - `docs/en/deployment/agio-drive-antivirus-exclusion.md` `[НОВЫЙ]`.
 - `pkg/meta`, `pkg/fs`, `pkg/chunk`, gRPC-контракты, метасервис — без изменений.

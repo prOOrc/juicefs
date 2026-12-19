@@ -171,24 +171,53 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 сборки. Условия и ожидания — design.md «Stand Gates».
 
 - [ ] 5.1 **G-HYD-0** — сборка коммита 1 (диспетчер, CLI с хендлом на
-  диапазон): `clouddrive hydrate` 16 МиБ → `state=ok`, `alloc` = размер;
-  после каждого диапазона, кроме последнего, `CANCEL_FETCH_DATA: …
-  match=stale` (допустимо `match=echo`), ни одной `match=range`, нет
-  `canceled before start`. Диапазон поздней отмены (`off=`/`len=`) и класс
-  записать в design.md Open Questions O1.
+  диапазон): `clouddrive hydrate` 16 МиБ → `state=ok`, `alloc` = размер; на
+  каждом стыке диапазонов, кроме последнего, одна `CANCEL_FETCH_DATA:
+  requestKey=0 off=<старт следующего диапазона> len=4096 flags=0x2
+  class=canceled active=2 match=range` — отмена адресована в парный
+  explicit-запрос 4 КиБ следующего диапазона (измерено 2026-12-19, design.md
+  Open Questions O1). Прежнее ожидание `match=stale` (допустимо `match=echo`)
+  и «ни одной `match=range`» сняты: `match=range` на стыке — норма для CLI с
+  хендлом на диапазон; `match=stale` / `match=echo` / `match=unaddressed` не
+  ожидаются. Гейт читается только на 16 МиБ (один стык): для файла больше
+  двух диапазонов помеченная джоба 4 КиБ — гонка (design.md R6), см. 5.2.
+  Результат 2026-12-19 (сборка `int2a-bdc9a5f3`): PASS по существу —
+  `state=ok`, `alloc` = размер, единственная CANCEL `match=range` в 4 КиБ
+  диапазона 2, `canceled before start` нет.
 - [ ] 5.2 **G-HYD-1** — сборка коммита 2: `clouddrive hydrate` 64 МиБ →
   `state=ok`, `alloc` = 64 МиБ; в трассе нет `canceled before start`, нет
   `FETCH_JOB … phase=canceled`, нет `CANCEL_FETCH_DATA … match=range`;
-  `CANCEL_FETCH_DATA` на файл ≤ 1.
+  `CANCEL_FETCH_DATA` на файл ≤ 1. Результат 2026-12-19 11:22 (сборка
+  коммита 2): PASS — `state=ok`, `alloc` = 64 МиБ, 10.0 с; за всю
+  гидратацию файла ни одной записи `CANCEL_FETCH_DATA` (18 строк трассы
+  serve `--verbose`, все — FETCH_DATA и `FETCH_JOB phase=completed`), в том
+  числе на закрытии после последнего диапазона (design.md G-HYD-1).
+  Пометка (контроль 2026-12-19): старый CLI с хендлом на диапазон без
+  коммита 2 остаётся сломанным — на сборке коммита 1 `clouddrive hydrate`
+  64 МиБ дал `state=failed code=hydrate_failed` на 5-м диапазоне (воркер
+  взял помеченную джобу 4 КиБ раньше: `canceled before start` → `FETCH_JOB
+  … phase=canceled cause=filter-cancel` → ответ `0xc000cf1b`), `alloc` = 4
+  диапазона из 8; на стыках 2–4 успех только за счёт выброса помеченной
+  джобы из полосы (`dropped canceled job from high lane`).
 - [ ] 5.3 **G-HYD-2** — то же для 1 ГиБ.
 - [ ] 5.4 **G-HYD-3** — повтор G3a4/a5: 192 МиБ, `state=ok`, `alloc` = размер,
   время сопоставимо с контролем (11 с).
 - [ ] 5.5 **G-HYD-4** — внутрипроцессный путь: `osStore.Hydrate` 256 МиБ и
   pin-revalidate 1 ГиБ → `HYDRATE_SUMMARY … result=ok`.
 - [ ] 5.6 **G-HYD-5** — легальная отмена: чужой процесс читает холодный
-  крупный файл и завершается на середине → `CANCEL_FETCH_DATA: …
-  match=range`, `FETCH_JOB … phase=canceled cause=filter-cancel`; повторное
-  чтение работает; `match=unaddressed` в трассе нет.
+  крупный файл буферами 1 МиБ и завершается (kill) ВНУТРИ блокирующего
+  `ReadFile`, пока запрос файла не выполнен; закрытие хендла между запросами
+  отмены не даёт (2026-12-19: закрытие через 2 с — невыполненных запросов
+  нет, `CANCEL` lines=0; 5a/5d PASS, 5b/5c в этой попытке не выполнены за
+  отсутствием события) → `CANCEL_FETCH_DATA: … match=range`; помеченная
+  джоба отвечает отменой (`FETCH_JOB … phase=canceled cause=filter-cancel`)
+  либо выброшена из полосы без ответа — обе формы верны; повторное чтение
+  работает; `match=unaddressed` в трассе нет. Результат 2026-12-19 (сборка
+  коммита 2, читатель убит внутри `ReadFile`, файл 16 МиБ): PASS по
+  существу — `CANCEL_FETCH_DATA: requestKey=0 off=16781312 len=16773120
+  flags=0x0 class=canceled active=1 match=range`; помеченная джоба выброшена
+  из полосы без ответа (записи `FETCH_JOB … phase=canceled` нет); повторное
+  чтение файла целиком OK.
 - [ ] 5.7 **G-HYD-6** — `clouddrive hydrate --recursive` каталога из ≥ 10
   файлов > 8 МиБ: `ok=` = числу файлов; число дескрипторов процесса CLI не
   растёт с числом диапазонов (одновременно не более `Parallel` защищённых
@@ -201,7 +230,9 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 ## Group 6. Сверка артефактов
 
 - [ ] 6.1 Перенести результат G-HYD-0 в design.md (Open Questions O1:
-  диапазон поздней отмены, класс `match`).
+  диапазон поздней отмены, класс `match`). Ответ записан архитектором
+  2026-12-19 (O1, Risks R6, «Откат», строки G-HYD-0 и G-HYD-5 таблицы
+  Stand Gates) — сверить с логом стенда `serve-int2a.log.err`.
 - [ ] 6.2 `openspec validate fix-cfapi-cancel-key-aliasing --strict` — без
   ошибок (основная сессия).
 - [ ] 6.3 Сверить design.md (Architectural Context, Component Map) с кодом

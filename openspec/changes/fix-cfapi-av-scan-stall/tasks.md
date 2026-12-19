@@ -16,10 +16,16 @@ TAGS  = cfapionly,nosqlite,nogspt,nogateway,nowebdav
 BUILD : CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .
 VET   : go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 TEST  : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
-DET   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'AVScan|RepairInconsistent|Inconsistent|AllocationSize|FetchDiagnostics|Progress' -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
+DET   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'AVScan|RepairInconsistent|Inconsistent|AllocationSize|FetchDiagnostics|Progress|WholeFileHydration' -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
 CMD   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'Clouddrive|CloudDrive|Dehydrate|RepairInconsistent|Hash' -count=1 ./cmd/
 LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
+BUILD-T: CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile .   (итерация 3: тест-сборка гейта S10)
+VET-T  : go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...
+RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'AVScanLand' -count=1 ./pkg/cfprovider/   (при доступном CGO; иначе DET)
 ```
+
+Номера `mutate_test_job_number` в дереве `9afb487c`: заняты 1–17, 23–32, 40,
+41, 50, 60, 61; новые значения — от 62.
 
 ## Group 1. pkg/cfapi: биндинги и помощники
 
@@ -145,8 +151,29 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 
 Замена бинарника и рестарт движка на стенде — только по объявлению.
 
-- [ ] 8.1 S1–S2: Defender активен на root — `FETCH_AV_STALL`, маркер, `status`;
-  дедупликация 1/10 мин; повторная эмиссия после 10 мин.
+- [ ] 8.1 S1–S2 — Defender активен на root. На финальной сборке линии есть
+  гидратация требования «весь файл» (V2): stall лечится движком, и отсутствие
+  события — правильный исход. Поэтому гейты разделены по сборкам
+  (design.md «Итерация 3», «Одно окно Defender активен»); одно окно — снятие
+  исключения владельца sync root, возврат после.
+  Тур A — финальная сборка (с V2): **S1V** (≡ W4 change
+  `fix-cfapi-write-cold-placeholder`) — на свежих холодных файлах ≥ 64 КиБ:
+  открытие на чтение без записи и без секции; правка 4 МиБ (`Flush` ≤ 10 с,
+  байт изменён); секция после `FILE_FLAG_SEQUENTIAL_SCAN` 16 МиБ (≤ 10 с, без
+  ошибки 426, `alloc` = размер); повтор через 1 мин → `FETCH_WHOLE_FILE …
+  result=ok|skip` на каждый файл, ни одной записи `FETCH_AV_STALL` любой
+  основы, ни одного маркера, `status` — `AV stall:   none`. **S2V** — то же
+  спустя > 10 мин, событий по-прежнему нет. Тур B — тест-сборка с тегом
+  `nowholefile` (см. 9.7): **S1-noV2** — чужой процесс открывает холодный
+  плейсхолдер 16 МиБ дважды с паузой 1 мин: Warn `FETCH_AV_STALL` с `basis=
+  whole-file-fetch-answered-no-landing` не позднее 31 с после ответа монолита,
+  маркер `[progress] av-stall: events=1 files=1`; после второго открытия новых
+  Warn и маркера нет, `status` — `events=2 files=1`; отвергнутая джоба
+  `0x8007018e` после первого открытия счётчик не увеличила (дедуп основ);
+  **S2-noV2** — вторая Warn и второй маркер спустя > 10 мин.
+  Критерии PASS/FAIL по каждой записи — design.md «Одно окно Defender
+  активен» (событие с основой итерации 3 на S1V — не пройден как дефект
+  гидратации; парная запись на S1V — не пройден как дефект детектора).
 - [ ] 8.2 S3–S5: ложные срабатывания исключены (явная гидратация, self-fetch,
   mmap без Defender); `AV stall:   none` без файла состояния.
 - [ ] 8.3 S6–S7: защищённые хендлы — рост `HandleCount` serve за 100 выгрузок;
@@ -170,6 +197,10 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 временное расхождение); S11 (9.8) — после влития.
 Новых тестовых файлов нет: правки в pkg/cfprovider/avstall_test.go
 (`// mutate_test_job_number: 28`).
+Итог 2026-12-19 (Integration #2 этап A): парная редакция S10 провалена 0/5 —
+после успешного монолитного ответа платформа не присылает ни второй джобы,
+ни CANCEL, ни отказа; детектор с одной парной основой слеп. Задачи 9.7 и 9.8
+переписаны редакцией итерации 3 (группа 10), код итерации 3 — задачи 10.1–10.8.
 
 - [x] 9.1 Снять гвард инициатора, pkg/cfprovider/avstall.go: в `avScanClassify`
   (:119-121) убрать операнд `c.initiator != "self"`; в `avScanProbeSize`
@@ -217,17 +248,249 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 - [x] 9.6 Сверить design.md с кодом итерации 2: Architectural Context (строки
   avstall.go), Component Map, Stand Gates S1 (новое `remedy=`). Проверка:
   чтение.
-- [ ] 9.7 **S10 — детектор работает с инициатором `self`** (Verified-by
-  сценария «Стенд без антивируса»): Defender исключён, движок линии без
-  гидратации требования «весь файл»; чужой процесс открывает холодный 16 МиБ с
-  `FILE_FLAG_SEQUENTIAL_SCAN` и создаёт секцию (либо правит холодный 4 МиБ) →
-  Warn `FETCH_AV_STALL` с новыми `note=`/`remedy=`, маркер `[progress] av-stall:`,
-  `status` показывает `events=1`.
-- [ ] 9.8 **S11 — нет ложных событий при рабочей гидратации** (после влития
-  `fix-cfapi-write-cold-placeholder`): правка холодного файла, рабочее mmap
-  (flags 0), `clouddrive hydrate`, pin-revalidate → событий нет (`AV stall:
-  none`); событие возникает только при неудачной гидратации требования
-  (`FETCH_WHOLE_FILE … result=err`) или на движке без неё.
+- [ ] 9.7 **S10 — детектор фиксирует stall без второй джобы** (Verified-by
+  сценария «Стенд без антивируса»; редакция итерации 3 — парная редакция
+  провалена 0/5 2026-12-19, design.md «Итерация 3», «Факты»). Defender
+  исключён; движок — ТЕСТ-СБОРКА линии с тегом `nowholefile` (BUILD-T,
+  задача 10.1): на сборке линии есть гидратация требования «весь файл» (V2),
+  и stall на ней не воспроизводится; тег отключает только постановку задачи
+  V2. Признак тест-сборки в журнале serve — `FETCH_WHOLE_FILE … result=drop
+  reason=disabled-by-build-tag` на каждый whole-file ответ, записей
+  `result=skip|ok|err` нет. Чужой процесс создаёт секцию холодных 16 МиБ
+  после `FILE_FLAG_SEQUENTIAL_SCAN` (вариант «правит холодный 4 МиБ» —
+  повторный монолит через ~120 с даёт второе событие: `status` — `events=2
+  files=1`, Warn одна — дедупликация эмиссии)
+  → не позднее 31 с после ответа монолита Warn `FETCH_AV_STALL` с `basis=
+  whole-file-fetch-answered-no-landing timeout_off=-1 timeout_len=-1
+  on_disk=0 elapsed=30s events=1 files=1` и `remedy="… if the events
+  persist, add a Defender exclusion for <root>"`, маркер `[progress]
+  av-stall: events=1 files=1 last=…`, `status` — `events=1 files=1`; операция
+  потребителя длится 60–121 с и завершается ошибкой (V2 отключён — не
+  лечится). Отдельная проверка тега: сборка без тега (BUILD) на том же
+  сценарии — `FETCH_AV_STALL` нет, `FETCH_WHOLE_FILE … result=ok`.
+- [ ] 9.8 **S11 — нет ложных событий при рабочей гидратации** (финальная
+  сборка линии с V2, без тега; после задач 10.1–10.8): правка холодного 4
+  МиБ, рабочее mmap (flags 0), seq-mmap 16 МиБ, `clouddrive hydrate`,
+  pin-revalidate, файл 1 ГиБ (гидратация идёт минуты; посадка шагами) →
+  событий нет (`AV stall:   none`). Событие возникает только сразу за
+  `FETCH_WHOLE_FILE … result=err` (`basis=whole-file-hydration-failed`) либо
+  при отсутствии прогресса посадки ≥ 30 с (`basis=
+  whole-file-fetch-answered-no-landing`); на файле 1 ГиБ — ни одного события
+  за всё время гидратации. W5 — замер кода отмены (O12 design.md; serve с
+  `--verbose`): закрыть редактор во время гидратации требования (правка
+  холодного 256 МиБ, `Close` до завершения `Flush`) → Warn
+  `FETCH_WHOLE_FILE … result=err err=…` записан, Debug `av-stall:
+  whole-file hydration canceled, event suppressed … hresult=<код>`,
+  `FETCH_AV_STALL` нет, `AV stall:   none`. Код HRESULT из записи — в отчёт
+  гейта. Исходы: код вне `avScanHydrateAbortCodes` (появилось событие
+  `basis=whole-file-hydration-failed`) — S11 по этому пункту не пройден до
+  дополнения таблицы задачей 10.4; Debug-запись подавления на файле 1 ГиБ
+  при том, что операция потребителя завершилась ошибкой (гидратацию прервал
+  таймаут фильтра, а не потребитель) — риск R14 design.md реализовался:
+  эскалация архитектору, таблицу не дополнять.
+
+## Group 10. Итерация 3 — основа «нет посадки данных»
+
+Основание: гейт S10 (задача 9.7, парная редакция) провален 0/5 (стенд
+2026-12-19, Integration #2 этап A): после успешного монолитного ответа
+платформа не присылает ни второй джобы, ни CANCEL, ни отказа — парной основы
+нет, детектор итерации 2 слеп. На финальной сборке линии есть V2 (change
+`fix-cfapi-write-cold-placeholder`): она лечит stall, но отказ самой
+гидратации детектором не фиксировался. Подробности — design.md «Итерация 3».
+Новый тестовый файл — pkg/cfprovider/avstall_land_test.go
+(`// mutate_test_job_number: 62`). pkg/cfprovider/fetch.go и cmd/clouddrive.go
+итерацией 3 не меняются: `noteAVScan` уже вызывается на каждой джобе после
+ответа и `finish()` (fetch.go:831-833). Комментарии — на русском, фигурные
+скобки всегда.
+
+- [ ] 10.1 Тег сборки `nowholefile` (только тест-сборка гейта S10, design.md
+  «Воспроизведение S10 на сборке линии»): создать
+  pkg/cfprovider/fetch_wholefile_on.go `[НОВЫЙ]` (`//go:build windows &&
+  !nowholefile`, `// +build windows,!nowholefile`; `func
+  wholeFileHydrationEnabled() bool` → `true`) и pkg/cfprovider/
+  fetch_wholefile_off.go `[НОВЫЙ]` (`//go:build windows && nowholefile`,
+  `// +build windows,nowholefile`; → `false`), оба с лицензионным заголовком.
+  В `scheduleWholeFileHydration` (pkg/cfprovider/fetch_wholefile.go:105)
+  первой проверкой — `if !wholeFileHydrationEnabled()`: Debug-запись
+  `fetchWholeFileDropText(job.FileID, p.onTheFlyPathOf(job), job.FileSize,
+  "disabled-by-build-tag")` и `return false`; `fetchWholeFileDropText`
+  (:250-252) получает аргумент `reason` (единственный прежний вызов передаёт
+  `"queue-full"`, дословный текст записи сохраняется). В тестах
+  pkg/cfprovider/fetch_wholefile_test.go передать аргумент (`TestFetchWholeFileTextGolden`,
+  `TestFetchWholeFileQueueFullDrops`) и добавить
+  `TestWholeFileHydrationEnabledByDefault` `[НОВЫЙ ТЕСТ]` (сборка без тега —
+  `true`). Файлы: pkg/cfprovider/fetch_wholefile_on.go,
+  pkg/cfprovider/fetch_wholefile_off.go, pkg/cfprovider/fetch_wholefile.go,
+  pkg/cfprovider/fetch_wholefile_test.go. Проверка: BUILD, BUILD-T, VET, VET-T,
+  TEST.
+- [ ] 10.2 Состояние и чистые функции в pkg/cfprovider/avstall.go: константы
+  `AVScanLandPoll` (1 с), `AVScanLandGrace` (30 с), `AVScanLandMaxAge`
+  (10 мин), `AVScanLandWatchLimit` (256), `avScanBasisPair`,
+  `avScanBasisNoLanding`, `avScanBasisHydrateFailed`, `avScanNotePair`,
+  `avScanNoteNoLanding`, `avScanNoteHydrateFailed`, `avScanRemedy`; типы
+  `avScanLand`, `avScanLandSample`, `avScanLandClass` (`avScanLandWait`,
+  `avScanLandProgress`, `avScanLandDone`, `avScanLandDrop`,
+  `avScanLandExpired`, `avScanLandStall`), `avScanEmission`,
+  `avScanStallRecord`; поля `avScanWatch.land`, `avScanWatch.landStop`
+  (инициализация `land` в `newAVScanWatch` и `reset`); чистые функции
+  `avScanLandClassify` (эскиз и порядок проверок — design.md «Чистая функция
+  классификации») и `avScanStallText(avScanStallRecord)` (единый формат —
+  design.md «Формат записи»; `%s` для `note`/`remedy`, путь корня не
+  экранируется); таблица `avScanHydrateAbortCodes` (`map[uint32]bool`, ключи —
+  design.md «Отмена гидратации — не событие»: `hresultCancelResponseRejected`,
+  `0x80070189`, `0x800703E3`, `0x800704D3`, `0xD0000120`, `0xD000CF16`,
+  `0xD000CF1B` — значения сверены с Windows SDK 10.0.26100.0;
+  комментарий у ключа — имя ошибки Win32 или NTSTATUS) и чистые функции
+  `avScanHResultOf(err error) uint32` (`errors.As` до `*cfapi.HRESULTError`,
+  иначе 0), `avScanHydrateAborted(err error) bool` (код найден в таблице).
+  `pkg/cfapi` не меняется. Файлы: pkg/cfprovider/avstall.go. Проверка:
+  BUILD, VET.
+- [ ] 10.3 Цикл наблюдения и точки наблюдения (все — pkg/cfprovider/
+  avstall.go, эскизы — design.md «Состояние», «Один тик цикла», «Точки
+  встраивания»): `watchAVScanLandingLocked` (постановка только с раскрытым
+  путём и размером ≥ `AVScanMonolithFloor`; повторный монолит заменяет
+  запись; при `len(land) >= AVScanLandWatchLimit` не ставится),
+  `accountStallLocked` (вынос учёта из ветки `avScanStall`: `events`, `files`,
+  `first`/`last`, дедупликация эмиссии), `emitAVScanStall` (запись файла
+  состояния под `stateMu` → `mu`, Warn и маркер при `emit`),
+  `ensureAVScanLandLoopLocked` (`p.wg.Add(1)`, горутина), `avScanLandLoop`,
+  `avScanLandTick` (снимок под `mu`, `StandardInfoOf` вне мьютекса, применение
+  с проверкой `w.land[id] == ptr`), `stopLanding`,
+  `noteAVScanHydrateFailed(fileID uint64, err error)` (эскиз — design.md
+  «Точки встраивания»: отмена по `avScanHydrateAborted(err)` снимает `land` и
+  `seen` того же файла без события и Debug-записью
+  `av-stall: whole-file hydration canceled, event suppressed fileID=<id>
+  hresult=<код>`; `%#x` — цифры в нижнем регистре).
+  В `noteAVScan`: ветка `avScanMonolith` — постановка наблюдения и запуск
+  цикла; ветка `avScanStall` — `delete(w.seen, av.fileID)` и
+  `delete(w.land, av.fileID)` до учёта, `on_disk=-1`; ветка `default` —
+  успешная explicit-джоба файла под наблюдением (`av.explicit && av.status ==
+  cfapi.StatusSuccess && !av.hrFail`) обновляет `lastProgress`. Комментарий
+  заголовка файла (:20-40) переписать под три основы. В `Provider.Stop`
+  (pkg/cfprovider/provider.go:893-898) — `p.avScan.stopLanding()` до
+  `p.awaitWorkers()`. Файлы: pkg/cfprovider/avstall.go,
+  pkg/cfprovider/provider.go. Проверка: BUILD, VET, DET.
+- [ ] 10.4 Хук исхода гидратации требования (основа C): в `runWholeFileHydrate`
+  (pkg/cfprovider/fetch_wholefile.go:227-230) после Warn
+  `FETCH_WHOLE_FILE … result=err` — `p.noteAVScanHydrateFailed(t.fileID, err)`
+  (ошибка `Hydrate` передаётся как есть, без оборачивания); порядок записей
+  сохранён (Warn `result=err` предшествует `FETCH_AV_STALL`), уровень Warn не
+  меняется (его сверяет `TestFetchWholeFileHydrateErrorReleases`,
+  fetch_wholefile_test.go:977). Отмена гидратации —
+  `avScanHydrateAborted(err)`: код найден в `avScanHydrateAbortCodes` —
+  события нет, Debug-запись (design.md «Отмена гидратации — не событие»);
+  любой другой код и ошибка без HRESULT — событие C. Дополнение таблицы по
+  замеру S11 (задача 9.8, W5): код отмены, оказавшийся вне таблицы, вносится
+  в `avScanHydrateAbortCodes` вместе со строкой `TestAVScanHydrateAborted`;
+  код, совпадающий с кодом таймаута фильтра, не вносить — эскалация
+  архитектору (R14). Файлы: pkg/cfprovider/fetch_wholefile.go,
+  pkg/cfprovider/avstall.go. Проверка: BUILD, VET, DET.
+- [ ] 10.5 Создать pkg/cfprovider/avstall_land_test.go `[НОВЫЙ]`
+  (`// mutate_test_job_number: 62`; харнесс — `newFetchTestProvider`,
+  `fetchJob`, `fakeStore`, `wholeFileStoreSet`, `wholeFileOnDiskSet`,
+  `standardOfCallsSnapshot`, `logCapture`, часы — `fakeClock`; проверки
+  Debug-записи подавления — хук `wholeFileLogCapture`
+  (fetch_wholefile_test.go:130, уровень Debug), прочие — уровень Info, как
+  avstall_test.go:231-232; «движок без
+  V2» — `fetchJob` с незаданным `FileSize`; каждый тест с живым наблюдением
+  завершает `t.Cleanup` вызовом `p.avScan.stopLanding()`; тик —
+  `fc.advance(AVScanLandPoll)` + `waitFor` по `standardOfCallsSnapshot`):
+  - `TestAVScanLandClassify` (таблица: не плейсхолдер → Drop; `onDisk >=
+    size` → Done, в том числе при истёкшей льготе; возраст ≥ `AVScanLandMaxAge`
+    при незавершённой посадке → Expired; рост → Progress; первый замер без
+    предыдущего → не Progress; `sinceProg < Grace` → Wait; `sinceProg >=
+    Grace` без роста → Stall; недоступный замер при `sinceProg >= Grace` →
+    Stall);
+  - `TestAVScanLandSpecConstants` (литералы: poll 1 с, grace 30 с, max age 10
+    мин, limit 256; инварианты `AVScanLandGrace > wholeFileSettleMax` и
+    `AVScanLandGrace + AVScanLandPoll < 60*time.Second`);
+  - `TestAVScanLandNoLanding` (движок без V2, посадка 0: 29 тиков — событий
+    нет; 30-й тик — Warn с `basis=whole-file-fetch-answered-no-landing
+    timeout_off=-1 timeout_len=-1 on_disk=0 elapsed=30s events=1 files=1`,
+    маркер `[progress] av-stall: events=1 files=1`, `seen` и `land` файла
+    пусты; ответ монолита не изменился);
+  - `TestAVScanLandProgressQuiet` (таблица: рост посадки каждый тик в течение
+    60 тиков — событий нет; `onDisk >= size` — наблюдение снято,
+    `standardOfCalls` далее не растёт; ошибка STANDARD-запроса на всех замерах
+    — событие на 30-м тике с `on_disk=-1`);
+  - `TestAVScanLandExplicitJobProgress` (посадка не растёт, успешная
+    explicit-джоба того же файла каждые 10 тиков — событий нет; после
+    прекращения explicit-джоб — событие через 30 тиков; неуспешная explicit-
+    джоба и explicit-джоба другого файла прогрессом не считаются);
+  - `TestAVScanHydrateAborted` `[НОВЫЙ ТЕСТ]` (таблица-тест предиката —
+    design.md «Отмена гидратации — не событие»; ошибки задаются помощником
+    `hrOf(code uint32) error` → `&cfapi.HRESULTError{Call: "CfHydratePlaceholder(x, 0, 0)",
+    Code: cfapi.HRESULT(int32(code))}` — преобразование переменной:
+    константа `cfapi.HRESULT(0x800703E3)` не компилируется, переполнение
+    int32. Отмена — Win32-формы `hrOf(0x80070000|393)`, `hrOf(0x80070000|398)`,
+    `hrOf(0x80070000|995)`, `hrOf(0x80070000|1235)` и NT-формы
+    `hrOf(uint32(cfapi.StatusCancelled)|0x10000000)`,
+    `hrOf(uint32(cfapi.StatusCloudFileRequestAborted)|0x10000000)`,
+    `hrOf(uint32(cfapi.StatusCloudFileRequestCanceled)|0x10000000)`; каждая —
+    голая и завёрнутая дважды через `%w`, как hydration.go:513 и :439. Не
+    отмена — `nil`, `errFake("fake: backend недоступен")` голая и
+    завёрнутая, `hrOf(0x80070020)` (sharing violation), `hrOf(0x80070005)`,
+    `hrOf(0x80070000|426)` (ERROR_CLOUD_FILE_REQUEST_TIMEOUT), неизвестный
+    код. Отдельно: `avScanHResultOf(nil) == 0`,
+    `len(avScanHydrateAbortCodes) == 7`,
+    `uint32(hresultCancelResponseRejected) == 0x8007018e`);
+  - `TestAVScanLandHydrateFailed` (живое наблюдение → событие сразу, без
+    тиков, с `basis=whole-file-hydration-failed timeout_off=-1
+    timeout_len=-1`, `seen` и `land` пусты; без наблюдения — no-op; отмена
+    при живом наблюдении (`hrOf(0x800703E3)`) — события и счётчиков нет
+    (`p.avScanSnapshotForTest()`: `Events == 0`, `Files == 0`), `seen` и
+    `land` пусты, одна Debug-запись
+    `av-stall: whole-file hydration canceled, event suppressed
+    fileID=<id> hresult=0x800703e3`; новый монолит того же файла после
+    отмены снова ставится под наблюдение);
+  - `TestRunWholeFileHydrateErrNotifiesAVScan` (таблица `err` / `cancel` /
+    `ok`: `wholeFileRunAsync` с `hydrateErrs` → Warn `FETCH_WHOLE_FILE …
+    result=err` предшествует Warn `FETCH_AV_STALL …
+    basis=whole-file-hydration-failed`; `cancel` — по одному значению на
+    каждый ключ `avScanHydrateAbortCodes`: Warn `result=err` записан с
+    уровнем Warn, Debug-запись подавления есть, `FETCH_AV_STALL` и маркера
+    нет, `p.avScanSnapshotForTest()` — `Events == 0`, `Files == 0`;
+    `result=ok` и посадка — `FETCH_AV_STALL` нет);
+  - `TestAVScanLandOneRequirementOneEvent` (событие по отсутствию посадки →
+    последующая отвергнутая джоба `0x8007018e` того же файла не даёт второго
+    события; событие по паре → наблюдение снято, тики за `AVScanLandGrace`
+    второго события не дают);
+  - `TestAVScanLandWatchLimit` (256 файлов под наблюдением, 257-й не
+    ставится: `len(land) == 256`, события по нему нет, парная основа для него
+    сохраняется);
+  - `TestAVScanLandMaxAgeAndNotPlaceholder` (рост каждый тик в течение
+    `AVScanLandMaxAge` + 1 тик — снято без события; путь в `localReal` —
+    снято без события);
+  - `TestAVScanLandStallTextGolden` (дословные тексты основ B и C — design.md
+    «Формат записи»);
+  - `TestAVScanLandLoopStopsAndRestarts` (`stopLanding` → `p.wg.Wait`
+    завершился, событий нет; новая постановка запускает цикл заново; пустой
+    реестр — цикл вышел, `landStop == nil`);
+  - `TestAVScanLandConcurrent` (16 горутин `noteAVScan` — монолиты,
+    explicit-джобы и отвергнутые джобы разных файлов — параллельно с 40
+    тиками и `stopLanding`; `events` равно числу файлов без посадки, паник и
+    взаимоблокировок нет).
+  Файлы: pkg/cfprovider/avstall_land_test.go. Проверка: DET; RACE — при
+  доступном CGO.
+- [ ] 10.6 Правки pkg/cfprovider/avstall_test.go: `TestAVScanStallTextGolden` —
+  дословный текст основы A по design.md «Формат записи» (`on_disk=-1`, remedy
+  «if the events persist»), вызов через `avScanStallRecord`;
+  `TestServeFetchJobNotifiesAVScan` — `t.Cleanup(p.avScan.stopLanding)`, после
+  монолита файл числится в `land`, после пары — нет; ожидания ответов без
+  изменений. `TestAVScanEmissionDedup` — без изменений ожиданий (`fsPath` пуст
+  → наблюдения нет). Файлы: pkg/cfprovider/avstall_test.go. Проверка: DET.
+- [ ] 10.7 Runbook docs/en/deployment/agio-drive-antivirus-exclusion.md по
+  design.md «Runbook итерации 3»: Root cause (тишина ~120 с без колбэков; три
+  основы `basis=`), How to verify шаг 4 (текст `remedy`), Limits (два пункта:
+  отменённая гидратация — без `FETCH_AV_STALL`, распознаются только коды из
+  `avScanHydrateAbortCodes`; ложное событие на движке без гидратации).
+  Проверка: `grep -n "if the events persist" docs/en/deployment/agio-drive-antivirus-exclusion.md`
+  — непусто; `grep -n "whole-file-fetch-answered-no-landing" docs/en/deployment/agio-drive-antivirus-exclusion.md`
+  — непусто; `grep -n "hydration canceled" docs/en/deployment/agio-drive-antivirus-exclusion.md`
+  — непусто.
+- [ ] 10.8 Сверить дельту спеки (specs/domain-cfapi-provider/spec.md),
+  proposal.md и design.md с кодом после 10.1–10.7: имена, константы, дословные
+  тексты. Проверка: `openspec validate fix-cfapi-av-scan-stall --strict`.
 
 ## Definition of Done
 
@@ -241,5 +504,6 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 - [ ] Вывод `FETCH_JOB`, `FETCH_CANCEL_REJECTED` и ответы FETCH_DATA без изменений (существующие тесты fetch-диагностики зелёные без правки ожиданий).
 - [ ] Новые файлы содержат лицензионный заголовок и `//go:build windows`; новые тесты — `// mutate_test_job_number: N`.
 - [ ] Стенд-гейты S1–S9 пройдены; для группы 3 — замер `HandleCount` приложен к отчёту.
-- [ ] Итерация 2 (группа 9): `grep -n 'initiator != "self"\|initiator == "self"' pkg/cfprovider/avstall.go` — пусто; `TestAVScanStallTextGolden` сверяет новые тексты; стенд-гейты S10–S11 пройдены.
+- [ ] Итерация 2 (группа 9): `grep -n 'initiator != "self"\|initiator == "self"' pkg/cfprovider/avstall.go` — пусто; `TestAVScanStallTextGolden` сверяет новые тексты; стенд-гейты S10–S11 пройдены (в редакции итерации 3).
+- [ ] Итерация 3 (группа 10): `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile .` — успех; `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...` — без замечаний; `grep -rn "nowholefile" pkg/` — только fetch_wholefile_on.go, fetch_wholefile_off.go и комментарий гварда в fetch_wholefile.go; `grep -n "Hydrate(" pkg/cfprovider/avstall.go` — пусто (детектор не гидрирует); `TestAVScanLandSpecConstants` сверяет `AVScanLandGrace > wholeFileSettleMax` и `AVScanLandGrace + AVScanLandPoll < 60s`; `TestAVScanHydrateAborted` сверяет таблицу `avScanHydrateAbortCodes` с оракулами Win32/NTSTATUS (отмена гидратации — без `FETCH_AV_STALL`); стенд-гейты S10 и S1-noV2/S2-noV2 (тест-сборка), S11 (включая W5) и S1V/S2V (финальная сборка) пройдены.
 - [ ] `openspec validate fix-cfapi-av-scan-stall --strict` — без ошибок (с учётом порядка влития: follow-up-1 архивирован раньше).
