@@ -25,14 +25,17 @@
 // гейты безопасности ДО любой мутации («недоказанное состояние = отказ»,
 // инвариант I1) → одно из двух действий (обновление плейсхолдера класс P
 // или конвертация деградировавшей записи класс G) → верификация эффекта
-// по пост-снимку ПО ПУТИ (инвариант I6: ok только при in sync и
-// OnDiskDataSize == 0). Ни удаления, ни переименования, ни создания записей
-// (I3 — в DehydrateOps нет таких методов); CfDehydratePlaceholder,
-// CfRevertPlaceholder, CfCreatePlaceholders, CfHydratePlaceholder не
-// вызываются (I4 — см. pkg/cfapi/gate.go). Состояние движка читается из
-// CLI-процесса только операциями чтения (I5): индекс — OpenIndexReadOnly,
-// журнал операций — LoadPendingOpPaths через os.Open; Journal не
-// инстанцируется (NewJournal создаёт каталог и append-хендл).
+// по пост-опросу ПО ПУТИ (change fix-cfapi-dehydrate-lazy-open, design.md
+// D3: ≤ DehydrateVerifyAttempts чтений с паузой; инвариант I6: ok только
+// при in sync и OnDiskDataSize == 0; повторный update — только по
+// устойчиво читаемому «гидратирована, in sync, без правок»). Ни удаления,
+// ни переименования, ни создания записей (I3 — в DehydrateOps нет таких
+// методов); CfDehydratePlaceholder, CfRevertPlaceholder,
+// CfCreatePlaceholders, CfHydratePlaceholder не вызываются (I4 — см.
+// pkg/cfapi/gate.go). Состояние движка читается из CLI-процесса только
+// операциями чтения (I5): индекс — OpenIndexReadOnly, журнал операций —
+// LoadPendingOpPaths через os.Open; Journal не инстанцируется (NewJournal
+// создаёт каталог и append-хендл).
 package cfprovider
 
 import (
@@ -78,9 +81,31 @@ const (
 	DehydrateGateAttempts = 10
 	// DehydrateGateDelay — пауза между попытками открытия гейта (10 x 3 с ≈ 27 с).
 	DehydrateGateDelay = 3 * time.Second
-	// DehydrateUpdateAttempts — попыток обновления (успех без эффекта —
-	// один повтор на новом хендле, design.md C).
+	// DehydrateUpdateAttempts — попыток обновления: успех без эффекта — один
+	// повтор на новом хендле, и ТОЛЬКО по устойчиво читаемому «гидратирована,
+	// in sync, без правок» (settle, design.md D4 change
+	// fix-cfapi-dehydrate-lazy-open); любой иной неуспех пост-опроса —
+	// отказ без повторного открытия гейта.
 	DehydrateUpdateAttempts = 2
+	// DehydrateVerifyAttempts — чтений состояния по пути в пост-опросе после
+	// обновления (design.md D3/D6 change fix-cfapi-dehydrate-lazy-open:
+	// нечитаемое окно после update — 0x8007017C, занятость — калибруется
+	// гейтом S2).
+	DehydrateVerifyAttempts = 20
+	// DehydrateVerifyDelay — пауза между чтениями пост-опроса (≈19 с ожидания
+	// на попытку; в сумме с busy-бюджетом гейта первая попытка бюджетом цели
+	// не обрезается: 27 с + 19 с < 50 с, design.md D5).
+	DehydrateVerifyDelay = 1 * time.Second
+	// DehydrateVerifySettle — чтений подряд «гидратирована, in sync, без
+	// правок», после которых допустим единственный повтор обновления на
+	// новом хендле (design.md D4).
+	DehydrateVerifySettle = 3
+	// DehydrateTargetTimeout — бюджет всех пауз одной цели-плейсхолдера
+	// (ретраи открытия гейта, паузы пост-опроса) от начала её обработки
+	// (design.md D5): больше предельного ожидания первой попытки
+	// (27 с + 19 с), меньше DehydrateStallTimeout (60 с) — легитимно медленная
+	// цель не даёт ложного error code=stall.
+	DehydrateTargetTimeout = 50 * time.Second
 )
 
 // Коды исходов примитива (design.md D9, закрытые перечни): skip — запись не
@@ -130,7 +155,7 @@ const (
 type DehydrateOutcome int
 
 const (
-	// DehydrateOk — мутация выполнена, пост-снимок подтвердил эффект.
+	// DehydrateOk — мутация выполнена, пост-опрос подтвердил эффект.
 	DehydrateOk DehydrateOutcome = iota
 	// DehydrateSkipDehydrated — данных на диске уже нет (или не было).
 	DehydrateSkipDehydrated
@@ -192,10 +217,14 @@ type DehydrateOps interface {
 	Convert(path string, identity []byte, flags uint32) error
 }
 
-// DehydrateGate — диапазон жизни одного открытия цели (design.md D1):
-// чтение состояния, снятие pin и обновление выполняются на одном хендле.
+// DehydrateGate — диапазон жизни одного открытия цели (design.md D1 change
+// fix-cfapi-dehydrate-lazy-open): пока держится oplock гейта, читается
+// состояние цели и выполняются снятие pin и обновление; на хендле гейта —
+// только мутации и закрытие (kernel CloseHandle).
 type DehydrateGate interface {
-	// Snapshot — STANDARD-запрос на хендле гейта (решающие значения).
+	// Snapshot — STANDARD-запрос состояния цели ПОД oplock гейта: отдельным
+	// запросным хендлом (FILE_READ_ATTRIBUTES, полный совместный доступ),
+	// не хендлом гейта (change fix-cfapi-dehydrate-lazy-open, design.md D1).
 	Snapshot() (*cfapi.CFPlaceholderStandardInfo, error)
 	// SetUnpinned — CfSetPinState(UNPINNED) на хендле гейта.
 	SetUnpinned() error
@@ -396,9 +425,12 @@ func dehydrateClassifyFile(ops DehydrateOps, path, fsPath string, attrs uint32, 
 // Dehydrate — примитив дегидратации для одной классифицированной цели
 // (design.md, Execution Flow): гейты безопасности до любой мутации (I1),
 // затем действие (обновление плейсхолдера класс P / конвертация
-// деградировавшей записи класс G), затем верификация эффекта по пост-снимку
-// по пути (I6). ctx прерывает busy-паузу открытия гейта; отменённый ctx —
-// отказ unknown (исполнитель прогона не печатает строку отменённой цели).
+// деградировавшей записи класс G), затем верификация эффекта по пост-опросу
+// по пути (I6). ctx прерывает busy-паузу открытия гейта и паузы пост-опроса;
+// отменённый ctx — отказ unknown (исполнитель прогона не печатает строку
+// отменённой цели). Ожидания цели-плейсхолдера ограничены
+// DehydrateTargetTimeout (I10, design.md D5 change
+// fix-cfapi-dehydrate-lazy-open).
 func Dehydrate(ctx context.Context, ops DehydrateOps, target DehydrateTarget) DehydrateResult {
 	// D13 — стык маркера «битого» плейсхолдера (change fix-cfapi-fetch-fail-fast):
 	// до гейтов и любых операций цели; реализация стыка — реестр битых
@@ -418,12 +450,18 @@ func Dehydrate(ctx context.Context, ops DehydrateOps, target DehydrateTarget) De
 	}
 }
 
-// dehydratePlaceholder — класс P (design.md, Execution Flow): по пути —
-// запись-файл-плейсхолдер, известная индексу (гейты #2-#4 — дешевле
-// повторов гейта); на эксклюзивном хендле — перечитанное состояние
-// (гейты #5-#7), затем unpin при необходимости и обновление; верификация —
-// пост-снимок по пути. Но-оп (update вернул успех, данные на месте) — один
-// повтор на новом хендле, затем no_effect (design.md C/D6).
+// dehydratePlaceholder — класс P (design.md, Execution Flow change
+// fix-cfapi-dehydrate-lazy-open D4): по пути — запись-файл-плейсхолдер,
+// известная индексу (гейты #2-#4 — дешевле повторов гейта); на эксклюзивном
+// хендле — перечитанное состояние (гейты #5-#7), затем unpin при
+// необходимости и обновление; верификация — пост-опрос по пути
+// (verifyDehydrated, design.md D3). Повтор — только по устойчиво читаемому
+// «гидратирована, in sync, без правок» (settle), один, на новом хендле, с
+// полным прохождением гейтов; любой иной неуспех опроса — отказ БЕЗ
+// повторного открытия гейта (нечитаемое состояние и уже дегидрированная
+// запись повторное эксклюзивное открытие с WRITE_ACCESS не получают).
+// Все паузы цели (ретраи открытия гейта, паузы опроса) ограничены
+// dehydrateTargetTimeout от начала обработки (design.md D5).
 func dehydratePlaceholder(ctx context.Context, ops DehydrateOps, target DehydrateTarget) DehydrateResult {
 	// Гейты по пути (design.md B #2-#3): запись — файл, плейсхолдерность.
 	if _, _, _, isDir, err := ops.Lstat(target.Path); err != nil || isDir {
@@ -453,35 +491,138 @@ func dehydratePlaceholder(ctx context.Context, ops DehydrateOps, target Dehydrat
 	if !ok {
 		return dehydrateRefused(target, DehydrateCodeNotInIndex)
 	}
+	// Бюджет пауз цели (design.md D5): больше предельного ожидания первой
+	// попытки (busy-бюджет гейта + опрос), меньше DehydrateStallTimeout —
+	// легитимно медленная цель не даёт ложного error code=stall.
+	tctx, cancel := context.WithTimeout(ctx, dehydrateTargetTimeout)
+	defer cancel()
 	for attempt := 1; attempt <= DehydrateUpdateAttempts; attempt++ {
-		gate, code, gerr := openDehydrateGateWithRetry(ctx, ops, target.Path)
+		gate, code, gerr := openDehydrateGateWithRetry(ctx, tctx, ops, target.Path)
 		if gerr != nil {
-			// ctx отменён в паузе busy-бюджета.
+			// ctx отменён в паузе busy-бюджета (tctx наследует ctx).
 			return dehydrateRefused(target, DehydrateCodeUnknown)
 		}
 		if code != "" {
+			// busy (в том числе по истечении бюджета цели) | open_failed.
 			return dehydrateRefused(target, code)
 		}
 		refusal, updated := dehydrateGatePhase(ops, gate, target, ino, fsPath)
-		gate.Close()
+		gate.Close() // kernel CloseHandle (design.md D2)
 		if !updated {
 			return refusal
 		}
-		// Верификация (design.md C): пост-снимок ПО ПУТИ (новый запросный
-		// хендл, не гейт): плейсхолдер, in sync, OnDiskDataSize == 0.
-		// post == nil при isPh — нарушение контракта ops: ok не печатается.
-		if post, isPh, perr := ops.StandardInfo(target.Path); perr == nil && isPh && post != nil &&
-			post.InSyncState == cfapi.InSyncStateInSync && post.OnDiskDataSize == 0 {
-			return DehydrateResult{Outcome: DehydrateOk, Size: target.Size}
+		verify := verifyDehydrated(ctx, tctx, ops, target) // design.md D3
+		if !verify.retry || attempt == DehydrateUpdateAttempts {
+			return verify.result
 		}
-		// Но-оп платформы №2: успех без отброса — повтор на новом хендле
-		// (design.md C); после исчерпания — no_effect, данные не тронуты.
+		if ctx.Err() != nil {
+			// Прогон отменён между опросом и повтором (settle-чтение могло
+			// завершить опрос одновременно с отменой): исход повторного
+			// обновления не доказан — unknown (исполнитель прогона не
+			// печатает строку отменённой цели).
+			return dehydrateRefused(target, DehydrateCodeUnknown)
+		}
+		if tctx.Err() != nil {
+			// Бюджет цели истёк к моменту повтора (settle-опрос завершился
+			// одновременно с истечением): no_effect уже доказан чтениями —
+			// повтор на новом хендле не начинается.
+			return verify.result
+		}
+		// Но-оп платформы №2 (update вернул успех без отброса — settle-опрос
+		// доказал): единственный повтор на новом хендле, с полным прохождением
+		// гейтов (dehydrateGatePhase перечитывает состояние).
+		logger.Debugf("dehydrate %s: update without effect; single retry on a new handle", target.Path)
 	}
 	return dehydrateRefused(target, DehydrateCodeNoEffect)
 }
 
+// dehydrateVerify — итог пост-опроса: result — исход цели, retry — опрос
+// устойчиво показал «плейсхолдер in sync без правок, данные на диске», то
+// есть обновление не дало эффекта и допустим один повтор на новом хендле
+// (result на этот случай — no_effect для последней попытки).
+type dehydrateVerify struct {
+	result DehydrateResult
+	retry  bool
+}
+
+// verifyDehydrated — пост-опрос состояния цели по пути после обновления
+// (design.md D3 change fix-cfapi-dehydrate-lazy-open): ok — плейсхолдер
+// in sync с OnDiskDataSize == 0 (I6); нечитаемое состояние (ошибка чтения,
+// в том числе 0x8007017C, (nil, true, nil)), запись-не-плейсхолдер и
+// дегидрированная-не-in-sync повторного update НЕ получают — verify_failed;
+// правка после обновления — not_synced без повтора; dehydrateVerifySettle
+// чтений подряд «гидратирована, in sync, без правок» — retry; исчерпание
+// чтений или бюджета цели без settle — verify_failed (диагностика D7 —
+// Warn с числом чтений и последней ошибкой); отмена ctx прогона в паузе —
+// unknown.
+func verifyDehydrated(ctx, tctx context.Context, ops DehydrateOps, target DehydrateTarget) dehydrateVerify {
+	verifyFailed := dehydrateVerify{result: dehydrateRefused(target, DehydrateCodeVerifyFailed)}
+	clean, unreadable, reads := 0, 0, 0
+	var lastErr error
+	exhausted := false
+	for !exhausted {
+		info, isPh, err := ops.StandardInfo(target.Path)
+		reads++
+		switch {
+		case err != nil || (isPh && info == nil):
+			// Нечитаемое состояние (ошибка чтения или нарушение контракта
+			// ops): опрос продолжается до бюджета — эффект может проявиться
+			// с задержкой (нечитаемое окно после update, факт 3 стенда).
+			unreadable++
+			clean = 0
+			lastErr = err
+			if err == nil {
+				lastErr = fmt.Errorf("cfprovider: StandardInfo(%s) reported placeholder without info", target.Path)
+			}
+		case !isPh:
+			// Определённое «не плейсхолдер» после обновления: эффект не
+			// доказан, повторное открытие гейта недопустимо.
+			return verifyFailed
+		case info.OnDiskDataSize == 0:
+			if info.InSyncState != cfapi.InSyncStateInSync {
+				return verifyFailed
+			}
+			if unreadable > 0 {
+				logger.Debugf("dehydrate %s: state readable after %d unreadable read(s)", target.Path, unreadable)
+			}
+			return dehydrateVerify{result: DehydrateResult{Outcome: DehydrateOk, Size: target.Size}}
+		case info.InSyncState != cfapi.InSyncStateInSync || info.ModifiedDataSize > 0:
+			// Правка после обновления: тот же смысл, что у гейта #5 — цель
+			// изменилась после мутации; отказ без открытия гейта.
+			return dehydrateVerify{result: dehydrateRefused(target, DehydrateCodeNotSynced)}
+		default:
+			// Гидратирована, in sync, без правок — кандидат на но-оп:
+			// settle-счётчик устойчивого «без эффекта».
+			clean++
+		}
+		if clean >= dehydrateVerifySettle {
+			return dehydrateVerify{retry: true, result: dehydrateRefused(target, DehydrateCodeNoEffect)}
+		}
+		if reads >= dehydrateVerifyAttempts {
+			exhausted = true
+			continue
+		}
+		timer := time.NewTimer(dehydrateVerifyDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return dehydrateVerify{result: dehydrateRefused(target, DehydrateCodeUnknown)}
+		case <-tctx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return dehydrateVerify{result: dehydrateRefused(target, DehydrateCodeUnknown)}
+			}
+			exhausted = true // бюджет цели истёк в опросе — как исчерпание опроса
+		case <-timer.C:
+		}
+	}
+	logger.Warnf("dehydrate %s: effect unproven after %d read(s) (%d unreadable): %v", target.Path, reads, unreadable, lastErr)
+	return verifyFailed
+}
+
 // dehydrateGatePhase — гейты и действие на одном хендле гейта (design.md,
-// Execution Flow класс P): снимок (решающие значения — design.md B #5),
+// Execution Flow класс P): снимок состояния ПОД oplock гейта — запросным
+// хендлом по пути (design.md B #5, D1 change fix-cfapi-dehydrate-lazy-open),
 // identity/in-sync/ожидающая операция, unpin для PINNED, обновление.
 // Возврат updated=true — обновление выполнено (вызывающий закрывает гейт и
 // верифицирует); иначе — итог отказа.
@@ -603,22 +744,31 @@ func backendEntryOf(entries []BackendEntry, name string) (*BackendEntry, bool) {
 	return nil, false
 }
 
-// Параметры busy-бюджета открытия гейта: значения по умолчанию —
-// экспортированные константы DehydrateGateAttempts/DehydrateGateDelay
-// (design.md D2); переменные — точка подмены в тестах (мгновенная пауза,
-// сжатый бюджет), чтобы логика бюджета проверялась без реальных пауз.
-// Беспараллельные тесты меняют их до запуска примитива и восстанавливают.
+// Параметры бюджетов ожиданий: значения по умолчанию — экспортированные
+// константы (busy-бюджет гейта — DehydrateGateAttempts/DehydrateGateDelay,
+// design.md D2; пост-опрос и бюджет цели — DehydrateVerifyAttempts/
+// DehydrateVerifyDelay/DehydrateVerifySettle/DehydrateTargetTimeout,
+// design.md D3/D5/D6 change fix-cfapi-dehydrate-lazy-open); переменные —
+// точка подмены в тестах (мгновенная пауза, сжатый бюджет), чтобы логика
+// бюджетов проверялась без реальных пауз. Беспараллельные тесты меняют их
+// до запуска примитива и восстанавливают.
 var (
-	dehydrateGateAttempts = DehydrateGateAttempts
-	dehydrateGateDelay    = DehydrateGateDelay
+	dehydrateGateAttempts   = DehydrateGateAttempts
+	dehydrateGateDelay      = DehydrateGateDelay
+	dehydrateVerifyAttempts = DehydrateVerifyAttempts
+	dehydrateVerifyDelay    = DehydrateVerifyDelay
+	dehydrateVerifySettle   = DehydrateVerifySettle
+	dehydrateTargetTimeout  = DehydrateTargetTimeout
 )
 
 // openDehydrateGateWithRetry — открытие эксклюзивного гейта с busy-бюджетом
-// (design.md D2): sharing violation / cloud file in use — повтор до
-// dehydrateGateAttempts (дефолт DehydrateGateAttempts) с паузой
-// dehydrateGateDelay (дефолт DehydrateGateDelay; прерывается отменой ctx);
-// иная ошибка — open_failed без повтора; исчерпанный бюджет — busy.
-func openDehydrateGateWithRetry(ctx context.Context, ops DehydrateOps, path string) (DehydrateGate, string, error) {
+// (design.md D2) И бюджетом цели tctx (design.md D5 change
+// fix-cfapi-dehydrate-lazy-open): sharing violation / cloud file in use —
+// повтор до dehydrateGateAttempts (дефолт DehydrateGateAttempts) с паузой
+// dehydrateGateDelay (дефолт DehydrateGateDelay); истечение tctx в
+// занятости — busy; отмена ctx прогона — ctx.Err(); иная ошибка —
+// open_failed без повтора; исчерпанный busy-бюджет — busy.
+func openDehydrateGateWithRetry(ctx, tctx context.Context, ops DehydrateOps, path string) (DehydrateGate, string, error) {
 	for attempt := 1; ; attempt++ {
 		gate, err := ops.OpenGate(path)
 		if err == nil {
@@ -635,6 +785,12 @@ func openDehydrateGateWithRetry(ctx context.Context, ops DehydrateOps, path stri
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, "", ctx.Err()
+		case <-tctx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err() // отмена прогона: tctx наследует ctx
+			}
+			return nil, DehydrateCodeBusy, nil // бюджет цели истёк в занятости
 		case <-timer.C:
 		}
 	}

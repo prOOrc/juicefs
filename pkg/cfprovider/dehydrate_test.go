@@ -22,7 +22,7 @@
 // domain-cfapi-provider): отказ без мутаций при недоказанной синхронности,
 // перечитывание состояния на эксклюзивном хендле и busy-бюджет, порядок
 // обновления плейсхолдера, снятие pin после гейтов, конвертация
-// деградировавшей записи, верификация эффекта по пост-снимку, отсутствие
+// деградировавшей записи, верификация эффекта по пост-опросу, отсутствие
 // delete/rename-вызовов, грамматика фатальной строки, чтение журнала
 // операций. FakeDehydrateOps переиспользуется dehydrate_cli_test.go.
 //
@@ -59,7 +59,13 @@ var (
 	// не представимо в int32 константой — считается в рантайме из uint32.
 	fakeSharingWin32 = uint32(0x80070020)
 	fakeSharingHR    = cfapi.HRESULT(int32(fakeSharingWin32))
-	testMtime        = time.Unix(1700000000, 123456789)
+	// fakeUnreadableHR — HRESULT_FROM_WIN32(0x8007017C,
+	// ERROR_CLOUD_FILE_INVALID_REQUEST): нечитаемое состояние плейсхолдера
+	// сразу после update (факт 3 стенда 19.12.2026, design.md D3 change
+	// fix-cfapi-dehydrate-lazy-open).
+	fakeUnreadableWin32 = uint32(0x8007017C)
+	fakeUnreadableHR    = cfapi.HRESULT(int32(fakeUnreadableWin32))
+	testMtime           = time.Unix(1700000000, 123456789)
 )
 
 // dehydrateStdInfo — STANDARD-запись с хвостом identity в одном буфере
@@ -108,6 +114,14 @@ type fakeDehydrateFile struct {
 	forceNilSnap   bool                             // нарушение контракта Snapshot: (nil, nil)
 	postUpdateNil  bool                             // после успешного update STANDARD по пути — (nil, true, nil)
 	postConvertNil bool                             // после успешной конвертации STANDARD — (nil, true, nil)
+	// Ручки пост-опроса (design.md D3 change fix-cfapi-dehydrate-lazy-open):
+	// применяются StandardInfo ПОСЛЕ успешного update этой записи.
+	postUnreadableReads        int  // столько пост-чтений отвечают ошибкой нечитаемости
+	postUnreadableForever      bool // все пост-чтения нечитаемы
+	postUnreadableAfterUpdates int  // номер update, с которого все пост-чтения нечитаемы (0 — выключено, 1 — с первого)
+	postNotInSync              bool // после update запись дегидрирована, но не in sync
+	postDirty                  bool // после update запись гидратирована с ModifiedDataSize > 0
+	postNotPlaceholder         bool // после update by-path чтение отвечает «не плейсхолдер»
 }
 
 // fakeDehydrateOps — подменный DehydrateOps: записи в карте, индекс и
@@ -127,7 +141,9 @@ type fakeDehydrateOps struct {
 	backendErr    map[string]error
 	journal       []string
 	gateSeq       int
-	updateGates   []int // хендлы, на которых выполнялся update
+	updateGates   []int          // хендлы, на которых выполнялся update
+	updateCounts  map[string]int // успешных update по пути (ручки пост-опроса)
+	postReads     map[string]int // by-path STANDARD-чтений после последнего успешного update
 	unpins        []string
 	converts      []string
 	convertFlags  []uint32
@@ -141,18 +157,21 @@ type fakeDehydrateOps struct {
 	hangPath      string
 	hangCh        chan struct{}
 	onSnapshot    func(path string) // хук снимка (отмена ctx)
+	onPostRead    func()            // хук by-path чтения ПОСЛЕ успешного update (отмена прогона/истечение бюджета цели на границе опроса и повтора); вызывается синхронно под мьютексом фейка — замыкания не должны обращаться к ops
 	onBackendList func(dir string)  // хук листинга backend (дрейф записи во время листинга)
 }
 
 func newFakeDehydrateOps() *fakeDehydrateOps {
 	return &fakeDehydrateOps{
-		files:      map[string]*fakeDehydrateFile{},
-		index:      map[string]uint64{},
-		indexPaths: map[uint64]string{},
-		pending:    map[string]bool{},
-		backend:    map[string][]BackendEntry{},
-		backendErr: map[string]error{},
-		hangCh:     make(chan struct{}),
+		files:        map[string]*fakeDehydrateFile{},
+		index:        map[string]uint64{},
+		indexPaths:   map[uint64]string{},
+		pending:      map[string]bool{},
+		backend:      map[string][]BackendEntry{},
+		backendErr:   map[string]error{},
+		updateCounts: map[string]int{},
+		postReads:    map[string]int{},
+		hangCh:       make(chan struct{}),
 	}
 }
 
@@ -188,6 +207,29 @@ func (f *fakeDehydrateOps) StandardInfo(path string) (*cfapi.CFPlaceholderStanda
 		// Нарушение контракта DehydrateOps — модель защитной проверки
 		// примитива (isPlaceholder == true при info == nil).
 		return nil, true, nil
+	}
+	if n := f.updateCounts[path]; n > 0 && e.ph != nil {
+		// Ручки пост-опроса (design.md D3 change fix-cfapi-dehydrate-lazy-open):
+		// by-path STANDARD-чтения после успешного update этой записи.
+		f.postReads[path]++
+		if hook := f.onPostRead; hook != nil {
+			hook()
+		}
+		id := append([]byte(nil), e.ph.FileIdentityBytes()...)
+		switch {
+		case e.postUnreadableAfterUpdates >= 1 && n >= e.postUnreadableAfterUpdates,
+			e.postUnreadableForever,
+			e.postUnreadableReads > 0 && f.postReads[path] <= e.postUnreadableReads:
+			return nil, false, &cfapi.HRESULTError{Call: "CfGetPlaceholderInfo", Code: fakeUnreadableHR}
+		case e.postNotInSync:
+			// Дегидрирована (OnDiskDataSize == 0), но не in sync.
+			return dehydrateStdInfo(id, e.ph.PinState, cfapi.InSyncStateNotInSync, 0, 0), true, nil
+		case e.postDirty:
+			// Гидратирована (данные на диске) с нетрекнутой правкой.
+			return dehydrateStdInfo(id, e.ph.PinState, cfapi.InSyncStateInSync, e.size, 10), true, nil
+		case e.postNotPlaceholder:
+			return nil, false, nil
+		}
 	}
 	if e.ph == nil {
 		return nil, false, nil
@@ -336,6 +378,18 @@ func (f *fakeDehydrateOps) countVerbs(verb string) int {
 	return n
 }
 
+// verbsAfterLastClose — глаголы журнала после последнего close (пост-опрос
+// по пути после обновления; проверка бюджета опроса design.md D3/D6).
+func (f *fakeDehydrateOps) verbsAfterLastClose() []string {
+	verbs := f.verbs()
+	for i := len(verbs) - 1; i >= 0; i-- {
+		if verbs[i] == "close" {
+			return verbs[i+1:]
+		}
+	}
+	return nil
+}
+
 // fakeDehydrateGate — подменный DehydrateGate: снимок берётся из записи,
 // unpin/update пишутся в журнал; успешный update переводит запись в
 // дегидратированное состояние (in-sync, OnDiskDataSize == 0) — если
@@ -398,6 +452,10 @@ func (g *fakeDehydrateGate) UpdateDehydrate() error {
 	if e := g.ops.files[g.path]; e != nil && e.updateErr != nil {
 		return e.updateErr
 	}
+	// Успешный update: окно пост-опроса этой записи открывается заново
+	// (design.md D3 — ручки применяются к чтениям после КАЖДОГО update).
+	g.ops.updateCounts[g.path]++
+	g.ops.postReads[g.path] = 0
 	if !g.ops.noEffect {
 		if e := g.ops.files[g.path]; e != nil && e.ph != nil {
 			if e.postUpdateNil {
@@ -979,10 +1037,20 @@ func TestDehydrateDegradedConvert(t *testing.T) {
 	})
 }
 
-// TestDehydrateVerifiesEffect — задача 3.5, спека «верифицирует эффект после
-// мутации»: пост-снимок ok; два успеха без эффекта → no_effect, ровно два
-// update на двух хендлах, без Convert.
+// TestDehydrateVerifiesEffect — спека «верифицирует эффект после мутации»
+// (дельта change fix-cfapi-dehydrate-lazy-open): пост-опрос по пути — ok по
+// дегидрированному состоянию; нечитаемое состояние — verify_failed без
+// повторного update; дегидрированная-не-in-sync, не-плейсхолдер —
+// verify_failed; правка после update — not_synced; устойчиво гидратированная
+// без правок — единственный повтор на новом хендле, затем no_effect.
+// Бюджет опроса подменный (4 чтения x 1 мс, settle 2) — без реальных пауз.
 func TestDehydrateVerifiesEffect(t *testing.T) {
+	prevAttempts, prevDelay, prevSettle := dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle
+	dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle = 4, time.Millisecond, 2
+	defer func() {
+		dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle = prevAttempts, prevDelay, prevSettle
+	}()
+
 	t.Run("ok_after_post_snapshot", func(t *testing.T) {
 		ops, path := newPFake()
 		got := Dehydrate(context.Background(), ops, pTarget(path))
@@ -990,25 +1058,126 @@ func TestDehydrateVerifiesEffect(t *testing.T) {
 			t.Fatalf("Dehydrate = %+v, ожидается ok (пост-снимок показал отброс)", got)
 		}
 	})
-	t.Run("post_snapshot_nil_is_no_effect", func(t *testing.T) {
-		// Нарушение контракта пост-снимка ((nil, true, nil) по пути) не
-		// доказывает ok: два обновления на двух хендлах, итог no_effect.
+	t.Run("post_snapshot_unreadable_is_verify_failed_single_update", func(t *testing.T) {
+		// Нечитаемое состояние после update (форма (nil, true, nil)) не
+		// доказывает ok и НЕ получает повторного update: verify_failed, ровно
+		// один update, гейт после close не открывался, опрос исчерпал бюджет
+		// (сценарий «Постснимок нечитаем»).
 		ops, path := newPFake()
-		ops.files[path].snap = hydratedPh(42, cfapi.PinStateUnpinned) // снимок гейта независим от по-путного
 		ops.files[path].postUpdateNil = true
 		got := Dehydrate(context.Background(), ops, pTarget(path))
-		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeNoEffect, Size: 100}
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeVerifyFailed, Size: 100}
 		if got != want {
 			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
 		}
-		if n := ops.countVerbs("update"); n != 2 {
-			t.Errorf("обновлений = %d, ожидается 2", n)
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1 (нечитаемое состояние без повтора)", n)
 		}
-		if len(ops.updateGates) != 2 || ops.updateGates[0] == ops.updateGates[1] {
-			t.Errorf("обновления на хендлах %v, ожидается два разных хендла", ops.updateGates)
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1 (повторного открытия нет)", n)
 		}
-		if n := len(ops.converts); n != 0 {
-			t.Errorf("Convert вызывался %d раз", n)
+		after := ops.verbsAfterLastClose()
+		if len(after) != 4 {
+			t.Fatalf("чтений после close = %d, ожидается 4 (весь пост-опрос: %v)", len(after), after)
+		}
+		for i, v := range after {
+			if v != "standard_info" {
+				t.Fatalf("вызов %d после close = %s, ожидается standard_info (%v)", i, v, after)
+			}
+		}
+	})
+	t.Run("unreadable_then_dehydrated_is_ok", func(t *testing.T) {
+		// Нечитаемое окно сменилось дегидрированным состоянием: ok, update
+		// один, гейт не открывался повторно (сценарий «Нечитаемое состояние
+		// сменилось дегидрированным»).
+		ops, path := newPFake()
+		ops.files[path].postUnreadableReads = 3
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		if got.Outcome != DehydrateOk {
+			t.Fatalf("Dehydrate = %+v, ожидается ok (4-е чтение — дегидрированное)", got)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1", n)
+		}
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1", n)
+		}
+		if n := len(ops.verbsAfterLastClose()); n != 4 {
+			t.Errorf("чтений после close = %d, ожидается 4 (3 нечитаемых + ok на 4-м)", n)
+		}
+	})
+	t.Run("unreadable_forever_is_verify_failed_single_update", func(t *testing.T) {
+		// Нечитаемо навсегда: исчерпание бюджета опроса — verify_failed,
+		// ровно один update и ровно DehydrateVerifyAttempts чтений (сценарий
+		// «Бюджет опроса»).
+		ops, path := newPFake()
+		ops.files[path].postUnreadableForever = true
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeVerifyFailed, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1", n)
+		}
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1", n)
+		}
+		after := ops.verbsAfterLastClose()
+		if len(after) != 4 {
+			t.Fatalf("чтений после close = %d, ожидается 4 (%v)", len(after), after)
+		}
+	})
+	t.Run("dehydrated_not_in_sync_is_verify_failed_single_update", func(t *testing.T) {
+		// Дегидрирована, но не in sync: verify_failed без повтора (сценарий
+		// «Запись дегидрирована, но не in sync»).
+		ops, path := newPFake()
+		ops.files[path].postNotInSync = true
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeVerifyFailed, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1", n)
+		}
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1", n)
+		}
+	})
+	t.Run("not_placeholder_after_update_is_verify_failed_single_update", func(t *testing.T) {
+		// Запись перестала быть плейсхолдером: verify_failed без повтора
+		// (сценарий «Запись перестала быть плейсхолдером»).
+		ops, path := newPFake()
+		ops.files[path].postNotPlaceholder = true
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeVerifyFailed, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1", n)
+		}
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1", n)
+		}
+	})
+	t.Run("dirty_after_update_is_not_synced_without_retry", func(t *testing.T) {
+		// Правка после обновления (OnDiskDataSize > 0, ModifiedDataSize > 0):
+		// not_synced без повтора — повторный гейт был бы отказан тем же кодом
+		// (сценарий «Правка после обновления»).
+		ops, path := newPFake()
+		ops.files[path].postDirty = true
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeNotSynced, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1", n)
+		}
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1", n)
 		}
 	})
 	t.Run("no_effect_after_two_updates", func(t *testing.T) {
@@ -1027,6 +1196,275 @@ func TestDehydrateVerifiesEffect(t *testing.T) {
 		}
 		if n := len(ops.converts); n != 0 {
 			t.Errorf("Convert вызывался %d раз (но-оп без recreate)", n)
+		}
+		// Повтор — с полным прохождением гейтов: между вторым open_gate и
+		// вторым update в журнале есть snapshot (сценарий «Успех без эффекта»).
+		verbs := ops.verbs()
+		lastGate := -1
+		for i, v := range verbs {
+			if v == "open_gate" {
+				lastGate = i
+			}
+		}
+		sawSnapshot, sawUpdate := false, false
+		for _, v := range verbs[lastGate+1:] {
+			switch v {
+			case "snapshot":
+				sawSnapshot = true
+			case "update":
+				sawUpdate = true
+			}
+		}
+		if !sawSnapshot || !sawUpdate {
+			t.Fatalf("между вторым open_gate и вторым update нет snapshot (журнал: %v)", verbs)
+		}
+	})
+}
+
+// TestDehydratePostVerifyBudget — спека «Стартовые значения опроса» и
+// «Бюджет опроса» (дельта change fix-cfapi-dehydrate-lazy-open, design.md
+// D5/D6): константы бюджетов, их согласованность (бюджет цели не обрезает
+// первую попытку и меньше предела отсутствия прогресса) и логика исчерпания
+// на подменных значениях.
+func TestDehydratePostVerifyBudget(t *testing.T) {
+	// Стартовые значения — константы design.md D6.
+	if DehydrateVerifyAttempts != 20 {
+		t.Fatalf("DehydrateVerifyAttempts = %d, ожидается 20 (design.md D6)", DehydrateVerifyAttempts)
+	}
+	if DehydrateVerifyDelay != time.Second {
+		t.Fatalf("DehydrateVerifyDelay = %s, ожидается 1s (design.md D6)", DehydrateVerifyDelay)
+	}
+	if DehydrateVerifySettle != 3 {
+		t.Fatalf("DehydrateVerifySettle = %d, ожидается 3 (design.md D6)", DehydrateVerifySettle)
+	}
+	if DehydrateTargetTimeout != 50*time.Second {
+		t.Fatalf("DehydrateTargetTimeout = %s, ожидается 50s (design.md D6)", DehydrateTargetTimeout)
+	}
+	// Дефолты подменяемых переменных — сами константы.
+	if dehydrateVerifyAttempts != DehydrateVerifyAttempts || dehydrateVerifyDelay != DehydrateVerifyDelay ||
+		dehydrateVerifySettle != DehydrateVerifySettle || dehydrateTargetTimeout != DehydrateTargetTimeout {
+		t.Fatalf("дефолты бюджетов опроса/цели расходятся с константами: %d x %s settle %d, цель %s",
+			dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle, dehydrateTargetTimeout)
+	}
+	// Арифметика design.md D5: бюджет цели меньше предела отсутствия
+	// прогресса и больше предельного ожидания первой попытки (busy-бюджет
+	// гейта + бюджет опроса) — первая попытка бюджетом не обрезается.
+	if DehydrateTargetTimeout >= DehydrateStallTimeout {
+		t.Fatalf("DehydrateTargetTimeout = %s, ожидается < DehydrateStallTimeout %s", DehydrateTargetTimeout, DehydrateStallTimeout)
+	}
+	firstTry := time.Duration(DehydrateGateAttempts-1)*DehydrateGateDelay +
+		time.Duration(DehydrateVerifyAttempts-1)*DehydrateVerifyDelay
+	if DehydrateTargetTimeout <= firstTry {
+		t.Fatalf("DehydrateTargetTimeout = %s, ожидается > первой попытки %s (design.md D5)", DehydrateTargetTimeout, firstTry)
+	}
+
+	const attempts = 4
+	prevAttempts, prevDelay := dehydrateVerifyAttempts, dehydrateVerifyDelay
+	dehydrateVerifyAttempts, dehydrateVerifyDelay = attempts, time.Millisecond
+	defer func() {
+		dehydrateVerifyAttempts, dehydrateVerifyDelay = prevAttempts, prevDelay
+	}()
+
+	t.Run("unreadable_forever_exhausts_poll", func(t *testing.T) {
+		// Нечитаемо навсегда: ровно DehydrateVerifyAttempts чтений после
+		// close, ровно один update, гейт не открывался повторно (сценарий
+		// «Бюджет опроса»).
+		ops, path := newPFake()
+		ops.files[path].postUnreadableForever = true
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeVerifyFailed, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1", n)
+		}
+		if n := ops.countVerbs("open_gate"); n != 1 {
+			t.Errorf("открытий гейта = %d, ожидается 1 (повторного открытия нет)", n)
+		}
+		after := ops.verbsAfterLastClose()
+		if len(after) != attempts {
+			t.Fatalf("чтений после close = %d, ожидается %d (%v)", len(after), attempts, after)
+		}
+		for i, v := range after {
+			if v != "standard_info" {
+				t.Fatalf("вызов %d после close = %s, ожидается standard_info (%v)", i, v, after)
+			}
+		}
+	})
+	t.Run("retry_after_settle_reads", func(t *testing.T) {
+		// noEffect с settle 2: повтор после ровно двух «чистых» чтений —
+		// порядок журнала update, close, standard_info, standard_info,
+		// open_gate (опрос завершился settle, затем повторное открытие гейта).
+		prevSettle := dehydrateVerifySettle
+		dehydrateVerifySettle = 2
+		defer func() {
+			dehydrateVerifySettle = prevSettle
+		}()
+		ops, path := newPFake()
+		ops.noEffect = true
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeNoEffect, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		seq := []string{"update", "close", "standard_info", "standard_info", "open_gate"}
+		verbs := ops.verbs()
+		for i := 0; i+len(seq) <= len(verbs); i++ {
+			match := true
+			for j, want := range seq {
+				if verbs[i+j] != want {
+					match = false
+					break
+				}
+			}
+			if match {
+				return
+			}
+		}
+		t.Fatalf("порядок %v не содержит последовательность %v (settle-опрос перед повтором)", verbs, seq)
+	})
+}
+
+// TestDehydrateTargetDeadline — спека «Примитив дегидратации ограничивает
+// ожидание одной цели» (дельта change fix-cfapi-dehydrate-lazy-open,
+// design.md D5): истечение DehydrateTargetTimeout в занятости повторного
+// открытия — busy, в опросе после повтора — verify_failed; отмена ctx
+// прогона в паузе опроса — unknown; к моменту повтора (спека «Повтор
+// обновления не выпускается без бюджета») — отмена ctx → unknown, истёкший
+// бюджет цели → no_effect, обновление ровно одно.
+func TestDehydrateTargetDeadline(t *testing.T) {
+	// Бюджеты гейта/опроса — миллисекунды (мгновенная пауза, большой запас
+	// попыток): исход решает только бюджет цели.
+	prevGateAttempts, prevGateDelay := dehydrateGateAttempts, dehydrateGateDelay
+	dehydrateGateAttempts, dehydrateGateDelay = 1000, time.Millisecond
+	prevAttempts, prevDelay, prevSettle := dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle
+	dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle = 1000, time.Millisecond, 3
+	prevTarget := dehydrateTargetTimeout
+	defer func() {
+		dehydrateGateAttempts, dehydrateGateDelay = prevGateAttempts, prevGateDelay
+		dehydrateVerifyAttempts, dehydrateVerifyDelay, dehydrateVerifySettle = prevAttempts, prevDelay, prevSettle
+		dehydrateTargetTimeout = prevTarget
+	}()
+
+	t.Run("busy_on_retry_when_budget_expires", func(t *testing.T) {
+		// Повторное открытие гейта занято дольше бюджета цели: busy, ровно
+		// один update, открытий не меньше двух, тест укладывается в 2 с
+		// (сценарий «Занятость на повторном открытии»).
+		dehydrateTargetTimeout = 30 * time.Millisecond
+		ops, path := newPFake()
+		ops.noEffect = true
+		// Занятость со второго открытия: хук снимка первой попытки включает
+		// занятость на весь остаток бюджета.
+		ops.onSnapshot = func(p string) {
+			ops.mu.Lock()
+			ops.busyLeft = 1000
+			ops.mu.Unlock()
+		}
+		start := time.Now()
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeBusy, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1 (повтор не дошёл до update)", n)
+		}
+		if n := ops.countVerbs("open_gate"); n < 2 {
+			t.Errorf("открытий гейта = %d, ожидается не меньше 2 (первое + занятое повторное)", n)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Errorf("тест длился %s, ожидается < 2s (бюджет цели 30 мс, не busy-бюджет гейта)", elapsed)
+		}
+	})
+	t.Run("verify_failed_when_budget_expires_in_retry_poll", func(t *testing.T) {
+		// Повторное обновление выполнено, опрос после него не дал результата
+		// до истечения бюджета цели: verify_failed, ровно два update
+		// (сценарий «Бюджет цели истёк в опросе после повтора»).
+		dehydrateTargetTimeout = 30 * time.Millisecond
+		ops, path := newPFake()
+		ops.noEffect = true
+		ops.files[path].postUnreadableAfterUpdates = 2
+		start := time.Now()
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeVerifyFailed, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 2 {
+			t.Errorf("обновлений = %d, ожидается 2 (первое + повтор)", n)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Errorf("тест длился %s, ожидается < 500ms (бюджет цели 30 мс игнорируется)", elapsed)
+		}
+	})
+	t.Run("run_cancel_between_poll_and_retry_is_unknown", func(t *testing.T) {
+		// Отмена прогона на границе опроса и повтора (последнее settle-чтение
+		// завершило опрос одновременно с отменой): исход повторного обновления
+		// не доказан — unknown, повторного update нет.
+		dehydrateTargetTimeout = time.Second
+		ops, path := newPFake()
+		ops.noEffect = true
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		ops.onPostRead = func() {
+			calls++
+			if calls == dehydrateVerifySettle {
+				cancel() // settle-опрос завершён — граница перед повтором
+			}
+		}
+		got := Dehydrate(ctx, ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeUnknown, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1 (повтора нет)", n)
+		}
+	})
+	t.Run("budget_expired_between_poll_and_retry_returns_no_effect", func(t *testing.T) {
+		// Бюджет цели истёк на границе опроса и повтора (последнее
+		// settle-чтение растянуто за истечение): no_effect уже доказан
+		// settle-чтениями — повторного update нет.
+		dehydrateTargetTimeout = 30 * time.Millisecond
+		ops, path := newPFake()
+		ops.noEffect = true
+		calls := 0
+		ops.onPostRead = func() {
+			calls++
+			if calls == dehydrateVerifySettle {
+				time.Sleep(50 * time.Millisecond) // истечение бюджета внутри последнего settle-чтения
+			}
+		}
+		start := time.Now()
+		got := Dehydrate(context.Background(), ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeNoEffect, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1 (повтор без бюджета цели не начинается)", n)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Errorf("тест длился %s, ожидается < 2s", elapsed)
+		}
+	})
+	t.Run("run_cancel_in_poll_is_unknown", func(t *testing.T) {
+		// Отмена ctx прогона в паузе опроса после обновления: unknown,
+		// повторного обновления нет (сценарий «Отмена прогона в опросе»).
+		dehydrateTargetTimeout = time.Second // бюджет цели не играет: отменяется ctx прогона
+		ops, path := newPFake()
+		ops.files[path].postUnreadableForever = true
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		got := Dehydrate(ctx, ops, pTarget(path))
+		want := DehydrateResult{Outcome: DehydrateFailed, Code: DehydrateCodeUnknown, Size: 100}
+		if got != want {
+			t.Fatalf("Dehydrate = %+v, ожидается %+v", got, want)
+		}
+		if n := ops.countVerbs("update"); n != 1 {
+			t.Errorf("обновлений = %d, ожидается 1 (отмена без повтора)", n)
 		}
 	})
 }
