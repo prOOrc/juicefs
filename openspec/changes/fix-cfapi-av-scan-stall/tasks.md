@@ -1350,9 +1350,10 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
       pkg/cfprovider/avstall_land_test.go: подтесты
       `TestAVScanPairOneRequirementOneEvent` «событие C до подтверждения
       пары» (порядок C → A: повторный монолит → событие C → тик) и «основы B
-      и пары за один тик» (порядок B + A: повторный монолит → 30 с
-      неопределённых проверок пары → тик за льготой с успешным замером
-      посадки и успешной проверкой пары); красный-до без `delete(w.pair)` —
+      и пары за один тик» (порядок B + A: повторный монолит → два тика с
+      отказами замеров посадки и проверок пары (`event deferred` одна) →
+      прыжок часов на `AVScanLandGrace` → тик с успешным замером посадки и
+      успешной проверкой пары); красный-до без `delete(w.pair)` —
       оба `events=2 files=1`, зелёный-после — `events=1 files=1`;
       комментарий `TestAVScanLandLatePairAfterStopNoEvent` приведён к
       итерации 6 (основа A завязана на цикл наблюдения). design.md: таблица
