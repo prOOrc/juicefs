@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,8 +29,11 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/juicedata/juicefs/pkg/meta/pb"
+	"github.com/juicedata/juicefs/pkg/oidc"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // fakeHeartbeatClient is a pb.MetaServiceClient stub for heartbeat tests:
@@ -395,4 +399,185 @@ func TestReChrootOnReconnect_FailureStaysOffline(t *testing.T) {
 		order := rec.snapshot()
 		return len(order) == 3 && order[1] == "chroot:companies/acme" && order[2] == "replay"
 	}, time.Second, time.Millisecond)
+}
+
+// --- Heartbeat получил Unauthenticated от hub (design D7; задача 4.4). ---
+
+// TestHeartbeatUnauthenticatedExpiredTokenDisconnectsNow — пустой
+// CachedBearerToken при Unauthenticated даёт немедленный disconnect с прежней
+// причиной (требование «Heartbeat получил Unauthenticated от hub»).
+func TestHeartbeatUnauthenticatedExpiredTokenDisconnectsNow(t *testing.T) {
+	fc := &fakeHeartbeatClient{}
+	mock := &mockTokenProvider{token: ""}
+	m := &grpcMeta{
+		fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+		offlineTimeout: 15 * time.Minute,
+		client:         fc,
+		tokenManager:   mock,
+	}
+	var wiped int32
+	m.SetOnWipe(func() { atomic.AddInt32(&wiped, 1) })
+	fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+
+	m.doHeartbeat()
+	require.Equal(t, HubDisconnected, m.HubState())
+	require.Equal(t, int32(1), atomic.LoadInt32(&wiped))
+	require.Equal(t, int32(0), atomic.LoadInt32(&mock.forced), "no forced refresh without a token")
+}
+
+// TestHeartbeatUnauthenticatedForcesRefresh — локально валидный токен при
+// Unauthenticated даёт один принудительный refresh; следующий успешный такт
+// возвращает HubOnline (требование «Принудительный refresh после отвержения
+// токена hub», сценарий «Локально валидный токен отвергнут»).
+func TestHeartbeatUnauthenticatedForcesRefresh(t *testing.T) {
+	fc := &fakeHeartbeatClient{}
+	mock := &mockTokenProvider{token: "Bearer valid"}
+	m := &grpcMeta{
+		fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+		offlineTimeout: 15 * time.Minute,
+		client:         fc,
+		tokenManager:   mock,
+	}
+	fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+	m.doHeartbeat()
+	require.Equal(t, HubOfflineConnected, m.HubState())
+	require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced), "exactly one forced refresh")
+
+	fc.set(nil, &pb.FlushSessionResponse{})
+	m.doHeartbeat()
+	require.Equal(t, HubOnline, m.HubState())
+	require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced))
+}
+
+// TestHeartbeatUnauthenticatedRejectedFreshTokenDisconnects — постоянный отказ
+// принудительного refresh и повторное отвержение свежевыпущенного токена
+// переводят в disconnect «нужен вход» (требование «Принудительный refresh
+// после отвержения токена hub», сценарий «Свежевыпущенный токен снова отвергнут»).
+func TestHeartbeatUnauthenticatedRejectedFreshTokenDisconnects(t *testing.T) {
+	// Подкейс 1: ForceRefresh вернул ErrLoginRequired при первом отвержении.
+	{
+		fc := &fakeHeartbeatClient{}
+		mock := &mockTokenProvider{
+			token:    "Bearer valid",
+			forceErr: fmt.Errorf("%w (invalid_grant)", oidc.ErrLoginRequired),
+		}
+		m := &grpcMeta{
+			fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+			offlineTimeout: 15 * time.Minute,
+			client:         fc,
+			tokenManager:   mock,
+		}
+		var wiped int32
+		m.SetOnWipe(func() { atomic.AddInt32(&wiped, 1) })
+		fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+		m.doHeartbeat()
+		require.Equal(t, HubDisconnected, m.HubState())
+		require.Equal(t, int32(1), atomic.LoadInt32(&wiped))
+		require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced))
+	}
+	// Подкейс 2: успех ForceRefresh, повторное Unauthenticated в пределах
+	// 2 минут — disconnect без второго refresh.
+	{
+		fc := &fakeHeartbeatClient{}
+		mock := &mockTokenProvider{token: "Bearer valid"}
+		m := &grpcMeta{
+			fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+			offlineTimeout: 15 * time.Minute,
+			client:         fc,
+			tokenManager:   mock,
+		}
+		fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+		m.doHeartbeat()
+		require.Equal(t, HubOfflineConnected, m.HubState())
+		fc.set(status.Error(codes.Unauthenticated, "token rejected again"), nil)
+		m.doHeartbeat()
+		require.Equal(t, HubDisconnected, m.HubState())
+		require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced), "no second forced refresh within the interval")
+	}
+}
+
+// TestHeartbeatUnauthenticatedTransientStaysOffline — транзиентная неудача
+// принудительного refresh осталяется обычным неудачным тактом (требование
+// «Принудительный refresh после отвержения токена hub», сценарий «Транзиентная
+// неудача refresh»).
+func TestHeartbeatUnauthenticatedTransientStaysOffline(t *testing.T) {
+	fc := &fakeHeartbeatClient{}
+	mock := &mockTokenProvider{
+		token:    "Bearer valid",
+		forceErr: fmt.Errorf("%w (http_503)", oidc.ErrTokenUnavailable),
+	}
+	m := &grpcMeta{
+		fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+		offlineTimeout: 15 * time.Minute,
+		client:         fc,
+		tokenManager:   mock,
+	}
+	var wiped int32
+	m.SetOnWipe(func() { atomic.AddInt32(&wiped, 1) })
+	fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+
+	m.doHeartbeat()
+	require.Equal(t, HubOfflineConnected, m.HubState())
+	require.Equal(t, int32(0), atomic.LoadInt32(&wiped))
+	require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced))
+}
+
+// TestHeartbeatUnauthenticatedTransientRetriesAndRejectionFiresHook — решение
+// по ревью (design D7): транзиентная неудача ForceRefresh не ставит лимит,
+// поэтому следующий такт повторяет попытку вместо терминального disconnect;
+// повторное отвержение после УСПЕШНОГО refresh даёт disconnect «нужен вход» и
+// hook маркера (hook менеджера в этой ветке молчит — токен в менеджере валиден).
+func TestHeartbeatUnauthenticatedTransientRetriesAndRejectionFiresHook(t *testing.T) {
+	// Транзиентная неудача: лимит не поставлен — второй такт повторяет ForceRefresh.
+	{
+		fc := &fakeHeartbeatClient{}
+		mock := &mockTokenProvider{
+			token:    "Bearer valid",
+			forceErr: fmt.Errorf("%w (http_503)", oidc.ErrTokenUnavailable),
+		}
+		m := &grpcMeta{
+			fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+			offlineTimeout: 15 * time.Minute,
+			client:         fc,
+			tokenManager:   mock,
+		}
+		var wiped int32
+		m.SetOnWipe(func() { atomic.AddInt32(&wiped, 1) })
+		fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+		m.doHeartbeat()
+		require.Equal(t, HubOfflineConnected, m.HubState())
+
+		m.doHeartbeat() // повторная попытка — лимита нет
+		require.Equal(t, HubOfflineConnected, m.HubState(), "no terminal disconnect after a transient failure")
+		require.Equal(t, int32(2), atomic.LoadInt32(&mock.forced), "the forced refresh is retried, not throttled")
+		require.Equal(t, int32(0), atomic.LoadInt32(&wiped))
+	}
+	// Повторное отвержение после успешного refresh: disconnect + hook(true).
+	{
+		fc := &fakeHeartbeatClient{}
+		mock := &mockTokenProvider{token: "Bearer valid"} // ForceRefresh успешен
+		m := &grpcMeta{
+			fekCache:       expirable.NewLRU[uint64, *fekEntry](10, nil, time.Minute),
+			offlineTimeout: 15 * time.Minute,
+			client:         fc,
+			tokenManager:   mock,
+		}
+		var marks int32
+		m.SetOnOIDCLoginRequired(func(loginRequired bool) {
+			if loginRequired {
+				atomic.AddInt32(&marks, 1)
+			}
+		})
+		fc.set(status.Error(codes.Unauthenticated, "token rejected"), nil)
+		m.doHeartbeat() // успешный ForceRefresh → offline-connected
+		require.Equal(t, HubOfflineConnected, m.HubState())
+		require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced))
+		require.Equal(t, int32(0), atomic.LoadInt32(&marks), "the success branch does not announce")
+
+		fc.set(status.Error(codes.Unauthenticated, "rejected again"), nil)
+		m.doHeartbeat() // свежевыпущенный токен снова отвергнут
+		require.Equal(t, HubDisconnected, m.HubState())
+		require.Equal(t, int32(1), atomic.LoadInt32(&mock.forced), "no second forced refresh within the interval")
+		require.Equal(t, int32(1), atomic.LoadInt32(&marks), "the hook announces the login-required state")
+	}
 }
