@@ -50,13 +50,25 @@ Mechanism (engine trace): the filter requests the whole file
 for these two consumers (allocation stays 0). The platform treats the
 hydration as unfinished, waits out two 60-second timeouts, then issues a
 small ranged request that is rejected with `0x8007018e`. Only then does the
-operation return.
+operation return. With the antivirus excluded and no engine hydration, the
+platform may issue no further callback at all after the answer: the
+operation fails after about 120 s (error 426) and the allocation stays 0.
 
-The engine cannot see the consumer: it sees the kernel request range only.
-The pair "whole-file request answered → later request of the same file
-rejected" therefore means that a whole-file request was not satisfied within
-the window. The engine reports it as `FETCH_AV_STALL` (the name is kept for
-compatibility) and names all known sources in the record.
+The engine cannot see the consumer: it sees the kernel request range and
+the on-disk data size only. It reports `FETCH_AV_STALL` (the name is kept
+for compatibility) on three grounds, named in the `basis=` field, and names
+all known sources in the record:
+
+- `whole-file-fetch-answered-then-request-timeout` — a later request of the
+  same file is rejected after a whole-file answer;
+- `whole-file-fetch-answered-no-landing` — no new on-disk data appears for
+  30 seconds after a whole-file answer;
+- `whole-file-hydration-failed` — the engine's own hydration of the request
+  failed (see the preceding `FETCH_WHOLE_FILE … result=err` line).
+
+On an engine build without whole-file hydration, a whole file streamed with
+a single read also leaves no on-disk data and is reported on the second
+ground.
 
 With a real-time scanner on the sync root the same whole-file request is
 issued by the scan on every open, which makes the scanner the most frequent
@@ -94,9 +106,9 @@ The exclusion is recommended for two reasons:
 3. Edit a cold file and map a section of a cold file after
    `FILE_FLAG_SEQUENTIAL_SCAN`: both must complete within 10 seconds, and the
    serve log must contain `FETCH_WHOLE_FILE` for the file.
-4. The engine log must not contain new `FETCH_AV_STALL` records. The record
-   carries the remedy text:
-   `remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for <root>"`.
+4. The engine log must not contain new `FETCH_AV_STALL` records. Every
+   record carries the remedy text:
+   `remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the events persist, add a Defender exclusion for <root>"`.
 
 ## What does not help
 
@@ -119,6 +131,16 @@ The exclusion is recommended for two reasons:
   is no timeout signature).
 - The record `FETCH_AV_STALL` does not identify which consumer issued the
   whole-file request; it lists all known sources.
+- A hydration canceled by the consumer or by another process (the user
+  closes the file while the engine is still hydrating it) is not reported
+  as `FETCH_AV_STALL`: the engine writes `FETCH_WHOLE_FILE … result=err` and
+  a Debug line `av-stall: whole-file hydration canceled, event suppressed`.
+  Only known cancellation codes are recognized; any other code is reported
+  as `basis=whole-file-hydration-failed` — the code is in the adjacent
+  `FETCH_WHOLE_FILE … err=` line.
+- On engine builds without whole-file hydration, a whole file read with a
+  single streaming request is reported as `basis=…-no-landing` although no
+  operation stalls.
 
 ## Related repair
 

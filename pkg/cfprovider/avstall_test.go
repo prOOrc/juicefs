@@ -197,13 +197,16 @@ func TestAVScanProbeSizeReadsPathAndSize(t *testing.T) {
 }
 
 // TestAVScanStallTextGolden — дословный текст Warn-записи (спека «Запись
-// FETCH_AV_STALL и дедупликация», итерация 2: note= перечисляет все
-// известные источники пары, remedy ссылается на гидратацию требования
-// движком и на исключение Defender с путём корня).
+// FETCH_AV_STALL и дедупликация», итерация 3: note= перечисляет все
+// известные источники требования, remedy относится ко всем основам —
+// «if the events persist»; вызов через avScanStallRecord, on_disk=-1 —
+// замеров посадки у пары нет).
 func TestAVScanStallTextGolden(t *testing.T) {
-	got := avScanStallText(7, `C:\Users\u\AgioDrive\doc.bin`, 1<<20, 1<<20, 65536, 4096,
-		121*time.Second, 1, 1, `C:\Users\u\AgioDrive`)
-	want := `FETCH_AV_STALL fileID=7 path=C:\Users\u\AgioDrive\doc.bin size=1048576 monolith_off=0 monolith_len=1048576 timeout_off=65536 timeout_len=4096 elapsed=121s events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout note="the engine sees the kernel request range only; the pair comes from opening a cold file for write, from section mapping after FILE_FLAG_SEQUENTIAL_SCAN and from real-time antivirus scans" remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for C:\Users\u\AgioDrive"`
+	got := avScanStallText(avScanStallRecord{fileID: 7, fsPath: `C:\Users\u\AgioDrive\doc.bin`,
+		size: 1 << 20, monolithLen: 1 << 20, timeoutOff: 65536, timeoutLen: 4096, onDisk: -1,
+		elapsed: 121 * time.Second, events: 1, files: 1,
+		basis: avScanBasisPair, note: avScanNotePair, root: `C:\Users\u\AgioDrive`})
+	want := `FETCH_AV_STALL fileID=7 path=C:\Users\u\AgioDrive\doc.bin size=1048576 monolith_off=0 monolith_len=1048576 timeout_off=65536 timeout_len=4096 elapsed=121s on_disk=-1 events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout note="the engine sees the kernel request range only; the pair comes from opening a cold file for write, from section mapping after FILE_FLAG_SEQUENTIAL_SCAN and from real-time antivirus scans" remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the events persist, add a Defender exclusion for C:\Users\u\AgioDrive"`
 	if got != want {
 		t.Fatalf("текст Warn расходится:\n got  %s\n want %s", got, want)
 	}
@@ -411,13 +414,15 @@ func (s *avRejectStore) TransferData(conn cfapi.ConnectionKey, transferKey cfapi
 // TestServeFetchJobNotifiesAVScan — встраивание в serveFetchJob (спека
 // «Пара джоб одного файла», инвариант I1): первая джоба «весь файл»
 // отвечена успешно и запомнена как первая половина пары (ровно одна запись
-// на джобу, длина — факты term); вторая джоба того же файла отвергнута
-// 0x8007018e — одно событие, Warn FETCH_AV_STALL, маркер; статус ответа
+// на джобу, длина — факты term) и ставится под наблюдение посадки
+// (итерация 3); вторая джоба того же файла отвергнута 0x8007018e — одно
+// событие (наблюдение снято), Warn FETCH_AV_STALL, маркер; статус ответа
 // фильтра обеих джоб детектором не меняется; джоба «весь файл» на
 // подключении движка (ConnectionKey == ownConnKey) классифицируется
 // monolith (итерация 2 — гварда инициатора нет).
 func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
+	t.Cleanup(p.avScan.stopLanding)
 	data := patternBytes(1 << 20)
 	backend.files["/file.bin"] = data
 	if err := idx.Put(7, "/file.bin"); err != nil {
@@ -440,7 +445,8 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	})
 
 	// Джоба 1: whole-file монолит — ответ Success, детектор запоминает
-	// первую половину пары (события ещё нет).
+	// первую половину пары (события ещё нет) и ставит файл под наблюдение
+	// посадки (итерация 3).
 	if err := handleFetchData(context.Background(), p, fetchJob(7, 0, int64(len(data)))); err != nil {
 		t.Fatalf("handleFetchData(монолит): %v", err)
 	}
@@ -450,9 +456,13 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	}
 	p.avScan.mu.Lock()
 	seen, ok := p.avScan.seen[7]
+	_, inLand := p.avScan.land[7]
 	p.avScan.mu.Unlock()
 	if !ok || seen.length != int64(len(data)) {
 		t.Fatalf("монолит не запомнен как первая половина пары: ok=%t length=%d", ok, seen.length)
+	}
+	if !inLand {
+		t.Fatal("после монолита файл не поставлен под наблюдение посадки")
 	}
 	calls := store.transferCalls()
 	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess {
@@ -460,7 +470,8 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	}
 
 	// Джоба 2: ranged-джоба того же файла, CfExecute отвергнут 0x8007018e —
-	// событие: Warn FETCH_AV_STALL, маркер, счётчики.
+	// событие: Warn FETCH_AV_STALL, маркер, счётчики; наблюдение посадки
+	// снято (одно требование — одно событие, I2).
 	if err := handleFetchData(context.Background(), p, fetchJob(7, 65536, 4096)); err != nil {
 		t.Fatalf("handleFetchData(reject): %v", err)
 	}
@@ -484,6 +495,9 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	}
 	if n := hook.count("[progress] av-stall: events=1 files=1"); n != 1 {
 		t.Fatalf("маркеров = %d, ожидается 1", n)
+	}
+	if _, inLand := landHold(p, 7); inLand {
+		t.Fatal("после пары наблюдение посадки файла не снято")
 	}
 	// Ответ второй джобы — отправленный отказ; детектор статус не менял
 	// (FETCH_JOB/FETCH_CANCEL_REJECTED-записи — прежний контракт).

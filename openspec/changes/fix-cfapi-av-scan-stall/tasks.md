@@ -303,7 +303,7 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
 ответа и `finish()` (fetch.go:831-833). Комментарии — на русском, фигурные
 скобки всегда.
 
-- [ ] 10.1 Тег сборки `nowholefile` (только тест-сборка гейта S10, design.md
+- [x] 10.1 Тег сборки `nowholefile` (только тест-сборка гейта S10, design.md
   «Воспроизведение S10 на сборке линии»): создать
   pkg/cfprovider/fetch_wholefile_on.go `[НОВЫЙ]` (`//go:build windows &&
   !nowholefile`, `// +build windows,!nowholefile`; `func
@@ -323,7 +323,7 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   pkg/cfprovider/fetch_wholefile_off.go, pkg/cfprovider/fetch_wholefile.go,
   pkg/cfprovider/fetch_wholefile_test.go. Проверка: BUILD, BUILD-T, VET, VET-T,
   TEST.
-- [ ] 10.2 Состояние и чистые функции в pkg/cfprovider/avstall.go: константы
+- [x] 10.2 Состояние и чистые функции в pkg/cfprovider/avstall.go: константы
   `AVScanLandPoll` (1 с), `AVScanLandGrace` (30 с), `AVScanLandMaxAge`
   (10 мин), `AVScanLandWatchLimit` (256), `avScanBasisPair`,
   `avScanBasisNoLanding`, `avScanBasisHydrateFailed`, `avScanNotePair`,
@@ -345,7 +345,7 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   иначе 0), `avScanHydrateAborted(err error) bool` (код найден в таблице).
   `pkg/cfapi` не меняется. Файлы: pkg/cfprovider/avstall.go. Проверка:
   BUILD, VET.
-- [ ] 10.3 Цикл наблюдения и точки наблюдения (все — pkg/cfprovider/
+- [x] 10.3 Цикл наблюдения и точки наблюдения (все — pkg/cfprovider/
   avstall.go, эскизы — design.md «Состояние», «Один тик цикла», «Точки
   встраивания»): `watchAVScanLandingLocked` (постановка только с раскрытым
   путём и размером ≥ `AVScanMonolithFloor`; повторный монолит заменяет
@@ -370,7 +370,7 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   (pkg/cfprovider/provider.go:893-898) — `p.avScan.stopLanding()` до
   `p.awaitWorkers()`. Файлы: pkg/cfprovider/avstall.go,
   pkg/cfprovider/provider.go. Проверка: BUILD, VET, DET.
-- [ ] 10.4 Хук исхода гидратации требования (основа C): в `runWholeFileHydrate`
+- [x] 10.4 Хук исхода гидратации требования (основа C): в `runWholeFileHydrate`
   (pkg/cfprovider/fetch_wholefile.go:227-230) после Warn
   `FETCH_WHOLE_FILE … result=err` — `p.noteAVScanHydrateFailed(t.fileID, err)`
   (ошибка `Hydrate` передаётся как есть, без оборачивания); порядок записей
@@ -385,7 +385,7 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   код, совпадающий с кодом таймаута фильтра, не вносить — эскалация
   архитектору (R14). Файлы: pkg/cfprovider/fetch_wholefile.go,
   pkg/cfprovider/avstall.go. Проверка: BUILD, VET, DET.
-- [ ] 10.5 Создать pkg/cfprovider/avstall_land_test.go `[НОВЫЙ]`
+- [x] 10.5 Создать pkg/cfprovider/avstall_land_test.go `[НОВЫЙ]`
   (`// mutate_test_job_number: 62`; харнесс — `newFetchTestProvider`,
   `fetchJob`, `fakeStore`, `wholeFileStoreSet`, `wholeFileOnDiskSet`,
   `standardOfCallsSnapshot`, `logCapture`, часы — `fakeClock`; проверки
@@ -472,14 +472,14 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
     взаимоблокировок нет).
   Файлы: pkg/cfprovider/avstall_land_test.go. Проверка: DET; RACE — при
   доступном CGO.
-- [ ] 10.6 Правки pkg/cfprovider/avstall_test.go: `TestAVScanStallTextGolden` —
+- [x] 10.6 Правки pkg/cfprovider/avstall_test.go: `TestAVScanStallTextGolden` —
   дословный текст основы A по design.md «Формат записи» (`on_disk=-1`, remedy
   «if the events persist»), вызов через `avScanStallRecord`;
   `TestServeFetchJobNotifiesAVScan` — `t.Cleanup(p.avScan.stopLanding)`, после
   монолита файл числится в `land`, после пары — нет; ожидания ответов без
   изменений. `TestAVScanEmissionDedup` — без изменений ожиданий (`fsPath` пуст
   → наблюдения нет). Файлы: pkg/cfprovider/avstall_test.go. Проверка: DET.
-- [ ] 10.7 Runbook docs/en/deployment/agio-drive-antivirus-exclusion.md по
+- [x] 10.7 Runbook docs/en/deployment/agio-drive-antivirus-exclusion.md по
   design.md «Runbook итерации 3»: Root cause (тишина ~120 с без колбэков; три
   основы `basis=`), How to verify шаг 4 (текст `remedy`), Limits (два пункта:
   отменённая гидратация — без `FETCH_AV_STALL`, распознаются только коды из
@@ -488,22 +488,22 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   — непусто; `grep -n "whole-file-fetch-answered-no-landing" docs/en/deployment/agio-drive-antivirus-exclusion.md`
   — непусто; `grep -n "hydration canceled" docs/en/deployment/agio-drive-antivirus-exclusion.md`
   — непусто.
-- [ ] 10.8 Сверить дельту спеки (specs/domain-cfapi-provider/spec.md),
+- [x] 10.8 Сверить дельту спеки (specs/domain-cfapi-provider/spec.md),
   proposal.md и design.md с кодом после 10.1–10.7: имена, константы, дословные
   тексты. Проверка: `openspec validate fix-cfapi-av-scan-stall --strict`.
 
 ## Definition of Done
 
-- [ ] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
-- [ ] `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
-- [ ] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
-- [ ] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'Clouddrive|CloudDrive|Dehydrate|RepairInconsistent|Hash' -count=1 ./cmd/` — зелёные.
-- [ ] `go build ./... && go vet ./... && go test ./...` — по затронутым пакетам зелёные (полный прогон — на усмотрение основной сессии: репозиторий собирается тегами).
-- [ ] `golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
-- [ ] `grep -rn "CfOpenFileWithOplock" -A 8 pkg/cfapi/operations.go pkg/cfprovider/hydration.go` — в каждом блоке значение закрывается `CfCloseHandle`; в cmd/clouddrive.go `cloudDriveDehydrateGate.Close` вызывает `cfapi.CfCloseHandle`.
-- [ ] Вывод `FETCH_JOB`, `FETCH_CANCEL_REJECTED` и ответы FETCH_DATA без изменений (существующие тесты fetch-диагностики зелёные без правки ожиданий).
-- [ ] Новые файлы содержат лицензионный заголовок и `//go:build windows`; новые тесты — `// mutate_test_job_number: N`.
+- [x] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
+- [x] `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
+- [x] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
+- [x] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'Clouddrive|CloudDrive|Dehydrate|RepairInconsistent|Hash' -count=1 ./cmd/` — зелёные.
+- [x] `go build ./... && go vet ./... && go test ./...` — по затронутым пакетам зелёные (полный прогон — на усмотрение основной сессии: репозиторий собирается тегами).
+- [x] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база change> ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без новых замечаний по диффу change (полный прогон — 21 пре-существующее замечание вне строк change; 19.12.2026).
+- [x] `grep -rn "CfOpenFileWithOplock" -A 8 pkg/cfapi/operations.go pkg/cfprovider/hydration.go` — в каждом блоке значение закрывается `CfCloseHandle`; в cmd/clouddrive.go `cloudDriveDehydrateGate.Close` вызывает `cfapi.CfCloseHandle`.
+- [x] Вывод `FETCH_JOB`, `FETCH_CANCEL_REJECTED` и ответы FETCH_DATA без изменений (существующие тесты fetch-диагностики зелёные без правки ожиданий).
+- [x] Новые файлы содержат лицензионный заголовок и `//go:build windows`; новые тесты — `// mutate_test_job_number: N`.
 - [ ] Стенд-гейты S1–S9 пройдены; для группы 3 — замер `HandleCount` приложен к отчёту.
 - [ ] Итерация 2 (группа 9): `grep -n 'initiator != "self"\|initiator == "self"' pkg/cfprovider/avstall.go` — пусто; `TestAVScanStallTextGolden` сверяет новые тексты; стенд-гейты S10–S11 пройдены (в редакции итерации 3).
-- [ ] Итерация 3 (группа 10): `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile .` — успех; `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...` — без замечаний; `grep -rn "nowholefile" pkg/` — только fetch_wholefile_on.go, fetch_wholefile_off.go и комментарий гварда в fetch_wholefile.go; `grep -n "Hydrate(" pkg/cfprovider/avstall.go` — пусто (детектор не гидрирует); `TestAVScanLandSpecConstants` сверяет `AVScanLandGrace > wholeFileSettleMax` и `AVScanLandGrace + AVScanLandPoll < 60s`; `TestAVScanHydrateAborted` сверяет таблицу `avScanHydrateAbortCodes` с оракулами Win32/NTSTATUS (отмена гидратации — без `FETCH_AV_STALL`); стенд-гейты S10 и S1-noV2/S2-noV2 (тест-сборка), S11 (включая W5) и S1V/S2V (финальная сборка) пройдены.
-- [ ] `openspec validate fix-cfapi-av-scan-stall --strict` — без ошибок (с учётом порядка влития: follow-up-1 архивирован раньше).
+- [ ] Итерация 3 (группа 10): `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile .` — успех; `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...` — без замечаний; `grep -rn "nowholefile" pkg/ --exclude='*_test.go'` — только fetch_wholefile_on.go, fetch_wholefile_off.go и комментарии гварда в fetch_wholefile.go (в тестах имя тега допустимо: build constraints fetch_wholefile_on_test.go / fetch_wholefile_off_test.go, хелпер скипа `requireWholeFileHydration` в fetch_wholefile_test.go, комментарий скипа в avstall_land_test.go); `grep -n "Hydrate(" pkg/cfprovider/avstall.go` — пусто (детектор не гидрирует); `TestAVScanLandSpecConstants` сверяет `AVScanLandGrace > wholeFileSettleMax` и `AVScanLandGrace + AVScanLandPoll < 60s`; `TestAVScanHydrateAborted` сверяет таблицу `avScanHydrateAbortCodes` с оракулами Win32/NTSTATUS (отмена гидратации — без `FETCH_AV_STALL`); стенд-гейты S10 и S1-noV2/S2-noV2 (тест-сборка), S11 (включая W5) и S1V/S2V (финальная сборка) пройдены.
+- [x] `openspec validate fix-cfapi-av-scan-stall --strict` — без ошибок (с учётом порядка влития: follow-up-1 архивирован раньше).

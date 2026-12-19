@@ -123,6 +123,20 @@ func wholeFileInflightHolds(p *Provider, fileID uint64) bool {
 	return ok
 }
 
+// requireWholeFileHydration — пропуск тестов, которым нужен ВКЛЮЧЁННЫЙ
+// механизм гидратации требования «весь файл»: в тест-сборке с тегом
+// nowholefile (change fix-cfapi-av-scan-stall, итерация 3, гейт S10)
+// scheduleWholeFileHydration задачи не ставит, и такие тесты ожидали бы
+// постановку зря. Тесты чистых функций (requirement/landing/тексты) и
+// исполнителя (wholeFileRunAsync — хук задачи не отключается тегом) скип не
+// вызывают и остаются под обоими наборами тегов.
+func requireWholeFileHydration(t *testing.T) {
+	t.Helper()
+	if !wholeFileHydrationEnabled() {
+		t.Skip("whole-file hydration disabled by the nowholefile build tag")
+	}
+}
+
 // wholeFileLogCapture — hook лога на Debug-уровне (logCapture не снимается
 // до конца прогона; уровень пакета по умолчанию Info — Debug-строки skip
 // он не выдаёт). Восстановление уровня — по Cleanup (логгер — синглтон
@@ -303,6 +317,7 @@ func TestWholeFileLanding(t *testing.T) {
 // нет; без запущенных исполнителей Hydrate не вызван и замеры не начаты;
 // после ручного запуска исполнителя появляются замеры и Hydrate.
 func TestFetchWholeFileSchedulesExplicitHydration(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc
@@ -493,6 +508,7 @@ func TestFetchWholeFileSettleNoLanding(t *testing.T) {
 // отмена ctx или закрытие stop во время наблюдения → Hydrate не вызван,
 // задача снята с учёта, ни одной записи FETCH_WHOLE_FILE.
 func TestFetchWholeFileSettleStop(t *testing.T) {
+	requireWholeFileHydration(t)
 	const size = int64(2 << 20)
 	cases := []struct {
 		name  string
@@ -548,6 +564,7 @@ func TestFetchWholeFileSettleStop(t *testing.T) {
 // TestFetchWholeFileSingleFlight — спека «Дедупликация»: десять требований
 // подряд → одна задача, один Hydrate, ровно одна запись FETCH_WHOLE_FILE.
 func TestFetchWholeFileSingleFlight(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, _, store, _, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc
@@ -690,6 +707,7 @@ func TestFetchWholeFileNotScheduledOutsideScope(t *testing.T) {
 // наблюдение детектора AV-stall (его StatOf после ответа — действующее
 // поведение линии) не подмешивалось в счётчики.
 func TestFetchWholeFileNoSyncIOOnAnswerPath(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	const size = int64(4096)
 	data := patternBytes(int(size))
@@ -719,6 +737,7 @@ func TestFetchWholeFileNoSyncIOOnAnswerPath(t *testing.T) {
 // на wholeFileQueueCap → отказ без блокировки, inflight файла не занят,
 // ответ джобы возвращён, одна Debug-запись result=drop reason=queue-full.
 func TestFetchWholeFileQueueFullDrops(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	hook := wholeFileLogCapture(t)
 	// Заполнение очереди: wholeFileQueueCap задач разных файлов.
@@ -763,6 +782,7 @@ func TestFetchWholeFileQueueFullDrops(t *testing.T) {
 // взяты в наблюдение одновременно), закрытие stop / Stop провайдера их
 // завершает.
 func TestFetchWholeFileWorkersLifecycle(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, _, store, _, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc
@@ -836,6 +856,7 @@ func TestFetchWholeFileWorkersLifecycle(t *testing.T) {
 // (Stop→Start в одном процессе не должен доводить гидратации прошлого
 // запуска).
 func TestFetchWholeFileStopDrainsQueue(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, _, store, _, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc
@@ -931,6 +952,7 @@ func TestFetchWholeFileStopDrainsQueue(t *testing.T) {
 // постановка, ответ требования и счётчики без изменений, SetInSyncState и
 // метка «битый» не вызывались.
 func TestFetchWholeFileHydrateErrorReleases(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc
@@ -1062,8 +1084,13 @@ func TestFetchWholeFileTextGolden(t *testing.T) {
 		},
 		{
 			"drop",
-			fetchWholeFileDropText(7, path, 1048576),
+			fetchWholeFileDropText(7, path, 1048576, "queue-full"),
 			"FETCH_WHOLE_FILE fileID=7 path=" + path + " size=1048576 result=drop reason=queue-full",
+		},
+		{
+			"drop (гидратация отключена тегом)",
+			fetchWholeFileDropText(7, path, 1048576, "disabled-by-build-tag"),
+			"FETCH_WHOLE_FILE fileID=7 path=" + path + " size=1048576 result=drop reason=disabled-by-build-tag",
 		},
 	}
 	for _, tc := range cases {
@@ -1077,6 +1104,7 @@ func TestFetchWholeFileTextGolden(t *testing.T) {
 // требований, пока задача файла была в работе, и завершение задачи → ровно
 // одна запись FETCH_WHOLE_FILE этого файла, ни одной result=drop.
 func TestFetchWholeFileLogBounded(t *testing.T) {
+	requireWholeFileHydration(t)
 	p, _, store, _, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
 	p.clock = fc

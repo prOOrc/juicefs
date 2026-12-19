@@ -895,6 +895,12 @@ func (p *Provider) Stop() error {
 		p.stop = nil
 	}
 	p.stopMu.Unlock()
+	// Цикл наблюдения посадки детектора AV-stall (change
+	// fix-cfapi-av-scan-stall, итерация 3) остановлен до awaitWorkers: он
+	// числится в p.wg и на тиках выполняет StandardInfoOf — Stop не должен
+	// ждать его под потолком дольше необходимого; события на остановке не
+	// фиксируются (design.md «Состояние»).
+	p.avScan.stopLanding()
 	p.awaitWorkers()
 	// Слив очереди задач «весь файл» и очистка реестра (change
 	// fix-cfapi-write-cold-placeholder, ревью): исполнители остановлены —

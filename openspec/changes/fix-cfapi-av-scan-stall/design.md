@@ -479,6 +479,14 @@ CLI (`cmd/clouddrive.go`): подкоманда `repair-inconsistent`, `ArgsUsag
 - **I5 — защищённый хендл закрывается `CfCloseHandle`.** После change ни одно
   значение, возвращённое `CfOpenFileWithOplock`, не передаётся
   `windows.CloseHandle` (grep по `pkg/` и `cmd/`).
+
+Уточнение Integration #2 (19.12.2026): `CfCloseHandle` объявлен в SDK как
+`STDAPI_(VOID)` (cfapi.h:786-789) — регистр возврата не является HRESULT (на
+стенде после успешного закрытия он равен `0x00000001`), поэтому «отказ
+закрытия — Warn» был ложным предупреждением в stderr CLI. Сценарий «Отказ
+закрытия гейта» заменён change'м `fix-cfapi-cancel-key-aliasing` (решение D12,
+«коммит 3») сценарием «Закрытие без результата»; инвариант I5 (ровно один
+`CfCloseHandle` на каждое значение `CfOpenFileWithOplock`) не меняется.
 - **I6 — обычные хендлы не тронуты.** Хендлы `windows.CreateFile` закрываются
   `windows.CloseHandle`, как прежде.
 - **I7 — repair-inconsistent без `--apply` ничего не меняет.** С `--apply`:
@@ -1570,3 +1578,32 @@ S1–S2 итерации 1–2 написаны под движок без ги�
   (`winerror.h`, `ntstatus.h`). Замер — S11 (W5): код вне таблицы дополняет её
   (задача 10.4); Debug-запись подавления при ошибке потребителя — код
   таймаута фильтра совпал с кодом отмены (R14, эскалация).
+
+### Уточнение по ревью итерации 3 (Integration #2, 2026-12-19) — состояние кода
+
+Эскизы разделов «Состояние», «Один тик цикла» и «Правило остановки» выше не переписаны;
+изменения кода по итогам ревью (до влития) зафиксированы здесь — сверка кода, дельты спеки,
+proposal.md и этого design.md выполнена (задача 10.8).
+
+- **Остановка детектора.** Эскиз правила остановки был неполон: после `stopLanding()`
+  (`landStop = nil`) поздний монолит воркера, дорабатывающего джобу после закрытия `stop`,
+  перезапускал цикл (`ensureAVScanLandLoopLocked` → `p.wg.Add(1)` с каналом, который никто
+  не закроет): `awaitWorkers` ждал весь `stopWait` и писал ложный Warn о срыве потолка, цикл
+  утекал до `AVScanLandMaxAge` (на ~31-й секунде — Warn `FETCH_AV_STALL basis=…no-landing`,
+  маркер и запись файла состояния после останова). Исправление: поле `avScanWatch.landHalt`;
+  `stopLanding()` ставит его и очищает `seen` и `land`; `watchAVScanLandingLocked` возвращает
+  false при `landHalt` (защита в глубину); `noteAVScan` после остановки выходит раньше любой
+  записи — по всем трём основаниям (A — поздняя пара «монолит + отвергнутая джоба», B — тик,
+  C — хук исхода гидратации); `reset()` снимает флаг (рестарт serve на том же Provider
+  запускает цикл заново). Сценарий спеки «Остановка serve» («цикл наблюдения завершён,
+  событий нет») выполняется. Тесты: `TestAVScanLandLateMonolithAfterStop`,
+  `TestAVScanLandLatePairAfterStopNoEvent`, `TestAVScanLandStopInflightTickNoEmission`,
+  `TestAVScanLandStopHookCAfterStopNoEmission` (+ контроли `TestAVScanLandStopControlsEmitWithoutStop`).
+- **Свежий снимок времени в тике** (`avScanLandTick`): под вторым захватом `mu` `now` берётся
+  заново (`p.clock.Now()`) и `sinceProg` пересчитывается по живой записи — успешная
+  explicit-джоба, пришедшая во время замеров тика, видна классификации на границе льготы
+  (иначе ложное событие B в узком окне). I/O под мьютексом в тике нет.
+- **Тег `nowholefile` в тестах:** хелпер скипа `requireWholeFileHydration(t)` в
+  fetch_wholefile_test.go и парные файлы fetch_wholefile_on_test.go / fetch_wholefile_off_test.go
+  (build constraints); DoD-grep имени тега считается по производственному коду
+  (`--exclude='*_test.go'`).
