@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -48,6 +49,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/oidc"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/juicedata/juicefs/pkg/vfs"
@@ -873,7 +875,7 @@ func cloudDrivePlainHubLine(c *cli.Context, indexPath string, fi os.FileInfo) st
 	if metaURI == "" {
 		return "not checked (pass META-URL as the second argument to compare the name with the hub)"
 	}
-	stack, err := buildCloudDriveStack(metaURI, stsNodeOptionsFrom(c), c.String("subdir"))
+	stack, err := buildCloudDriveStack(metaURI, stsNodeOptionsFrom(c), c.String("subdir"), cliStackOptions())
 	if err != nil {
 		return cfprovider.PlainHubStatus(size, mtime, fi.IsDir(), false, cfprovider.BackendEntry{}, err)
 	}
@@ -1510,7 +1512,11 @@ func cloudDriveServe(c *cli.Context) error {
 
 	// Data path: недоступный hub не завершает serve (спека «Hub
 	// недоступен») — попытки с нарастающей паузой до успеха или Ctrl+C.
-	stack, err := connectWithRetry(ctx, metaURI, stsNodeOptionsFrom(c), c.String("subdir"))
+	// Состояние «нужен вход» объявляется приложению маркером (design D9):
+	// объявитель печатает строку по фронту, успешное приобретение токена
+	// перевооружает вывод.
+	announce := &loginRequiredAnnouncer{out: func(line string) { logger.Info(line) }}
+	stack, err := connectWithRetry(ctx, metaURI, stsNodeOptionsFrom(c), c.String("subdir"), announce.handle)
 	if err != nil {
 		return err
 	}
@@ -1692,15 +1698,81 @@ func warnIgnoredCompanyID(opts *stsNodeOptions) {
 	}
 }
 
+// cloudDriveLoginRequiredMarker — маркер serve о состоянии «нужен вход»
+// (design D9): семейство `[progress] <kind>: key=value`, уровень INFO, одна
+// строка; приложение разбирает его в экран «требуется вход» (парный change).
+const cloudDriveLoginRequiredMarker = "[progress] auth: state=login_required"
+
+// cloudDriveStackOptions — как стек hub аутентифицируется (design D5, D9):
+// политика интерактивного входа и hook состояния входа.
+type cloudDriveStackOptions struct {
+	InteractivePolicy oidc.InteractivePolicy
+	OnLoginRequired   func(loginRequired bool) // nil — без hook
+}
+
+// serveStackOptions — стек serve: вход разрешён, пока процесс не получил
+// первый токен; hook — объявитель маркера (design D9).
+func serveStackOptions(onLoginRequired func(bool)) cloudDriveStackOptions {
+	return cloudDriveStackOptions{InteractivePolicy: oidc.InteractiveUntilFirstToken, OnLoginRequired: onLoginRequired}
+}
+
+// cliStackOptions — стек hub-команд CLI (ls/hash/rm/dehydrate и строка `Hub:`
+// в status): непригодный кэш даёт быстрый отказ без интерактивного входа
+// (design D9, flow Ж).
+func cliStackOptions() cloudDriveStackOptions {
+	return cloudDriveStackOptions{InteractivePolicy: oidc.InteractiveOnlyWithoutCache}
+}
+
+// loginRequiredAnnouncer печатает маркер по фронту: один раз на переход в
+// состояние «нужен вход»; успешное приобретение токена перевооружает
+// объявление (design D9).
+type loginRequiredAnnouncer struct {
+	mu            sync.Mutex
+	loginRequired bool
+	out           func(line string) // logger.Info в serve; перехват в тестах
+}
+
+func (a *loginRequiredAnnouncer) handle(loginRequired bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if loginRequired == a.loginRequired {
+		return
+	}
+	a.loginRequired = loginRequired
+	if loginRequired {
+		a.out(cloudDriveLoginRequiredMarker)
+	}
+}
+
+// loginRequiredError возвращает явный текст «нужен вход», когда последняя
+// ошибка менеджера токена — ErrLoginRequired; иначе — исходную ошибку
+// (design D9): errno-слои pkg/fs/pkg/vfs превращают Unauthenticated в EACCES
+// и теряют причину.
+func loginRequiredError(err, authErr error) error {
+	if errors.Is(authErr, oidc.ErrLoginRequired) {
+		return authErr
+	}
+	return err
+}
+
 // buildCloudDriveStack собирает data path. Последовательность и обработка
 // ошибок повторяют mount: каждый отказ закрывает уже созданные ресурсы.
-func buildCloudDriveStack(metaURI string, sts *stsNodeOptions, subdir string) (*cloudDriveStack, error) {
+func buildCloudDriveStack(metaURI string, sts *stsNodeOptions, subdir string, opt cloudDriveStackOptions) (*cloudDriveStack, error) {
 	metaConf := meta.DefaultConf()
 	// chroot (--subdir): как в mount (cmd/mount.go:355) — meta-конфиг несёт
 	// subdir для authz-интерцептора (pkg/meta/authz_interceptor.go) и
 	// fast-path проверок fs (pkg/fs/fs.go), сам remap делает Chroot ниже.
 	metaConf.Subdir = subdir
 	metaCli := meta.NewClient(metaURI, metaConf)
+	// Политика интерактивного входа и hook состояния — до первого RPC стека
+	// (design D9): Load уже несёт withAuth.
+	if gm, ok := metaCli.(interface {
+		SetOIDCInteractivePolicy(oidc.InteractivePolicy)
+		SetOnOIDCLoginRequired(func(bool))
+	}); ok {
+		gm.SetOIDCInteractivePolicy(opt.InteractivePolicy)
+		gm.SetOnOIDCLoginRequired(opt.OnLoginRequired)
+	}
 	format, err := metaCli.Load(true)
 	if err != nil {
 		_ = metaCli.Shutdown()
@@ -1877,14 +1949,51 @@ func (s *cloudDriveStack) Close() {
 	}
 }
 
+// connectLoginRequiredWarnInterval — минимальная пауза между Warn о неудачных
+// попытках подключения, пока причина — «нужен вход» (design D11).
+const connectLoginRequiredWarnInterval = 10 * time.Minute
+
+// connectWarnPolicy решает, записывать ли неудачную попытку подключения
+// уровнем Warn. Причина «нужен вход»: Warn один раз на переход в состояние и
+// далее не чаще одного раза в interval; иная причина — Warn на каждой
+// попытке (прежнее поведение) (design D11).
+type connectWarnPolicy struct {
+	interval          time.Duration
+	now               func() time.Time
+	loginRequired     bool
+	lastLoginRequired time.Time
+}
+
+func newConnectWarnPolicy() connectWarnPolicy {
+	return connectWarnPolicy{interval: connectLoginRequiredWarnInterval, now: time.Now}
+}
+
+// note возвращает true, если неудачную попытку нужно записать уровнем Warn.
+func (p *connectWarnPolicy) note(loginRequired bool) bool {
+	if !loginRequired {
+		p.loginRequired = false
+		return true
+	}
+	if !p.loginRequired || p.now().Sub(p.lastLoginRequired) >= p.interval {
+		p.loginRequired = true
+		p.lastLoginRequired = p.now()
+		return true
+	}
+	return false
+}
+
 // connectWithRetry собирает data path, повторяя попытки с нарастающей
 // паузой (2 c → 30 c): недоступный hub не завершает serve (спека «Hub
 // недоступен»), из цикла выходят только успехом или отменой ctx (Ctrl+C).
-func connectWithRetry(ctx context.Context, metaURI string, sts *stsNodeOptions, subdir string) (*cloudDriveStack, error) {
+// В состоянии «нужен вход» интерактивный вход не повторяется (шлюз design
+// D5), Warn о попытках пишется не чаще раза в 10 минут (design D11), маркер
+// готовности не печатается.
+func connectWithRetry(ctx context.Context, metaURI string, sts *stsNodeOptions, subdir string, onLoginRequired func(bool)) (*cloudDriveStack, error) {
 	const maxDelay = 30 * time.Second
 	delay := 2 * time.Second
+	warnPolicy := newConnectWarnPolicy()
 	for attempt := 1; ; attempt++ {
-		stack, err := buildCloudDriveStack(metaURI, sts, subdir)
+		stack, err := buildCloudDriveStack(metaURI, sts, subdir, serveStackOptions(onLoginRequired))
 		if err == nil {
 			if attempt > 1 {
 				logger.Infof("volume %s connected after %d attempts", stack.format.Name, attempt)
@@ -1894,7 +2003,12 @@ func connectWithRetry(ctx context.Context, metaURI string, sts *stsNodeOptions, 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		logger.Warnf("connecting to the volume (attempt %d): %v; retrying in %s", attempt, err, delay)
+		// Формат Warn-строки прежний: по ней ищут причину отказа в логе стенда.
+		if warnPolicy.note(meta.IsLoginRequired(err)) {
+			logger.Warnf("connecting to the volume (attempt %d): %v; retrying in %s", attempt, err, delay)
+		} else {
+			logger.Debugf("connecting to the volume (attempt %d): %v; retrying in %s", attempt, err, delay)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -1909,18 +2023,32 @@ func connectWithRetry(ctx context.Context, metaURI string, sts *stsNodeOptions, 
 
 // withCloudDriveStack — общий каркас ls/hash: разбор META-URL, сборка
 // data path (одна попытка — команды короткоживущие), гарантированное
-// освобождение.
+// освобождение; причина «нужен вход» восстанавливается после errno-слоёв по
+// последней ошибке менеджера токена (design D9).
 func withCloudDriveStack(c *cli.Context, fn func(*cloudDriveStack) error) error {
 	metaURI := c.Args().Get(0)
 	if metaURI == "" {
 		return errors.New("META-URL is required, e.g. grpc://host:9900?tls=1")
 	}
-	stack, err := buildCloudDriveStack(metaURI, stsNodeOptionsFrom(c), c.String("subdir"))
+	stack, err := buildCloudDriveStack(metaURI, stsNodeOptionsFrom(c), c.String("subdir"), cliStackOptions())
 	if err != nil {
 		return err
 	}
 	defer stack.Close()
-	return fn(stack)
+	if err := fn(stack); err != nil {
+		if errors.Is(err, errDehydrateRunFinished) {
+			// Прогон dehydrate завершён и напечатал строки исходов: код — по
+			// числу неудач; подмена сентинела «нужен вход» добавляла бы лишнюю
+			// строку hub_unavailable и код 1 вместо exitCode.
+			return err
+		}
+		var authErr error
+		if gm, ok := stack.metaCli.(interface{ OIDCAuthError() error }); ok {
+			authErr = gm.OIDCAuthError()
+		}
+		return loginRequiredError(err, authErr)
+	}
+	return nil
 }
 
 // normalizeFsPath приводит путь аргумента к стилю fs: разделитель "/",

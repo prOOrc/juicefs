@@ -114,6 +114,17 @@ type grpcMeta struct {
 	offlineTimeout time.Duration
 	onWipe         func() // VFS hook (SetOnWipe): InvalidateAllKeys
 	onReconnect    func() // VFS hook (SetOnReconnect): ReplayWriteJournal
+	// authErr is the last token acquisition error reported by withAuth (nil —
+	// the last acquisition succeeded: a successful BearerToken clears it);
+	// lastForcedRefresh throttles the forced refresh after the hub rejected a
+	// locally valid token — it is stamped only by a SUCCESSFUL ForceRefresh, so
+	// a transient failure cannot turn the next rejection into a terminal one
+	// (design D7). onLoginRequired mirrors the serve hook so the client can
+	// announce «нужен вход» from branches the token manager does not reach
+	// (design D7, D9).
+	authErr           error
+	lastForcedRefresh time.Time
+	onLoginRequired   func(bool)
 	// onAuthzChange is the events-subscriber hook (SetOnAuthzGenerationChange,
 	// design D17): fired when the heartbeat sees an increased permission
 	// generation so the WatchEvents stream is re-established under the new
@@ -163,9 +174,14 @@ type grpcMeta struct {
 // tokenProvider is the minimal interface needed by withAuth, the heartbeat
 // OIDC check and Shutdown. Implemented by *oidc.TokenManager.
 type tokenProvider interface {
-	BearerToken(ctx context.Context) string
+	// BearerToken returns "Bearer <ID-token>" or an error: oidc.ErrLoginRequired
+	// is terminal, oidc.ErrTokenUnavailable is transient (design D6).
+	BearerToken(ctx context.Context) (string, error)
 	// CachedBearerToken is non-blocking: it never triggers browser auth.
 	CachedBearerToken(ctx context.Context) string
+	// ForceRefresh updates the token now, ignoring validity and the attempt
+	// calendar (design D7).
+	ForceRefresh(ctx context.Context) error
 	// Subject is the 'sub' claim of the cached ID token (non-blocking).
 	Subject(ctx context.Context) string
 	Stop()
@@ -296,6 +312,13 @@ func newGRPCMeta(driver, addr string, conf *Config) (Meta, error) {
 		// spelling of the previous WithInsecure() default)
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
+	// Client-side interceptors (design D6): when withAuth marked a token
+	// failure in the context, the request fails locally with Unauthenticated
+	// before any network round-trip — all ~100 RPC call sites get the fast
+	// fail without individual edits.
+	dialOpts = append(dialOpts,
+		grpc.WithChainUnaryInterceptor(authFailureUnaryInterceptor),
+		grpc.WithChainStreamInterceptor(authFailureStreamInterceptor))
 	conn, err := grpc.Dial(addr, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("grpc dial %s: %w", addr, err)
@@ -571,13 +594,29 @@ func (m *grpcMeta) withAuth(ctx context.Context) context.Context {
 	}
 
 	// Add OIDC bearer token if configured.
-	// singleflight coalesces concurrent calls so only one triggers browser auth.
+	// singleflight coalesces concurrent calls into one acquisition. On error
+	// the request never leaves the process: the failure is noted (immediate
+	// disconnect on login required) and marked in the context, where the
+	// client interceptors turn it into a local Unauthenticated (design D6,
+	// invariant I1). Empty bearer keeps the metadata unchanged otherwise.
 	if m.tokenManager != nil {
-		bearer, _, _ := m.authGroup.Do("token", func() (interface{}, error) {
-			return m.tokenManager.BearerToken(ctx), nil
+		bearer, err, _ := m.authGroup.Do("token", func() (interface{}, error) {
+			return m.tokenManager.BearerToken(ctx)
 		})
-		if token, ok := bearer.(string); ok && token != "" {
-			md["authorization"] = []string{token}
+		switch {
+		case err != nil:
+			m.noteTokenFailure(err)
+			ctx = withAuthFailure(ctx, err)
+		default:
+			// Успешное приобретение сбрасывает последнюю ошибку: OIDCAuthError
+			// не должен отдавать устаревший «нужен вход» после восстановления
+			// (design D9).
+			m.hubMu.Lock()
+			m.authErr = nil
+			m.hubMu.Unlock()
+			if token, ok := bearer.(string); ok && token != "" {
+				md["authorization"] = []string{token}
+			}
 		}
 	}
 
@@ -707,6 +746,12 @@ func (m *grpcMeta) doHeartbeat() {
 	resp, err := m.client.FlushSession(ctx, req)
 	if err != nil {
 		logger.Debugf("Heartbeat error: %v", err)
+		if status.Code(err) == codes.Unauthenticated {
+			// The hub (or the local interceptor) answered Unauthenticated:
+			// this is a token problem, not an outage — design D7.
+			m.handleUnauthenticatedBeat()
+			return
+		}
 		m.markHubOffline()
 		m.checkOfflineTimeout()
 		return
