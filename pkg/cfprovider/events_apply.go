@@ -805,8 +805,10 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 // ЯВНАЯ, платформой (change add-explicit-self-hydration, спека «Явная
 // гидратация pinned-плейсхолдеров движком»): store.Hydrate выпускает
 // CfHydratePlaceholder на [0, размер плейсхолдера) поддиапазонами с сессией
-// widening'а (hydration.go); историческая гидрация чтением (os.ReadFile —
-// FETCH_DATA по 4096 байт, ~12 КиБ/с; отклонение по спайку 5.2(3)) заменена.
+// явной гидратации (hydration.go; widening её джобам неприменим — change
+// fix-cfapi-hydration-restart-rejected); историческая гидрация чтением
+// (os.ReadFile — FETCH_DATA по 4096 байт, ~12 КиБ/с; отклонение по спайку
+// 5.2(3)) заменена.
 // Сбой unpin — отказ без мутаций (ошибка возвратом); сбой Update —
 // восстановление pin и отказ; сбои re-pin/гидрации — обновление остаётся
 // (Warn), требование сформулировано по результату (pinned + данные новой

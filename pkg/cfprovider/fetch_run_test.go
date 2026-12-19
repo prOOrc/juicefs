@@ -853,7 +853,9 @@ func (s *slowRestartStore) RestartHydration(conn cfapi.ConnectionKey, transferKe
 // TestFetchRestartStopsProgressClock — спека «RESTART-ответ … под дедлайн
 // не попадает» (ревью MINOR 6/9в): CfExecute рестарта дольше дедлайна —
 // часы остановлены на входе в рестарт-ветку, abandon не срабатывает,
-// RESTART доставлен, предупреждения worker released нет.
+// RESTART доставлен, предупреждения worker released нет. Сессия сценария —
+// на-лету (change fix-cfapi-hydration-restart-rejected: widening — только
+// сессии-на-лету).
 func TestFetchRestartStopsProgressClock(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	backend.files["/restart.bin"] = patternBytes(4 << 20)
@@ -863,11 +865,10 @@ func TestFetchRestartStopsProgressClock(t *testing.T) {
 	p.WithFetchFirstByteTimeout(50 * time.Millisecond)
 	p.store = &slowRestartStore{fakeStore: store, delay: 150 * time.Millisecond}
 
-	hook := &logCapture{}
-	logger.AddHook(hook)
+	hook := captureOnTheFlyLog(t)
 
 	const fileKey = int64(7002)
-	sess := p.hydration.add(fileKey, 0, 216<<20, hydrationBlock)
+	sess := p.hydration.addOnTheFly(fileKey, 0, 216<<20, hydrationBlock)
 	defer p.hydration.remove(fileKey, sess)
 
 	err := handleFetchData(context.Background(), p, widenJob(212, fileKey, 0, 4096))
@@ -886,4 +887,6 @@ func TestFetchRestartStopsProgressClock(t *testing.T) {
 	if n := hook.count("fetch-first-byte"); n != 0 {
 		t.Errorf("предупреждений fetch-first-byte = %d, ожидается 0", n)
 	}
+	// Сессионный терминал (рестарт) — один pin-наблюдатель.
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
 }

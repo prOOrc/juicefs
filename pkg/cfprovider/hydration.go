@@ -24,13 +24,14 @@
 // дробит само-чтение на 4 КиБ FETCH_DATA (~12 КиБ/с). Диапазон [0, S_p)
 // режется splitRanges на ≤ F смежных поддиапазонов (F = max(1, workers/2) —
 // резерв пула под интерактивные чтения владельца) и выполняется параллельно;
-// на время гидратации в реестре открыта СЕССИЯ файла: мелкие FETCH_DATA
-// сессии расширяются ответом RESTART_HYDRATION до блока W с guard'ами
-// (один RESTART на offset; отключение при неэффективности; бюджет), а джобы
-// крупнее порции P доставляются частями без пропусков и перекрытий
-// (fetch.go). Реестр, widening, splitRanges и порции — платформенно-
-// независимая логика; CfHydratePlaceholder — живой стенд-гейт (T2/T8):
-// юниты выполняются на подменных хуках без cldapi.dll.
+// на время гидратации в реестре открыта СЕССИЯ файла: её джобы доставляются
+// порциями без пропусков и перекрытий (fetch.go), widening RESTART'ом
+// неприменим (поддиапазоны выбрал сам движок; расширение — ТОЛЬКО сессии-на-
+// лету, change fix-cfapi-hydration-restart-rejected, с guard'ами: один
+// RESTART на offset; отключение при неэффективности; бюджет). Реестр,
+// widening, splitRanges и порции — платформенно-независимая логика;
+// CfHydratePlaceholder — живой стенд-гейт (T2/T8): юниты выполняются на
+// подменных хуках без cldapi.dll.
 package cfprovider
 
 import (
@@ -74,8 +75,10 @@ func hydrationFanoutOf(workers int) int64 {
 }
 
 // hydrationSession — активная сессия явной гидратации одного файла (дизайн
-// C2): диапазон одного потока гидратации [start, end) и состояние
-// widening'а мелких FETCH_DATA. Все поля под mu — writers: горутины явной
+// C2): диапазон одного потока гидратации [start, end); widening мелких
+// FETCH_DATA — только у сессий-на-лету (change
+// fix-cfapi-hydration-restart-rejected), сессия потока osStore.Hydrate
+// обслуживает свои джобы порциями. Все поля под mu — writers: горутины явной
 // гидратации (add/remove) и воркеры пула (observe/widening/served).
 type hydrationSession struct {
 	start int64 // начало диапазона сессии
@@ -127,14 +130,18 @@ func (s *hydrationSession) observe(off, length int64) {
 	}
 }
 
-// widening — widening-решение джобы сессии (дизайн C2): len < W, джоба не
-// доходит до конца сессии, offset ещё не расширялся, бюджет не исчерпан →
-// RESTART (true, размер запрошенного платформе блока — не более остатка
-// сессии); иначе обычная доставка. Вызывается после observe.
+// widening — widening-решение джобы сессии (дизайн C2): ТОЛЬКО сессия-на-лету
+// (change fix-cfapi-hydration-restart-rejected): len < W, джоба не доходит до
+// конца сессии, offset ещё не расширялся, бюджет не исчерпан → RESTART (true,
+// размер запрошенного платформе блока — не более остатка сессии); иначе
+// обычная доставка. Сессия потока osStore.Hydrate не расширяет никогда:
+// поддиапазоны CfHydratePlaceholder выбрал сам движок, расширять нечего, а
+// такой RESTART платформа отвергает (0x8007017c, стенд 19.12). Вызывается
+// после observe.
 func (s *hydrationSession) widening(off, length int64) (bool, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.effective || length >= s.block || off+length >= s.end {
+	if !s.onTheFly || !s.effective || length >= s.block || off+length >= s.end {
 		return false, 0
 	}
 	if s.restarted[off] || s.restartCount >= s.restartCap {
@@ -149,6 +156,20 @@ func (s *hydrationSession) widening(off, length int64) (bool, int64) {
 	return true, n
 }
 
+// wideningOff — отключить расширение до конца сессии (change
+// fix-cfapi-hydration-restart-rejected): платформа отвергла RESTART_HYDRATION
+// либо диапазон сессии-на-лету перекрыт сессией явной гидратации того же
+// файла. Повторный вызов — no-op. reason — текст Debug-записи.
+func (s *hydrationSession) wideningOff(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.effective {
+		return
+	}
+	s.effective = false
+	logger.Debugf("hydration session [%d,%d): widening disabled: %s", s.start, s.end, reason)
+}
+
 // served — джоба сессии обслужена (любой исход: RESTART, порции, монолит) —
 // счётчик summary (T7).
 func (s *hydrationSession) served() {
@@ -158,11 +179,15 @@ func (s *hydrationSession) served() {
 }
 
 // summaryState — снимок счётчиков сессии для HYDRATE_SUMMARY: обслуженные
-// джобы, выпущенные RESTART'ы и флаг расширения (on — активно; off —
-// отключено guard'ом).
+// джобы, выпущенные RESTART'ы и состояние расширения (on — активно; off —
+// отключено guard'ом; na — сессия потока osStore.Hydrate, расширение
+// неприменимо).
 func (s *hydrationSession) summaryState() (jobs, restarts int, widening string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.onTheFly {
+		return s.jobs, s.restartCount, "na"
+	}
 	return s.jobs, s.restartCount, wideningStateOf(s.effective)
 }
 
@@ -214,10 +239,19 @@ func newHydrationRegistry() *hydrationRegistry {
 }
 
 // add — открыть сессию файла (ДО вызовов CfHydratePlaceholder потока).
+// Расширение сессий-на-лету того же файла, перекрытых диапазоном [start, end),
+// отключается до их конца: диапазон гидратирует движок, RESTART на его
+// поддиапазонах платформа отвергает (change fix-cfapi-hydration-restart-
+// rejected). Порядок блокировок mu реестра → mu сессии; обратного нет.
 func (r *hydrationRegistry) add(fileKey int64, start, end, block int64) *hydrationSession {
 	s := newHydrationSession(start, end, block)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, cur := range r.sessions[fileKey] {
+		if cur.isOnTheFly() && cur.start < end && start < cur.end {
+			cur.wideningOff(fmt.Sprintf("overlapped by explicit hydration session [%d,%d)", start, end))
+		}
+	}
 	r.sessions[fileKey] = append(r.sessions[fileKey], s)
 	return s
 }
@@ -356,8 +390,10 @@ func hydrationSummaryText(path string, size int64, ranges int, dur time.Duration
 // fetchWorkers/2)) и гидратируется параллельно CfHydratePlaceholder — handle
 // от CfOpenFileWithOplock, поток горутин apply'ера (НЕ FETCH-колбэков;
 // история AV спайка 5.2(3) — гейт T2 до включения на стенде). Сессия
-// widening'а регистрируется ДО вызовов и снимается после (fetch'и сессии
-// расширяются RESTART_HYDRATION, см. fetch.go). Короткое замыкание: первая
+// регистрируется ДО вызовов и снимается после: порционная доставка её джоб,
+// session=on в FETCH_JOB, счётчик jobs= и сброс окон агрегатора; widening её
+// джобам неприменим (change fix-cfapi-hydration-restart-rejected).
+// Короткое замыкание: первая
 // ошибка отменяет соседние поддиапазоны; ошибка возвращается вызывающему
 // БЕЗ какого-либо чтения через sync root (чтение гидратации выполняет
 // revalidate — данные уже валидны, fetch'ей нет). Ровно одна
