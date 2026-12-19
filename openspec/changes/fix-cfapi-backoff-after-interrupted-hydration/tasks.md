@@ -38,21 +38,29 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
 
 ## Group 1. Код (design.md «Эскизы кода», решения D1-D10)
 
-- [ ] 1.1 `pkg/cfapi/dispatcher.go` — в `Dispatcher` (:131-154) поле
+- [x] 1.1 `pkg/cfapi/dispatcher.go` — в `Dispatcher` (:131-154) поле
       `onFetchCancel func(hit *FetchDataJob, cancel *CancelFetchDataJob)`
       `[НОВЫЙ]` с комментарием (наблюдатель отмены, отнесённой к заданию —
       адресованной либо найденной по вложенности диапазона отмены; только
       уведомление, политики и I/O нет; nil — наблюдателя нет; чтение и запись
       под `d.mu`); метод `SetOnFetchCancel(fn)` `[НОВЫЙ]` — присваивание под
       `d.mu`, nil снимает наблюдателя. Проверка: BUILD, VET.
-- [ ] 1.2 `pkg/cfapi/dispatcher.go` — `OnFetchData` (:255-277): строку
+      Результат: коммит 09a8d8c1 — поле `onFetchCancel` и
+      `SetOnFetchCancel` (чтение и запись под `d.mu`, nil снимает
+      наблюдателя); BUILD, VET зелёные; ревью: снапшот наблюдателя под
+      замком корректен и при конкурентном `SetOnFetchCancel(nil)`.
+- [x] 1.2 `pkg/cfapi/dispatcher.go` — `OnFetchData` (:255-277): строку
       `job.QueuedAt = time.Now()` (:261) перенести внутрь первой критической
       секции — после `d.addActiveLocked(job)`, до `d.mu.Unlock()`; комментарий
       к строке дополнить (design.md D9: задание уже видно адресации отмены,
       возраст читается наблюдателем под тем же замком). Остальное тело без
       изменений. Проверка: BUILD, VET, TEST (`TestDispatcherQueueNoWorkers`,
       `TestDispatcherCancelBeforeFetch` — без правок).
-- [ ] 1.3 `pkg/cfapi/dispatcher.go` — чистая функция
+      Результат: 09a8d8c1 — `job.QueuedAt` присваивается в первой
+      критической секции после `addActiveLocked`; окна «в реестре, но
+      QueuedAt нулевой» нет (ревью, п. 3); `TestDispatcherQueueNoWorkers`,
+      `TestDispatcherCancelBeforeFetch` без правок зелёные.
+- [x] 1.3 `pkg/cfapi/dispatcher.go` — чистая функция
       `containFetchCancel(candidates []*FetchDataJob, job *CancelFetchDataJob) *FetchDataJob`
       `[НОВЫЙ]` рядом с `matchCancelFetchData` (:288-326): первое в порядке
       регистрации активное задание, чей обязательный диапазон содержит
@@ -68,7 +76,14 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
       `fetchLanesOnDrop`, обратное вложение запрещено (design.md D2, D6, I8,
       I9). Проверка: BUILD, VET, TEST (`TestDispatcherCancelLogFields`,
       `TestDispatcherCancelWideRangeIsNotAddress` — без правок).
-- [ ] 1.4 `pkg/cfprovider/fetch_lanes.go` — после блока констант backoff
+      Результат: 09a8d8c1 — `containFetchCancel`, атрибуция владельца
+      (только при `match=stale`), вызов наблюдателя вне `d.mu` после
+      записи `CANCEL_FETCH_DATA`; мутации (вложенность при любом match,
+      флаг по вложенности, наблюдатель не вызывается, наблюдателю
+      передаётся `hit`) убиты `TestDispatcherFetchCancelObserver` и
+      `TestContainFetchCancel`; `TestDispatcherCancelLogFields`,
+      `TestDispatcherCancelWideRangeIsNotAddress` без правок.
+- [x] 1.4 `pkg/cfprovider/fetch_lanes.go` — после блока констант backoff
       (:102-108): константы `fetchFilterIOTimeout`, `fetchConsumerGoneMaxAge`,
       `fetchConsumerGoneTTL` `[НОВЫЙ]` с комментарием блока (design.md D3,
       D4); чистый предикат `consumerGoneCancel(age time.Duration, flags uint32) bool`
@@ -77,7 +92,13 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
       `[НОВЫЙ]` — дословные тексты design.md «Integration Points». Проверка:
       BUILD, VET, DET (`TestConsumerGoneCancel`, `TestFetchBackoffRecordTexts`
       после 2.1).
-- [ ] 1.5 `pkg/cfprovider/fetch_lanes.go` — в `fetchLanes` (:312-336) поле
+      Результат: 09a8d8c1 — `fetchFilterIOTimeout`,
+      `fetchConsumerGoneMaxAge` (45 с), `fetchConsumerGoneTTL` (2 мин),
+      `consumerGoneCancel`, `fetchBackoffMarkText`,
+      `fetchBackoffNeutralizedText`; `TestConsumerGoneCancel`,
+      `TestFetchBackoffRecordTexts` зелёные (мутации возраст / флаг /
+      граница / константы / тексты — убиты).
+- [x] 1.5 `pkg/cfprovider/fetch_lanes.go` — в `fetchLanes` (:312-336) поле
       `consumerGone map[uint64]time.Time` `[НОВЫЙ]` рядом с `backoff` (под
       `l.mu`); инициализация в `newFetchLanes` (:353-361); методы
       `noteConsumerGone(fileID uint64, age time.Duration, flags uint32)` `[НОВЫЙ]`
@@ -86,13 +107,18 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
       `[НОВЫЙ]` (живая отметка + `queuedAt` не позже неё; нулевой `queuedAt` —
       false). Проверка: BUILD, VET, DET (`TestFetchLanesConsumerGoneObserver`
       после 2.2).
-- [ ] 1.6а `pkg/cfprovider/fetch_lanes.go` — `noteOutcome` (:684-738): только
+      Результат: 09a8d8c1 — поле `consumerGone`, инициализация в
+      `newFetchLanes`, `noteConsumerGone` (обновление момента отметки),
+      `consumerGoneLocked`.
+- [x] 1.6а `pkg/cfprovider/fetch_lanes.go` — `noteOutcome` (:684-738): только
       сигнатура `noteOutcome(fileID uint64, out fetchOutcome, queuedAt ...time.Time)`
       (неиспользуемый параметр допустим; существующие вызовы тестов без
       третьего аргумента не меняются); тело без изменений. Часть скелета для
       «красного-до»: без неё не компилируется вызов из задачи 1.7. Проверка:
       BUILD, VET.
-- [ ] 1.6б Тот же файл — разбор аргумента `queuedAt` в переменную `queued`
+      Результат: 09a8d8c1 — сигнатура `noteOutcome(fileID, out, queuedAt
+      ...time.Time)`; прежние вызовы тестов — двумя аргументами.
+- [x] 1.6б Тот же файл — разбор аргумента `queuedAt` в переменную `queued`
       и ветка нейтрализации: в ветке
       `fetchOutcomeAbandoned, fetchOutcomeRejected` первым условием — при
       `out == fetchOutcomeRejected && l.consumerGoneLocked(now, fileID, queued)`
@@ -102,7 +128,10 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
       ветка Abandoned, ветка OK, TTL backoff, `signal` — без изменений.
       Комментарий функции и комментарий блока констант backoff (:92-101)
       дополнить исключением. Проверка: BUILD, VET, DET, TEST.
-- [ ] 1.7 `pkg/cfprovider/fetch.go` — новый метод
+      Результат: 09a8d8c1 — ветка нейтрализации Rejected (запись `backoff`
+      не трогается), TTL-чистка отметок; мутации отключения ветки, границ
+      `QueuedAt`, нулевого `QueuedAt`, TTL — убиты тестами 2.4–2.10, 2.15.
+- [x] 1.7 `pkg/cfprovider/fetch.go` — новый метод
       `fetchLanesOnCancel(lanes *fetchLanes) func(*cfapi.FetchDataJob, *cfapi.CancelFetchDataJob)`
       `[НОВЫЙ]` рядом с `fetchLanesOnDrop` (:221-237): no-op при
       `p.fetchLanesPtr.Load() != lanes`, при `FileID == 0` и нулевом
@@ -113,6 +142,12 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
       В `noteFetchOutcome` (:451-458) передать `job.QueuedAt` третьим
       аргументом `noteOutcome`. Проверка: BUILD, VET, DET
       (`TestFetchLanesConsumerGoneRegisteredAtStart` после 2.12), RACE.
+      Результат: 09a8d8c1 — `fetchLanesOnCancel` (no-op для снятого
+      планировщика, `FileID == 0`, нулевого `QueuedAt`), регистрация
+      `d.SetOnFetchCancel` в `startFetchPool` только в ветке полос,
+      `noteFetchOutcome` передаёт `job.QueuedAt`;
+      `TestFetchLanesConsumerGoneRegisteredAtStart` зелёный (мутации
+      регистрации, no-op, передачи `QueuedAt` — убиты).
 
 ## Group 2. Тесты (детали — design.md «Testing»)
 
@@ -128,7 +163,7 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
 95 (наблюдатель), 96 и 97 (сквозной путь), 98 (тест 2.3 — назначен при
 реализации), 99 (по ревью: задачи 2.15, 2.17) — вне занятых в файлах значений.
 
-- [ ] 2.1 `pkg/cfprovider/fetch_lanes_antihang_test.go`:
+- [x] 2.1 `pkg/cfprovider/fetch_lanes_antihang_test.go`:
       `TestConsumerGoneCancel` — таблица предиката `consumerGoneCancel`
       (истина: 3,4 с/`0x0`, 10 с/`0x2`, `fetchConsumerGoneMaxAge`−1 нс/`0x0`;
       ложь: `fetchConsumerGoneMaxAge`/`0x0`, 60 с/`0x0`, 60 с/`0x1`,
@@ -138,50 +173,76 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       `TestFetchBackoffRecordTexts` — золотые строки двух записей
       (`…mark set (cancel age=3375ms flags=0x0)`; `…neutralized (consumer gone
       mark set 8.05s ago)`). Проверка: DET.
-- [ ] 2.2 Тот же файл: `TestFetchLanesConsumerGoneObserver` — подтесты (а)-(е)
+      Результат: 09a8d8c1 — `TestConsumerGoneCancel`,
+      `TestFetchBackoffRecordTexts` (таблица предиката, литералы констант,
+      золотые строки записей); DET зелёный.
+- [x] 2.2 Тот же файл: `TestFetchLanesConsumerGoneObserver` — подтесты (а)-(е)
       по design.md «Testing»: молодая отмена `0x0` и `0x2` ставит отметку и
       пишет одну Debug-запись; 60 с с `0x0`/`0x1`, 3 с с `0x1`, `FileID == 0`,
       нулевой `QueuedAt`, снятый планировщик (`p.fetchLanesPtr.Store(nil)`) —
       отметки и записи нет. Проверка: DET, RACE.
-- [ ] 2.3 Тот же файл: `TestFetchLanesTimeoutCancelDoesNotMark` — через
+      Результат: 09a8d8c1 — `TestFetchLanesConsumerGoneObserver`, подтесты
+      (а)–(е); DET зелёный.
+- [x] 2.3 Тот же файл: `TestFetchLanesTimeoutCancelDoesNotMark` — через
       наблюдатель отмена 60 с с флагами `0x0` и `0x1` отметки не ставит; затем
       пять `noteOutcome(fileID, fetchOutcomeRejected, queuedAt)` →
       `attempts == 5`, паузы 2/4/8/60/120 с (сценарий 17.12 без изменений).
       Проверка: DET, RACE.
-- [ ] 2.4 Тот же файл: `TestFetchLanesConsumerGoneNeutralizesRejectedSeries` —
+      Результат: 09a8d8c1 — `TestFetchLanesTimeoutCancelDoesNotMark`
+      (fileID 98); DET зелёный.
+- [x] 2.4 Тот же файл: `TestFetchLanesConsumerGoneNeutralizesRejectedSeries` —
       таймлайн W5ka на фейковых часах (design.md «Testing»): отметка → OK →
       пять Rejected (задания поставлены до отметки) → записи `backoff` нет,
       Debug `rejected outcome neutralized` ×5, `consumer gone mark set` ×1;
       LOW-джоба повторного открытия (`fetchJob(91, 187346944, 36<<20)`,
       `admit(job, 36<<20, true, false)`) берётся `acquireSync` сразу.
       Проверка: DET, RACE.
-- [ ] 2.5 Тот же файл: `TestFetchLanesRejectedSeriesWithoutMarkControl` — та
+      Результат: 09a8d8c1 —
+      `TestFetchLanesConsumerGoneNeutralizesRejectedSeries` (таймлайн W5ka
+      на фиктивных часах); DET зелёный.
+- [x] 2.5 Тот же файл: `TestFetchLanesRejectedSeriesWithoutMarkControl` — та
       же серия без отметки: `attempts == 5`, `until − lastFailure == 120 с`;
       LOW-джоба файла блокирована при `until − 1 с` и взята при `until + 2 с`
       (по `tick`). Проверка: DET.
-- [ ] 2.6 Тот же файл: `TestFetchLanesConsumerGoneOnlyBeforeMark` — Rejected с
+      Результат: 09a8d8c1 —
+      `TestFetchLanesRejectedSeriesWithoutMarkControl` (запись часов —
+      через хелпер `set`, задача 2.16); DET зелёный.
+- [x] 2.6 Тот же файл: `TestFetchLanesConsumerGoneOnlyBeforeMark` — Rejected с
       `queuedAt == moment отметки` нейтрален; `queuedAt` на 1 нс позже →
       `attempts == 1`, пауза 2 с; нулевой `queuedAt` → учитывается.
       Проверка: DET.
-- [ ] 2.7 Тот же файл: `TestFetchLanesAbandonedSeriesUnchangedByMark` — пять
+      Результат: 09a8d8c1 — `TestFetchLanesConsumerGoneOnlyBeforeMark`;
+      DET зелёный.
+- [x] 2.7 Тот же файл: `TestFetchLanesAbandonedSeriesUnchangedByMark` — пять
       Abandoned при живой отметке → 2/4/8/60/120 с. Проверка: DET.
-- [ ] 2.8 Тот же файл: `TestFetchLanesOKClearsPauseUnderMark` — два Abandoned,
+      Результат: 09a8d8c1 —
+      `TestFetchLanesAbandonedSeriesUnchangedByMark`; DET зелёный.
+- [x] 2.8 Тот же файл: `TestFetchLanesOKClearsPauseUnderMark` — два Abandoned,
       отметка, OK → запись паузы удалена, отметка сохранена; Rejected
       задания до отметки записи не создаёт. Проверка: DET.
-- [ ] 2.9 Тот же файл: `TestFetchLanesHighLaneNotHeldAfterMark` — после
+      Результат: 09a8d8c1 — `TestFetchLanesOKClearsPauseUnderMark`; DET
+      зелёный.
+- [x] 2.9 Тот же файл: `TestFetchLanesHighLaneNotHeldAfterMark` — после
       нейтрализованной серии явная джоба 4 МиБ (`admit(job, 4<<20, true, false, true)`
       → HIGH) берётся сразу. Проверка: DET.
-- [ ] 2.10 Тот же файл: `TestFetchLanesConsumerGoneMarkTTL` — Rejected задания
+      Результат: 09a8d8c1 — `TestFetchLanesHighLaneNotHeldAfterMark`; DET
+      зелёный.
+- [x] 2.10 Тот же файл: `TestFetchLanesConsumerGoneMarkTTL` — Rejected задания
       до отметки при `m + fetchConsumerGoneTTL − 1 с` нейтрален; при
       `m + fetchConsumerGoneTTL + 1 с` — `attempts == 1`, пауза 2 с, запись
       отметки удалена. Проверка: DET.
-- [ ] 2.11 Тот же файл: `TestFetchRejectedTerminalNeutralizedAfterConsumerGone`
+      Результат: 09a8d8c1 — `TestFetchLanesConsumerGoneMarkTTL`; DET
+      зелёный.
+- [x] 2.11 Тот же файл: `TestFetchRejectedTerminalNeutralizedAfterConsumerGone`
       — сквозной путь: `avRejectStore` (offset 65536 → `0x8007018e`), отметка
       наблюдателем, `job.QueuedAt = time.Now().Add(-3 * time.Second)`,
       `handleFetchData` → Warn `FETCH_JOB … phase=completed … hresult=0x8007018e`,
       записи паузы нет, Debug-запись нейтрализации ×1; контроль без отметки —
       запись есть, `attempts == 1`. Проверка: DET, RACE.
-- [ ] 2.12 Тот же файл: `TestFetchLanesConsumerGoneRegisteredAtStart` — по
+      Результат: 09a8d8c1 —
+      `TestFetchRejectedTerminalNeutralizedAfterConsumerGone` (по ревью —
+      с проверкой `phase=completed … hresult=0x8007018e`); DET зелёный.
+- [x] 2.12 Тот же файл: `TestFetchLanesConsumerGoneRegisteredAtStart` — по
       образцу `TestFetchLanesLegacyMode` (fetch_lanes_test.go:943-981) с
       `WithFetchLanes(true, …)` и `stalledFetchBackend`: `Start`, джоба
       стоит в чтении, адресованная отмена через `d.OnCancelFetchData` ставит
@@ -192,7 +253,9 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       нет; `close(release)`, `Stop`. Вторая половина — legacy (без
       `WithFetchLanes`): `p.fetchLanesPtr.Load() == nil`, та же отмена без
       паники, `Stop`. Проверка: DET, RACE.
-- [ ] 2.13 `pkg/cfapi/dispatcher_cancel_test.go`:
+      Результат: 09a8d8c1 — `TestFetchLanesConsumerGoneRegisteredAtStart`
+      (файлы 92, 93, 94); DET зелёный.
+- [x] 2.13 `pkg/cfapi/dispatcher_cancel_test.go`:
       `TestContainFetchCancel` — таблица чистой функции (строго внутри →
       задание; равен диапазону → задание; охватывает два задания → nil;
       `Length <= 0` → nil; отрицательный `FileOffset` → nil; пустой список →
@@ -208,7 +271,11 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       `OnFetchData`/`OnCancelFetchData` при живом наблюдателе, читающем
       `QueuedAt` задания-владельца (под `-race`). Проверка: `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'DispatcherCancel|ContainFetchCancel|DispatcherFetchCancelObserver' -count=1 ./pkg/cfapi/`,
       RACE.
-- [ ] 2.14 Красный-до/зелёный-после. На дереве с задачами 1.1-1.5, 1.6а, 1.7 и
+      Результат: 09a8d8c1 — `TestContainFetchCancel` (по ревью —
+      осмысленный кейс отрицательного смещения) и
+      `TestDispatcherFetchCancelObserver` (с подтестом гонки под `-race`
+      ×5 — чисто); DET по дополненному паттерну зелёный.
+- [x] 2.14 Красный-до/зелёный-после. На дереве с задачами 1.1-1.5, 1.6а, 1.7 и
       группой 2, но БЕЗ задачи 1.6б, DET: красные — 2.4 («запись backoff[91] с
       attempts=5; acquireSync не вернул джобу за 3 с»), 2.6 («нейтральных
       исходов нет: attempts=1 после первого исхода»), 2.8 (вторая половина:
@@ -221,7 +288,12 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       наблюдатель не зарегистрирован»). После задачи 1.6б — DET, RACE, TEST
       зелёные (детали — в отчёте задачи). По ревью: 2.15 и 2.17 также красные без
       задачи 1.6б (мутация отключения ветки нейтрализации).
-- [ ] 2.15 (по ревью, MINOR-1) `TestFetchLanesNeutralOutcomeKeepsExistingPause` —
+      Результат (дерево со скелетом 1.1–1.5, 1.6а, 1.7 без 1.6б): ровно 6
+      красных — дословные строки в сообщении коммита 09a8d8c1; якоря 2.3,
+      2.5, 2.7 и все тесты `pkg/cfapi` зелёные; после 1.6б — DET, RACE,
+      TEST зелёные. Ревью воспроизвело красное мутацией отключения ветки
+      нейтрализации (по второму проходу красные также 2.15 и 2.17).
+- [x] 2.15 (по ревью, MINOR-1) `TestFetchLanesNeutralOutcomeKeepsExistingPause` —
       нейтральный исход не удлиняет и не снимает существующую серию: два
       Abandoned (attempts=2, пауза 4 с) → отметка → Rejected с `queuedAt` до
       отметки: запись на месте, `attempts == 2`, `until` прежний; LOW-джобы
@@ -230,7 +302,11 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       По второму проходу: перед отметкой часы сдвигаются на 1 с (`clock.set`)
       — проверка `lastFailure` осмысленна (мутация «сдвигает только
       `lastFailure`» убивается).
-- [ ] 2.16 (по ревью, MINOR-2/MINOR-4) test-infra: `(*fakeLaneClock).set(l, now)`
+      Результат: 09a8d8c1 (по ревью) + follow-up 29a661db (сдвиг часов
+      перед отметкой): мутации «серия снимается», «удлиняется»,
+      «сдвигается until», «сдвигается только lastFailure» убиты; DET, RACE
+      зелёные.
+- [x] 2.16 (по ревью, MINOR-2/MINOR-4) test-infra: `(*fakeLaneClock).set(l, now)`
       в `pkg/cfprovider/fetch_lanes_test.go` — запись времени часов под `l.mu`
       (припаркованный `acquire` читает `now`); переведены
       `TestFetchLanesBackoffHoldsAndResets` (две строки присваивания —
@@ -238,21 +314,35 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       `TestFetchLanesRejectedSeriesWithoutMarkControl` (две строки); по второму
       проходу — `TestFetchLanesLowSlotsAndReserve` (:260, та же гонка часов,
       вне диффа первого прохода; всего пять строк присваивания).
-- [ ] 2.17 (по ревью, наблюдение A) `TestFetchLanesConsumerGoneMarkRefresh` — повторная
+      Результат: 09a8d8c1 (хелпер `(*fakeLaneClock).set`, четыре строки) +
+      29a661db (пятая строка — `TestFetchLanesLowSlotsAndReserve`); RACE
+      ×20 по пяти тестам часов — 0 DATA RACE; пре-существующая гонка на
+      чистой базе e4c13966 подтверждалась ревью.
+- [x] 2.17 (по ревью, наблюдение A) `TestFetchLanesConsumerGoneMarkRefresh` — повторная
       отмена обновляет момент отметки: дважды `noteConsumerGone` — момент равен
       второму; нейтральность считается от него (design.md D4).
+      Результат: 09a8d8c1 — `TestFetchLanesConsumerGoneMarkRefresh`;
+      мутация «момент отметки не обновляется» убита; DET, RACE зелёные.
 
 ## Group 3. Сверка
 
-- [ ] 3.1 `git diff e4c13966 --stat -- pkg/ cmd/` (линия после merge итерации 5
+- [x] 3.1 `git diff e4c13966 --stat -- pkg/ cmd/` (линия после merge итерации 5
       av-scan-stall; дерево `3f9a122b` + только её коммиты) — изменены только:
       `pkg/cfapi/dispatcher.go`, `pkg/cfapi/dispatcher_cancel_test.go`,
       `pkg/cfprovider/fetch.go`, `pkg/cfprovider/fetch_lanes.go`,
       `pkg/cfprovider/fetch_lanes_antihang_test.go`; по ревью —
       `pkg/cfprovider/fetch_lanes_test.go` (помощник часов, задача 2.16).
-- [ ] 3.2 `git diff e4c13966 -- pkg/cfprovider/provider.go pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_diagnostics.go pkg/cfprovider/avstall.go "pkg/cfprovider/fetch_wholefile*.go" pkg/cfprovider/fetch_aggregator.go pkg/cfprovider/hydration.go pkg/cfapi/callbacks.go pkg/cfapi/errorclass.go pkg/cfapi/consts.go cmd/ openspec/specs/`
+      Результат (e4c13966 → 29a661db): `git diff --stat` — ровно
+      `pkg/cfapi/dispatcher.go`, `pkg/cfapi/dispatcher_cancel_test.go`,
+      `pkg/cfprovider/fetch.go`, `pkg/cfprovider/fetch_lanes.go`,
+      `pkg/cfprovider/fetch_lanes_antihang_test.go`,
+      `pkg/cfprovider/fetch_lanes_test.go` (по ревью) и один файл docs;
+      прочие файлы `pkg/` и `cmd/` — пусто.
+- [x] 3.2 `git diff e4c13966 -- pkg/cfprovider/provider.go pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_diagnostics.go pkg/cfprovider/avstall.go "pkg/cfprovider/fetch_wholefile*.go" pkg/cfprovider/fetch_aggregator.go pkg/cfprovider/hydration.go pkg/cfapi/callbacks.go pkg/cfapi/errorclass.go pkg/cfapi/consts.go cmd/ openspec/specs/`
       — пусто.
-- [ ] 3.3 `grep -rn "SetOnFetchCancel\|onFetchCancel\|containFetchCancel" pkg/ cmd/`
+      Результат: пусто (ревью: `go.mod`/`go.sum` и `openspec/specs/` не
+      тронуты).
+- [x] 3.3 `grep -rn "SetOnFetchCancel\|onFetchCancel\|containFetchCancel" pkg/ cmd/`
       — только `pkg/cfapi/dispatcher.go` (поле, сеттер, функция, вызовы),
       `pkg/cfprovider/fetch.go` (регистрация в `startFetchPool`, внутри
       ветки `if lanes != nil`), `pkg/cfapi/dispatcher_cancel_test.go`;
@@ -261,11 +351,16 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       `grep -n "noteOutcome(" pkg/cfprovider/*.go` — в не-тестовом коде
       определение и один вызов в `noteFetchOutcome` с `job.QueuedAt`; прежние
       вызовы тестов — двумя аргументами, новые — тремя.
-- [ ] 3.4 `grep -rn "FETCH_BACKOFF" pkg/ docs/` — два текста в
+      Результат: по критерию (сверено ревью и оркестратором).
+- [x] 3.4 `grep -rn "FETCH_BACKOFF" pkg/ docs/` — два текста в
       `fetch_lanes.go`, тесты, один пункт docs; `grep -n "consumer gone\|neutralized" pkg/cfprovider/fetch_lanes.go`
       — ни одна строка не содержит `FETCH_AV_STALL`, `[progress]`,
       `fetch-watchdog`, `fetch-first-byte`; `grep -n "CANCEL_FETCH_DATA: transferKey" pkg/cfapi/dispatcher.go`
       — формат без изменений.
+      Результат: по критерию — два текста в `fetch_lanes.go`, тесты, один
+      пункт docs (`grep -o "FETCH_BACKOFF" … | wc -l` — 2); в новых
+      текстах нет `FETCH_AV_STALL`, `[progress]`, `fetch-watchdog`,
+      `fetch-first-byte`; формат `CANCEL_FETCH_DATA` без изменений.
 - [ ] 3.5 Сверить design.md (Architectural Context, Component Map, Testing)
       с кодом после коммита; перенести результаты гейтов группы 5 в design.md
       «Stand Gates» и Open Questions O1/O2.
@@ -279,7 +374,7 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
 его раздел Limits уже описывает отмену гидратации потребителем. Туда — один
 пункт (AGENTS.md: «user-facing changes update the docs»).
 
-- [ ] 4.1 `docs/en/deployment/agio-drive-antivirus-exclusion.md`, раздел
+- [x] 4.1 `docs/en/deployment/agio-drive-antivirus-exclusion.md`, раздел
       Limits — после пункта «A hydration canceled by the consumer or by
       another process …» (место после него сместилось на +14 строк после итерации 5 av-scan-stall) один пункт (английский, как документ):
       «A hydration interrupted by the consumer (the file is closed or the
@@ -295,10 +390,13 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
       next open waits out the file pause.» Текст пункта свёрнут по ширине
       абзаца (по ревью). Проверка: `grep -o "FETCH_BACKOFF" docs/en/deployment/agio-drive-antivirus-exclusion.md | wc -l`
       — 2; `git diff e4c13966 --stat -- docs/` — только этот файл.
-- [ ] 4.2 Если оркестратор решит, что пункт не нужен, — задача 4.1
+      Результат: 09a8d8c1 (текст пункта свёрнут по ширине абзаца — по
+      ревью); `git diff e4c13966 --stat -- docs/` — только этот файл.
+- [x] 4.2 Если оркестратор решит, что пункт не нужен, — задача 4.1
       снимается решением оркестратора с записью здесь; тексты записей
       остаются задокументированными в design.md «Integration Points» и в
       спеке. Проверка: запись в этом файле.
+      Снята решением оркестратора: пункт внесён (задача 4.1).
 
 ## Group 5. Стенд (Windows 26300) — гейты приёмки
 
@@ -337,23 +435,35 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
 
 ## Definition of Done
 
-- [ ] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
-- [ ] `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
-- [ ] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
-- [ ] DET и RACE — зелёные; красный-до зафиксирован по задаче 2.14. RACE —
+- [x] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
+  Результат (09a8d8c1, 29a661db): успех; сборка с `,nowholefile` — тоже.
+- [x] `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
+  Результат: без замечаний (оба набора тегов).
+- [x] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
+  Результат: зелёные (cfapi 0,35 с, cfprovider 32,1 с).
+- [x] DET и RACE — зелёные; красный-до зафиксирован по задаче 2.14. RACE —
       с `-gcflags=all=-d=checkptr=0` (дословный `-race` падает до запуска
       тестов: `fatal error: checkptr` в `vfs.init` — пре-существующее для
       окружения, design.md change fix-cfapi-hydration-restart-rejected).
-- [ ] `gofmt -l` по шести изменённым `.go`-файлам — пусто.
-- [ ] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база change> ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
-- [ ] Существующие тесты зелёные без правки ожиданий: `TestFetchLanesBackoff*`,
+  Результат (ревью, второй проход): DET по паттерну — 72 PASS / 0 FAIL;
+  RACE по паттерну ×3 — 0 DATA RACE, 93 PASS; красный-до — задача 2.14.
+- [x] `gofmt -l` по шести изменённым `.go`-файлам — пусто.
+  Результат: пусто (проверка на LF-копиях — файлы в дереве CRLF).
+- [x] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база change> ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
+  Результат: `0 issues` (`--new-from-rev=e4c13966`, оба набора тегов).
+- [x] Существующие тесты зелёные без правки ожиданий: `TestFetchLanesBackoff*`,
       `TestFetchOutcomeOf`, `TestFetchBrokenTerminalReleasesLaneBackoff`,
       `TestFetchLanesLegacyMode`, `TestFetchLanesStartStop100`, все
       `TestDispatcherCancel*`, `TestDispatcherCancelLogFields`.
-- [ ] Задачи 3.1-3.4 (сверка границ и grep-критерии) выполнены.
-- [ ] `openspec validate fix-cfapi-backoff-after-interrupted-hydration --strict` —
+  Результат: зелёные; правки существующих тестов — только пять строк
+  присваивания часов через хелпер (задача 2.16), ожидания без изменений.
+- [x] Задачи 3.1-3.4 (сверка границ и grep-критерии) выполнены.
+  Результат: выполнены.
+- [x] `openspec validate fix-cfapi-backoff-after-interrupted-hydration --strict` —
       без предупреждений о длине тел (оба тела ≤ 500 символов); запускает
       оркестратор.
+  Результат (19.12 22:19): valid (INFO о MODIFIED-заголовке вне SoT —
+  снимается архивацией базового change раньше).
 
 ## Workflow follow-up
 
