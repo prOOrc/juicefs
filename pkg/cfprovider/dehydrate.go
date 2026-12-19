@@ -220,7 +220,8 @@ type DehydrateOps interface {
 // DehydrateGate — диапазон жизни одного открытия цели (design.md D1 change
 // fix-cfapi-dehydrate-lazy-open): пока держится oplock гейта, читается
 // состояние цели и выполняются снятие pin и обновление; на хендле гейта —
-// только мутации и закрытие (kernel CloseHandle).
+// только мутации и закрытие CfCloseHandle (ProtectedHandle, change
+// fix-cfapi-av-scan-stall).
 type DehydrateGate interface {
 	// Snapshot — STANDARD-запрос состояния цели ПОД oplock гейта: отдельным
 	// запросным хендлом (FILE_READ_ATTRIBUTES, полный совместный доступ),
@@ -507,7 +508,7 @@ func dehydratePlaceholder(ctx context.Context, ops DehydrateOps, target Dehydrat
 			return dehydrateRefused(target, code)
 		}
 		refusal, updated := dehydrateGatePhase(ops, gate, target, ino, fsPath)
-		gate.Close() // kernel CloseHandle (design.md D2)
+		gate.Close() // CfCloseHandle — ProtectedHandle (change fix-cfapi-av-scan-stall)
 		if !updated {
 			return refusal
 		}

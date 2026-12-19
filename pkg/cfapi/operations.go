@@ -283,6 +283,19 @@ func CfOpenFileWithOplock(filePath string, flags uint32, protectedHandle *syscal
 	return hresult(r, "CfOpenFileWithOplock")
 }
 
+// CfCloseHandle закрывает защищённый хендл, полученный из
+// CfOpenFileWithOplock (cfapi.h: ProtectedHandle). Kernel CloseHandle к такому
+// значению неприменим — ERROR_INVALID_HANDLE, и «закрытие» им ничего не
+// освобождало: незакрытый ProtectedHandle живёт до выхода процесса (стенд
+// 19.12.2026, факт F25 proposal fix-cfapi-av-scan-stall — утечка ~3
+// дескрипторов ядра на вызов). Обязателен для ВСЕХ значений
+// CfOpenFileWithOplock; хендлы windows.CreateFile закрываются
+// windows.CloseHandle, как прежде.
+func CfCloseHandle(handle syscall.Handle) error {
+	r, _, _ := procCfCloseHandle.Call(uintptr(handle))
+	return hresult(r, "CfCloseHandle")
+}
+
 // CfRevertPlaceholder откатывает запись в обычный (не-плейсхолдер) файл
 // (cfapi.h:854): содержимое становится локальным, связь с sync engine
 // разрывается. Отложенный биндинг этапа 6 (проба U15 — осиротевшие
@@ -418,14 +431,16 @@ const cfapiPlaceholderStateInvalid = uint32(0xffffffff)
 // design.md D8: изменённый плейсхолдер после подтверждённого Flush
 // помечается синхронизированным; inSync=TrackNone при регистрации сам
 // состояние не переключает). inSyncState — CF_IN_SYNC_STATE
-// (InSyncStateInSync/InSyncStateNotInSync).
+// (InSyncStateInSync/InSyncStateNotInSync). Операция → закрытие хендла
+// CfCloseHandle (ProtectedHandle, cfapi.h — kernel CloseHandle его не
+// закрывает, change fix-cfapi-av-scan-stall).
 func SetInSyncStateByPath(path string, inSyncState uint32) error {
 	var h syscall.Handle
 	if err := CfOpenFileWithOplock(path, OpenFileFlagNone, &h); err != nil {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		_ = CfCloseHandle(h)
 	}()
 	if err := CfSetInSyncState(h, inSyncState, SetInSyncFlagNone, nil); err != nil {
 		return fmt.Errorf("CfSetInSyncState(%s, %d): %w", path, inSyncState, err)
@@ -434,7 +449,9 @@ func SetInSyncStateByPath(path string, inSyncState uint32) error {
 }
 
 // SetPinStateByPath — pin/unpin по пути (задача 4.1, cfapi.h:909):
-// CfOpenFileWithOplock → CfSetPinState → закрытие хендла. pinState —
+// CfOpenFileWithOplock → CfSetPinState → закрытие хендла CfCloseHandle
+// (ProtectedHandle — kernel CloseHandle его не закрывает, change
+// fix-cfapi-av-scan-stall). pinState —
 // CF_PIN_STATE (PinStatePinned/PinStateUnpinned/...), pinFlags —
 // CF_SET_PIN_FLAGS (SetPinFlag*; RECURSE — флаг --recursive команды).
 //
@@ -460,7 +477,7 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		_ = CfCloseHandle(h)
 	}()
 	if err := CfSetPinState(h, pinState, pinFlags, 0); err != nil {
 		return fmt.Errorf("CfSetPinState(%s): %w", path, err)
@@ -470,7 +487,9 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 
 // HydrateRangeByPath — CfHydratePlaceholder одного диапазона по пути
 // (change add-fetch-worker-release-antihang, design.md D10; задача 6.1):
-// CfOpenFileWithOplock → CfHydratePlaceholder → закрытие хендла. Примитив
+// CfOpenFileWithOplock → CfHydratePlaceholder → закрытие хендла
+// CfCloseHandle (ProtectedHandle — kernel CloseHandle его не закрывает,
+// change fix-cfapi-av-scan-stall). Примитив
 // пакетной гидрации подкоманды `clouddrive hydrate` (диапазоны 8 МиБ = один
 // FETCH явной гидрации HIGH-полосы, профиль «Скачать сейчас» приложения).
 // Вызывается из CLI-процесса — ВНЕ пула воркеров serve (спека «Изоляция
@@ -481,7 +500,7 @@ func HydrateRangeByPath(path string, off, length int64) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		_ = CfCloseHandle(h)
 	}()
 	if err := CfHydratePlaceholder(h, off, length, HydrateFlagNone, 0); err != nil {
 		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): %w", path, off, off+length, err)

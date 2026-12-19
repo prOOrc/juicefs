@@ -1,0 +1,165 @@
+# Proposal: fix-cfapi-av-scan-stall
+
+## Why
+
+Стенд 19.12.2026 04:30–05:20 (A/B/A, все проверки живьём) установил причину
+дефекта «файлы sync root открываются ~121 с» и «дегидрация через
+`CfUpdatePlaceholder(DEHYDRATE)` неэффективна»:
+
+- **F22 — причина: Defender real-time protection на sync root.** С активной
+  защитой ЛЮБОЙ плейсхолдер (в том числе холодный серверный) открывается
+  120.5–121.3 с при каждом открытии; дегидратированный update-ом из внешнего
+  процесса — тоже ~121 с. С путём sync root в `ExclusionPath` открытие 11–12 мс,
+  self-recall 0/3 (три способа закрытия гейта и выхода). Механизм по трассе:
+  AV-скан при открытии → cldflt требует ВЕСЬ файл (`RequiredLength == FileSize`,
+  инициатор — opener, через ~1,5 с) → движок отдаёт < 1,5 с (`status=0x0
+  hresult=0x0`) → при `STREAMING_ALLOWED` данные не сохраняются (alloc остаётся
+  0) → «гидратация не завершена» → 2 × 60 с таймауты → ranged-запрос
+  `off=65536 len=4096` с `0x8007018e` → открытие возвращается. Без Defender ядро
+  сразу шлёт ranged-запросы.
+- **F23 — модификаторы регистрации не лечат.** `Progressive+0xA` под Defender —
+  тот же stall; `Progressive+0x0` (без Streaming) — открыт за 12,2 с, но файл
+  полностью гидратирован (для больших файлов неприемлемо). Нежелательная
+  комбинация — именно AV × STREAMING.
+- **F24 — `CfDehydratePlaceholder` отвергнут окончательно** (легаси-прототип;
+  без 0x4 блокируется и падает, с 0xE блокируется > 9 мин, NOTIFY_DEHYDRATE до
+  движка не доходит).
+- **F25 — `CfOpenFileWithOplock` возвращает ProtectedHandle**, не Win32-хендл:
+  `GetHandleInformation` и `CloseHandle` дают ERROR_INVALID_HANDLE сразу после
+  открытия. Закрывать — `CfCloseHandle`. Сегодня все защищённые хендлы движка
+  «закрываются» kernel `CloseHandle` (no-op с ошибкой) и живут до выхода процесса.
+- **F26 — без Defender update-дегидратация работает:** файл остаётся
+  дегидрированным (alloc=0), открывается лениво любым чужим процессом,
+  self-recall нет.
+- **F27 — «зомби» остаются отдельным классом:** 7 записей — остатки прерванных
+  гидраций (STANDARD успешен, `OnDiskDataSize=0`, размер выделения равен размеру
+  файла либо 64 КиБ/16 МиБ; у здорового дегидратированного плейсхолдера такого
+  размера выделение 0).
+
+Следствия: чинить плейсхолдер или способ дегидратации не нужно — нужно (1)
+видеть AV-stall в движке и сообщать remedy, (2) закрыть защищённые хендлы по
+документации API, (3) зафиксировать AV-исключение sync root как обязательное
+условие развёртывания, (4) дать админ-команду ремонта «зомби». Прежний дизайн
+этого change (пересоздание в serve, named-pipe канал) снят premis'ами F22–F26 —
+таблица «почему отвергнуто» в design.md.
+
+## What Changes
+
+- **Диагностика AV-stall в движке** (`pkg/cfprovider/avstall.go` `[НОВЫЙ]`): детектор
+  распознаёт последовательность «FETCH_DATA с `RequiredLength == FileSize` от
+  чужого инициатора (не explicit, не self, вне сеанса явной гидратации) отвечен
+  успешно, затем поздняя джоба того же файла отвергнута фильтром с
+  `0x8007018e`». Событие → Warn `FETCH_AV_STALL` с точным текстом remedy
+  («real-time antivirus scan of the sync root: add a Defender exclusion for
+  <root>»), не чаще 1 раза в 10 минут; счётчики событий и файлов; маркер
+  приложения `[progress] av-stall: events=<N> files=<K> last=<unix>` (INFO, без
+  путей); строка `AV stall:` в `clouddrive status`. Легальные whole-file запросы
+  (mmap-секции) без таймаута событием не считаются; текст Warn прямо говорит,
+  что движок видит только диапазон запроса ядра.
+- **Защищённые хендлы закрываются `CfCloseHandle`.** Биндинг `cfapi.CfCloseHandle`
+  `[НОВЫЙ]`; гейт дегидратации (`cloudDriveDehydrateGate.Close`) и остальные
+  места, где значение `CfOpenFileWithOplock` «закрывалось» kernel `CloseHandle`
+  (`SetInSyncStateByPath`, `SetPinStateByPath`, `HydrateRangeByPath`,
+  `defaultHydrateRange`), переходят на `CfCloseHandle`.
+- **Runbook и требование конфигурации:** `docs/en/deployment/
+  agio-drive-antivirus-exclusion.md` `[НОВЫЙ]` и требование «Ленивая гидратация
+  требует исключения sync root из real-time антивируса» — обязательное условие;
+  модификатор 0x8 не помогает; отключение Streaming превращает stall в полную
+  гидратацию за ~12 с (отклонено).
+- **«Зомби»: класс аномалии + админ-команда.** Предикат «рассогласованный
+  плейсхолдер» (`IsInconsistentPlaceholder` `[НОВЫЙ]`) и подкоманда `clouddrive
+  repair-inconsistent META-URL PATH [--apply] [--keep-hydrated]` `[НОВЫЙ]`:
+  по умолчанию только отчёт; с `--apply` — явная гидратация, сверка SHA-256
+  диска с `hash` backend, затем дегидратация тем же примитивом; ничего не
+  отбрасывается до доказательства.
+
+Не меняется: примитив дегидратации (гейты, update, класс G — по указанию
+оркестратора), `RunDehydrate`, контракты `dehydrate`/`hydrate`/`pin`/`repair`,
+политика регистрации sync root (`cloudDriveRegister`), serve-пути
+update-дегидратации, формат `FETCH_JOB`.
+
+## Non-goals
+
+- НЕ пересоздавать плейсхолдеры через `createEntry` ни из serve, ни из CLI; НЕ
+  добавлять IPC/канал управления serve; НЕ вызывать `CfDehydratePlaceholder`,
+  `CfRevertPlaceholder`; НЕ удерживать oplock-гейт «до успокоения»; НЕ
+  переводить дегидратацию на pin → unpinned.
+- НЕ менять модификаторы и политики регистрации (`cloudDriveRegister`,
+  cmd/clouddrive.go:581-583); НЕ добавлять 0x4/0x8; НЕ отключать Streaming.
+- НЕ менять `Dehydrate`, `dehydratePlaceholder`, класс G, `RunDehydrate`,
+  грамматику `[progress] dehydrate-tree:`.
+- НЕ менять обработку FETCH_DATA: детектор только наблюдает; ответ фильтру
+  (статус, данные, бюджеты watchdog) остаётся прежним; fail-fast ответ на
+  «монолитный» FETCH не вводится.
+- НЕ настраивать Defender из движка (исключения требуют прав администратора —
+  решение об автоматизации за инсталлятором/приложением, вне этого change).
+- НЕ добавлять Prometheus-реестр в `cmd` (его там нет — cmd/clouddrive.go:1608);
+  счётчики детектора — in-process + файл состояния + маркер.
+- НЕ читать содержимое файлов вне команды `repair-inconsistent --apply`; НЕ
+  изменять записи backend; НЕ писать в каталог состояния из `dehydrate`.
+- НЕ менять `pkg/meta`, `pkg/fs`, gRPC-контракты; НЕ добавлять зависимости в
+  go.mod.
+- App-сторона (разбор маркера `av-stall`, показ подсказки пользователю),
+  инсталлятор, релиз — вне change.
+
+## Related Requirements
+
+BRD для agio Drive отсутствует — зафиксировано в `specs/index.md` («Замечания»:
+бизнес-контекст живёт в архитектурном плане v13, changes ссылаются на SRS-001 и
+ADR напрямую). SRS-001 (шифрование) к предмету отношения не имеет.
+
+| Requirement | Якорь | Связь |
+|---|---|---|
+| ADR-005 Windows-транспорт V3 — провайдер Cloud Files API на Go | specs/decisions/ADR-005-cfapi-provider-windows-transport.md | Условие работоспособности нативных плейсхолдеров на Windows с Defender |
+| Гидратация по требованию | openspec/specs/domain-cfapi-provider/spec.md:201 | AV-скан превращает ленивую гидратацию в stall; fetch-путь не меняется |
+| Диагностика таймаутов фильтра и FETCH | spec.md:601 | Детектор над существующим таймлайном FETCH |
+| fetch-job-diagnostics | spec.md:1819 | Запись `FETCH_AV_STALL` дополняет, не заменяя `FETCH_JOB` / `FETCH_CANCEL_REJECTED` |
+| Формат и уровень маркеров | spec.md:965 | Маркер `av-stall` следует контракту: INFO, одна строка, фиксированный порядок ключей, без путей |
+| Регистрация sync root | spec.md:46 | Не меняется; runbook фиксирует, что модификаторы 0x8/0xA не устраняют stall |
+
+Неархивированные changes этой ветки: порядок влития —
+`add-cfapi-dehydrate-primitive` → `fix-cfapi-dehydrate-lazy-open` → этот change.
+Дельта `## MODIFIED` адресует требование follow-up-1 «Примитив дегидратации
+перечитывает состояние на эксклюзивном хендле» (способ закрытия гейта —
+`CfCloseHandle` вместо kernel `CloseHandle`; premis'а follow-up-1 «CfCloseHandle
+даёт monolith-вид» снята F22/F26 — это был Defender). Остальные требования
+базового change и follow-up-1 не меняются.
+
+## Capabilities
+
+### New Capabilities
+
+- `clouddrive-repair-inconsistent`: подкоманда `clouddrive repair-inconsistent` —
+  отчёт и ремонт рассогласованного плейсхолдера («зомби»).
+
+### Modified Capabilities
+
+- `domain-cfapi-provider`: `## MODIFIED Requirements` — «Примитив дегидратации
+  перечитывает состояние на эксклюзивном хендле»; `## ADDED Requirements` —
+  «Защищённые хендлы освобождаются CfCloseHandle», «Детектор AV-stall
+  распознаёт паттерн по данным фильтра», «Запись FETCH_AV_STALL и дедупликация»,
+  «Маркер AV-stall для приложения», «Состояние детектора AV-stall в status»,
+  «Ленивая гидратация требует исключения sync root из real-time антивируса».
+
+## Impact
+
+- Код: `pkg/cfprovider/avstall.go` `[НОВЫЙ]`, `pkg/cfprovider/inconsistent_cli.go`
+  `[НОВЫЙ]`; `pkg/cfprovider/fetch.go` (два вызова детектора в `serveFetchJob`),
+  `pkg/cfprovider/provider.go` (`WithAVScanStateFile` `[НОВЫЙ]`),
+  `pkg/cfprovider/hydration.go` (`defaultHydrateRange`), `pkg/cfapi/cfapi.go`
+  (`procCfCloseHandle`), `pkg/cfapi/operations.go` (`CfCloseHandle`,
+  `FileAllocationSize`, три by-path обёртки), `pkg/cfapi/gate.go` (комментарий),
+  `cmd/clouddrive.go` (`cloudDriveDehydrateGate.Close`, строка `AV stall:` в
+  `cloudDriveStatus`, подкоманда `repair-inconsistent`, вынос
+  `cloudDriveBackendSHA256` `[НОВЫЙ]`).
+- Тесты: `pkg/cfapi/cfapi_test.go`, `pkg/cfprovider/avstall_test.go`,
+  `pkg/cfprovider/inconsistent_cli_test.go`, `cmd/clouddrive_repair_inconsistent_test.go`,
+  `cmd/clouddrive_status_test.go` `[НОВЫЙ]`; правки
+  `cmd/clouddrive_dehydrate_test.go`.
+- Контракт приложения: argv и маркеры существующих команд не меняются; новые
+  `[progress] av-stall:` (serve) и `[progress] repair-inconsistent:` (команда
+  ремонта).
+- Стенд (Windows 26300): гейты S1–S8 (tasks.md, группа 8). Замена бинарника и
+  рестарт движка — только по объявлению.
+- `docs/en/deployment/agio-drive-antivirus-exclusion.md` `[НОВЫЙ]`.
+- `pkg/meta`, `pkg/fs`, `pkg/chunk`, gRPC-контракты, метасервис — без изменений.

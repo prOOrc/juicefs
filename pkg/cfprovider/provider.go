@@ -271,6 +271,14 @@ type Provider struct {
 	stuckMu sync.Mutex
 	stuck   map[string]*ingestStuckEntry
 
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall, avstall.go):
+	// наблюдение fetch-пар «монолит отвечен → поздняя джоба отвергнута
+	// 0x8007018e» и счётчики событий; файл состояния —
+	// WithAVScanStateFile (serve: filepath.Join(stateDir, AVScanStateName)).
+	// Создаётся в New — ненулевой всегда; Start сбрасывает счётчики и пишет
+	// нулевое состояние (файл состояния — если подключён).
+	avScan *avScanWatch
+
 	// Супрессия собственных событий watcher'а (U18-α replace-after-upload):
 	// финализация удаляет и пересоздаёт локальную запись — remove/create
 	// события watcher'а на САМОГО себя классифицировались как «plain →
@@ -454,6 +462,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		blockedUntil:           make(map[string]ingestBlockedEntry),
 		needsResize:            newNeedsResizeRegistry(needsResizeTTL),
 		stuck:                  make(map[string]*ingestStuckEntry),
+		avScan:                 newAVScanWatch(),
 		clock:                  wallClock{},
 		journalRetryBase:       journalRetryBase,
 		journalRetryMax:        journalRetryMax,
@@ -805,6 +814,14 @@ func (p *Provider) Start(ctx context.Context) error {
 	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
 	p.stopMu.Unlock()
 	p.running = true
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall): счётчики — с
+	// момента запуска serve; нулевой снимок пишется в файл состояния (если
+	// подключён WithAVScanStateFile) до старта пулов — отказ записи не
+	// мешает serve, детектор продолжает вести счётчики в памяти.
+	p.avScan.reset()
+	if err := p.avScan.writeStateFile(); err != nil {
+		logger.Warnf("av-stall state file: %v", err)
+	}
 	// Пул буферов закрывается в Stop (задача 3.3: гарантированный возврат);
 	// на повторный Start он создаётся заново под текущий размер пула
 	// гидратации — замена безопасна, пока нет ни занятых, ни свободных
