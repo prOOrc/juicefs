@@ -433,8 +433,8 @@ Verified-by: pkg/cfprovider/scanplain_test.go::TestPlainHubStatus [НОВЫЙ Т
 временем модификации (с допуском 2 секунды): при совпадении — без мутаций и строк
 журнала; при более новом локальном файле — постановка в очередь выгрузки существующим
 механизмом (при `--read-only` — только предупреждение; при out-of-sync по фильтру —
-ветка остаётся за очередью выгрузки сверки); при более новой записи hub — ревалидация
-плейсхолдера: обновление size/mtime с дегидратацией (`CfUpdatePlaceholder`,
+ветка остаётся за очередью выгрузки сверки); при более новой записи hub и ожидающей в журнале либо исполняемой выгрузке пути — пропуск без мутаций со счётчиком `upload-pending` (в том числе для pinned записи);
+при более новой записи hub — ревалидация плейсхолдера: обновление size/mtime с дегидратацией (`CfUpdatePlaceholder`,
 `UpdateFlagVerifyInSync|UpdateFlagDehydrate`) после супрессии собственного
 watcher-события, а для pinned записи — с сохранением pinned и повторной гидратацией
 (содержимое новой версии доступно офлайн); при разошедшемся размере и времени в
@@ -445,9 +445,8 @@ watcher-события, а для pinned записи — с сохранени�
 пропуск с предупреждением. Каталоги SHALL быть исключены из сверки свежести. Сверка
 свежести SHALL NOT писать в индекс и SHALL быть идемпотентной: рестарт без изменений
 выводит ноль строк свежести. Строка `walk fresh: revalidated=<N> queued-upload=<N>
-readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводиться при ненулевой
-сумме счётчиков; `pinned` SHALL считать обновлённые pinned-записи.
-
+readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N> upload-pending=<N>` SHALL выводиться при ненулевой
+сумме счётчиков; `pinned` SHALL считать обновлённые pinned-записи, `upload-pending` — пропуски из-за незавершённой выгрузки пути.
 Режим при запуске SHALL выбираться так: флаг `--events-subscription` выключен — полный
 обход через `StartWalk`, как до этого изменения; флаг включён, курсор подписки
 подтверждён, полный обход завершался в пределах периода периодического обхода
@@ -560,4 +559,10 @@ Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanPlainHubNameNever
 Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanOfflineCreatedFileUploadedAfterStart [НОВЫЙ ТЕСТ, fix-cfapi-write-meta-create: сценарий «Файл в новом локальном каталоге выгружается при старте»]
 Verified-by: pkg/cfprovider/reconcile_test.go::TestWalkLocalOnlyDirScanned [НОВЫЙ ТЕСТ, fix-cfapi-write-meta-create: сценарий «Файл в новом локальном каталоге выгружается при старте», режим полного обхода]
 Verified-by: pkg/cfprovider/reconcile_test.go::TestDeleteQueueSkipsUploadPending [НОВЫЙ ТЕСТ, итерация 2: очередь удаления не ставит удаление пути с ожидающей/идущей выгрузкой]
+
+#### Scenario: Незавершённая выгрузка при более новой записи hub
+
+- **WHEN** сверка свежести встречает own-плейсхолдер in-sync с более новой записью hub, а по пути ожидает в журнале или исполняется выгрузка
+- **THEN** `CfUpdatePlaceholder` и дегидратация не вызываются, локальный файл не изменяется
+- **AND** счётчик `upload-pending` увеличен
 
