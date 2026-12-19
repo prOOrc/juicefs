@@ -1243,7 +1243,10 @@ var errDehydrateRunFinished = errors.New("dehydrate run finished")
 // индекс и журнал операций движка — read-only (OpenIndexReadOnly /
 // LoadPendingOpPaths, инвариант I5); листинг backend — тот же стек, что
 // ls/hash (NewBackendFS); гейт — cfapi.OpenDehydrateGate
-// (EXCLUSIVE|WRITE_ACCESS, design.md D2); конвертация деградировавших —
+// (EXCLUSIVE|WRITE_ACCESS, design.md D2), путь цели передаётся гейту —
+// Snapshot читает состояние отдельным запросным хендлом по пути под oplock
+// гейта (change fix-cfapi-dehydrate-lazy-open, design.md D1: на хендле
+// гейта — только мутации и закрытие); конвертация деградировавших —
 // ConvertToPlaceholderByPath (как Repair, design.md D7).
 type cloudDriveDehydrateOps struct {
 	root    string
@@ -1345,13 +1348,14 @@ func (o cloudDriveDehydrateOps) BackendList(ctx context.Context, dir string) ([]
 }
 
 // OpenGate — эксклюзивный oplock-хендл цели (cfapi.OpenDehydrateGate,
-// EXCLUSIVE|WRITE_ACCESS — design.md D2).
+// EXCLUSIVE|WRITE_ACCESS — design.md D2); путь цели сохраняется в гейте —
+// Snapshot читает состояние запросным хендлом по пути (design.md D1).
 func (o cloudDriveDehydrateOps) OpenGate(path string) (cfprovider.DehydrateGate, error) {
 	h, err := cfapi.OpenDehydrateGate(path)
 	if err != nil {
 		return nil, err
 	}
-	return &cloudDriveDehydrateGate{h: h}, nil
+	return &cloudDriveDehydrateGate{h: h, path: path}, nil
 }
 
 // Convert — CfConvertToPlaceholder по пути (isDir=false: каталоги отклонены
@@ -1361,13 +1365,21 @@ func (o cloudDriveDehydrateOps) Convert(path string, identity []byte, flags uint
 }
 
 // cloudDriveDehydrateGate — DehydrateGate над хендлом cfapi.OpenDehydrateGate
-// (design.md Integration Points): все чтения состояния, снятие pin и
-// обновление — на одном хендле, пока он держится (TOCTOU-защита design.md D2).
-type cloudDriveDehydrateGate struct{ h syscall.Handle }
+// (design.md D1/D2 change fix-cfapi-dehydrate-lazy-open): хендл гейта —
+// только для SetUnpinned, UpdateDehydrate и закрытия (kernel CloseHandle);
+// состояние цели Snapshot читает отдельным запросным хендлом по path, пока
+// держится oplock гейта (защита от гонки — эксклюзивный oplock, не хендл).
+type cloudDriveDehydrateGate struct {
+	h    syscall.Handle
+	path string
+}
 
-// Snapshot — STANDARD-запрос на хендле гейта (решающие значения).
+// Snapshot — STANDARD-запрос состояния цели запросным хендлом по пути
+// (режим placeholderQueryOpenMode — FILE_READ_ATTRIBUTES, полный совместный
+// доступ, без data-доступа и гидрационной семантики). «Не плейсхолдер»
+// приходит ошибкой ERROR_NOT_A_CLOUD_FILE — примитив отказывает unknown.
 func (g *cloudDriveDehydrateGate) Snapshot() (*cfapi.CFPlaceholderStandardInfo, error) {
-	return cfapi.PlaceholderStandardInfoByHandle(g.h)
+	return cfapi.PlaceholderStandardInfoByPath(g.path, false)
 }
 
 // SetUnpinned — CfSetPinState(UNPINNED) на хендле гейта (без рекурсии —

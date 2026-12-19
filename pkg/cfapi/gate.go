@@ -25,7 +25,13 @@
 // и предикат «цель занята другим хендлом» для HRESULT. Примитив дегидратации
 // (pkg/cfprovider/dehydrate.go) вызывает только эти обёртки —
 // CfDehydratePlaceholder/CfRevertPlaceholder/CfCreatePlaceholders/
-// CfHydratePlaceholder гейтом не используются (инвариант I4).
+// CfHydratePlaceholder гейтом не используются (инвариант I4). Хендл гейта
+// (change fix-cfapi-dehydrate-lazy-open, design.md D2) — только для
+// CfSetPinState, CfUpdatePlaceholder и закрытия kernel CloseHandle:
+// info-запросы состояния цели — запросным хендлом
+// (PlaceholderStandardInfoByPath); CfCloseHandle не используется
+// (стенд 19.12.2026: закрытие CfCloseHandle давало «monolith-вид» файла —
+// monolith FETCH и stall 120 с на первом открытии, 5/5).
 package cfapi
 
 import (
@@ -50,7 +56,11 @@ var (
 // переданном хендле (CfGetPlaceholderInfo, cfapi.h): OnDiskDataSize/
 // ValidatedDataSize — дегидратированность, ModifiedDataSize — грязные байты,
 // InSyncState/PinState — аттестация фильтра, хвост FileIdentity — inode
-// записи. Тело чтения буфера — одно на by-path/by-handle (design.md
+// записи. На хендле гейта дегидратации НЕ вызывается (change
+// fix-cfapi-dehydrate-lazy-open, design.md D1/D2: состояние цели под oplock
+// гейта читается запросным хендлом — PlaceholderStandardInfoByPath);
+// вызывается PlaceholderStandardInfoByPath и прочими state-запросами.
+// Тело чтения буфера — одно на by-path/by-handle (design.md
 // Integration Points: PlaceholderStandardInfoByPath делегирует сюда).
 func PlaceholderStandardInfoByHandle(h syscall.Handle) (*CFPlaceholderStandardInfo, error) {
 	// Запас после хвостового FileIdentity[1] (cfapi.h:1013-1014): у записей
@@ -74,6 +84,11 @@ func PlaceholderStandardInfoByHandle(h syscall.Handle) (*CFPlaceholderStandardIn
 // чужого процесса (бисекция E_HANDLE, design.md D2). Пока хендл держится,
 // конфликтующие открытия других процессов блокируются разрывом oplock —
 // значения, прочитанные Snapshot, действуют в момент UpdateDehydrate.
+// Хендл предназначен только для CfSetPinState, CfUpdatePlaceholder и
+// закрытия kernel CloseHandle; info-запросы — запросным хендлом
+// (PlaceholderStandardInfoByPath, change fix-cfapi-dehydrate-lazy-open
+// design.md D1/D2); CfCloseHandle не используется (стенд 19.12.2026:
+// monolith-вид файла 5/5).
 func OpenDehydrateGate(path string) (syscall.Handle, error) {
 	var h syscall.Handle
 	if err := CfOpenFileWithOplock(path, OpenFileFlagExclusive|OpenFileFlagWriteAccess, &h); err != nil {

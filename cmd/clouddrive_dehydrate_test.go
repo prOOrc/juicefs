@@ -27,9 +27,14 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/urfave/cli/v2"
+
+	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
 // TestClouddriveDehydrateRegistered — спека «dehydrate принимает META-URL и
@@ -75,5 +80,22 @@ func TestClouddriveDehydrateRegistered(t *testing.T) {
 	}
 	if !hasRecursive {
 		t.Fatal("parent clouddrive must carry --recursive for dehydrate")
+	}
+}
+
+// TestClouddriveDehydrateGateSnapshotUsesQueryHandle — спека «Состояние
+// читается запросным хендлом» (change fix-cfapi-dehydrate-lazy-open,
+// design.md D1/D2): Snapshot читает состояние цели ПО ПУТИ запросным
+// хендлом, а не на хендле гейта. Недействительный хендл гейта не должен
+// мешать чтению, а обычный файл (не плейсхолдер) отвечает определённым
+// ERROR_NOT_A_CLOUD_FILE: чтение на хендле гейта дало бы E_HANDLE.
+func TestClouddriveDehydrateGateSnapshotUsesQueryHandle(t *testing.T) {
+	plain := filepath.Join(t.TempDir(), "plain.bin")
+	if err := os.WriteFile(plain, []byte("data"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	gate := &cloudDriveDehydrateGate{h: syscall.InvalidHandle, path: plain}
+	if _, err := gate.Snapshot(); !cfapi.IsNotAPlaceholder(err) {
+		t.Fatalf("Snapshot по обычному файлу = %v, ожидается ERROR_NOT_A_CLOUD_FILE (запрос по пути цели, не по хендлу гейта)", err)
 	}
 }
