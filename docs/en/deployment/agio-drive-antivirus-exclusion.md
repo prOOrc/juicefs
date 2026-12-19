@@ -145,6 +145,20 @@ The exclusion is recommended for two reasons:
   `…-no-landing` ground requires a successful measurement in the second the
   event is recorded (the first failure — Debug line
   `av-stall: landing watch measure failed`).
+- A file deleted, moved or replaced by another entry while the engine hydrates
+  its whole-file requirement is not reported: before recording the event the
+  engine checks the path from the snapshot of the answered monolith and writes
+  a Debug line `av-stall: whole-file hydration failed, event suppressed` with
+  `reason=path-gone` or `reason=file-replaced`. When the check gives no
+  definite answer (access denied, a deletion still pending, a check that did
+  not finish within the 3 second limit of a placeholder state query), the
+  event is not recorded at once: the landing watch decides, and the engine
+  writes a Debug line `av-stall: whole-file hydration failed, event deferred`.
+  A landing watch whose path now holds a placeholder with another identity is
+  dropped without an event (Debug line
+  `av-stall: landing watch dropped, file replaced`). Landing measurements are
+  limited by the same 3 second limit: a measurement that did not finish counts
+  as a failed measurement (`av-stall: landing watch measure failed`).
 - On engine builds without whole-file hydration, a whole file read with a
   single streaming request is reported as `basis=…-no-landing` although no
   operation stalls.
