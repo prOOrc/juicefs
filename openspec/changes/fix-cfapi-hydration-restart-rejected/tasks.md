@@ -226,18 +226,22 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
 - [x] 4.3 `git diff 98a2cbce -- pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_lanes.go pkg/cfprovider/avstall.go "pkg/cfprovider/fetch_wholefile*.go" pkg/cfprovider/fetch_aggregator.go pkg/cfapi/` — пусто, КРОМЕ строк
       комментариев fetch_wholefile.go (задача 1.8, решение оркестратора по
       O3); код этих файлов не менялся.
-- [ ] 4.4 Сверить design.md (Architectural Context, Component Map, Testing)
+- [x] 4.4 Сверить design.md (Architectural Context, Component Map, Testing)
       с кодом после коммита 1; перенести результаты гейтов группы 5 в design.md
       «Stand Gates» и Open Questions O2.
-- [ ] 4.5 `openspec validate fix-cfapi-hydration-restart-rejected --strict` —
+      Результат (19.12): сверено по коммитам 2 (a947a154) и артефактов
+      (ea15b78e, влито 09192c8c): design.md — «Итерация 2 (стенд G-R6)»,
+      «Stand Gates» с результатами группы 5, Open Questions O2 и O5.
+- [x] 4.5 `openspec validate fix-cfapi-hydration-restart-rejected --strict` —
       без ошибок (основная сессия).
+      Результат (19.12 18:57, линия 929ac8c1): `valid`.
 
 ## Group 5. Стенд (Windows 26300) — гейты приёмки
 
 Замена бинарника и рестарт движка — только по объявлению. Условия, ожидания и
 общие критерии — design.md «Stand Gates». Все гейты — на сборке коммита 1.
 
-- [ ] 5.1 **G-R1** — повтор W2c: write-open холодного 64 МиБ. Ожидание:
+- [x] 5.1 **G-R1** — повтор W2c: write-open холодного 64 МиБ. Ожидание:
       `Flush` ≤ 40 с без ошибки платформы; `HYDRATE_SUMMARY … size=67108864
       ranges=6 … restarts=0 widening=na result=ok` (dur ≈ 11-15 с; было
       490291 мс); `FETCH_WHOLE_FILE … result=ok`; по файлу ни одного
@@ -245,26 +249,42 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `FETCH_RESTART_REJECTED`, `CANCEL_FETCH_DATA … class=timeout`,
       `FETCH_AV_STALL`, `fetch-first-byte` / `fetch-watchdog`; каждый
       `phase=started` закрыт `phase=completed … hresult=0x0`.
-- [ ] 5.2 **G-R2** — повтор W7c: sequential-scan mmap холодного 64 МиБ. Те же
+      PASS (сборка 6ac4a1ff): `HYDRATE_SUMMARY … ranges=6 dur=11946ms
+      jobs=6 restarts=0 widening=na result=ok`, `FETCH_WHOLE_FILE …
+      result=ok`; RESTART / REJECTED / timeout-отмен по файлу нет.
+- [x] 5.2 **G-R2** — повтор W7c: sequential-scan mmap холодного 64 МиБ. Те же
       критерии; dur ≈ 11-15 с (было 302762 мс); без ошибки 426.
-- [ ] 5.3 **G-R3** — развёртка write-open: 48, 96, 128, 160 МиБ. Те же
+      PASS (6ac4a1ff): `dur=10804ms … result=ok`, ошибки 426 нет.
+- [x] 5.3 **G-R3** — развёртка write-open: 48, 96, 128, 160 МиБ. Те же
       критерии для каждого размера; `T_max` — 30 / 60 / 80 / 100 с; 48 МиБ —
       поддиапазон ровно P (монолит 8388608).
-- [ ] 5.4 **G-R4** — контроли 16 и 256 МиБ (write-open): `ranges=1` / `ranges=6`,
+      PASS (6ac4a1ff): 48 / 96 / 128 / 160 МиБ — `dur=4528ms` / `12394ms`
+      / `22426ms` / `30095ms`, все `jobs=6 restarts=0 widening=na
+      result=ok`.
+- [x] 5.4 **G-R4** — контроли 16 и 256 МиБ (write-open): `ranges=1` / `ranges=6`,
       `restarts=0 widening=na result=ok`, время сопоставимо с контролем
       (1,5-2,8 с / 42-56 с).
+      PASS (6ac4a1ff): 16 МиБ `ranges=1 … result=ok`; 256 МиБ `ranges=6
+      dur=46680ms … result=ok`.
 - [ ] 5.5 **G-R5** — pin-driven session-on-the-fly (если воспроизводим):
       widening сохранён — `FETCH_RESTART … block=33554432`, терминалы
       `phase=restarted … hresult=0x0`, ни одного `FETCH_RESTART_REJECTED`.
       Появление отказа — первое живое свидетельство по O2: проверить ответ
       данными после отказа и записать в design.md.
-- [ ] 5.6 **G-R6** — pin-revalidate класса (если воспроизводим): запиненный
+- [x] 5.6 **G-R6** — pin-revalidate класса (если воспроизводим): запиненный
       64 МиБ с серверным обновлением → `REVALIDATE … step=hydrate-end` без
       `err=`, `HYDRATE_SUMMARY … ranges=6 restarts=0 widening=na result=ok`,
       ни `FETCH_RESTART`, ни `FETCH_RESTART_REJECTED`.
-- [ ] 5.7 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
+      FAIL на 6ac4a1ff (первая явная джоба создала сессию-на-лету →
+      `FETCH_RESTART` / `FETCH_RESTART_REJECTED`, файл гидрирован
+      страховкой D3) — закрыт итерацией 2; повтор на сборке линии 929ac8c1
+      — G-R7 PASS (задача 6.11).
+- [x] 5.7 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
       Gates»; при любом `FETCH_RESTART_REJECTED` на явных джобах — эскалация
       (значит, найден путь в widening, не закрытый D1/D2).
+      Результаты — в этом разделе и design.md «Stand Gates»; эскалация
+      состоялась: `FETCH_RESTART_REJECTED` на явных джобах (G-R6) →
+      решение D9, итерация 2 (группа 6).
 
 Результаты прогона 19.12 на сборке `6ac4a1ff` (коммит 1; по отчёту стенда,
 строки — `serve-int2d.log.err`, подробности — design.md «Stand Gates» и
@@ -300,7 +320,7 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
 отдельный коммит 2. Строки — по дереву `1fcac821`. D9a и D9b идут одним
 коммитом: guard создания без правки поиска оставляет пути П2/П3.
 
-- [ ] 6.1 `pkg/cfprovider/hydration.go` — `lookup` (:310-322) заменить
+- [x] 6.1 `pkg/cfprovider/hydration.go` — `lookup` (:310-322) заменить
       обёрткой над новым `lookupFor(fileKey, offset int64, explicit bool)
       *hydrationSession` `[НОВЫЙ]`: тело прежнего `lookup` с условием
       `offset >= s.start && offset < s.end && !(explicit && s.isOnTheFly())`;
@@ -311,14 +331,18 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       переписать: гашение widening перекрытых сессий-на-лету — правило для
       НЕявных мелких джоб файла на время явной гидратации (явные джобы после
       D9 сессий-на-лету не обслуживают). Проверка: BUILD, VET.
-- [ ] 6.2 `pkg/cfprovider/fetch_diagnostics.go` — `fetchExplicitOf(job
+      Результат: коммит 2 a947a154 (`pkg/cfprovider/hydration.go`:
+      `lookupFor`, обёртка `lookup`, `fetchSessionStateOf(…, explicit)`).
+- [x] 6.2 `pkg/cfprovider/fetch_diagnostics.go` — `fetchExplicitOf(job
       *cfapi.FetchDataJob) bool` `[НОВЫЙ]` после `fetchInitiatorOf`
       (:97-105), комментарий по эскизу; `logFetchJob` (:220) —
       `fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset,
       fetchExplicitOf(job))`; комментарий `session=` (:217-219) дополнить
       («сессия, обслуживающая джобу»). Вычисление флага в `fetchJobText`
       (:182-185) не трогать. Проверка: BUILD, VET.
-- [ ] 6.3 `pkg/cfprovider/fetch.go` — `serveFetchJob`: перед поиском сессии
+      Результат: a947a154 (`fetchExplicitOf`, `logFetchJob` передаёт род
+      джобы).
+- [x] 6.3 `pkg/cfprovider/fetch.go` — `serveFetchJob`: перед поиском сессии
       (:582) `explicit := fetchExplicitOf(job)` с комментарием «род джобы
       (итерация 2)»; `sess := p.hydration.lookupFor(job.FileKey,
       job.RequiredOffset, explicit)`; комментарий блока сессии (:571-581)
@@ -327,7 +351,9 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `|| fetchExplicitOf(job)` с комментарием строки («до любого I/O»);
       комментарий функции (:903-916) дописать. Условие создания (:600-602) не
       менять — для явной джобы вызов вернёт nil. Проверка: BUILD, VET, TEST.
-- [ ] 6.4 `pkg/cfprovider/fetch_restart_rejected_test.go` (тот же файл,
+      Результат: a947a154 (`serveFetchJob`, `sessionOnTheFly` — guard для
+      явной джобы до любого I/O).
+- [x] 6.4 `pkg/cfprovider/fetch_restart_rejected_test.go` (тот же файл,
       `// mutate_test_job_number: 65`):
       `TestFetchExplicitJobDoesNotCreateOnTheFlySession` — форма G-R6:
       `p.ownConnKey = cfapi.ConnectionKey{Internal: 1}`, файл 64 МиБ запинен
@@ -346,7 +372,10 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `hook.count("FETCH_WHOLE_FILE")` — все 0; `standardOfCallsSnapshot`
       = 0; `hydrateDone=1`, `hydrateFailed=0`, `bufs.Busy()==0`. Проверка:
       DET, RACE.
-- [ ] 6.5 Тот же файл: `TestFetchExplicitJobSkipsOnTheFlySession` — файл 64
+      Результат: a947a154,
+      `TestFetchExplicitJobDoesNotCreateOnTheFlySession` — DET, RACE
+      зелёные.
+- [x] 6.5 Тот же файл: `TestFetchExplicitJobSkipsOnTheFlySession` — файл 64
       МиБ запинен, `otf := p.hydration.addOnTheFly(fileKey, 0, 64<<20,
       hydrationBlock)`. Явная джоба `[0, 8388608)`: `restartCalls` пуст; один
       SUCCESS `[0, 8388608)` с данными; `otf.summaryState()` = `(0, 0, "on")`;
@@ -357,7 +386,9 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `session=on explicit=0 … phase=restarted`; `otf.summaryState()` =
       `(1, 1, "on")`; `waitFor(… onTheFlyToken == 1)`;
       `standardOfCallsSnapshot` = 1. Проверка: DET, RACE.
-- [ ] 6.6 Тот же файл: `TestFetchExplicitJobMixedCountsOnExplicitSession` —
+      Результат: a947a154, `TestFetchExplicitJobSkipsOnTheFlySession` —
+      DET, RACE зелёные.
+- [x] 6.6 Тот же файл: `TestFetchExplicitJobMixedCountsOnExplicitSession` —
       файл 64 МиБ запинен; `otf := p.hydration.addOnTheFly(fileKey, 0, 64<<20,
       hydrationBlock)`, затем `exp := p.hydration.add(fileKey, 0, 64<<20,
       hydrationBlock)`. Явная джоба `[0, 8388608)`: `restartCalls` пуст; один
@@ -368,7 +399,10 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       SUCCESS `[8388608, 8392704)` с данными, `restartCalls` по-прежнему
       пуст; `otf.summaryState()` = `(1, 0, "off")`, `exp.summaryState()` =
       `(1, 0, "na")`; `waitFor(… onTheFlyToken == 1)`. Проверка: DET, RACE.
-- [ ] 6.7 Тот же файл: `TestFetchSessionStateOfExplicitJob` — чистый реестр:
+      Результат: a947a154,
+      `TestFetchExplicitJobMixedCountsOnExplicitSession` — DET, RACE
+      зелёные.
+- [x] 6.7 Тот же файл: `TestFetchSessionStateOfExplicitJob` — чистый реестр:
       только `addOnTheFly(8509, 0, 4<<20, hydrationBlock)` →
       `fetchSessionStateOf(reg, 8509, 0, false)` = `on`, `(…, true)` = `off`;
       после `add(8509, 0, 4<<20, hydrationBlock)` — `on` / `on`, при этом
@@ -377,7 +411,9 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       (ключ 8510) — `on` / `on`; `fetchSessionStateOf(nil, 1, 0, true)` и
       `(reg, 0, 0, true)` = `na`, `lookupFor(nil, 1, 0, true)` = nil.
       Добавляется вместе с задачами 6.1–6.3 (новая сигнатура). Проверка: DET.
-- [ ] 6.8 Правка `TestFetchExplicitSessionDisablesOnTheFlyWidening`
+      Результат: a947a154, `TestFetchSessionStateOfExplicitJob` — DET
+      зелёный.
+- [x] 6.8 Правка `TestFetchExplicitSessionDisablesOnTheFlyWidening`
       (:223-264): джоба на пути сессии-на-лету — НЕявная (`widenJob(6502,
       fileKey, 0, 11182080)` вместо `explicitJob`); комментарий теста
       (:218-222) и комментарий перед джобой (:244-245) переписать: D2 — для
@@ -385,14 +421,22 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       (покрыто 6.6). Проверки (0 RESTART, две порции `[0, P)` и
       `[P, 11182080)` с данными, `waitFor(… onTheFlyToken == 1)`) без
       изменений. Проверка: DET, RACE.
-- [ ] 6.9 Красный-до/зелёный-после: на дереве `1fcac821` с задачами 6.4–6.6
+      Результат: a947a154,
+      `TestFetchExplicitSessionDisablesOnTheFlyWidening` переведён на
+      неявную джобу — DET, RACE зелёные.
+- [x] 6.9 Красный-до/зелёный-после: на дереве `1fcac821` с задачами 6.4–6.6
       (без 6.7 — не компилируется до правки сигнатуры) DET — красные: 6.4
       («sessionOnTheFly создал сессию для явной джобы»), 6.5 («RESTART'ов =
       1, ожидается 0»), 6.6 («jobs сессии osStore.Hydrate = 0, ожидается 1»);
       после 6.1–6.3 и до 6.8 — `TestFetchExplicitSessionDisablesOnTheFlyWidening`
       красный («условие не выполнено за 3 c»: явная джоба больше не запускает
       pin-наблюдателя); после 6.7–6.8 — DET, RACE, TEST зелёные.
-- [ ] 6.10 Сверка: `grep -n "\.lookup(" pkg/cfprovider/*.go` — только
+      Результат (a947a154): красный-до на `1fcac821` — «sessionOnTheFly
+      создал сессию для явной джобы», «RESTART'ов = 1, ожидается 0», «jobs
+      сессии osStore.Hydrate = 0, ожидается 1»; после 6.1–6.3 красный
+      «условие не выполнено за 3 c» у переведённого теста; после 6.7–6.8 —
+      DET (96 тестов), RACE, TEST зелёные.
+- [x] 6.10 Сверка: `grep -n "\.lookup(" pkg/cfprovider/*.go` — только
       `fetch_onthefly_test.go`, `hydrate_explicit_test.go` и тест 6.7
       (`fetch_restart_rejected_test.go`: обёртка сверена с `lookupFor`; в
       не-тестовом коде вызовов `lookup` нет); `grep -n "lookupFor(" pkg/cfprovider/*.go`
@@ -403,7 +447,14 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `fetch_diagnostics.go`, `fetch_restart_rejected_test.go`;
       `git diff 1fcac821 -- pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_lanes.go pkg/cfprovider/avstall.go "pkg/cfprovider/fetch_wholefile*.go" pkg/cfprovider/fetch_aggregator.go pkg/cfapi/`
       — пусто.
-- [ ] 6.11 **G-R7** — повтор pinmix на сборке коммита 2: запиненный
+      Результат (19.12 19:00, сверен по линии): `.lookup(` — только
+      `fetch_onthefly_test.go`, `hydrate_explicit_test.go` и тест 6.7, в
+      не-тестовом коде вызовов нет; `lookupFor(` — обёртка `lookup`,
+      `fetchSessionStateOf`, `serveFetchJob`, тест 6.7; `git diff 1fcac821
+      a947a154 --stat -- pkg/ cmd/` — только `hydration.go`, `fetch.go`,
+      `fetch_diagnostics.go`, `fetch_restart_rejected_test.go`; прочие
+      файлы — пусто.
+- [x] 6.11 **G-R7** — повтор pinmix на сборке коммита 2: запиненный
       дегидрированный файл 64 МиБ → `clouddrive hydrate`. Критерии: CLI
       `state=ok`, время ≤ 40 с (19.12 — ~9,3 с); по файлу нет записей
       `on-the-fly hydration session`, `on-the-fly pin-probe`, `FETCH_RESTART`,
@@ -411,6 +462,13 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `widening disabled`; каждая явная джоба — `FETCH_JOB … session=off
       explicit=1 … phase=completed … hresult=0x0`; `CANCEL_FETCH_DATA …
       class=timeout` нет.
+      PASS (сборка линии 929ac8c1, 19.12 18:25,
+      `gates/int2c-int2e-pinmix-182549.log`): CLI `state=ok` за 8,78 с (≤
+      40); 9 явных джоб — `session=off explicit=1 … phase=completed
+      status=0x0 hresult=0x0` (9/9); записей `on-the-fly hydration
+      session`, `on-the-fly pin-probe`, `FETCH_RESTART`,
+      `FETCH_RESTART_REJECTED`, `phase=restarted`, `widening disabled`,
+      `CANCEL_FETCH_DATA … class=timeout` — 0.
 - [ ] 6.12 **G-R8** — pinotf: одиночный pin дегидрированного файла движковым
       CLI `clouddrive pin`, без `hydrate`. Обязательно записать в протокол
       `flags=` и `len=` платформенных джоб pin-гидрации и исход каждой.
@@ -424,16 +482,23 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       explicit=1 … phase=completed … hresult=0x0`; новых `FETCH_RESTART` /
       `FETCH_RESTART_REJECTED` / `widening disabled` от явных джоб нет;
       последующая неявная мелкая джоба файла расширяется, как в G-R8.
-- [ ] 6.14 **G-R10** — дым без регрессии коммита 1: W2c (write-open 64 МиБ)
+- [x] 6.14 **G-R10** — дым без регрессии коммита 1: W2c (write-open 64 МиБ)
       и W7c (mmap 64 МиБ) — явные джобы `session=on explicit=1
       phase=completed`, `HYDRATE_SUMMARY … ranges=6 restarts=0 widening=na
       result=ok`, `dur` ≈ 11-12 с.
+      PASS (сборка линии 929ac8c1, 19.12 18:34,
+      `gates/int2c-int2e-gr10-183421.log`): W2c — Flush 22,999 с,
+      `HYDRATE_SUMMARY … size=67108864 ranges=6 dur=14030ms jobs=6
+      restarts=0 widening=na result=ok`, 6 явных джоб `session=on
+      explicit=1 phase=completed`; W7c — map 24,081 с, `dur=13524ms …
+      result=ok`, те же 6 джоб. По всему логу сессии `FETCH_RESTART` — 0.
 - [ ] 6.15 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
       Gates (итерация 2)»; исход G-R8 — в Open Questions O5. При любом
       `FETCH_RESTART` или `FETCH_RESTART_REJECTED` на явной джобе —
       эскалация.
-- [ ] 6.16 `openspec validate fix-cfapi-hydration-restart-rejected --strict` —
+- [x] 6.16 `openspec validate fix-cfapi-hydration-restart-rejected --strict` —
       без ошибок (основная сессия).
+      Результат (19.12 18:57, линия 929ac8c1): `valid`.
 
 ## Definition of Done
 
@@ -454,14 +519,24 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
 - [x] Задачи 4.1–4.3 (сверка диффа) выполнены.
 - [x] Новый тестовый файл содержит лицензионный заголовок, `//go:build windows`
       и `// mutate_test_job_number: 65`.
-- [ ] Стенд-гейты G-R1 … G-R4 пройдены; G-R5/G-R6 — пройдены либо отмечены
+- [x] Стенд-гейты G-R1 … G-R4 пройдены; G-R5/G-R6 — пройдены либо отмечены
       «не воспроизводим на стенде» с причиной (G-R6 закрыт итерацией 2 —
       повтор G-R7).
-- [ ] Итерация 2 (коммит 2): BUILD, VET, TEST, DET, RACE (с оговоркой выше),
+  Результат (19.12): G-R1–G-R4 — PASS (6ac4a1ff); G-R5 — «не воспроизводим
+  на стенде»: pin через CLI не запускал платформенную pin-гидрацию
+  (FETCH_DATA по файлу нет ни за 3 с на 6ac4a1ff, ни за 300 с ожидания в
+  прогоне pinotf на 6ac4a1ff); G-R6 — закрыт итерацией 2, повтор G-R7 —
+  PASS (929ac8c1). Итог G-R8/G-R9 на сборке с итерацией 5 — задачи 6.12,
+  6.13.
+- [x] Итерация 2 (коммит 2): BUILD, VET, TEST, DET, RACE (с оговоркой выше),
       LINT зелёные на сборке коммита 2; красный-до зафиксирован по задаче 6.9.
+  Результат (a947a154): BUILD, VET, TEST (pkg/cfapi, pkg/cfprovider), DET
+  (96 тестов), RACE (`-race -gcflags=all=-d=checkptr=0`), golangci-lint
+  `--new-from-rev=1fcac821` (0 issues), gofmt — зелёные; ревью APPROVED.
 - [ ] Итерация 2: ни одного `FETCH_RESTART` / `FETCH_RESTART_REJECTED` на
       явных джобах в логах гейтов G-R7 … G-R10; сессии-на-лету для CLI-гидрации
       не создаются (G-R7 — PASS); G-R8/G-R9 пройдены либо «не воспроизводим на
       стенде» с причиной.
-- [ ] Итерация 2: задача 6.10 (сверка диффа) выполнена.
-- [ ] `openspec validate fix-cfapi-hydration-restart-rejected --strict` — без ошибок.
+- [x] Итерация 2: задача 6.10 (сверка диффа) выполнена.
+- [x] `openspec validate fix-cfapi-hydration-restart-rejected --strict` — без ошибок.
+  Результат (19.12 18:57, линия 929ac8c1): `valid`.
