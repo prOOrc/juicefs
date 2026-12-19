@@ -1,7 +1,8 @@
 # Tasks: fix-cfapi-hydration-restart-rejected
 
 Обозначения: `[НОВЫЙ]` — файл, тип или функция, которых в репозитории нет.
-Строки — по дереву `98a2cbce`. Новый `.go`-файл начинается лицензионным
+Строки — по дереву `98a2cbce` (группы 1–5) и `1fcac821` (группа 6 — итерация
+2). Новый `.go`-файл начинается лицензионным
 заголовком Apache 2.0 (как pkg/cfprovider/dehydrate.go:1-18) и строками
 `//go:build windows` / `// +build windows`; в новом тестовом файле — комментарий
 `// mutate_test_job_number: 65` (занятые значения — grep-ом по
@@ -14,9 +15,13 @@
 `pkg/cfprovider/fetch_diagnostics.go` — задача 1.5; `pkg/cfprovider/fetch.go`
 — задача 1.6; `pkg/cfprovider/placeholders_test.go` — задача 1.7;
 `pkg/cfprovider/fetch_restart_rejected_test.go` — группа 2; правки
-существующих тестов — группа 3. Файлы `fetch_run.go`, `fetch_lanes.go`,
-`avstall.go`, `fetch_wholefile*.go`, `fetch_aggregator.go`, `pkg/cfapi` не
-правятся.
+существующих тестов — группа 3. Итерация 2 (стенд G-R6) — отдельный КОМИТ 2
+(группа 6), откатывается revert'ом независимо от коммита 1 (design.md
+«Rollback»); владение: `pkg/cfprovider/hydration.go` — задача 6.1,
+`pkg/cfprovider/fetch_diagnostics.go` — 6.2, `pkg/cfprovider/fetch.go` — 6.3,
+`pkg/cfprovider/fetch_restart_rejected_test.go` — 6.4–6.9. Файлы
+`fetch_run.go`, `fetch_lanes.go`, `avstall.go`, `fetch_wholefile*.go`,
+`fetch_aggregator.go`, `pkg/cfapi` не правятся.
 
 Команды проверки (общие):
 
@@ -24,8 +29,8 @@
 BUILD : CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .
 VET   : go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 TEST  : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
-DET   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'FetchWiden|FetchOnTheFly|FetchRestart|Hydrat|SessionDelivery|FetchBroken|FetchOutcome|WholeFile|FetchAggResetOnSession' -count=1 ./pkg/cfprovider/
-RACE  : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -race -run 'FetchRestartRejected|FetchExplicitSession|HydrationSessionWidening|FetchOnTheFly|FetchWiden' -count=1 ./pkg/cfprovider/
+DET   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'FetchWiden|FetchOnTheFly|FetchRestart|FetchExplicit|FetchSessionStateOf|Hydrat|SessionDelivery|FetchBroken|FetchOutcome|WholeFile|FetchAggResetOnSessionRemove' -count=1 ./pkg/cfprovider/
+RACE  : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -race -run 'FetchRestartRejected|FetchExplicitSession|FetchExplicitJob|FetchSessionStateOf|HydrationSessionWidening|FetchOnTheFly|FetchWiden' -count=1 ./pkg/cfprovider/
 LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база change> ./pkg/cfprovider/...
 ```
 
@@ -261,6 +266,175 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       Gates»; при любом `FETCH_RESTART_REJECTED` на явных джобах — эскалация
       (значит, найден путь в widening, не закрытый D1/D2).
 
+Результаты прогона 19.12 на сборке `6ac4a1ff` (коммит 1; по отчёту стенда,
+строки — `serve-int2d.log.err`, подробности — design.md «Stand Gates» и
+«Итерация 2 (стенд G-R6)»):
+
+- 5.1 G-R1 — PASS: `HYDRATE_SUMMARY … ranges=6 dur=11946ms jobs=6 restarts=0
+  widening=na result=ok` (:6090), `FETCH_WHOLE_FILE … result=ok` (:6091).
+- 5.2 G-R2 — PASS: `dur=10804ms … result=ok` (:7996).
+- 5.3 G-R3 — PASS: 48 / 96 / 128 / 160 МиБ — `dur=4528ms` / `12394ms` /
+  `22426ms` / `30095ms`, все `jobs=6 restarts=0 widening=na result=ok`
+  (:6361, :6702, :7129, :7639).
+- 5.4 G-R4 — PASS: 16 МиБ `ranges=1 … result=ok` (:11204); 256 МиБ `ranges=6
+  dur=46680ms … result=ok` (:12626).
+- 5.5 G-R5 — не воспроизводим: pin через CLI приложения не дал
+  платформенных FETCH_DATA за 3 с (:11741-11747).
+- 5.6 G-R6 — FAIL: стенд исполнил смешанный случай pinmix (pin +
+  `clouddrive hydrate`); первая явная джоба создала сессию-на-лету
+  (:11751) и получила `FETCH_RESTART` (:11753) / `FETCH_RESTART_REJECTED`
+  (:11755); файл гидрирован страховкой D3. Закрыт итерацией 2 (группа 6),
+  повтор — задачи 6.11–6.13.
+- 5.7 — эскалация состоялась: решение D9 — design.md «Итерация 2 (стенд
+  G-R6)».
+- Прочие FAIL отчёта (сетевые пороги W9-256, W8s1, W3; W5k-1) — вне change,
+  факты в design.md «Наблюдения стенда».
+
+Отметки `[x]` в этом разделе — за основной сессией.
+
+## Group 6. Итерация 2 — явные джобы вне widening (стенд G-R6)
+
+Основание — design.md «Итерация 2 (стенд G-R6)»: факты F9–F13, решение D9
+(D9a — `sessionOnTheFly` → nil для явной джобы; D9b — `lookupFor` пропускает
+сессии-на-лету для явной джобы; D9c — `session=` по тому же правилу), D10 —
+отдельный коммит 2. Строки — по дереву `1fcac821`. D9a и D9b идут одним
+коммитом: guard создания без правки поиска оставляет пути П2/П3.
+
+- [ ] 6.1 `pkg/cfprovider/hydration.go` — `lookup` (:310-322) заменить
+      обёрткой над новым `lookupFor(fileKey, offset int64, explicit bool)
+      *hydrationSession` `[НОВЫЙ]`: тело прежнего `lookup` с условием
+      `offset >= s.start && offset < s.end && !(explicit && s.isOnTheFly())`;
+      комментарии — по эскизу design.md (род джобы; порядок блокировок mu
+      реестра → mu сессии, как в `add`). `fetchSessionStateOf` (:357-368):
+      параметр `explicit bool`, внутри `reg.lookupFor(fileKey, offset,
+      explicit)`; комментарий дополнить. Комментарий `add` (:241-245)
+      переписать: гашение widening перекрытых сессий-на-лету — правило для
+      НЕявных мелких джоб файла на время явной гидратации (явные джобы после
+      D9 сессий-на-лету не обслуживают). Проверка: BUILD, VET.
+- [ ] 6.2 `pkg/cfprovider/fetch_diagnostics.go` — `fetchExplicitOf(job
+      *cfapi.FetchDataJob) bool` `[НОВЫЙ]` после `fetchInitiatorOf`
+      (:97-105), комментарий по эскизу; `logFetchJob` (:220) —
+      `fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset,
+      fetchExplicitOf(job))`; комментарий `session=` (:217-219) дополнить
+      («сессия, обслуживающая джобу»). Вычисление флага в `fetchJobText`
+      (:182-185) не трогать. Проверка: BUILD, VET.
+- [ ] 6.3 `pkg/cfprovider/fetch.go` — `serveFetchJob`: перед поиском сессии
+      (:582) `explicit := fetchExplicitOf(job)` с комментарием «род джобы
+      (итерация 2)»; `sess := p.hydration.lookupFor(job.FileKey,
+      job.RequiredOffset, explicit)`; комментарий блока сессии (:571-581)
+      дополнить: явная джоба сессию-на-лету не создаёт и сессией-на-лету не
+      обслуживается. `sessionOnTheFly` (:917-920): в первое условие добавить
+      `|| fetchExplicitOf(job)` с комментарием строки («до любого I/O»);
+      комментарий функции (:903-916) дописать. Условие создания (:600-602) не
+      менять — для явной джобы вызов вернёт nil. Проверка: BUILD, VET, TEST.
+- [ ] 6.4 `pkg/cfprovider/fetch_restart_rejected_test.go` (тот же файл,
+      `// mutate_test_job_number: 65`):
+      `TestFetchExplicitJobDoesNotCreateOnTheFlySession` — форма G-R6:
+      `p.ownConnKey = cfapi.ConnectionKey{Internal: 1}`, файл 64 МиБ запинен
+      (`onTheFlyFile(…, 6508, "no-otf.bin", 64<<20, cfapi.PinStatePinned)`),
+      реестр пуст, `captureOnTheFlyLog`. Прямая проверка:
+      `p.sessionOnTheFly(explicitJob(6508, 8508, 0, 8388608))` = nil,
+      `registrySessionCount(p.hydration, fileKey)` = 0,
+      `standardOfCallsSnapshot(store)` = 0. Затем `handleFetchData` той же
+      джобы (`Path` = локальный путь): `restartCalls` пуст; `transferCalls` —
+      ровно один SUCCESS `[0, 8388608)` с данными backend; `handleFetchData`
+      = nil; `fetchLines(hook, "FETCH_JOB", "session=off", "explicit=1",
+      "phase=completed", "status=0x0", "respLen=8388608", "hresult=0x0")` — 1;
+      `fetchLines(hook, "phase=restarted")`, `hook.count("on-the-fly
+      hydration session")`, `hook.count("FETCH_RESTART fileID=")`,
+      `hook.countWarn("FETCH_RESTART_REJECTED")`, `hook.count(onTheFlyToken)`,
+      `hook.count("FETCH_WHOLE_FILE")` — все 0; `standardOfCallsSnapshot`
+      = 0; `hydrateDone=1`, `hydrateFailed=0`, `bufs.Busy()==0`. Проверка:
+      DET, RACE.
+- [ ] 6.5 Тот же файл: `TestFetchExplicitJobSkipsOnTheFlySession` — файл 64
+      МиБ запинен, `otf := p.hydration.addOnTheFly(fileKey, 0, 64<<20,
+      hydrationBlock)`. Явная джоба `[0, 8388608)`: `restartCalls` пуст; один
+      SUCCESS `[0, 8388608)` с данными; `otf.summaryState()` = `(0, 0, "on")`;
+      терминал `session=off explicit=1 phase=completed … hresult=0x0`;
+      `hook.count(onTheFlyToken)` = 0; `standardOfCallsSnapshot` = 0. Затем
+      НЕявная `widenJob(6509, fileKey, 8388608, 4096)` (`Path` = локальный
+      путь): `restartCalls` — ровно один (flags NONE); терминал
+      `session=on explicit=0 … phase=restarted`; `otf.summaryState()` =
+      `(1, 1, "on")`; `waitFor(… onTheFlyToken == 1)`;
+      `standardOfCallsSnapshot` = 1. Проверка: DET, RACE.
+- [ ] 6.6 Тот же файл: `TestFetchExplicitJobMixedCountsOnExplicitSession` —
+      файл 64 МиБ запинен; `otf := p.hydration.addOnTheFly(fileKey, 0, 64<<20,
+      hydrationBlock)`, затем `exp := p.hydration.add(fileKey, 0, 64<<20,
+      hydrationBlock)`. Явная джоба `[0, 8388608)`: `restartCalls` пуст; один
+      SUCCESS `[0, 8388608)`; `exp.summaryState()` = `(1, 0, "na")`,
+      `otf.summaryState()` = `(0, 0, "off")`; терминал `session=on
+      explicit=1 phase=completed … hresult=0x0`; `hook.count(onTheFlyToken)`
+      = 0. Затем неявная `widenJob(6510, fileKey, 8388608, 4096)`: один
+      SUCCESS `[8388608, 8392704)` с данными, `restartCalls` по-прежнему
+      пуст; `otf.summaryState()` = `(1, 0, "off")`, `exp.summaryState()` =
+      `(1, 0, "na")`; `waitFor(… onTheFlyToken == 1)`. Проверка: DET, RACE.
+- [ ] 6.7 Тот же файл: `TestFetchSessionStateOfExplicitJob` — чистый реестр:
+      только `addOnTheFly(8509, 0, 4<<20, hydrationBlock)` →
+      `fetchSessionStateOf(reg, 8509, 0, false)` = `on`, `(…, true)` = `off`;
+      после `add(8509, 0, 4<<20, hydrationBlock)` — `on` / `on`, при этом
+      `lookupFor(8509, 0, true)` возвращает сессию `add`, `lookupFor(8509, 0,
+      false)` и `lookup(8509, 0)` — сессию-на-лету; реестр только с сессией `add`
+      (ключ 8510) — `on` / `on`; `fetchSessionStateOf(nil, 1, 0, true)` и
+      `(reg, 0, 0, true)` = `na`, `lookupFor(nil, 1, 0, true)` = nil.
+      Добавляется вместе с задачами 6.1–6.3 (новая сигнатура). Проверка: DET.
+- [ ] 6.8 Правка `TestFetchExplicitSessionDisablesOnTheFlyWidening`
+      (:223-264): джоба на пути сессии-на-лету — НЕявная (`widenJob(6502,
+      fileKey, 0, 11182080)` вместо `explicitJob`); комментарий теста
+      (:218-222) и комментарий перед джобой (:244-245) переписать: D2 — для
+      неявных джоб, явная джоба обслуживается сессией `osStore.Hydrate`
+      (покрыто 6.6). Проверки (0 RESTART, две порции `[0, P)` и
+      `[P, 11182080)` с данными, `waitFor(… onTheFlyToken == 1)`) без
+      изменений. Проверка: DET, RACE.
+- [ ] 6.9 Красный-до/зелёный-после: на дереве `1fcac821` с задачами 6.4–6.6
+      (без 6.7 — не компилируется до правки сигнатуры) DET — красные: 6.4
+      («sessionOnTheFly создал сессию для явной джобы»), 6.5 («RESTART'ов =
+      1, ожидается 0»), 6.6 («jobs сессии osStore.Hydrate = 0, ожидается 1»);
+      после 6.1–6.3 и до 6.8 — `TestFetchExplicitSessionDisablesOnTheFlyWidening`
+      красный («условие не выполнено за 3 c»: явная джоба больше не запускает
+      pin-наблюдателя); после 6.7–6.8 — DET, RACE, TEST зелёные.
+- [ ] 6.10 Сверка: `grep -n "\.lookup(" pkg/cfprovider/*.go` — только
+      `fetch_onthefly_test.go`, `hydrate_explicit_test.go` и тест 6.7
+      (`fetch_restart_rejected_test.go`: обёртка сверена с `lookupFor`; в
+      не-тестовом коде вызовов `lookup` нет); `grep -n "lookupFor(" pkg/cfprovider/*.go`
+      — `lookup` (обёртка), `fetchSessionStateOf`, `serveFetchJob`, тест 6.7;
+      `grep -n "fetchSessionStateOf(" pkg/cfprovider/*.go` — определение и
+      `fetch_diagnostics.go`; `git diff 1fcac821 --stat -- pkg/ cmd/` —
+      изменены только `pkg/cfprovider/hydration.go`, `fetch.go`,
+      `fetch_diagnostics.go`, `fetch_restart_rejected_test.go`;
+      `git diff 1fcac821 -- pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_lanes.go pkg/cfprovider/avstall.go "pkg/cfprovider/fetch_wholefile*.go" pkg/cfprovider/fetch_aggregator.go pkg/cfapi/`
+      — пусто.
+- [ ] 6.11 **G-R7** — повтор pinmix на сборке коммита 2: запиненный
+      дегидрированный файл 64 МиБ → `clouddrive hydrate`. Критерии: CLI
+      `state=ok`, время ≤ 40 с (19.12 — ~9,3 с); по файлу нет записей
+      `on-the-fly hydration session`, `on-the-fly pin-probe`, `FETCH_RESTART`,
+      `FETCH_RESTART_REJECTED`, `fetch-phase=restart`, `phase=restarted`,
+      `widening disabled`; каждая явная джоба — `FETCH_JOB … session=off
+      explicit=1 … phase=completed … hresult=0x0`; `CANCEL_FETCH_DATA …
+      class=timeout` нет.
+- [ ] 6.12 **G-R8** — pinotf: одиночный pin дегидрированного файла движковым
+      CLI `clouddrive pin`, без `hydrate`. Обязательно записать в протокол
+      `flags=` и `len=` платформенных джоб pin-гидрации и исход каждой.
+      Джобы явные — критерий G-R7; неявные — `FETCH_RESTART` закрыт терминалом
+      `phase=restarted … hresult=0x0` либо `FETCH_RESTART_REJECTED` +
+      `phase=completed … hresult=0x0`; файл гидрирован; `CANCEL_FETCH_DATA …
+      class=timeout` и `FETCH_AV_STALL` нет. Не воспроизводится — отметить с
+      причиной.
+- [ ] 6.13 **G-R9** — pinmix-live: на запиненном файле с живой сессией-на-лету
+      (сразу после G-R8) — `clouddrive hydrate`: явные джобы `session=off
+      explicit=1 … phase=completed … hresult=0x0`; новых `FETCH_RESTART` /
+      `FETCH_RESTART_REJECTED` / `widening disabled` от явных джоб нет;
+      последующая неявная мелкая джоба файла расширяется, как в G-R8.
+- [ ] 6.14 **G-R10** — дым без регрессии коммита 1: W2c (write-open 64 МиБ)
+      и W7c (mmap 64 МиБ) — явные джобы `session=on explicit=1
+      phase=completed`, `HYDRATE_SUMMARY … ranges=6 restarts=0 widening=na
+      result=ok`, `dur` ≈ 11-12 с.
+- [ ] 6.15 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
+      Gates (итерация 2)»; исход G-R8 — в Open Questions O5. При любом
+      `FETCH_RESTART` или `FETCH_RESTART_REJECTED` на явной джобе —
+      эскалация.
+- [ ] 6.16 `openspec validate fix-cfapi-hydration-restart-rejected --strict` —
+      без ошибок (основная сессия).
+
 ## Definition of Done
 
 - [x] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
@@ -281,5 +455,13 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
 - [x] Новый тестовый файл содержит лицензионный заголовок, `//go:build windows`
       и `// mutate_test_job_number: 65`.
 - [ ] Стенд-гейты G-R1 … G-R4 пройдены; G-R5/G-R6 — пройдены либо отмечены
-      «не воспроизводим на стенде» с причиной.
+      «не воспроизводим на стенде» с причиной (G-R6 закрыт итерацией 2 —
+      повтор G-R7).
+- [ ] Итерация 2 (коммит 2): BUILD, VET, TEST, DET, RACE (с оговоркой выше),
+      LINT зелёные на сборке коммита 2; красный-до зафиксирован по задаче 6.9.
+- [ ] Итерация 2: ни одного `FETCH_RESTART` / `FETCH_RESTART_REJECTED` на
+      явных джобах в логах гейтов G-R7 … G-R10; сессии-на-лету для CLI-гидрации
+      не создаются (G-R7 — PASS); G-R8/G-R9 пройдены либо «не воспроизводим на
+      стенде» с причиной.
+- [ ] Итерация 2: задача 6.10 (сверка диффа) выполнена.
 - [ ] `openspec validate fix-cfapi-hydration-restart-rejected --strict` — без ошибок.
