@@ -248,7 +248,7 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
 - [x] 9.6 Сверить design.md с кодом итерации 2: Architectural Context (строки
   avstall.go), Component Map, Stand Gates S1 (новое `remedy=`). Проверка:
   чтение.
-- [ ] 9.7 **S10 — детектор фиксирует stall без второй джобы** (Verified-by
+- [x] 9.7 **S10 — детектор фиксирует stall без второй джобы** (Verified-by
   сценария «Стенд без антивируса»; редакция итерации 3 — парная редакция
   провалена 0/5 2026-12-19, design.md «Итерация 3», «Факты»). Defender
   исключён; движок — ТЕСТ-СБОРКА линии с тегом `nowholefile` (BUILD-T,
@@ -268,6 +268,17 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   потребителя длится 60–121 с и завершается ошибкой (V2 отключён — не
   лечится). Отдельная проверка тега: сборка без тега (BUILD) на том же
   сценарии — `FETCH_AV_STALL` нет, `FETCH_WHOLE_FILE … result=ok`.
+      Выполнен 2026-12-19 16:53–16:55 (gates/int2c-int2cn-s10-165328.log): СВЕЖИЙ serve
+      тест-сборки `1.5.0+20261219.6ac4a1ff-nowholefile` (sha256 66c70e8e…), Defender исключён,
+      счётчик с нуля — PASS=5 FAIL=0: Warn `FETCH_AV_STALL … basis=whole-file-fetch-answered-
+      no-landing timeout_off=-1 timeout_len=-1 on_disk=0 elapsed=30s events=1 files=1`, маркер
+      `[progress] av-stall: events=1 files=1`, `status` → `events=1 files=1`, remedy называет
+      гидратацию движком и исключение корня; потребитель: seq-mmap холодных 16 МиБ — map 426
+      через 120,5 с; признак тест-сборки `result=drop reason=disabled-by-build-tag`. Ранее тот же
+      прогон 15:53 (98a2cbce-nowholefile) дал 3/2 — два FAIL были устаревшими текстовыми
+      ожиданиями гейта (основы итерации 2; удвоение слэшей пути) — исправлены в
+      gates-avstall2.ps1. Прогон 15:42 на НЕсвежем serve (события копились с 15:40) — 0/5:
+      артефакт дедупа 10 мин, в доказательства не идёт.
 - [ ] 9.8 **S11 — нет ложных событий при рабочей гидратации** (финальная
   сборка линии с V2, без тега; после задач 10.1–10.8): правка холодного 4
   МиБ, рабочее mmap (flags 0), seq-mmap 16 МиБ, `clouddrive hydrate`,
@@ -288,6 +299,13 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   при том, что операция потребителя завершилась ошибкой (гидратацию прервал
   таймаут фильтра, а не потребитель) — риск R14 design.md реализовался:
   эскалация архитектору, таблицу не дополнять.
+      Промежуточно 2026-12-19 (сборка 6ac4a1ff, manual serve int2d): при рабочей гидратации
+      (W2c/W2s 48–160 МиБ, W7c, W1/W2a/W2b, pin+CLI hydrate) событий нет; НО найдено ложное
+      событие: файл, удалённый ~2 с после успешной гидратации 256 МиБ (гейт W5k), дал
+      `FETCH_AV_STALL … basis=…-no-landing elapsed=86s on_disk=262840320` через 30 с после
+      последней explicit-джобы — замеров посадки нет (файла нет) 30 с → событие с устаревшим
+      on_disk (контроль: та же правка без удаления — события нет). Кандидат на итерацию 4:
+      «файл исчез — наблюдение снимается без события». Полный S11 — на итоговой сборке.
 
 ## Group 10. Итерация 3 — основа «нет посадки данных»
 
