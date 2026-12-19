@@ -43,7 +43,6 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
@@ -491,9 +490,10 @@ func (s *osStore) onDiskOf(path string) (onDisk, fileID int64, err error) {
 
 // rangeHydrator — явная гидратация одного поддиапазона [off, off+len):
 // по умолчанию CfOpenFileWithOplock → CfHydratePlaceholder(HydrateFlagNone,
-// синхронно) → CloseHandle — handle от CfOpenFileWithOplock (не от
-// произвольного CreateFile), вызов из горутин apply'ера, не из FETCH-колбэк-
-// потоков (дизайн C1, гейт T2). Хук — точка подмены в юнитах.
+// синхронно) → CfCloseHandle — handle от CfOpenFileWithOplock (не от
+// произвольного CreateFile; ProtectedHandle закрывается только CfCloseHandle
+// — change fix-cfapi-av-scan-stall), вызов из горутин apply'ера, не из
+// FETCH-колбэк-потоков (дизайн C1, гейт T2). Хук — точка подмены в юнитах.
 func (s *osStore) rangeHydrator() func(path string, off, length int64) error {
 	if s.hydratePlaceholder != nil {
 		return s.hydratePlaceholder
@@ -507,7 +507,7 @@ func defaultHydrateRange(path string, off, length int64) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		_ = cfapi.CfCloseHandle(h)
 	}()
 	if err := cfapi.CfHydratePlaceholder(h, off, length, cfapi.HydrateFlagNone, 0); err != nil {
 		return fmt.Errorf("CfHydratePlaceholder(%s, %d, %d): %w", path, off, length, err)

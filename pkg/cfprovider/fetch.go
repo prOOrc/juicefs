@@ -565,6 +565,13 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// domain-cfapi-provider) widening НЕ получает: проваливается в readFetch
 	// с его cancel-веткой — cancel-ответ, а не рестарт.
 	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall, инвариант I1):
+	// факты джобы собираются до обслуживания БЕЗ I/O (инициатор, флаг
+	// explicit, сеанс); путь и размер файла читаются после ответа
+	// (avScanProbeSize внутри noteAVScan — ревью итерации 2, п. 5).
+	// inSession — принадлежность сеансу явной гидратации (явная гидратация
+	// исключается из первой половины пары).
+	av := p.avScanCandidateOf(job, sess != nil)
 	// Сессия-на-лету (change add-session-on-the-fly, follow-up
 	// add-fetch-diagnostics): платформенная pin-гидрация запиненных файлов
 	// (cldflt U5) идёт МИМО store.Hydrate — self-fetch без сессии дробится
@@ -792,6 +799,15 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// освобождён, сессия достигла терминала независимо от пробы и от
 	// последующих close-уведомлений.
 	finish()
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall): наблюдение после
+	// ответа и снятия Complete (ревью итерации 2, п. 4: файловый I/O и лог
+	// записи состояния не задерживают освобождение воркера) — факты ответа
+	// (status) и исхода CfExecute (term.hrFail/term.hresult), признак
+	// дошедшей отмены; на ответ фильтру и возвращаемое значение не влияет
+	// (инвариант I1 — статус и данные к этому моменту уже отправлены).
+	av.status, av.hrFail, av.hresult = status, term.hrFail, term.hresult
+	av.cancelled = diag.cancel.Load()
+	p.noteAVScan(av)
 	// Постановка метки «битый» (change fix-cfapi-fetch-fail-fast,
 	// design.md D6/D5): после ответа, вне пути ответа — и для терминала
 	// обнаружения, и для abandon с доказательством (поток В).

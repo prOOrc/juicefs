@@ -294,11 +294,20 @@ func cmdCloudDrive() *cli.Command {
 			},
 			&cli.BoolFlag{
 				// cleanup (задача 4.4, fix-cfapi-followups A4): уровни
-				// применения. На родителе — как все флаги команды
+				// применения; repair-inconsistent (change fix-cfapi-av-scan-
+				// stall): выполнить ремонт «зомби» (без флага — только отчёт).
+				// На родителе — как все флаги команды
 				// (reorderOptions/parent-chain); значения читает действие
-				// подкоманды cleanup.
+				// подкоманды cleanup/repair-inconsistent.
 				Name:  "apply",
-				Usage: "for cleanup: mutate — revert orphaned placeholders to plain files (default is a dry-run report without mutations)",
+				Usage: "for cleanup: mutate — revert orphaned placeholders to plain files (default is a dry-run report without mutations); for repair-inconsistent: repair the inconsistent placeholder (default is a dry-run report)",
+			},
+			&cli.BoolFlag{
+				// repair-inconsistent (change fix-cfapi-av-scan-stall): после
+				// успешной сверки SHA-256 файл НЕ дегидрируется. На родителе —
+				// как --apply: reorderOptions/parent-chain.
+				Name:  "keep-hydrated",
+				Usage: "for repair-inconsistent (with --apply): keep the file hydrated after the SHA-256 check instead of dehydrating it back",
 			},
 			&cli.BoolFlag{
 				Name:  "delete-files",
@@ -473,6 +482,16 @@ $ juicefs clouddrive cleanup`,
 				// parent-chain.
 				Usage:  "Dehydrate a file or a whole directory subtree of the sync root with progress markers (safety gates prove the backend holds the full version before any mutation: filter attestation on an exclusive handle for placeholders, strict backend entry equality for degraded records; refuses fail-closed without mutations; reads the engine state directory read-only; batch executor for the app's dehydrate)",
 				Action: cloudDriveDehydrate,
+			},
+			{
+				Name:      "repair-inconsistent",
+				ArgsUsage: "META-URL PATH [--apply] [--keep-hydrated]",
+				// Флаги --apply/--keep-hydrated объявлены на родителе (как
+				// --recursive у dehydrate): reorderOptions в cmd/main.go
+				// валидирует опции против флагов верхнеуровневой команды,
+				// значения читаются через parent-chain.
+				Usage:  "Report an inconsistent placeholder ('zombie': the STANDARD query answers OnDiskDataSize == 0 while the disk allocation shows data left by an interrupted hydration; healthy dehydrated placeholders have zero allocation) and repair it with --apply: explicit hydration by 8 MiB ranges, SHA-256 check against `clouddrive hash` of the backend entry, then the dehydrate primitive (nothing is discarded before the proof; failures after hydration leave the file hydrated)",
+				Action: cloudDriveRepairInconsistent,
 			},
 		},
 	}
@@ -749,6 +768,14 @@ func cloudDriveStatus(c *cli.Context) error {
 		fmt.Printf("Policies:   %s\n", policiesLine)
 	}
 	fmt.Printf("Directory:  %s\n", directory)
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall): последняя строка
+	// `status` без аргументов — счётчики детектора из файла состояния
+	// av-stall.txt; каталог состояния разрешается как в cloudDriveStatusPath.
+	stateDir := c.String("state-dir")
+	if stateDir == "" && c.String("volume-name") != "" {
+		stateDir = cfprovider.DefaultStateDir(c.String("volume-name"))
+	}
+	fmt.Printf("AV stall:   %s\n", cfprovider.AVScanStatusLine(stateDir))
 	return nil
 }
 
@@ -1231,6 +1258,10 @@ func cloudDriveBroken(c *cli.Context) error {
 	return nil
 }
 
+// errInconsistentRepairFailed — маркер: RepairInconsistent напечатал строку
+// error (код выхода команды 1, образец — errDehydrateRunFinished).
+var errInconsistentRepairFailed = errors.New("repair-inconsistent finished with error")
+
 // errDehydrateRunFinished — маркер: RunDehydrate завершил прогон и напечатал
 // свои строки (включая итог); код выхода зафиксирован. Отличает нормальный
 // ненулевой исход прогона от отказа сборки стека (hub_unavailable).
@@ -1366,9 +1397,18 @@ func (o cloudDriveDehydrateOps) Convert(path string, identity []byte, flags uint
 	return cfapi.ConvertToPlaceholderByPath(path, false, identity, flags)
 }
 
+// cloudDriveCfCloseHandle — закрытие защищённого хендла гейта (точка
+// подмены в тестах, образец — placeholderQueryCreateFile в pkg/cfapi:
+// тесты фиксируют ровно один вызов CfCloseHandle и его отказ; в проде
+// переменная не переопределяется, поведение совпадает с прямым
+// cfapi.CfCloseHandle).
+var cloudDriveCfCloseHandle = cfapi.CfCloseHandle
+
 // cloudDriveDehydrateGate — DehydrateGate над хендлом cfapi.OpenDehydrateGate
 // (design.md D1/D2 change fix-cfapi-dehydrate-lazy-open): хендл гейта —
-// только для SetUnpinned, UpdateDehydrate и закрытия (kernel CloseHandle);
+// только для SetUnpinned, UpdateDehydrate и закрытия CfCloseHandle
+// (ProtectedHandle — kernel CloseHandle к нему неприменим: ERROR_INVALID_
+// HANDLE, факт F25 change fix-cfapi-av-scan-stall);
 // состояние цели Snapshot читает отдельным запросным хендлом по path, пока
 // держится oplock гейта (защита от гонки — эксклюзивный oplock, не хендл).
 type cloudDriveDehydrateGate struct {
@@ -1397,12 +1437,17 @@ func (g *cloudDriveDehydrateGate) UpdateDehydrate() error {
 	return cfapi.UpdatePlaceholderDehydrate(g.h, cfapi.UpdateFlagDehydrate|cfapi.UpdateFlagMarkInSync)
 }
 
-// Close — закрыть хендл гейта.
+// Close — закрыть хендл гейта CfCloseHandle (спека «Закрытие гейта»
+// change fix-cfapi-av-scan-stall: ровно один вызов, windows.CloseHandle к
+// значению CfOpenFileWithOplock не применяется). Отказ закрытия — Warn с
+// путём цели; исход цели не меняет (спека «Отказ закрытия гейта»).
 func (g *cloudDriveDehydrateGate) Close() {
 	if g.h == 0 {
 		return
 	}
-	_ = windows.CloseHandle(windows.Handle(g.h))
+	if err := cloudDriveCfCloseHandle(g.h); err != nil {
+		logger.Warnf("CfCloseHandle(dehydrate gate %s): %v", g.path, err)
+	}
 	g.h = 0
 }
 
@@ -1495,6 +1540,184 @@ func cloudDriveDehydrate(c *cli.Context) error {
 		// не мутируется.
 		fmt.Fprintln(os.Stderr, stackErr)
 		fmt.Println(cfprovider.DehydrateFatal("hub_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	return nil
+}
+
+// cloudDriveInconsistentOps — реальные InconsistentOps подкоманды
+// `repair-inconsistent` (change fix-cfapi-av-scan-stall, задача 7.3):
+// атрибуты цели — GetFileAttributesEx БЕЗ открытия файла (тот же источник,
+// что cloudDriveHydrateOps.Lstat); STANDARD-запрос, индекс и журнал
+// операций, листинг backend и блокер битых плейсхолдеров — общая
+// cloudDriveDehydrateOps (read-only состояние движка, инвариант I5);
+// выделение — cfapi.FileAllocationSize; диапазоны — cfapi.HydrateRangeByPath
+// из ЭТОГО CLI-процесса (вне пула воркеров serve); SHA-256 backend —
+// cloudDriveBackendSHA256 (вынос тела `clouddrive hash`), SHA-256 локальной
+// гидратированной записи — потоковое чтение файла; дегидратация — примитив
+// cfprovider.Dehydrate над той же cloudDriveDehydrateOps (блокер меток
+// «битый» действует и здесь).
+type cloudDriveInconsistentOps struct {
+	cloudDriveDehydrateOps
+	fsys *fs.FileSystem // SHA-256 backend
+}
+
+// AllocSize — размер выделения записи (FILE_STANDARD_INFO; класс «зомби»).
+func (o cloudDriveInconsistentOps) AllocSize(path string) (int64, error) {
+	return cfapi.FileAllocationSize(path)
+}
+
+// Lstat — атрибуты/размер/тип записи БЕЗ открытия файла (сигнатура
+// InconsistentOps — без mtime, в отличие от cloudDriveDehydrateOps.Lstat).
+func (o cloudDriveInconsistentOps) Lstat(path string) (uint32, int64, bool, error) {
+	var fd windows.Win32FileAttributeData
+	if err := windows.GetFileAttributesEx(windows.StringToUTF16Ptr(path),
+		windows.GetFileExInfoStandard, (*byte)(unsafe.Pointer(&fd))); err != nil {
+		return 0, 0, false, err
+	}
+	attrs := fd.FileAttributes
+	return attrs,
+		int64(fd.FileSizeHigh)<<32 | int64(fd.FileSizeLow),
+		attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		nil
+}
+
+// HydrateRange — CfHydratePlaceholder одного диапазона из этого CLI-процесса
+// (изоляция пула гидратации, как у `clouddrive hydrate`).
+func (o cloudDriveInconsistentOps) HydrateRange(path string, off, length int64) error {
+	return cfapi.HydrateRangeByPath(path, off, length)
+}
+
+// BackendSHA256 — SHA-256 содержимого файла backend (`clouddrive hash`).
+func (o cloudDriveInconsistentOps) BackendSHA256(ctx context.Context, fsPath string) (string, error) {
+	return cloudDriveBackendSHA256(o.fsys, fsPath)
+}
+
+// LocalSHA256 — SHA-256 гидратированной локальной записи потоком (файл на
+// диске после явной гидратации; os.ReadFile без гидрации не нужен — диапазоны
+// уже гидратированы).
+func (o cloudDriveInconsistentOps) LocalSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", path, err)
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			logger.Warnf("close %s: %v", path, cerr)
+		}
+	}()
+	digest := sha256.New()
+	if _, err := io.Copy(digest, f); err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+	return fmt.Sprintf("%x", digest.Sum(nil)), nil
+}
+
+// Dehydrate — примитив дегидратации той же cloudDriveDehydrateOps (гейты
+// безопасности и блокер битых плейсхолдеров — как у `clouddrive dehydrate`).
+func (o cloudDriveInconsistentOps) Dehydrate(ctx context.Context, target cfprovider.DehydrateTarget) cfprovider.DehydrateResult {
+	return cfprovider.Dehydrate(ctx, o.cloudDriveDehydrateOps, target)
+}
+
+// cloudDriveRepairExitCode — код выхода подкоманды по итогу ремонта (спека
+// «Коды выхода» change fix-cfapi-av-scan-stall): report/ok/skipped — 0,
+// error — 1.
+func cloudDriveRepairExitCode(res cfprovider.InconsistentResult) int {
+	if res.Verb == "error" {
+		return 1
+	}
+	return 0
+}
+
+// cloudDriveRepairInconsistent — подкоманда `repair-inconsistent META-URL
+// PATH [--apply] [--keep-hydrated]` (change fix-cfapi-av-scan-stall,
+// design.md D6/D7): отчёт о «рассогласованном плейсхолдере» («зомби»:
+// STANDARD-запрос отвечает OnDiskDataSize == 0, размер выделения показывает
+// данные на диске — остаток прерванной гидрации) и ремонт с --apply:
+// явная гидратация, сверка SHA-256 с backend, дегидратация примитивом.
+// По умолчанию только отчёт, ни одной мутации (инвариант I7). stdout —
+// ровно одна строка `[progress] repair-inconsistent: …` (path — последний
+// токен), коды выхода: report/ok/skipped — 0, error — 1. Отказы после
+// гидратации оставляют файл гидратированным — данные не отбрасываются до
+// доказательства. Состояние движка — read-only (как у dehydrate); стек hub
+// — одна попытка до первой мутации (fail-closed).
+func cloudDriveRepairInconsistent(c *cli.Context) error {
+	// Ровно два аргумента: META-URL и PATH (спека «принимает META-URL и
+	// ровно один путь и ограничен корнем»).
+	setup(c, 2)
+	root := c.String("root")
+	arg := c.Args().Get(1)
+	path := arg
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	// Каталог состояния: индекс/журнал операций/реестр меток — read-only
+	// (инвариант I5/I8); --volume-name задаёт дефолт, как у dehydrate.
+	stateDir := c.String("state-dir")
+	if stateDir == "" && c.String("volume-name") != "" {
+		stateDir = cfprovider.DefaultStateDir(c.String("volume-name"))
+	}
+	if stateDir == "" {
+		fmt.Println(cfprovider.InconsistentFatal("no_state_dir", path))
+		return cli.Exit("", 1)
+	}
+	idx, err := cfprovider.OpenIndexReadOnly(stateDir)
+	if err != nil {
+		logger.Warnf("open index %s read-only: %v", stateDir, err)
+		fmt.Println(cfprovider.InconsistentFatal("state_dir_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	defer func() {
+		_ = idx.Close()
+	}()
+	// Реестр битых плейсхолдеров — только чтение (D13; блокер примитива).
+	broken, err := cfprovider.LoadBrokenRegistry(stateDir)
+	if err != nil {
+		logger.Warnf("load broken registry %s read-only: %v", stateDir, err)
+		fmt.Println(cfprovider.InconsistentFatal("state_dir_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	defer func() {
+		if cerr := broken.Close(); cerr != nil {
+			logger.Warnf("close broken registry: %v", cerr)
+		}
+	}()
+	pending, err := cfprovider.LoadPendingOpPaths(stateDir)
+	if err != nil {
+		logger.Warnf("load pending ops from %s: %v", stateDir, err)
+		fmt.Println(cfprovider.InconsistentFatal("state_dir_unavailable", path))
+		return cli.Exit("", 1)
+	}
+	// Стек как у ls/hash/dehydrate (одна попытка, до первой мутации).
+	stackErr := withCloudDriveStack(c, func(stack *cloudDriveStack) error {
+		ops := cloudDriveInconsistentOps{
+			cloudDriveDehydrateOps: cloudDriveDehydrateOps{root: root, idx: idx, pending: pending, backend: cfprovider.NewBackendFS(stack.fsys), broken: broken},
+			fsys:                   stack.fsys,
+		}
+		req := cfprovider.InconsistentRequest{
+			Path:         path,
+			Root:         root,
+			Apply:        c.Bool("apply"),
+			KeepHydrated: c.Bool("keep-hydrated"),
+		}
+		res := cfprovider.RepairInconsistent(context.Background(), ops, req)
+		// path= во всех строках одного вида — разрешённый абсолютный путь
+		// (как в fatal-строках выше и как у dehydrate; ревью итерации 2,
+		// п. 8).
+		fmt.Println(res.Line(path))
+		if cloudDriveRepairExitCode(res) != 0 {
+			return errInconsistentRepairFailed
+		}
+		return nil
+	})
+	if stackErr != nil {
+		if errors.Is(stackErr, errInconsistentRepairFailed) {
+			// Строка-итог напечатана; код выхода 1 (спека «Коды выхода»).
+			return cli.Exit("", 1)
+		}
+		// hub недоступен: причина в stderr, ни одной мутации.
+		fmt.Fprintln(os.Stderr, stackErr)
+		fmt.Println(cfprovider.InconsistentFatal("hub_unavailable", path))
 		return cli.Exit("", 1)
 	}
 	return nil
@@ -1614,7 +1837,7 @@ func cloudDriveServe(c *cli.Context) error {
 	// изменений и распространение операций в backend (задача 5.6);
 	// --block-self-implicit-hydration включает guard неявной само-гидрации
 	// (change add-explicit-self-hydration, дизайн C5, дефолт OFF).
-	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithBrokenRegistry(broken).WithNeedsResizeFile(cfprovider.NeedsResizeJournalPath(stateDir)).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
+	provider := cfprovider.New(root, volume, nil, cfapi.NewDispatcher(cfapi.DefaultQueueOptions())).WithData(stack.fsys, idx).WithJournal(journal).WithBrokenRegistry(broken).WithNeedsResizeFile(cfprovider.NeedsResizeJournalPath(stateDir)).WithAVScanStateFile(filepath.Join(stateDir, cfprovider.AVScanStateName)).WithFetchWorkers(c.Int("hydration-workers")).WithFetchWatchdogTimeout(c.Duration("fetch-watchdog-timeout")).WithFetchFirstByteTimeout(c.Duration("fetch-first-byte-timeout")).WithFetchAggregate(c.Bool("fetch-aggregate")).WithFetchAggWindows(c.Int("fetch-agg-windows")).WithFetchLanes(c.Bool("fetch-lanes"), filepath.Join(stateDir, cfprovider.HydrationPausedFilename)).WithReadOnly(c.Bool("read-only")).WithBlockSelfImplicitHydration(c.Bool("block-self-implicit-hydration"))
 
 	// Подписка на события hub (change add-cfapi-events-consumer, design.md
 	// D13): до provider.Start — провайдер должен знать о подписке до старта.
@@ -2118,44 +2341,56 @@ func cloudDriveHash(c *cli.Context) error {
 	setup(c, 2)
 	return withCloudDriveStack(c, func(stack *cloudDriveStack) error {
 		p := normalizeFsPath(c.Args().Get(1))
-		// Контекст meta — как в BackendFS.List и pkg/fs/http.go (uid/gid
-		// процесса, не root): права доступа backend применяются честно.
-		mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
-		defer mctx.Cancel()
-		// MODE_MASK_R (не 0): fs.open пропускает meta-Open при нулевых флагах —
-		// на зашифрованном томе без него Open-ответ не несёт FEK и Pread падает
-		// EIO (живой кейс 27.11).
-		f, errno := stack.fsys.Open(mctx, p, vfs.MODE_MASK_R)
-		if errno != 0 {
-			return fmt.Errorf("open %s: %v", p, errno)
+		sum, err := cloudDriveBackendSHA256(stack.fsys, p)
+		if err != nil {
+			return err
 		}
-		defer func() {
-			if errno := f.Close(mctx); errno != 0 {
-				logger.Warnf("close %s: %v", p, errno)
-			}
-		}()
-		digest := sha256.New()
-		buf := make([]byte, 4<<20)
-		var off int64
-		for {
-			n, err := f.Pread(mctx, buf, off)
-			if n > 0 {
-				digest.Write(buf[:n])
-				off += int64(n)
-			}
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return fmt.Errorf("read %s: %v", p, err)
-			}
-			if n == 0 {
-				break
-			}
-		}
-		fmt.Printf("%x  %s\n", digest.Sum(nil), p)
+		fmt.Printf("%s  %s\n", sum, p)
 		return nil
 	})
+}
+
+// cloudDriveBackendSHA256 — SHA-256 содержимого файла backend (вынос тела
+// cloudDriveHash, change fix-cfapi-av-scan-stall, задача 7.3): читается
+// порциями через fs.Open/Pread; hex. Пользователи — `clouddrive hash` и
+// сверка содержимого команды repair-inconsistent (BackendSHA256).
+func cloudDriveBackendSHA256(fsys *fs.FileSystem, p string) (string, error) {
+	// Контекст meta — как в BackendFS.List и pkg/fs/http.go (uid/gid
+	// процесса, не root): права доступа backend применяются честно.
+	mctx := meta.WrapWithCancel(context.Background(), uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	defer mctx.Cancel()
+	// MODE_MASK_R (не 0): fs.open пропускает meta-Open при нулевых флагах —
+	// на зашифрованном томе без него Open-ответ не несёт FEK и Pread падает
+	// EIO (живой кейс 27.11).
+	f, errno := fsys.Open(mctx, p, vfs.MODE_MASK_R)
+	if errno != 0 {
+		return "", fmt.Errorf("open %s: %v", p, errno)
+	}
+	defer func() {
+		if errno := f.Close(mctx); errno != 0 {
+			logger.Warnf("close %s: %v", p, errno)
+		}
+	}()
+	digest := sha256.New()
+	buf := make([]byte, 4<<20)
+	var off int64
+	for {
+		n, err := f.Pread(mctx, buf, off)
+		if n > 0 {
+			digest.Write(buf[:n])
+			off += int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return "", fmt.Errorf("read %s: %v", p, err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return fmt.Sprintf("%x", digest.Sum(nil)), nil
 }
 
 // clouddriveRmResult — исход одного PATH верба rm (design.md Code contract):

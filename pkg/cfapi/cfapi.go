@@ -60,6 +60,7 @@ var (
 	procCfGetPlaceholderInfo              = modcldapi.NewProc("CfGetPlaceholderInfo")
 	procCfGetPlaceholderStateFromFileInfo = modcldapi.NewProc("CfGetPlaceholderStateFromFileInfo")
 	procCfGetSyncRootInfoByPath           = modcldapi.NewProc("CfGetSyncRootInfoByPath")
+	procCfCloseHandle                     = modcldapi.NewProc("CfCloseHandle")
 )
 
 // HRESULTError — ошибка HRESULT, возвращённая процедурой cldapi.dll.
@@ -490,6 +491,39 @@ func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStand
 		_ = windows.CloseHandle(windows.Handle(h))
 	}()
 	return PlaceholderStandardInfoByHandle(h)
+}
+
+// fileStandardInformation — FILE_STANDARD_INFO (winbase.h) в layout'е
+// Windows: размер выделения, конец файла, число линков, флаги удаления и
+// каталога. Нужен только FileAllocationSize.
+type fileStandardInformation struct {
+	AllocationSize int64
+	EndOfFile      int64
+	NumberOfLinks  uint32
+	DeletePending  bool
+	Directory      bool
+}
+
+// FileAllocationSize — размер выделения записи (FILE_STANDARD_INFO по
+// query-хендлу openPlaceholderQueryHandle): у здорового дегидратированного
+// плейсхолдера он 0, у «рассогласованного» (остаток прерванной гидрации,
+// change fix-cfapi-av-scan-stall) — равен размеру файла или кратен единицам
+// выделения. Ошибка — путь не существует/не открывается; классификация
+// callers не меняет запись.
+func FileAllocationSize(path string) (int64, error) {
+	h, err := openPlaceholderQueryHandle(path, false)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = windows.CloseHandle(windows.Handle(h))
+	}()
+	var info fileStandardInformation
+	if err := windows.GetFileInformationByHandleEx(windows.Handle(h), windows.FileStandardInfo,
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return 0, fmt.Errorf("file standard info %s: %w", path, err)
+	}
+	return info.AllocationSize, nil
 }
 
 // StandardStateDescriptions — словесное состояние STANDARD-записи для отчёта
