@@ -181,6 +181,9 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 			}()
 		}
 	}
+	// Исполнители явной гидратации по требованию «весь файл» (change
+	// fix-cfapi-write-cold-placeholder) — вне пула FETCH, тот же stop.
+	p.startWholeFileHydrators(ctx, stop)
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -482,6 +485,14 @@ func (p *Provider) noteFetchOutcome(job *cfapi.FetchDataJob, run *fetchRun, term
 // порциями readFetchPortioned — джоба возвращается в хвост LOW БЕЗ ответа
 // ядру, без терминальной записи и без учёта done/failed; воркер после
 // yieldBack обслужит её заново.
+//
+// Пост-шаг требования «весь файл» (change fix-cfapi-write-cold-placeholder):
+// после успешного ответа на неявное требование платформы «весь файл»
+// ([0, FileSize), флаг 0 — открытие на запись, создание секции после
+// FILE_FLAG_SEQUENTIAL_SCAN) джоба ставит задачу явной гидратации файла —
+// неблокирующе, вне пути ответа (fetch_wholefile.go). Ответ джобы не
+// меняется; замеры посадки данных и Hydrate выполняет только исполнитель
+// вне пула FETCH.
 func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, run *fetchRun, h fetchHooks) error {
 	// Датчик активной гидрации (change add-progress-markers): инкремент на
 	// срок ответа фильтру; декремент — в finish, вместе с Complete (до
@@ -800,6 +811,17 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// освобождён, сессия достигла терминала независимо от пробы и от
 	// последующих close-уведомлений.
 	finish()
+	// Требование платформы «весь файл» (change fix-cfapi-write-cold-placeholder):
+	// ответ уже передан, задание снято с учёта; ставим задачу явной гидратации
+	// файла — вне пути ответа, вне воркера (изоляция пула). Только успешный
+	// ответ вне сессии, без метки «битый» и отмены: отказ backend повторять
+	// нечем, сессия уже гидратирует, метка отвечает мгновенным отказом раньше;
+	// отвергнутый CfExecute (term.hrFail) до фильтра не дошёл — повторное
+	// чтение и гидратация были бы впустую (ревью).
+	if status == cfapi.StatusSuccess && !term.hrFail && !broken && sess == nil && !job.Cancel.Load() &&
+		job.FileID != 0 && wholeFileRequirement(job) {
+		p.scheduleWholeFileHydration(job)
+	}
 	// Детектор AV-stall (change fix-cfapi-av-scan-stall): наблюдение после
 	// ответа и снятия Complete (ревью итерации 2, п. 4: файловый I/O и лог
 	// записи состояния не задерживают освобождение воркера) — факты ответа

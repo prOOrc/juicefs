@@ -109,6 +109,12 @@ type Provider struct {
 	// воркеры пула опрашивают её для widening-решения FETCH_DATA. Создаётся
 	// в New — ненулевой всегда.
 	hydration *hydrationRegistry
+	// Исполнители явной гидратации по требованию «весь файл» (change
+	// fix-cfapi-write-cold-placeholder): очередь задач, реестр задач в работе
+	// (дедуп по FileID), мьютекс реестра. Канал создаётся в New.
+	wholeFileMu       sync.Mutex
+	wholeFileInflight map[uint64]struct{}
+	wholeFileCh       chan wholeFileTask
 	// blockSelfImplicit — флаг подключения BlockSelfImplicitHydration
 	// (consts.go 0x8; change add-explicit-self-hydration, дизайн C5): с
 	// флагом serve --block-self-implicit-hydration фильтр блокирует
@@ -440,6 +446,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		fetchWorkers:           DefaultFetchWorkers,
 		bufs:                   cfapi.NewBufferPool(DefaultFetchWorkers),
 		hydration:              hydration,
+		wholeFileCh:            make(chan wholeFileTask, wholeFileQueueCap),
 		istore:                 &osStore{},
 		remover:                osRemover{},
 		ingestWorkers:          DefaultIngestWorkers,
@@ -889,6 +896,23 @@ func (p *Provider) Stop() error {
 	}
 	p.stopMu.Unlock()
 	p.awaitWorkers()
+	// Слив очереди задач «весь файл» и очистка реестра (change
+	// fix-cfapi-write-cold-placeholder, ревью): исполнители остановлены —
+	// задачи, оставшиеся в wholeFileCh (до wholeFileQueueCap), исполнялись бы
+	// после повторного Start гидратациями прошлого запуска. Воркеров нет —
+	// канал и реестр никто не читает; дедуп снимается, следующее требование
+	// ставится заново.
+	p.wholeFileMu.Lock()
+	for {
+		select {
+		case <-p.wholeFileCh:
+			continue
+		default:
+		}
+		break
+	}
+	p.wholeFileInflight = nil
+	p.wholeFileMu.Unlock()
 	// Сброс окон агрегации ПОСЛЕ остановки воркеров (change
 	// add-fetch-aggregator, T3: shutdown → resetAll): джобы не отвечаются,
 	// фон-заполнения остановлены и дожидается, хэндлы закрыты, буферы
