@@ -155,6 +155,80 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 - [ ] 8.4 S8–S9: `repair-inconsistent` — отчёт по 7 «зомби» и здоровому; ремонт
   `--apply` со сверкой SHA-256 против `clouddrive hash`.
 
+## Group 9. Итерация 2 — гвард инициатора и честность текстов
+
+Основание (стенд 2026-12-19, Defender исключён, integration-движок линии с
+итерацией 1): правка холодного файла и создание секции после
+`FILE_FLAG_SEQUENTIAL_SCAN` висят 60–121 с без всякого антивируса, а
+`initiator=self` во всех строках трассы — все колбэки приходят на подключение
+движка (`ownConnKey`, pkg/cfprovider/provider.go:805). Детектор с гвардом
+`initiator != "self"` в проде инертен, тексты записи и runbook называют
+единственной причиной Defender. Подробности — design.md «Итерация 2».
+Порядок: 9.1–9.6 и стенд-гейт S10 (9.7) выполняются ДО влития
+`fix-cfapi-write-cold-placeholder` (сборка с этого коммита до влития содержит
+в текстах записи ссылку на ещё несуществующий `FETCH_WHOLE_FILE` — известное
+временное расхождение); S11 (9.8) — после влития.
+Новых тестовых файлов нет: правки в pkg/cfprovider/avstall_test.go
+(`// mutate_test_job_number: 28`).
+
+- [x] 9.1 Снять гвард инициатора, pkg/cfprovider/avstall.go: в `avScanClassify`
+  (:119-121) убрать операнд `c.initiator != "self"`; в `avScanProbeSize`
+  (:202-205) убрать ранний выход `av.initiator == "self"` — иначе для
+  monolith-кандидата не читаются путь и размер и первая половина пары не
+  классифицируется. Поле `initiator` структуры `avScanCandidate` (:77) и его
+  заполнение в `avScanCandidateOf` (:186) удалить как неиспользуемые. Обновить
+  комментарии :29, :105, :109-113, :196-199 («успешный whole-file запрос, не
+  explicit, вне сеанса»). Файлы: pkg/cfprovider/avstall.go. Проверка: BUILD,
+  VET, DET.
+- [x] 9.2 Тексты записи `FETCH_AV_STALL` — `avScanStallText` (avstall.go:347-349):
+  `basis=` без изменений, `note=` и `remedy=` дословно по design.md «Итерация
+  2», «Тексты записи»; `remedy` содержит путь корня. Файлы:
+  pkg/cfprovider/avstall.go. Проверка: DET (`TestAVScanStallTextGolden`).
+- [x] 9.3 Тесты pkg/cfprovider/avstall_test.go (правка таблиц итерации 1 того же
+  change):
+  - `TestAVScanClassify`: строку `self_excluded` (:104-106) заменить на
+    `self_monolith` — кандидат с признаками `monolith` классифицируется
+    `avScanMonolith`; строку `monolith_unknown_initiator` (:94-96) и заполнение
+    `initiator` (:53, :66) удалить вместе с полем;
+  - `TestAVScanStallTextGolden` (:169-172): дословный ожидаемый текст с новыми
+    `note=` и `remedy=`;
+  - `TestServeFetchJobNotifiesAVScan` (:383): дополнить случаем «джоба "весь
+    файл" с `ConnectionKey`, равным `ownConnKey` провайдера → хук `noteAVScan`
+    вызван с классом monolith»;
+  - `TestAVScanProbeSizeReadsPathAndSize` `[НОВЫЙ ТЕСТ]`: кандидату формы
+    «весь файл» читаются путь из индекса и размер (`sizeKnown = true`).
+  Проверка: DET.
+- [x] 9.4 Дельта спеки (правка собственных ADDED-требований — change не
+  архивирован): «Детектор AV-stall распознаёт паттерн по данным фильтра»
+  (классификация не зависит от инициатора; сценарий «Self-fetch» заменён
+  сценарием «Инициатор не влияет»), «Запись FETCH_AV_STALL и дедупликация»
+  (тексты), «Ленивая гидратация требует исключения sync root из real-time
+  антивируса» → «Исключение sync root из real-time антивируса рекомендуется»;
+  добавляется требование «Stall требования весь файл не зависит от
+  антивируса». Тексты уже записаны в specs/domain-cfapi-provider/spec.md этого
+  change; после 9.1–9.3 сверить с кодом. Проверка: `openspec validate
+  fix-cfapi-av-scan-stall --strict`.
+- [x] 9.5 Runbook docs/en/deployment/agio-drive-antivirus-exclusion.md:
+  переписать вводный абзац, Symptom, Root cause, «Required configuration» →
+  «Recommended configuration», How to verify, What does not help, Limits по
+  тексту design.md «Итерация 2», «Runbook». Проверка: `grep -n "does not depend
+  on the antivirus" docs/en/deployment/agio-drive-antivirus-exclusion.md` —
+  непусто.
+- [x] 9.6 Сверить design.md с кодом итерации 2: Architectural Context (строки
+  avstall.go), Component Map, Stand Gates S1 (новое `remedy=`). Проверка:
+  чтение.
+- [ ] 9.7 **S10 — детектор работает с инициатором `self`** (Verified-by
+  сценария «Стенд без антивируса»): Defender исключён, движок линии без
+  гидратации требования «весь файл»; чужой процесс открывает холодный 16 МиБ с
+  `FILE_FLAG_SEQUENTIAL_SCAN` и создаёт секцию (либо правит холодный 4 МиБ) →
+  Warn `FETCH_AV_STALL` с новыми `note=`/`remedy=`, маркер `[progress] av-stall:`,
+  `status` показывает `events=1`.
+- [ ] 9.8 **S11 — нет ложных событий при рабочей гидратации** (после влития
+  `fix-cfapi-write-cold-placeholder`): правка холодного файла, рабочее mmap
+  (flags 0), `clouddrive hydrate`, pin-revalidate → событий нет (`AV stall:
+  none`); событие возникает только при неудачной гидратации требования
+  (`FETCH_WHOLE_FILE … result=err`) или на движке без неё.
+
 ## Definition of Done
 
 - [ ] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
@@ -167,4 +241,5 @@ LINT  : golangci-lint run ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 - [ ] Вывод `FETCH_JOB`, `FETCH_CANCEL_REJECTED` и ответы FETCH_DATA без изменений (существующие тесты fetch-диагностики зелёные без правки ожиданий).
 - [ ] Новые файлы содержат лицензионный заголовок и `//go:build windows`; новые тесты — `// mutate_test_job_number: N`.
 - [ ] Стенд-гейты S1–S9 пройдены; для группы 3 — замер `HandleCount` приложен к отчёту.
+- [ ] Итерация 2 (группа 9): `grep -n 'initiator != "self"\|initiator == "self"' pkg/cfprovider/avstall.go` — пусто; `TestAVScanStallTextGolden` сверяет новые тексты; стенд-гейты S10–S11 пройдены.
 - [ ] `openspec validate fix-cfapi-av-scan-stall --strict` — без ошибок (с учётом порядка влития: follow-up-1 архивирован раньше).

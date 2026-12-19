@@ -45,6 +45,13 @@
 | Defender RTP активен на root | open 120.5–121.3 с, каждое открытие (5/5 файлов; движки exp3/exp2/line; регистрации Progressive+0x2, +0xE, Partial+0, 0xA) | open ~121 с |
 | Путь sync root в `ExclusionPath` | open 11 мс, чтение 64 КиБ 0.8 с, alloc=0 | open 11–12 мс, 3/3; self-recall 0/3 |
 
+Уточнение итерации 2 (стенд 2026-12-19, Defender исключён): тот же stall
+воспроизводится без антивируса — при открытии холодного файла на запись и при
+создании секции после `FILE_FLAG_SEQUENTIAL_SCAN` (60–121 с, ошибка, `alloc=0`).
+Причина — не Defender, а требование платформы «весь файл», не удовлетворённое на
+диске; антивирус — самый частый инициатор того же требования. Классификация,
+тексты записи и runbook уточнены в разделе «Итерация 2».
+
 Механизм (F22, по трассе): AV-скан при открытии → cldflt требует ВЕСЬ файл
 (`RequiredLength == FileSize`, инициатор — opener, через ~1,5 с) → движок
 отдаёт < 1,5 с (`status=0x0 hresult=0x0`) → при `STREAMING_ALLOWED` данные не
@@ -107,6 +114,9 @@ O4).
 ## Execution Flow
 
 ### Детектор AV-stall (pkg/cfprovider/avstall.go)
+
+> Устарело — см. «Итерацию 2»: классификатор без гварда и поля `initiator`
+> (этюд ниже — итерация 1).
 
 Наблюдаемые движком факты одной FETCH_DATA-джобы: `RequiredOffset`,
 `RequiredLength`, `FileID`, `Flags`, `ConnectionKey` (→ `initiatorOf`:
@@ -220,6 +230,9 @@ func avScanClassify(c avScanCandidate, seenAt, now time.Time) avScanClass {
 `AVScanWarnInterval`, эмитировать Warn и маркер.
 
 ### Эмиссия
+
+> Устарело — см. «Итерацию 2», «Тексты записи»: новые `note=`/`remedy=`
+> (текст ниже — итерация 1).
 
 ```go
 // avScanStallText — Warn-запись (чистая функция; тесты сверяют текст).
@@ -421,9 +434,10 @@ CLI (`cmd/clouddrive.go`): подкоманда `repair-inconsistent`, `ArgsUsag
 - **I1 — наблюдение, не вмешательство.** Детектор не меняет статус, данные,
   бюджеты и порядок ответов FETCH_DATA; `noteAVScan` вызывается после
   построения `term` и не влияет на возвращаемое `serveFetchJob` значение.
-- **I2 — нет событий без пары.** Одной монолитной джобы (в том числе explicit,
-  `self`, сеансной) для события недостаточно; каждая из них исключается и из
-  первой половины пары.
+- **I2 — нет событий без пары.** Одной монолитной джобы (в том числе explicit
+  и сеансной) для события недостаточно; обе исключаются и из первой половины
+  пары. Инициатор в классификации не участвует (итерация 2: все колбэки
+  приходят на подключение движка).
 - **I3 — честная запись.** `FETCH_AV_STALL` несёт `basis=`, `note=` и
   `remedy=` с путём корня; маркер и `status` несут только счётчики.
 - **I4 — дедупликация только эмиссии.** Warn и маркер — не чаще 1/10 мин;
@@ -469,8 +483,11 @@ CLI (`cmd/clouddrive.go`): подкоманда `repair-inconsistent`, `ArgsUsag
 - **Каталог состояния.** Новый файл `av-stall.txt`; прочие журналы не меняются;
   `ResetStateIfViewChanged` его не трогает.
 - **Условие развёртывания.** Исключение sync root из real-time антивируса
-  обязательно для ленивой гидратации и для эффективности дегидратации
-  (runbook). Кто и когда его применяет — решение владельца (O5).
+  рекомендуется (SHOULD, итерация 2 — не обязательное условие): без него
+  каждое открытие плейсхолдера с доступом к данным оборачивается требованием
+  «весь файл» — гидратацией движком или stall; дегидратация без исключения не
+  держится (сканер ре-гидратирует файл). Кто и когда его применяет — решение
+  владельца (O5).
 
 ## Stand Gates
 
@@ -478,7 +495,7 @@ CLI (`cmd/clouddrive.go`): подкоманда `repair-inconsistent`, `ArgsUsag
 
 | # | Проверка | Порог |
 |---|---|---|
-| S1 | Defender активен на root; чужой процесс открывает холодный плейсхолдер дважды с паузой 1 мин | ровно одна Warn `FETCH_AV_STALL` с `remedy="real-time antivirus scan of the sync root: add a Defender exclusion for <root>"` и один маркер `[progress] av-stall: events=1 files=1 last=…`; после второго открытия новых Warn/маркера нет, `status` показывает `events=2 files=1` |
+| S1 | Defender активен на root; чужой процесс открывает холодный плейсхолдер дважды с паузой 1 мин | ровно одна Warn `FETCH_AV_STALL` с `remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for <root>"` (текст итерации 2 — до неё действовал текст итерации 1) и один маркер `[progress] av-stall: events=1 files=1 last=…`; после второго открытия новых Warn/маркера нет, `status` показывает `events=2 files=1` |
 | S2 | Та же пара событий с паузой > 10 мин | вторая Warn и второй маркер |
 | S3 | `clouddrive hydrate PATH` и pin-revalidate под активным Defender | `FETCH_AV_STALL` нет, `events=0` |
 | S4 | Defender исключён; чужой процесс открывает файл через mmap (whole-file FETCH отвечен, alloc = размер) | `FETCH_AV_STALL` нет |
@@ -536,3 +553,191 @@ CLI (`cmd/clouddrive.go`): подкоманда `repair-inconsistent`, `ArgsUsag
   8. Guard-probe не проверяет `status`/`hrFail` джобы (Lstat и для неуспешных).
   9. Любая ошибка чтения файла состояния даёт `none`, включая access denied.
   10. Связка «error → `cli.Exit("", 1)`» в `cmd/clouddrive.go` не покрыта (мутант с `return nil` выживает).
+
+## Итерация 2 — гвард инициатора и честность текстов
+
+Follow-up по change `fix-cfapi-write-cold-placeholder` (его design.md,
+Integration Points и O6). Меняет только детектор, его тексты, дельту спеки и
+runbook; защищённые хендлы, `repair-inconsistent` и `status` не затронуты.
+Задачи — tasks.md, группа 9.
+
+### Факты (стенд 2026-12-19, Defender исключён, движок линии с итерацией 1)
+
+| Факт | Вывод для детектора |
+|---|---|
+| `initiator=self` во всех строках трассы `FETCH_JOB` — правка, sequential-отображение, рабочее mmap, явная гидратация | Все колбэки приходят на подключение движка (`ownConnKey`, provider.go:805): класс `foreign` в проде не возникает. Гвард `c.initiator != "self"` в `avScanClassify` и ранний выход `avScanProbeSize` по инициатору делали детектор инертным — оба сняты задачей 9.1 (номера строк итерации 1 не актуальны) |
+| Правка холодного файла: `Flush` 60.5–121.3 с → ошибка, `alloc=0`, правка теряется — с исключённым Defender | Stall не зависит от антивируса: это требование платформы «весь файл», не удовлетворённое на диске |
+| `FILE_FLAG_SEQUENTIAL_SCAN` + `CreateFileMapping` → 120.9 с, ошибка 426; ReadFile под тем же флагом — 808 мс и 226 мс, `alloc=0` | Второй источник того же требования — создание секции, а не открытие с флагом |
+| Явная гидратация при sequential-отображении: 8 МиБ сели → `CANCEL_FETCH_DATA` → джоба `[8 МиБ, 4 КиБ)` отвергнута `0x8007018e`, `CreateFileMapping` — ошибка 398 | Пара «монолит отвечен → поздняя джоба отвергнута» возникает и без антивируса |
+
+### Классификатор
+
+```go
+func avScanClassify(c avScanCandidate, seenAt, now time.Time) avScanClass {
+	if c.hrFail && c.hresult == hresultCancelResponseRejected && !c.cancelled &&
+		!seenAt.IsZero() && now.Sub(seenAt) <= AVScanPairWindow {
+		return avScanStall
+	}
+	if c.sizeKnown && c.off == 0 && c.leng == c.fileSize && c.fileSize >= AVScanMonolithFloor &&
+		!c.explicit && !c.inSession &&
+		c.status == cfapi.StatusSuccess && !c.hrFail {
+		return avScanMonolith
+	}
+	return avScanNone
+}
+
+// avScanProbeSize — ранний выход без операнда инициатора:
+	if p.idx == nil || p.store == nil || av.sizeKnown ||
+		av.explicit || av.inSession ||
+		av.off != 0 || av.leng < AVScanMonolithFloor {
+		return
+	}
+```
+
+Поле `initiator` структуры `avScanCandidate` и его заполнение в
+`avScanCandidateOf` удаляются: после снятия гварда поле не читается.
+
+Почему снятие безопасно. Явная гидратация по-прежнему исключается двумя
+независимыми признаками — флагом `CallbackFetchDataFlagExplicitHydration` и
+сеансом `p.hydration.lookup`. Self-fetch запиненного файла идёт в сеансе
+(`inSession`). После влития `fix-cfapi-write-cold-placeholder` пара на здоровом
+движке не возникает: данные требования сажает движок. Риск R1 (рабочее mmap +
+несвязанный отказ в окне) не меняется.
+
+### Тексты записи
+
+```go
+func avScanStallText(fileID uint64, fsPath string, size, monolithLen, timeoutOff, timeoutLen int64, elapsed time.Duration, events int64, files int, root string) string {
+	return fmt.Sprintf("FETCH_AV_STALL fileID=%d path=%s size=%d monolith_off=0 monolith_len=%d timeout_off=%d timeout_len=%d elapsed=%ds events=%d files=%d basis=whole-file-fetch-answered-then-request-timeout note=\"the engine sees the kernel request range only; the pair comes from opening a cold file for write, from section mapping after FILE_FLAG_SEQUENTIAL_SCAN and from real-time antivirus scans\" remedy=\"the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for %s\"",
+		fileID, fsPath, size, monolithLen, timeoutOff, timeoutLen, int(elapsed.Seconds()), events, files, root)
+}
+```
+
+Не меняются — контракт приложения и коды выхода: маркер
+`[progress] av-stall: events=… files=… last=…`, строка `AV stall:` в `status`,
+файл состояния `av-stall.txt`, счётчики и дедупликация, имя записи
+`FETCH_AV_STALL` (приложение разбирает его по имени).
+
+### Дельта спеки
+
+Правка собственных ADDED-требований (change не архивирован, MODIFIED не
+требуется): «Детектор AV-stall распознаёт паттерн по данным фильтра» (без
+инициатора; сценарий «Self-fetch» → «Инициатор не влияет»), «Запись
+FETCH_AV_STALL и дедупликация» (тексты), «Ленивая гидратация требует исключения
+sync root из real-time антивируса» → «Исключение sync root из real-time
+антивируса рекомендуется»; добавлено «Stall требования весь файл не зависит от
+антивируса». Тексты — в specs/domain-cfapi-provider/spec.md.
+
+### Runbook
+
+Текст замены docs/en/deployment/agio-drive-antivirus-exclusion.md (команда
+`Add-MpPreference` и раздел «Related repair» — без изменений; абзац про
+`<sync root>` — изменено последнее предложение, «per user profile»):
+
+> Agio Drive serves files as Cloud Files API placeholders. Two behaviors look
+> alike on a machine with a real-time antivirus scanner active on the sync
+> root, but only one of them is caused by the scanner:
+>
+> - **Unsatisfied whole-file request** (does not depend on the antivirus).
+>   Opening a cold (dehydrated) file for writing, or creating a memory-mapped
+>   section for it after `FILE_FLAG_SEQUENTIAL_SCAN`, makes the Cloud Files
+>   filter request the whole file. With
+>   `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` the platform streams the
+>   engine's answer and keeps no data on disk; the operation waits out two
+>   60-second timeouts and fails (60–121 s, error 426). This reproduces with
+>   the antivirus excluded. It is fixed in the engine: the engine hydrates the
+>   whole-file request itself (`FETCH_WHOLE_FILE` in the serve log).
+> - **Antivirus scan on open** (caused by the scanner). With real-time scanning
+>   active on the sync root, every open of a placeholder triggers a scan that
+>   issues the same whole-file request. **Exclude the sync root path from
+>   real-time scanning** to avoid it.
+
+**Symptom**
+
+> - Opening a cold file for writing (an editor saves a change) or mapping a
+>   section of a cold file after `FILE_FLAG_SEQUENTIAL_SCAN` (property handlers,
+>   thumbnails, search indexer, players) blocks for 60–121 seconds and fails; on
+>   engine builds without the whole-file fix the change is lost. Reproduces with
+>   the antivirus excluded.
+> - With real-time protection active on the sync root, every open with data
+>   access is slow: about 120 s on engine builds without the whole-file fix; on
+>   builds with it — the time the engine needs to hydrate the file, and the file
+>   ends up fully hydrated.
+> - `clouddrive dehydrate` has no lasting effect while the scanner re-hydrates
+>   each opened file.
+> - The engine log contains `FETCH_AV_STALL` and the application log contains
+>   `[progress] av-stall: events=<N> files=<K> last=<unix>`; `clouddrive status`
+>   prints a non-zero `AV stall:` line.
+
+**Root cause**
+
+> The stall does not depend on the antivirus. Verified on Windows build 26300
+> with Defender excluded (2026-12-19): opening a cold file for write and section
+> mapping after `FILE_FLAG_SEQUENTIAL_SCAN` take 60–121 s and fail with
+> allocation 0; a plain `ReadFile` under the same flag is streamed without a
+> stall.
+>
+> Mechanism (engine trace): the filter requests the whole file
+> (`RequiredLength == FileSize`). The engine delivers it in under 1.5 s
+> (`status=0x0 hresult=0x0`), but with
+> `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` the platform keeps no data
+> for these two consumers (allocation stays 0). The platform treats the
+> hydration as unfinished, waits out two 60-second timeouts, then issues a
+> small ranged request that is rejected with `0x8007018e`. Only then does the
+> operation return.
+>
+> The engine cannot see the consumer: it sees the kernel request range only.
+> The pair "whole-file request answered → later request of the same file
+> rejected" therefore means that a whole-file request was not satisfied within
+> the window. The engine reports it as `FETCH_AV_STALL` (the name is kept for
+> compatibility) and names all known sources in the record.
+>
+> With a real-time scanner on the sync root the same whole-file request is
+> issued by the scan on every open, which makes the scanner the most frequent
+> source. With Defender active on the root, an open takes 120.5–121.3 s; with
+> the path in `ExclusionPath` it takes 11 ms (engine build without the fix).
+
+**Recommended configuration** (вместо «Required configuration»)
+
+> Add the sync root path to the antivirus exclusion list. …
+>
+> The exclusion is recommended for two reasons:
+>
+> - on engine builds that hydrate whole-file requests, every scanned open
+>   would otherwise end with a full hydration of the file (disk space and time);
+> - on engine builds without it, every scanned open stalls for about 121 s.
+
+**How to verify**
+
+> 1. `clouddrive status` — the last line must read `AV stall:   none` (or
+>    events must stop growing after the exclusion is applied).
+> 2. Open a never-opened placeholder with a reader process (no write, no
+>    section mapping): it must open within 2 seconds.
+> 3. Edit a cold file and map a section of a cold file after
+>    `FILE_FLAG_SEQUENTIAL_SCAN`: both must complete within 10 seconds, and the
+>    serve log must contain `FETCH_WHOLE_FILE` for the file.
+> 4. The engine log must not contain new `FETCH_AV_STALL` records. The record
+>    carries the remedy text:
+>    `remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for <root>"`.
+
+**What does not help** — первая строка таблицы:
+
+> | Antivirus exclusion alone | Does not fix opening a cold file for write or section mapping after `FILE_FLAG_SEQUENTIAL_SCAN`: both stall with Defender excluded |
+
+**Limits** — дополнительный пункт:
+
+> - The record `FETCH_AV_STALL` does not identify which consumer issued the
+>   whole-file request; it lists all known sources.
+
+### Порядок влития и гейты итерации 2
+
+Тексты записи ссылаются на `FETCH_WHOLE_FILE`. Порядок: задачи 9.1–9.6 и
+стенд-гейт S10 выполняются ДО влития `fix-cfapi-write-cold-placeholder`
+(сборка с этого коммита до влития содержит в текстах записи ссылку на ещё
+несуществующий `FETCH_WHOLE_FILE` — известное временное расхождение);
+S11 — после влития.
+
+| # | Проверка | Порог |
+|---|---|---|
+| S10 | Defender исключён; движок без гидратации требования; чужой процесс создаёт секцию холодных 16 МиБ после `FILE_FLAG_SEQUENTIAL_SCAN` (или правит холодный 4 МиБ) | Warn `FETCH_AV_STALL` с новыми текстами, маркер, `status` — `events=1`. Если перед отвергнутой джобой пришёл `CANCEL_FETCH_DATA` и события нет — условие `!cancelled` снимается (R7, O7) |
+| S11 | После влития гидратации требования: правка холодного файла, рабочее mmap, `clouddrive hydrate`, pin-revalidate | событий нет (`AV stall:   none`); событие — только при неудачной гидратации (`FETCH_WHOLE_FILE … result=err`) |

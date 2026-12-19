@@ -18,15 +18,17 @@
  */
 
 // Детектор AV-stall (change fix-cfapi-av-scan-stall, design.md «Детектор
-// AV-stall»): распознавание real-time антивируса на sync root по данным
-// фильтра. Событие — только ПАРА джоб одного файла: FETCH_DATA «весь файл»
-// (RequiredOffset == 0, RequiredLength == FileSize) от чужого инициатора,
-// без флага explicit и вне сеанса явной гидратации, отвечена успешно; затем
-// в течение AVScanPairWindow другая джоба того же файла отвергнута CfExecute
-// с 0x8007018e без предшествовавшего CANCEL_FETCH_DATA. Движок видит только
-// диапазон запроса ядра (whole-file запросы приходят и от mmap-секций) —
-// половина пары без второй половины событием не считается, Warn-запись
-// FETCH_AV_STALL говорит это прямо (basis=/note=).
+// AV-stall», «Итерация 2»): распознавание неудовлетворённого требования
+// платформы «весь файл» по данным фильтра — не зависит от антивируса
+// (воспроизводится и при исключённом Defender). Событие — только ПАРА джоб
+// одного файла: FETCH_DATA «весь файл» (RequiredOffset == 0,
+// RequiredLength == FileSize), успешный whole-file запрос, не explicit,
+// вне сеанса явной гидратации; затем в течение AVScanPairWindow другая
+// джоба того же файла отвергнута CfExecute с 0x8007018e без
+// предшествовавшего CANCEL_FETCH_DATA. Движок видит только диапазон запроса
+// ядра (whole-file запросы приходят и от mmap-секций) — половина пары без
+// второй половины событием не считается, Warn-запись FETCH_AV_STALL говорит
+// это прямо (basis=/note=).
 //
 // Наблюдение, не вмешательство (инвариант I1): точки встраивания —
 // serveFetchJob строит avScanCandidateOf после lookup сеанса и вызывает
@@ -74,7 +76,6 @@ type avScanCandidate struct {
 	off, leng int64
 	fileSize  int64 // -1 — размер неизвестен
 	sizeKnown bool
-	initiator string // self|foreign|unknown
 	explicit  bool   // флаг CallbackFetchDataFlagExplicitHydration
 	inSession bool   // джоба принадлежит сеансу явной гидратации
 	fsPath    string // локальный путь файла (пуст — путь не раскрыт)
@@ -102,22 +103,23 @@ type avScanClass int
 
 const (
 	avScanNone     avScanClass = iota // джоба вне паттерна
-	avScanMonolith                    // «весь файл» от чужого инициатора, отвечен успешно
+	avScanMonolith                    // успешный whole-file запрос, не explicit, вне сеанса
 	avScanStall                       // после такого ответа поздняя джоба файла отвергнута
 )
 
 // avScanClassify — чистая функция: решение по джобе и моменту прошлого
 // успешного целевого ответа того же файла (zero — его не было). Порядок
 // проверок (design.md, честность детектора): отказ 0x8007018e без отмены при
-// живом монолите в окне — stall; успешный whole-file запрос от чужого
-// инициатора (не explicit, не сеансный, не self) — monolith.
+// живом монолите в окне — stall; успешный whole-file запрос (не explicit,
+// вне сеанса) — monolith. Инициатор не участвует (итерация 2): все колбэки
+// приходят на подключение движка, гвард self сделал бы детектор инертным.
 func avScanClassify(c avScanCandidate, seenAt, now time.Time) avScanClass {
 	if c.hrFail && c.hresult == hresultCancelResponseRejected && !c.cancelled &&
 		!seenAt.IsZero() && now.Sub(seenAt) <= AVScanPairWindow {
 		return avScanStall
 	}
 	if c.sizeKnown && c.off == 0 && c.leng == c.fileSize && c.fileSize >= AVScanMonolithFloor &&
-		c.initiator != "self" && !c.explicit && !c.inSession &&
+		!c.explicit && !c.inSession &&
 		c.status == cfapi.StatusSuccess && !c.hrFail {
 		return avScanMonolith
 	}
@@ -173,9 +175,9 @@ func (p *Provider) WithAVScanStateFile(path string) *Provider {
 }
 
 // avScanCandidateOf — сбор фактов джобы до обслуживания (design.md: после
-// lookup сеанса): инициатор, флаг explicit, сеанс явной гидратации. БЕЗ
-// I/O: чтение пути и размера файла (p.idx.Path + p.store.StatOf — os.Lstat,
-// без data-доступа) вынесено в avScanProbeSize и выполняется ПОСЛЕ ответа
+// lookup сеанса): флаг explicit, сеанс явной гидратации. БЕЗ I/O: чтение
+// пути и размера файла (p.idx.Path + p.store.StatOf — os.Lstat, без
+// data-доступа) вынесено в avScanProbeSize и выполняется ПОСЛЕ ответа
 // фильтру (инвариант I1 — наблюдение не задерживает обслуживание).
 func (p *Provider) avScanCandidateOf(job *cfapi.FetchDataJob, inSession bool) avScanCandidate {
 	return avScanCandidate{
@@ -183,7 +185,6 @@ func (p *Provider) avScanCandidateOf(job *cfapi.FetchDataJob, inSession bool) av
 		off:       job.RequiredOffset,
 		leng:      job.RequiredLength,
 		fileSize:  -1,
-		initiator: p.initiatorOf(job.ConnectionKey),
 		explicit:  job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0,
 		inSession: inSession,
 	}
@@ -193,14 +194,16 @@ func (p *Provider) avScanCandidateOf(job *cfapi.FetchDataJob, inSession bool) av
 // индекса p.idx.Path и логический размер p.store.StatOf (os.Lstat, без
 // data-доступа) — только для джоб монолитной формы без исключающих
 // признаков (RequiredOffset == 0, RequiredLength >= AVScanMonolithFloor,
-// инициатор не self, не explicit, вне сеанса): их классификация зависит от
-// размера, остальные классифицируются без него (как ranged-джобы прежде).
-// Вызывается ПОСЛЕ ответа фильтру (ревью итерации 2, п. 5: os.Lstat не в
-// окне первого байта). Ошибка чтения размера/пути — размер неизвестен
-// (классификация честно не узнаёт монолит).
+// не explicit, вне сеанса): их классификация зависит от размера, остальные
+// классифицируются без него (как ranged-джобы прежде). Раннего выхода по
+// инициатору нет (итерация 2): иначе для monolith-кандидата на подключении
+// движка не читаются путь и размер и первая половина пары не
+// классифицируется. Вызывается ПОСЛЕ ответа фильтру (ревью итерации 2,
+// п. 5: os.Lstat не в окне первого байта). Ошибка чтения размера/пути —
+// размер неизвестен (классификация честно не узнаёт монолит).
 func (p *Provider) avScanProbeSize(av *avScanCandidate) {
 	if p.idx == nil || p.store == nil || av.sizeKnown ||
-		av.explicit || av.inSession || av.initiator == "self" ||
+		av.explicit || av.inSession ||
 		av.off != 0 || av.leng < AVScanMonolithFloor {
 		return
 	}
@@ -342,10 +345,11 @@ func (w *avScanWatch) writeStateFile() error {
 
 // avScanStallText — Warn-запись FETCH_AV_STALL (чистая функция; тесты
 // сверяют текст). basis=/note= — честность детектора (инвариант I3): движок
-// видит только диапазон запроса ядра, whole-file запросы приходят и от
-// memory-mapped секций; remedy — точный текст remedy с путём корня.
+// видит только диапазон запроса ядра; note= перечисляет все известные
+// источники пары (антивирус — не единственная причина); remedy ссылается на
+// гидратацию требования движком и содержит путь корня (итерация 2).
 func avScanStallText(fileID uint64, fsPath string, size, monolithLen, timeoutOff, timeoutLen int64, elapsed time.Duration, events int64, files int, root string) string {
-	return fmt.Sprintf("FETCH_AV_STALL fileID=%d path=%s size=%d monolith_off=0 monolith_len=%d timeout_off=%d timeout_len=%d elapsed=%ds events=%d files=%d basis=whole-file-fetch-answered-then-request-timeout note=\"the engine sees the kernel request range only; whole-file requests also come from memory-mapped sections\" remedy=\"real-time antivirus scan of the sync root: add a Defender exclusion for %s\"",
+	return fmt.Sprintf("FETCH_AV_STALL fileID=%d path=%s size=%d monolith_off=0 monolith_len=%d timeout_off=%d timeout_len=%d elapsed=%ds events=%d files=%d basis=whole-file-fetch-answered-then-request-timeout note=\"the engine sees the kernel request range only; the pair comes from opening a cold file for write, from section mapping after FILE_FLAG_SEQUENTIAL_SCAN and from real-time antivirus scans\" remedy=\"the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for %s\"",
 		fileID, fsPath, size, monolithLen, timeoutOff, timeoutLen, int(elapsed.Seconds()), events, files, root)
 }
 

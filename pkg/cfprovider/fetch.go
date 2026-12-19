@@ -566,11 +566,11 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// с его cancel-веткой — cancel-ответ, а не рестарт.
 	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
 	// Детектор AV-stall (change fix-cfapi-av-scan-stall, инвариант I1):
-	// факты джобы собираются до обслуживания БЕЗ I/O (инициатор, флаг
-	// explicit, сеанс); путь и размер файла читаются после ответа
-	// (avScanProbeSize внутри noteAVScan — ревью итерации 2, п. 5).
-	// inSession — принадлежность сеансу явной гидратации (явная гидратация
-	// исключается из первой половины пары).
+	// факты джобы собираются до обслуживания БЕЗ I/O (флаг explicit, сеанс;
+	// инициатор не участвует — итерация 2); путь и размер файла читаются
+	// после ответа (avScanProbeSize внутри noteAVScan — ревью итерации 2,
+	// п. 5). inSession — принадлежность сеансу явной гидратации (явная
+	// гидратация исключается из первой половины пары).
 	av := p.avScanCandidateOf(job, sess != nil)
 	// Сессия-на-лету (change add-session-on-the-fly, follow-up
 	// add-fetch-diagnostics): платформенная pin-гидрация запиненных файлов

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Дельта к `domain-cfapi-provider`: защищённые хендлы `CfOpenFileWithOplock` закрываются `CfCloseHandle`; движок распознаёт AV-stall (real-time антивирус на sync root) и сообщает о нём в лог, маркером приложения и в `status`; фиксируется обязательное условие развёртывания — исключение sync root из real-time антивируса.
+Дельта к `domain-cfapi-provider`: защищённые хендлы `CfOpenFileWithOplock` закрываются `CfCloseHandle`; движок распознаёт неудовлетворённое требование платформы «весь файл» — паттерн AV-stall с известными источниками: открытие холодного файла на запись, создание секции после `FILE_FLAG_SEQUENTIAL_SCAN`, real-time антивирус на sync root — и сообщает о нём в лог, маркером приложения и в `status`; фиксируется рекомендация развёртывания — исключение sync root из real-time антивируса.
 
 ## MODIFIED Requirements
 
@@ -74,11 +74,12 @@ Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateClosed
 
 ### Requirement: Детектор AV-stall распознаёт паттерн по данным фильтра
 
-Движок SHALL считать событием AV-stall только пару джоб одного файла: FETCH_DATA с `RequiredOffset == 0` и `RequiredLength == FileSize` (размер не меньше AVScanMonolithFloor) от инициатора `foreign` или `unknown`, без флага explicit и вне сеанса явной гидратации, отвечена успешно; затем в течение AVScanPairWindow другая джоба того же файла отвергнута `CfExecute` с `0x8007018e` без предшествовавшего CANCEL_FETCH_DATA.
+Движок SHALL считать событием AV-stall только пару джоб одного файла: FETCH_DATA с `RequiredOffset == 0` и `RequiredLength == FileSize` (размер не меньше AVScanMonolithFloor), без флага explicit и вне сеанса явной гидратации, отвечена успешно; затем в течение AVScanPairWindow другая джоба того же файла отвергнута `CfExecute` с `0x8007018e` без предшествовавшего CANCEL_FETCH_DATA.
+Классификация SHALL NOT зависеть от инициатора (`ConnectionKey`).
 
 #### Scenario: Пара джоб одного файла
 
-- **WHEN** монолитная джоба от инициатора `foreign` отвечена успешно, и через 2 минуты джоба того же `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA
+- **WHEN** монолитная джоба отвечена успешно, и через 2 минуты джоба того же `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA
 - **THEN** зафиксировано одно событие AV-stall
 
 #### Scenario: Только монолитная джоба
@@ -91,10 +92,10 @@ Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateClosed
 - **WHEN** монолитная джоба несёт флаг explicit либо принадлежит сеансу явной гидратации
 - **THEN** она не образует пары, событий нет
 
-#### Scenario: Self-fetch
+#### Scenario: Инициатор не влияет
 
-- **WHEN** монолитная джоба имеет инициатора `self`
-- **THEN** она не образует пары, событий нет
+- **WHEN** монолитная джоба пришла на подключение движка (все колбэки приходят на него)
+- **THEN** она образует первую половину пары, как и джоба любого другого подключения: путь и размер файла читаются, класс — monolith
 
 #### Scenario: Отмена запросчиком
 
@@ -113,15 +114,17 @@ Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateClosed
 
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanClassify [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_test.go::TestServeFetchJobNotifiesAVScan [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanProbeSizeReadsPathAndSize [НОВЫЙ ТЕСТ]
 
 ### Requirement: Запись FETCH_AV_STALL и дедупликация
 
-На каждое событие детектор SHALL увеличивать счётчики `events` и `files`; Warn-запись `FETCH_AV_STALL` с `basis=`, `note=` и `remedy="real-time antivirus scan of the sync root: add a Defender exclusion for <корень>"` SHALL выводиться не чаще одного раза в AVScanWarnInterval (10 минут). Запись SHALL прямо указывать, что движок видит только диапазон запроса ядра, а whole-file запросы приходят и от memory-mapped секций.
+На каждое событие детектор SHALL увеличивать счётчики `events` и `files`; Warn-запись `FETCH_AV_STALL` с `basis=`, `note=` и `remedy=` SHALL выводиться не чаще одного раза в AVScanWarnInterval (10 минут).
+Запись SHALL говорить, что движок видит только диапазон запроса ядра, и SHALL NOT называть антивирус единственной причиной.
 
 #### Scenario: Первое событие
 
 - **WHEN** зафиксировано первое с момента запуска serve событие AV-stall
-- **THEN** выведена Warn-запись `FETCH_AV_STALL` с путём файла, размером, параметрами обеих джоб, `events=1 files=1` и текстом remedy с путём корня
+- **THEN** выведена Warn-запись `FETCH_AV_STALL` с путём файла, размером, параметрами обеих джоб, `events=1 files=1` и `remedy` со ссылкой на гидратацию требования движком и на исключение Defender с путём корня
 
 #### Scenario: Повтор в пределах интервала
 
@@ -187,26 +190,51 @@ Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanStatusLine [НОВЫЙ Т
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanStateResetOnStart [НОВЫЙ ТЕСТ]
 Verified-by: cmd/clouddrive_status_test.go::TestClouddriveStatusAVStallLine [НОВЫЙ ТЕСТ]
 
-### Requirement: Ленивая гидратация требует исключения sync root из real-time антивируса
+### Requirement: Исключение sync root из real-time антивируса рекомендуется
 
-Развёртывание на Windows с real-time антивирусом SHALL исключать путь sync root из сканирования при открытии: без исключения каждое открытие плейсхолдера с доступом к данным завершается таймаутом фильтра (~121 с), а дегидратация неэффективна. Модификатор `ALLOW_FULL_RESTART_HYDRATION` SHALL NOT считаться устраняющим stall; отключение `STREAMING_ALLOWED` отклонено — полная гидратация при первом открытии. Условие SHALL описываться в docs/en/deployment/agio-drive-antivirus-exclusion.md.
+Развёртывание с real-time антивирусом на sync root SHOULD исключать путь sync root из сканирования: без этого каждое открытие плейсхолдера с доступом к данным оборачивается требованием «весь файл» — гидратацией файла движком или stall.
+Модификатор `ALLOW_FULL_RESTART_HYDRATION` SHALL NOT считаться устраняющим stall; отключение `STREAMING_ALLOWED` отклонено — полная гидратация при первом открытии.
+Рекомендация описывается в docs/en/deployment/agio-drive-antivirus-exclusion.md.
 
 #### Scenario: Документация
 
-- **WHEN** выполнен `grep -n "add a Defender exclusion" docs/en/deployment/agio-drive-antivirus-exclusion.md`
+- **WHEN** выполнен `grep -n "does not depend on the antivirus" docs/en/deployment/agio-drive-antivirus-exclusion.md`
 - **THEN** вывод непуст
 
 #### Scenario: Стенд с исключением
 
-- **WHEN** путь sync root добавлен в исключения Defender и чужой процесс открывает плейсхолдер с доступом к данным
+- **WHEN** путь sync root добавлен в исключения Defender и чужой процесс открывает плейсхолдер с доступом к данным без записи и без отображения секции
 - **THEN** открытие завершается не дольше 2 с, событий AV-stall нет
 
 #### Scenario: Стенд без исключения
 
 - **WHEN** исключение снято и чужой процесс открывает тот же плейсхолдер
-- **THEN** открытие длится около 121 с, детектор зафиксировал событие AV-stall
+- **THEN** возникает требование «весь файл»; на движке без гидратации требования детектор фиксирует событие AV-stall
 
 #### Scenario: Модификаторы регистрации
 
 - **WHEN** sync root зарегистрирован с модификатором `ALLOW_FULL_RESTART_HYDRATION` под активным антивирусом без исключения
 - **THEN** stall сохраняется; запуск без `STREAMING_ALLOWED` полностью гидратирует файл при открытии
+
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::9.5 (проверка: grep "does not depend on the antivirus" — вывод непуст)
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::8.1 (S1–S2) — сценарий «Стенд без исключения» [СТЕНД-ГЕЙТ]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::8.2 (S4: mmap без Defender — нет FETCH_AV_STALL) — сценарий «Стенд с исключением», вместе с фактом стенда F22 (открытие 11 мс, proposal.md) [СТЕНД-ГЕЙТ]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/proposal.md (факт стенда F23) — сценарий «Модификаторы регистрации» (отдельного гейта нет: sync root с модификаторами 0x8 / 0x0 повторно не регистрируется)
+
+### Requirement: Stall требования весь файл не зависит от антивируса
+
+Stall требования «весь файл» SHALL считаться не зависящим от антивируса: правка холодного плейсхолдера и создание секции после `FILE_FLAG_SEQUENTIAL_SCAN` воспроизводятся при исключённом антивирусе.
+Запись `FETCH_AV_STALL` SHALL перечислять все известные источники пары и SHALL NOT называть антивирус единственной причиной.
+
+#### Scenario: Текст записи
+
+- **WHEN** выводится Warn-запись `FETCH_AV_STALL`
+- **THEN** `note=` перечисляет открытие холодного файла на запись, создание секции после `FILE_FLAG_SEQUENTIAL_SCAN` и real-time антивирус, а `remedy=` ссылается на `FETCH_WHOLE_FILE` и на исключение Defender с путём корня
+
+#### Scenario: Стенд без антивируса
+
+- **WHEN** путь sync root исключён из Defender и чужой процесс на движке без гидратации требования правит холодный плейсхолдер либо создаёт секцию после `FILE_FLAG_SEQUENTIAL_SCAN`
+- **THEN** операция длится 60–121 с и завершается ошибкой, детектор зафиксировал событие AV-stall
+
+Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanStallTextGolden [НОВЫЙ ТЕСТ]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::9.7 (S10) [СТЕНД-ГЕЙТ]

@@ -17,12 +17,13 @@
  * limitations under the License.
  */
 
-// Тесты детектора AV-stall (change fix-cfapi-av-scan-stall, задачи 4.1–4.3):
-// классификатор (чистая функция), золотые тексты Warn-записи и маркера,
-// дедупликация эмиссии (часы fakeClock — injectable, как markSelfEvent),
-// round-trip файла состояния, строка `AV stall:` и встраивание в
-// serveFetchJob (хук noteAVScan один раз на джобу с фактами term; на
-// возвращаемое значение и статус ответа не влияет — инвариант I1).
+// Тесты детектора AV-stall (change fix-cfapi-av-scan-stall, задачи 4.1–4.3
+// и 9.3): классификатор (чистая функция; инициатор не участвует — итерация
+// 2), золотые тексты Warn-записи и маркера, дедупликация эмиссии (часы
+// fakeClock — injectable, как markSelfEvent), round-trip файла состояния,
+// строка `AV stall:` и встраивание в serveFetchJob (хук noteAVScan один раз
+// на джобу с фактами term; на возвращаемое значение и статус ответа не
+// влияет — инвариант I1).
 //
 // mutate_test_job_number: 28
 package cfprovider
@@ -41,8 +42,8 @@ import (
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
 
-// avMono — монолитный кандидат по умолчанию: whole-file запрос чужого
-// инициатора, отвечен успешно (поля ответа проставляет serveFetchJob).
+// avMono — монолитный кандидат по умолчанию: успешный whole-file запрос, не
+// explicit, вне сеанса (поля ответа проставляет serveFetchJob).
 func avMono(fileID uint64, size int64) avScanCandidate {
 	return avScanCandidate{
 		fileID:    fileID,
@@ -50,7 +51,6 @@ func avMono(fileID uint64, size int64) avScanCandidate {
 		leng:      size,
 		fileSize:  size,
 		sizeKnown: true,
-		initiator: "foreign",
 		status:    cfapi.StatusSuccess,
 	}
 }
@@ -59,23 +59,23 @@ func avMono(fileID uint64, size int64) avScanCandidate {
 // CANCEL_FETCH_DATA не доходил.
 func avReject(fileID uint64) avScanCandidate {
 	return avScanCandidate{
-		fileID:    fileID,
-		off:       65536,
-		leng:      4096,
-		fileSize:  -1,
-		initiator: "foreign",
-		hrFail:    true,
-		hresult:   hresultCancelResponseRejected,
+		fileID:   fileID,
+		off:      65536,
+		leng:     4096,
+		fileSize: -1,
+		hrFail:   true,
+		hresult:  hresultCancelResponseRejected,
 	}
 }
 
 // TestAVScanClassify — спека «Детектор AV-stall распознаёт паттерн по
-// данным фильтра»: пара в окне → stall; монолит чужой не-explicit вне
-// сеанса → monolith; explicit / initiator=self / сеансная → none; монолит
-// не отвечен успехом → none; отказ с предшествовавшим CANCEL → none; монолит
-// сам отвергнут (первой половины нет) → none; окно истекло → none;
-// RequiredOffset != 0, RequiredLength != FileSize, размер ниже порога,
-// размер неизвестен → none.
+// данным фильтра» (итерация 2 — классификация не зависит от инициатора):
+// пара в окне → stall; монолит не-explicit вне сеанса → monolith — в том
+// числе на подключении движка (self_monolith); explicit / сеансная → none;
+// монолит не отвечен успехом → none; отказ с предшествовавшим CANCEL →
+// none; монолит сам отвергнут (первой половины нет) → none; окно истекло →
+// none; RequiredOffset != 0, RequiredLength != FileSize, размер ниже
+// порога, размер неизвестен → none.
 func TestAVScanClassify(t *testing.T) {
 	now := time.Date(2026, 12, 19, 5, 0, 0, 0, time.UTC)
 	monolithAt := now.Add(-2 * time.Minute)
@@ -90,22 +90,18 @@ func TestAVScanClassify(t *testing.T) {
 		want avScanClass
 	}{
 		{"stall_pair_in_window", avReject(7), monolithAt, avScanStall},
-		{"monolith_foreign", base, time.Time{}, avScanMonolith},
-		{"monolith_unknown_initiator", func() avScanCandidate {
-			c := base
-			c.initiator = "unknown"
-			return c
-		}(), time.Time{}, avScanMonolith},
+		{"monolith", base, time.Time{}, avScanMonolith},
 		{"explicit_excluded", func() avScanCandidate {
 			c := base
 			c.explicit = true
 			return c
 		}(), time.Time{}, avScanNone},
-		{"self_excluded", func() avScanCandidate {
-			c := base
-			c.initiator = "self"
-			return c
-		}(), time.Time{}, avScanNone},
+		// Инициатор не влияет (итерация 2, спека «Инициатор не влияет»):
+		// поле удалено, гварда нет — кандидат не различает подключения, та
+		// же джоба на подключении движка классифицируется так же, как и от
+		// чужого процесса (путь/размер для self-джобы —
+		// TestAVScanProbeSizeReadsPathAndSize).
+		{"self_monolith", base, time.Time{}, avScanMonolith},
 		{"session_excluded", func() avScanCandidate {
 			c := base
 			c.inSession = true
@@ -164,12 +160,50 @@ func TestAVScanClassify(t *testing.T) {
 	}
 }
 
+// TestAVScanProbeSizeReadsPathAndSize — сценарий «Инициатор не влияет»
+// (итерация 2): avScanProbeSize БЕЗ раннего выхода по инициатору — кандидату
+// монолитной формы на подключении движка (ConnectionKey == ownConnKey)
+// читаются путь из индекса и логический размер (sizeKnown = true), иначе
+// классификатор не узнал бы первую половину пары.
+func TestAVScanProbeSizeReadsPathAndSize(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	data := patternBytes(1 << 20)
+	backend.files["/file.bin"] = data
+	if err := idx.Put(7, "/file.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	local := localJoin(p.root, "/file.bin")
+	store.mu.Lock()
+	store.stats = map[string]fakeStat{local: {size: int64(len(data))}}
+	store.mu.Unlock()
+	p.ownConnKey = cfapi.ConnectionKey{Internal: 42} // подключение движка
+
+	job := fetchJob(7, 0, int64(len(data)))
+	job.ConnectionKey = p.ownConnKey // initiator=self
+	av := p.avScanCandidateOf(job, false)
+	if av.sizeKnown {
+		t.Fatal("sizeKnown=true до пробы, ожидается false (I/O — только в avScanProbeSize)")
+	}
+	p.avScanProbeSize(&av)
+	if !av.sizeKnown || av.fileSize != int64(len(data)) {
+		t.Fatalf("размер не прочитан: sizeKnown=%t fileSize=%d, ожидается true/%d", av.sizeKnown, av.fileSize, int64(len(data)))
+	}
+	if av.fsPath != local {
+		t.Fatalf("путь = %q, ожидается %q", av.fsPath, local)
+	}
+	if got := avScanClassify(av, time.Time{}, time.Now()); got != avScanMonolith {
+		t.Fatalf("класс self-джобы = %v, ожидается avScanMonolith", got)
+	}
+}
+
 // TestAVScanStallTextGolden — дословный текст Warn-записи (спека «Запись
-// FETCH_AV_STALL и дедупликация»: remedy с путём корня, basis/note).
+// FETCH_AV_STALL и дедупликация», итерация 2: note= перечисляет все
+// известные источники пары, remedy ссылается на гидратацию требования
+// движком и на исключение Defender с путём корня).
 func TestAVScanStallTextGolden(t *testing.T) {
 	got := avScanStallText(7, `C:\Users\u\AgioDrive\doc.bin`, 1<<20, 1<<20, 65536, 4096,
 		121*time.Second, 1, 1, `C:\Users\u\AgioDrive`)
-	want := `FETCH_AV_STALL fileID=7 path=C:\Users\u\AgioDrive\doc.bin size=1048576 monolith_off=0 monolith_len=1048576 timeout_off=65536 timeout_len=4096 elapsed=121s events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout note="the engine sees the kernel request range only; whole-file requests also come from memory-mapped sections" remedy="real-time antivirus scan of the sync root: add a Defender exclusion for C:\Users\u\AgioDrive"`
+	want := `FETCH_AV_STALL fileID=7 path=C:\Users\u\AgioDrive\doc.bin size=1048576 monolith_off=0 monolith_len=1048576 timeout_off=65536 timeout_len=4096 elapsed=121s events=1 files=1 basis=whole-file-fetch-answered-then-request-timeout note="the engine sees the kernel request range only; the pair comes from opening a cold file for write, from section mapping after FILE_FLAG_SEQUENTIAL_SCAN and from real-time antivirus scans" remedy="the engine must hydrate whole-file requirements itself (FETCH_WHOLE_FILE in the serve log); if the pair persists, add a Defender exclusion for C:\Users\u\AgioDrive"`
 	if got != want {
 		t.Fatalf("текст Warn расходится:\n got  %s\n want %s", got, want)
 	}
@@ -375,11 +409,13 @@ func (s *avRejectStore) TransferData(conn cfapi.ConnectionKey, transferKey cfapi
 }
 
 // TestServeFetchJobNotifiesAVScan — встраивание в serveFetchJob (спека
-// «Пара джоб одного файла», инвариант I1): первая джоба «весь файл» от
-// чужого инициатора отвечена успешно и запомнена как первая половина пары
-// (ровно одна запись на джобу, длина — факты term); вторая джоба того же
-// файла отвергнута 0x8007018e — одно событие, Warn FETCH_AV_STALL, маркер;
-// статус ответа фильтра обеих джоб детектором не меняется.
+// «Пара джоб одного файла», инвариант I1): первая джоба «весь файл»
+// отвечена успешно и запомнена как первая половина пары (ровно одна запись
+// на джобу, длина — факты term); вторая джоба того же файла отвергнута
+// 0x8007018e — одно событие, Warn FETCH_AV_STALL, маркер; статус ответа
+// фильтра обеих джоб детектором не меняется; джоба «весь файл» на
+// подключении движка (ConnectionKey == ownConnKey) классифицируется
+// monolith (итерация 2 — гварда инициатора нет).
 func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	data := patternBytes(1 << 20)
@@ -454,5 +490,33 @@ func TestServeFetchJobNotifiesAVScan(t *testing.T) {
 	calls = store.transferCalls()
 	if len(calls) != 2 || calls[1].status != cfapi.StatusSuccess || calls[1].offset != 65536 {
 		t.Fatalf("ответ ranged-джобы изменился детектором: %+v", calls)
+	}
+
+	// Джоба 3: «весь файл» на подключении движка (ConnectionKey ==
+	// ownConnKey, initiator=self) — гварда инициатора больше нет (итерация
+	// 2): хук noteAVScan вызван, класс monolith — первая половина пары
+	// запомнена с путём и размером, событий нет.
+	backend.files["/self.bin"] = data
+	if err := idx.Put(8, "/self.bin"); err != nil {
+		t.Fatalf("index put: %v", err)
+	}
+	localSelf := localJoin(p.root, "/self.bin")
+	store.mu.Lock()
+	store.stats[localSelf] = fakeStat{size: int64(len(data))}
+	store.mu.Unlock()
+	p.ownConnKey = cfapi.ConnectionKey{Internal: 777}
+	selfJob := fetchJob(8, 0, int64(len(data)))
+	selfJob.ConnectionKey = p.ownConnKey
+	if err := handleFetchData(context.Background(), p, selfJob); err != nil {
+		t.Fatalf("handleFetchData(self-монолит): %v", err)
+	}
+	p.avScan.mu.Lock()
+	seenSelf, ok := p.avScan.seen[8]
+	p.avScan.mu.Unlock()
+	if !ok || seenSelf.length != int64(len(data)) || seenSelf.fsPath != localSelf {
+		t.Fatalf("self-монолит не классифицирован monolith: ok=%t length=%d fsPath=%q", ok, seenSelf.length, seenSelf.fsPath)
+	}
+	if w := p.avScanSnapshotForTest(); w.Events != 1 {
+		t.Fatalf("после self-монолита events=%d, ожидается 1 (только прежняя пара)", w.Events)
 	}
 }
