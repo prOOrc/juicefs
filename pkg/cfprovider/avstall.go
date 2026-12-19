@@ -18,18 +18,21 @@
  */
 
 // Детектор AV-stall (change fix-cfapi-av-scan-stall, design.md «Детектор
-// AV-stall», «Итерация 2», «Итерация 3»): распознавание неудовлетворённого
-// требования платформы «весь файл» по данным фильтра — не зависит от
-// антивируса (воспроизводится и при исключённом Defender). Событие — по
-// одной из ТРЁХ основ (basis=): (A) пара джоб одного файла — FETCH_DATA
-// «весь файл» (RequiredOffset == 0, RequiredLength == FileSize),
+// AV-stall», «Итерация 2», «Итерация 3», «Итерация 4»): распознавание
+// неудовлетворённого требования платформы «весь файл» по данным фильтра —
+// не зависит от антивируса (воспроизводится и при исключённом Defender).
+// Событие — по одной из ТРЁХ основ (basis=): (A) пара джоб одного файла —
+// FETCH_DATA «весь файл» (RequiredOffset == 0, RequiredLength == FileSize),
 // успешный whole-file запрос, не explicit, вне сеанса явной гидратации;
 // затем в течение AVScanPairWindow другая джоба того же файла отвергнута
 // CfExecute с 0x8007018e без предшествовавшего CANCEL_FETCH_DATA; (B) нет
 // посадки данных — после успешного монолитного ответа файл ставится под
 // наблюдение посадки (цикл AVScanLandPoll замеряет OnDiskDataSize), и если
 // за AVScanLandGrace ни роста посадки, ни успешной explicit-джобы того же
-// файла — событие (не позднее AVScanLandGrace + AVScanLandPoll);
+// файла — событие (не позднее AVScanLandGrace + AVScanLandPoll); событие —
+// только по успешному замеру тика решения (итерация 4): отказ замера — не
+// доказательство «посадки нет», а «пути нет» (файл удалён или перемещён)
+// снимает наблюдение без события;
 // (C) неудачная гидратация требования — FETCH_WHOLE_FILE … result=err того
 // же файла при живом наблюдении (отмена гидратации потребителем или другим
 // процессом — не событие: чистый предикат avScanHydrateAborted по таблице
@@ -55,6 +58,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -198,12 +202,14 @@ type avScanLand struct {
 	seen         avScanSeen
 	onDisk       int64     // последний замер; -1 — замера не было
 	lastProgress time.Time // последний признак прогресса посадки
+	failNoted    bool      // первый отказ замера иного рода уже записан в Debug (итерация 4)
 }
 
 // avScanLandSample — один замер посадки для классификатора.
 type avScanLandSample struct {
 	placeholder bool          // STANDARD-запрос отвечал и запись — плейсхолдер
 	measured    bool          // OnDiskDataSize известен (placeholder == true)
+	gone        bool          // пути файла нет (avScanPathGone) — снять без события (итерация 4)
 	onDisk      int64         // замер
 	sinceProg   time.Duration // с последнего признака прогресса
 	age         time.Duration // с ответа монолита
@@ -217,19 +223,25 @@ const (
 	avScanLandProgress                        // OnDiskDataSize растёт
 	avScanLandDone                            // посадка завершена — снять без события
 	avScanLandDrop                            // не плейсхолдер — снять без события
+	avScanLandGone                            // файла по пути замера нет — снять без события (итерация 4)
 	avScanLandExpired                         // возраст достиг AVScanLandMaxAge — снять без события
-	avScanLandStall                           // прогресса нет дольше AVScanLandGrace — событие
+	avScanLandStall                           // прогресса нет дольше AVScanLandGrace при успешном замере — событие
 )
 
 // avScanLandClassify — решение по замеру; prevOnDisk < 0 — замер первый
 // (роста судить не по чему). «Нет посадки» — отсутствие ПРОГРЕССА, а не
 // «меньше размера»: гидратация крупного файла идёт минутами, и событие
-// возникает только когда прогресса нет дольше AVScanLandGrace. Порядок
-// проверок существенен: завершённая посадка снимает наблюдение даже при
-// истёкшей льготе; запись старше потолка снимается без события даже при
-// отсутствии прогресса (design.md «Чистая функция классификации»).
+// возникает только когда прогресса нет дольше AVScanLandGrace — и только по
+// успешному замеру этого тика (итерация 4): отказ замера не доказывает
+// «посадки нет», запись с устаревшим onDisk не выводится. Порядок проверок
+// существенен: пути нет — снять (наблюдать нечего) прежде любых выводов по
+// возрасту и льготе; завершённая посадка снимает наблюдение даже при истёкшей
+// льготе; запись старше потолка снимается без события даже при отсутствии
+// прогресса (design.md «Чистая функция классификации»).
 func avScanLandClassify(size, prevOnDisk int64, s avScanLandSample) avScanLandClass {
 	switch {
+	case s.gone:
+		return avScanLandGone
 	case !s.placeholder:
 		return avScanLandDrop
 	case s.measured && s.onDisk >= size:
@@ -238,10 +250,24 @@ func avScanLandClassify(size, prevOnDisk int64, s avScanLandSample) avScanLandCl
 		return avScanLandExpired
 	case s.measured && prevOnDisk >= 0 && s.onDisk > prevOnDisk:
 		return avScanLandProgress
-	case s.sinceProg >= AVScanLandGrace:
+	case s.measured && s.sinceProg >= AVScanLandGrace:
 		return avScanLandStall
 	}
 	return avScanLandWait
+}
+
+// avScanPathGone — чистый предикат: ошибка замера посадки означает «файла по
+// пути нет» (удалён, перемещён, удалён родительский каталог). Коды приходят
+// двумя формами (pkg/cfapi/identity.go, StandardInfoOfPath): os.Lstat —
+// *fs.PathError с syscall.Errno; запросный хендл — fmt.Errorf("open …: %w") с
+// syscall.Errno (cfapi.go, openPlaceholderQueryHandle). Обе разворачивает
+// errors.Is: Errno.Is(fs.ErrNotExist) на Windows покрывает ERROR_FILE_NOT_FOUND
+// и ERROR_PATH_NOT_FOUND; %w-цепочку второй формы разворачивает только
+// errors.Is. Прочие неуспехи (access denied — в том числе delete pending,
+// sharing violation, отказ CfGetPlaceholderInfo) — false: определённого
+// ответа «файла нет» нет, наблюдение продолжает ждать замера.
+func avScanPathGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // avScanState — снимок счётчиков детектора для файла состояния (одна
@@ -520,8 +546,11 @@ func (p *Provider) avScanLandLoop(stop <-chan struct{}) {
 // explicit-джоба, пришедшая во время замеров, продлевает льготу —
 // классификация по снятому ДО замеров sinceProg дала бы ложное событие B у
 // границы AVScanLandGrace) и с проверкой, что запись не снята и не заменена
-// повторным монолитом во время замера. false — реестр пуст (цикл
-// завершается, landStop сбрасывается).
+// повторным монолитом во время замера. Отказ замера — не прогресс и не
+// доказательство «посадки нет»: основа B — только по успешному замеру тика
+// решения (итерация 4, D18); «пути нет» (avScanPathGone) снимает наблюдение
+// без события (D17), первая на наблюдение запись отказа иного рода — Debug
+// (D19). false — реестр пуст (цикл завершается, landStop сбрасывается).
 func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	w := p.avScan
 	w.mu.Lock()
@@ -538,6 +567,7 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		fsPath     string
 		size       int64
 		prevOnDisk int64
+		err        error // ошибка StandardInfoOf; avScanPathGone(err) — файла по пути нет (итерация 4)
 		sample     avScanLandSample
 	}
 	now := p.clock.Now()
@@ -554,7 +584,11 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		pr := &probes[i]
 		info, isPlaceholder, err := p.store.StandardInfoOf(pr.fsPath)
 		if err != nil {
-			continue // замера нет: placeholder=true, measured=false — не прогресс и не доказательство
+			pr.err = err
+			if avScanPathGone(err) {
+				pr.sample.gone = true // файла по пути нет: снятие — в применении тика, под mu, после проверки записи
+			}
+			continue // замера нет: placeholder=true, measured=false — не прогресс и не доказательство (Stall требует measured)
 		}
 		pr.sample.placeholder = isPlaceholder
 		pr.sample.measured = isPlaceholder
@@ -565,6 +599,7 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 	w.mu.Lock()
 	now = p.clock.Now() // свежий снимок времени: замеры за пределами мьютекса могли идти долго
 	var emissions []avScanEmission
+	var dropped, failed []*probe // Debug-записи снятия и первого отказа замера — после снятия mu
 	for i := range probes {
 		pr := &probes[i]
 		l, ok := w.land[pr.id]
@@ -574,6 +609,12 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		if pr.sample.measured {
 			l.onDisk = pr.sample.onDisk // последний замер — в запись события (on_disk=)
 		}
+		if pr.err != nil && !pr.sample.gone && !l.failNoted {
+			// Первая на наблюдение Debug-запись отказа замера иного рода:
+			// событие по нему не встаёт (Stall требует measured) — ветка не тихая.
+			l.failNoted = true
+			failed = append(failed, pr)
+		}
 		// Свежий снимок прогресса: lastProgress мог быть продлён
 		// успешной explicit-джобой (noteAVScan) во время замеров.
 		pr.sample.sinceProg = now.Sub(l.lastProgress)
@@ -581,11 +622,19 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		case avScanLandWait:
 		case avScanLandProgress:
 			l.lastProgress = now
+		case avScanLandGone:
+			// Файл удалён или перемещён во время наблюдения (итерация 4, D17):
+			// наблюдать нечего — снять без события, счётчики не меняются (I2).
+			// seen не трогается — как у Done/Drop/Expired: парная основа того же
+			// FileID доживает окно AVScanPairWindow.
+			delete(w.land, pr.id)
+			dropped = append(dropped, pr)
 		case avScanLandDone, avScanLandDrop, avScanLandExpired:
 			delete(w.land, pr.id)
 		case avScanLandStall:
-			// Основа B (design.md «Основы события»): одно требование — одно
-			// событие (I2) — ожидания того же файла сняты до учёта.
+			// Основа B (design.md «Основы события»): замер этого тика успешен,
+			// прогресса нет дольше льготы. Одно требование — одно событие (I2) —
+			// ожидания того же файла сняты до учёта.
 			rec := avScanStallRecord{fileID: pr.id, fsPath: l.seen.fsPath, size: l.seen.fileSize,
 				monolithLen: l.seen.length, timeoutOff: -1, timeoutLen: -1, onDisk: l.onDisk,
 				elapsed: now.Sub(l.seen.at), basis: avScanBasisNoLanding, note: avScanNoteNoLanding, root: p.root}
@@ -597,6 +646,12 @@ func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
 		}
 	}
 	w.mu.Unlock()
+	for _, pr := range dropped {
+		logger.Debugf("av-stall: landing watch dropped, file gone fileID=%d err=%v", pr.id, pr.err)
+	}
+	for _, pr := range failed {
+		logger.Debugf("av-stall: landing watch measure failed fileID=%d err=%v", pr.id, pr.err)
+	}
 	for _, e := range emissions {
 		p.emitAVScanStall(e.rec, e.emit) // Warn + маркер — только при emit
 	}
