@@ -80,7 +80,12 @@ Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateClosed
 #### Scenario: Пара джоб одного файла
 
 - **WHEN** монолитная джоба отвечена успешно, и через 2 минуты джоба того же `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA
-- **THEN** зафиксировано одно событие AV-stall с `basis=whole-file-fetch-answered-then-request-timeout`
+- **THEN** пара распознана: ожидания того `FileID` по остальным основам сняты, одно событие AV-stall с `basis=whole-file-fetch-answered-then-request-timeout` фиксируется по правилу «Событие пары подтверждается наличием файла»
+
+#### Scenario: Отвергнутая джоба явной гидратации
+
+- **WHEN** монолитная джоба отвечена успешно, а затем в течение AVScanPairWindow джоба того же `FileID` с флагом explicit либо сеанса явной гидратации отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA
+- **THEN** она образует вторую половину пары наравне с прочими джобами файла: ограничение по флагу explicit и сеансу действует только для первой половины
 
 #### Scenario: Только монолитная джоба
 
@@ -123,6 +128,70 @@ Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanClassify [НОВЫЙ ТЕ
 Verified-by: pkg/cfprovider/avstall_test.go::TestServeFetchJobNotifiesAVScan [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanProbeSizeReadsPathAndSize [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandOneRequirementOneEvent [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairFileGone [НОВЫЙ ТЕСТ, итерация 6 — сценарий «Отвергнутая джоба явной гидратации», контроль «файл на месте»]
+
+### Requirement: Событие пары подтверждается наличием файла
+
+Событие AV-stall по паре SHALL фиксироваться не в момент отвергнутой джобы, а когда цикл наблюдения подтвердил по пути из снимка монолита, что плейсхолдер этого `FileID` на месте. Проверку SHALL выполнять только цикл наблюдения. Удаление, перемещение или замена файла SHALL снимать пару без события. Неопределённая проверка SHALL оставлять пару до следующего замера не дольше AVScanPairWindow от ответа монолита. Снимок без пути — событие без подтверждения.
+
+#### Scenario: Файл удалён до отвергнутой джобы
+
+- **WHEN** монолитная джоба отвечена успешно, файл удалён, затем в течение AVScanPairWindow джоба того `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA
+- **THEN** счётчики `events` и `files` не изменились, Warn-записи `FETCH_AV_STALL` и маркера нет, выведена одна Debug-запись `av-stall: request timeout pair, event suppressed fileID=<FileID> reason=path-gone timeout_off=<смещение> timeout_len=<длина> err=<ошибка>`
+- **AND WHEN** в том же состоянии STANDARD-запрос пути из снимка монолита ответил обычной записью либо плейсхолдером с иной FileIdentity
+- **THEN** событий нет, выведена одна Debug-запись `av-stall: request timeout pair, event suppressed fileID=<FileID> reason=file-replaced timeout_off=<смещение> timeout_len=<длина>`
+
+#### Scenario: Файл на месте
+
+- **WHEN** монолитная джоба отвечена успешно, затем джоба того `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA, а STANDARD-запрос пути из снимка монолита ответил плейсхолдером этого `FileID` либо плейсхолдером без определённой FileIdentity
+- **THEN** не позднее второго замера цикла наблюдения зафиксировано одно событие с `basis=whole-file-fetch-answered-then-request-timeout`; до него счётчики не меняются, Warn-записи и маркера нет
+- **AND THEN** ожидания того `FileID` по остальным основам сняты, в том числе поставленные повторным монолитом до подтверждения
+
+#### Scenario: Проверка не дала ответа
+
+- **WHEN** STANDARD-запрос пути пары отказал ошибкой, отличной от «пути нет», либо не завершился за `stateQueryTimeout`
+- **THEN** событие сразу не фиксируется, пара остаётся до следующего замера, выведена одна Debug-запись `av-stall: request timeout pair, event deferred fileID=<FileID>` на пару
+- **AND WHEN** очередной замер ответил плейсхолдером этого `FileID`
+- **THEN** зафиксировано одно событие по сценарию «Файл на месте»
+
+#### Scenario: Окно пары истекло в ожидании
+
+- **WHEN** проверки пары не давали определённого ответа, а с ответа монолита прошло больше AVScanPairWindow
+- **THEN** пара снята без события, счётчики не изменились, выведена одна Debug-запись `av-stall: request timeout pair, event dropped fileID=<FileID> reason=unconfirmed`
+
+#### Scenario: Снимок монолита без пути
+
+- **WHEN** время ответа монолита запомнено без пути файла и джоба того `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA в окне
+- **THEN** событие зафиксировано сразу, без подтверждения циклом наблюдения
+
+#### Scenario: Остановка serve во время подтверждения
+
+- **WHEN** serve остановлен, пока пара ждёт подтверждения либо STANDARD-запрос пути пары не завершился
+- **THEN** Warn-записи `FETCH_AV_STALL` и маркера нет, после останова замеров по паре нет
+- **AND WHEN** счётчики и реестры детектора сброшены стартом serve при ожидающей паре
+- **THEN** событий по той паре нет
+
+#### Scenario: Проверка вне пути ответа
+
+- **WHEN** воркер FETCH передал детектору отвергнутую джобу — вторую половину пары
+- **THEN** до возврата из точки наблюдения число STANDARD-запросов хранилища не выросло; запрос пути выполнен только тиком цикла наблюдения
+
+#### Scenario: Хук неудачной гидратации после классификации пары
+
+- **WHEN** пара ждёт подтверждения, и для того же `FileID` поступила запись `FETCH_WHOLE_FILE … result=err`
+- **THEN** запись события не фиксирует и Debug-записей не выводит; итог один — по правилу наличия файла
+
+#### Scenario: Повторная пара до подтверждения
+
+- **WHEN** пара ждёт подтверждения, монолит того же `FileID` отвечен успешно и ещё одна джоба отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA
+- **THEN** новая пара заменяет ожидающую; при подтверждении фиксируется одно событие с параметрами новой пары
+
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairFileGone [НОВЫЙ ТЕСТ, итерация 6 — сценарии «Файл удалён до отвергнутой джобы», «Файл на месте», «Проверка не дала ответа», «Окно пары истекло в ожидании», «Снимок монолита без пути», «Повторная пара до подтверждения»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairOneRequirementOneEvent [НОВЫЙ ТЕСТ, итерация 6 — сценарии «Файл на месте» (снятие ожиданий), «Хук неудачной гидратации после классификации пары»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairStopNoEmission [НОВЫЙ ТЕСТ, итерация 6 — сценарий «Остановка serve во время подтверждения»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairNoSyncIOOnAnswerPath [НОВЫЙ ТЕСТ, итерация 6 — сценарий «Проверка вне пути ответа»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandWatchLimit [НОВЫЙ ТЕСТ, итерация 6 — пара файла сверх потолка наблюдения подтверждается циклом]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::13.5 (S12p в редакции итерации 6 — файл удалён после ответа монолита) — сценарий «Файл удалён до отвергнутой джобы» [СТЕНД-ГЕЙТ]
 
 ### Requirement: Детектор AV-stall распознаёт отсутствие посадки данных
 
@@ -233,7 +302,7 @@ Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — ф
 
 ### Requirement: Замер посадки ограничен по времени
 
-Замер посадки цикла наблюдения и проверка пути при записи `FETCH_WHOLE_FILE … result=err` SHALL прерываться по истечении потолка STANDARD-запроса `stateQueryTimeout`. Истечение потолка SHALL трактоваться как ошибка замера иного рода, а не как «пути нет». Один зависший замер SHALL NOT останавливать замеры остальных файлов.
+Замер посадки цикла наблюдения, проверка пути при записи `FETCH_WHOLE_FILE … result=err` и проверка наличия файла ожидающей пары SHALL прерываться по истечении потолка STANDARD-запроса `stateQueryTimeout`. Истечение потолка SHALL трактоваться как ошибка замера иного рода, а не как «пути нет». Один зависший замер SHALL NOT останавливать замеры остальных файлов.
 
 #### Scenario: STANDARD-запрос завис
 
@@ -245,7 +314,13 @@ Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — ф
 - **WHEN** STANDARD-запрос пути по записи `FETCH_WHOLE_FILE … result=err` не завершился за `stateQueryTimeout`
 - **THEN** событие сразу не фиксируется, наблюдение продолжается по правилам наблюдения посадки, выведена Debug-запись `av-stall: whole-file hydration failed, event deferred fileID=<FileID>`
 
+#### Scenario: Проверка пары зависла
+
+- **WHEN** STANDARD-запрос пути ожидающей пары не завершился за `stateQueryTimeout`
+- **THEN** событие сразу не фиксируется, пара остаётся до следующего замера, выведена Debug-запись `av-stall: request timeout pair, event deferred fileID=<FileID>` (правило «Событие пары подтверждается наличием файла»)
+
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НОВЫЙ ТЕСТ, итерация 5]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairFileGone [НОВЫЙ ТЕСТ, итерация 6 — сценарий «Проверка пары зависла»]
 
 ### Requirement: Неудачная гидратация требования — событие AV-stall
 
@@ -275,6 +350,8 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НО
 
 - **WHEN** наблюдение посадки файла живо, задача гидратации требования завершилась ошибкой с кодом вне `avScanHydrateAbortCodes`, а STANDARD-запрос пути из снимка монолита ответил «пути нет»
 - **THEN** записей `FETCH_AV_STALL` и маркера нет, счётчики не изменились, наблюдение посадки снято, ожидание пары сохранено, выведена Debug-запись `av-stall: whole-file hydration failed, event suppressed fileID=<FileID> reason=path-gone`
+- **AND WHEN** после снятия наблюдения джоба того `FileID` отвергнута `CfExecute` с `0x8007018e` без CANCEL_FETCH_DATA в течение AVScanPairWindow, а STANDARD-запрос пути вновь ответил «пути нет»
+- **THEN** событий по-прежнему нет, выведена ещё одна Debug-запись подавления — `av-stall: request timeout pair, event suppressed fileID=<FileID> reason=path-gone …` (правило «Событие пары подтверждается наличием файла»)
 
 #### Scenario: По пути другая запись
 
@@ -293,7 +370,7 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НО
 
 #### Scenario: Наблюдение снято во время проверки
 
-- **WHEN** во время STANDARD-запроса пути наблюдение снято (событие, снятие тиком, остановка serve) или заменено повторным монолитом
+- **WHEN** во время STANDARD-запроса пути наблюдение снято (событие, снятие тиком, классификация пары, остановка serve) или заменено повторным монолитом
 - **THEN** запись `result=err` события не фиксирует, Debug-записи подавления нет
 
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandHydrateFailed [НОВЫЙ ТЕСТ]
@@ -303,6 +380,7 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanHydrateFailedFileGon
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanClassifyFile [НОВЫЙ ТЕСТ, итерация 5]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanMeasureTimeout [НОВЫЙ ТЕСТ, итерация 5 — сценарий «Проверка пути не дала ответа» по истёкшему потолку]
 Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::12.5 (S12p — файл удалён во время гидратации требования) — сценарии «Файл удалён во время гидратации», «Проверка пути не дала ответа» [СТЕНД-ГЕЙТ]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairOneRequirementOneEvent [НОВЫЙ ТЕСТ, итерация 6 — ветка «затем джоба отвергнута» сценария «Файл удалён во время гидратации»]
 
 ### Requirement: Запись FETCH_AV_STALL и дедупликация
 
@@ -335,6 +413,7 @@ Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanEmissionDedup [НОВЫЙ
 
 - **WHEN** событие зафиксировано по паре джоб
 - **THEN** запись несёт `basis=whole-file-fetch-answered-then-request-timeout`, `timeout_off=` и `timeout_len=` отвергнутой джобы, `on_disk=-1`
+- **AND THEN** `elapsed=` равно времени от ответа монолита до отвергнутой джобы и не включает ожидание подтверждения наличия файла
 
 #### Scenario: Основа — нет посадки
 
@@ -348,6 +427,7 @@ Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanEmissionDedup [НОВЫЙ
 
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanStallTextGolden [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandStallTextGolden [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPairFileGone [НОВЫЙ ТЕСТ, итерация 6 — сценарий «Основа — пара» по контролю «файл на месте»]
 
 ### Requirement: Маркер AV-stall для приложения
 
