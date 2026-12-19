@@ -640,3 +640,37 @@ func IsSharingOrInUse(err error) bool
   общий примитив — отдельный change.
 - **O4.** Использовать ли `OpenIndexReadOnly` в `status`/`repair` — отдельный
   change.
+
+## Стенд-гейты
+
+Условия прогонов: Windows 26300, живой serve приложения, sync root — в исключении
+Defender real-time protection (иначе каждое data-открытие даёт AV-stall ~121 с —
+корень, доказанный 19.12, change `fix-cfapi-av-scan-stall`); CLI — тот же
+двоичный файл, что serve, с теми `--root`/`--state-dir`/META-URL. Скрипты прогонов —
+`Temp\jfs-build\gates-dehydrate-g1g2.ps1`, `gates-dehydrate-g3g4.ps1`,
+`journal-attrib.ps1`, `journal-attrib2.ps1` (стенд, вне репозитория).
+
+| Гейт | Исход (линия 311d27d4, 19.12 06:34–07:08) | Исход (integration-сборка) |
+|---|---|---|
+| G1 exclusive после by-path | PASS: гидратированный in-sync плейсхолдер прочитан приложением (16 МиБ, 41 мс) → `file index=0 state=ok` | — |
+| G2 реальный отброс | PASS: до — `placeholder, hydrated (in-sync)`, alloc == размер; после — `dehydrated (in-sync)`, RECALL_ON_DATA_ACCESS, alloc 0; чтение открыло окно агрегатора для inode (FETCH), SHA-256 == исходнику; `hash` совпал | — |
+| G3 отказы без мутаций | PASS: a1 открытый writer → `failed code=busy`, данные на месте; a2 читатель без совместного доступа → `busy` за 30 с, данные на месте; a3 свежий plain → `skip reason=not_placeholder`, код 0; a5 правка в месте БЕЗ усечения (файл остаётся плейсхолдером, 192 МиБ, T+3 с после close, выгрузка идёт) → `failed code=not_synced`, данные на месте. Дополнение a4: rewrite С усечением — платформа превращает запись в plain (serve: `not-a-cloud-file gate … -> upload`), CLI отвечает `skip reason=not_placeholder`, данные на месте, правка выгружена | — |
+| G4 рекурсия | PASS: каталог из 10 записей (3 гидратированных в подкаталоге, 5 дегидрированных, 1 pinned+гидратированный, 1 plain с открытым writer) → `done files=4 ok=4 skipped=6 failed=0`, код 0; pinned снят (UNPINNED) и дегидрирован; повторный прогон — 10× `already_dehydrated` | — |
+| G5 деградировавшая запись | не выполнялся: нужен kill serve в транзите гидрации — совмещён с заменой движка | — |
+| G6 нет побочных эффектов | PASS: `placeholders.journal` (размер, mtime, содержимое) и `ops.journal` не изменены ни через один прогон (снимки содержимого до/после; контрольные интервалы без CLI — тоже без изменений); лог serve за окно прогонов — без повторных `uploaded`, без `delete … outcome=propagated`, без отказов FETCH | — |
+
+Наблюдения стенда (вне критериев гейтов):
+
+- Новые файлы после выгрузки сразу дегидратированы (auto-dehydrate serve); для
+  «гидратированного» предусловия используется `clouddrive hydrate`.
+- `pin` дегидрированного плейсхолдера ставит PINNED без гидратации (данные на диск
+  не пишутся) — pinned+дегидрированный классифицируется как `already_dehydrated`
+  (пропуск, pin не трогается); pinned+гидратированный — unpin на гейт-хендле и
+  дегидратация (`state=ok`).
+- После правки существующего плейсхолдера serve держит запись занятой (Restart
+  Manager: pid serve) ≥ 10 минут → `dehydrate` отвечает `busy`. Вероятная причина
+  (анализ кода, проверяется на integration-сборке) — незакрытый protected-хендл
+  `CfOpenFileWithOplock` в `SetInSyncStateByPath` (закрывается только
+  `CfCloseHandle`); правка — change `fix-cfapi-av-scan-stall`.
+- `clouddrive status` не печатает `OnDiskDataSize` отдельной строкой — размер
+  данных на диске снят пробой выделения (`alloc=`) той же записи.
