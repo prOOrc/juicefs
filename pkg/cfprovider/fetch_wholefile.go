@@ -63,6 +63,13 @@ const (
 	// воркеров пула FETCH: 32 исполнителя дают не меньше 128 задач/с — выше
 	// потока заданий пула при дефолтных четырёх воркерах.
 	wholeFileWorkers = 32
+	// wholeFileResumeTTL — срок жизни отметки «требование прервано» (change
+	// fix-cfapi-whole-file-resume, design.md D4): предохранитель памяти. Срок,
+	// который платформа хранит состояние прерванного transferKey, по журналу
+	// не измерен (наблюдено ≥ 2 минут: продолжение живёт ~120 с и повторяет
+	// диапазоны через ~100 с); значение равно fetchBackoffIdleTTL («файл
+	// зажил заново»). Свыше срока продолжение не распознаётся — docs, Limits.
+	wholeFileResumeTTL = 10 * time.Minute
 )
 
 // wholeFileTask — задача явной гидратации файла по требованию «весь файл».
@@ -70,6 +77,25 @@ type wholeFileTask struct {
 	fileID uint64
 	path   string // локальный путь плейсхолдера (NormalizedPath или индекс)
 	size   int64
+	// resume — задача продолжения прерванного требования (change
+	// fix-cfapi-whole-file-resume, design.md D3): первый замер наблюдения
+	// сравнивается с базовым замером onDiskBase, а не по правилу «рост не по
+	// чему». Нулевые значения — задача V2.
+	resume bool
+	// onDiskBase — базовый замер OnDiskDataSize отметки «требование
+	// прервано»; имеет смысл только при resume.
+	onDiskBase int64
+}
+
+// wholeFileInterrupt — отметка «требование прервано» файла (change
+// fix-cfapi-whole-file-resume, design.md D2): задача «весь файл» завершилась
+// ошибкой Hydrate с кодом отмены. Пока отметка жива, успешный ответ неявного
+// ranged-задания файла ставит задачу продолжения; её первый замер
+// сравнивается с базовым (onDisk).
+type wholeFileInterrupt struct {
+	size   int64     // FileSize прерванной задачи: чужой размер — не продолжение
+	onDisk int64     // базовый замер OnDiskDataSize после отказа Hydrate
+	at     time.Time // момент постановки (часы провайдера); срок wholeFileResumeTTL
 }
 
 // wholeFileSettleVerdict — исход наблюдения посадки данных.
@@ -99,6 +125,32 @@ func wholeFileLanding(size, onDisk, prevOnDisk int64) bool {
 	return onDisk >= size || (prevOnDisk >= 0 && onDisk > prevOnDisk)
 }
 
+// wholeFileResumeJob — чистый предикат задания-кандидата продолжения
+// (change fix-cfapi-whole-file-resume, design.md D1): задание с FileID и
+// известным размером файла, не являющееся требованием «весь файл» и не явной
+// гидратацией. Пригодность файла решает отметка (wholeFileInterruptedLive),
+// спрос — успешный ответ (serveFetchJob).
+func wholeFileResumeJob(job *cfapi.FetchDataJob) bool {
+	return job.FileID != 0 && job.FileSize >= wholeFileFloor && !wholeFileRequirement(job) &&
+		job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration == 0
+}
+
+// wholeFileResumeLanded — чистое правило первого замера задачи продолжения
+// (design.md D3): посадка есть, если замер отличается от базового — данные
+// посадил читатель либо состояние файла менял кто-то другой (дегидратация,
+// замена). Равенство — платформа данные не сажает.
+func wholeFileResumeLanded(onDisk, base int64) bool {
+	return onDisk != base
+}
+
+// fetchWholeFileResumeText — Debug-запись продолжения (design.md D6), одна на
+// событие: armed — отметка поставлена; trigger — задача продолжения поставлена;
+// unarmed — отмена опознана, но базовый замер не удался (дополняется
+// reason=measure-failed). Путь файла не входит.
+func fetchWholeFileResumeText(fileID uint64, size, onDisk int64, event string) string {
+	return fmt.Sprintf("FETCH_WHOLE_RESUME fileID=%d size=%d onDisk=%d event=%s", fileID, size, onDisk, event)
+}
+
 // scheduleWholeFileHydration — постановка задачи после успешного ответа:
 // неблокирующе, не более одной задачи на FileID одновременно. Возврат false —
 // задача не поставлена (гидратация отключена тегом сборки nowholefile, путь
@@ -113,6 +165,33 @@ func (p *Provider) scheduleWholeFileHydration(job *cfapi.FetchDataJob) bool {
 		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, p.onTheFlyPathOf(job), job.FileSize, "disabled-by-build-tag"))
 		return false
 	}
+	return p.enqueueWholeFileTask(job, -1)
+}
+
+// scheduleWholeFileResume — постановка задачи продолжения прерванного
+// требования (change fix-cfapi-whole-file-resume, design.md D1, D5): та же
+// очередь, дедуп и ёмкость, задача с базовым замером отметки m. true — задача
+// поставлена, Debug event=trigger; false — отказ постановки по правилам
+// enqueueWholeFileTask (его запись drop).
+func (p *Provider) scheduleWholeFileResume(job *cfapi.FetchDataJob, m wholeFileInterrupt) bool {
+	if !wholeFileHydrationEnabled() {
+		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, p.onTheFlyPathOf(job), job.FileSize, "disabled-by-build-tag"))
+		return false
+	}
+	if !p.enqueueWholeFileTask(job, m.onDisk) {
+		return false
+	}
+	logger.Debugf("%s", fetchWholeFileResumeText(job.FileID, job.FileSize, m.onDisk, "trigger"))
+	return true
+}
+
+// enqueueWholeFileTask — общая постановка задачи «весь файл» (тело прежней
+// scheduleWholeFileHydration без проверки тега сборки): неблокирующе, не более
+// одной задачи на FileID одновременно. onDiskBase < 0 — задача V2; иначе —
+// задача продолжения с этим базовым замером. Возврат false — задача не
+// поставлена (путь не раскрыт, задача файла уже в работе, очередь полна); на
+// ответ джобы не влияет никак.
+func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int64) bool {
 	if p.wholeFileCh == nil {
 		return false
 	}
@@ -125,8 +204,12 @@ func (p *Provider) scheduleWholeFileHydration(job *cfapi.FetchDataJob) bool {
 	if _, busy := p.wholeFileInflight[job.FileID]; busy {
 		return false
 	}
+	task := wholeFileTask{fileID: job.FileID, path: path, size: job.FileSize}
+	if onDiskBase >= 0 {
+		task.resume, task.onDiskBase = true, onDiskBase
+	}
 	select {
-	case p.wholeFileCh <- wholeFileTask{fileID: job.FileID, path: path, size: job.FileSize}:
+	case p.wholeFileCh <- task:
 		if p.wholeFileInflight == nil {
 			p.wholeFileInflight = make(map[uint64]struct{})
 		}
@@ -144,6 +227,95 @@ func (p *Provider) wholeFileDone(fileID uint64) {
 	p.wholeFileMu.Lock()
 	delete(p.wholeFileInflight, fileID)
 	p.wholeFileMu.Unlock()
+}
+
+// armWholeFileInterrupted — постановка отметки после отказа Hydrate с кодом
+// отмены (change fix-cfapi-whole-file-resume, design.md D2): базовый замер —
+// один STANDARD-запрос исполнителя ПОСЛЕ отказа (часть явных джоб к этому
+// моменту успела посадить данные; последний замер наблюдения дал бы заниженную
+// базу). Замер не удался (файл исчез, не плейсхолдер) — отметки нет, в том
+// числе прежде стоявшей (design.md D2/D4, замечание 2 ревью итерации 2):
+// состояние файла после отказа замера неизвестно, Debug event=unarmed.
+// Заодно чистит протухшие отметки других файлов (срок wholeFileResumeTTL).
+// Карта создаётся лениво — как wholeFileInflight; после Stop поздняя задача
+// может создать карту с одной записью (исполнителей нет — безвредно).
+func (p *Provider) armWholeFileInterrupted(t wholeFileTask) {
+	onDisk, ok := p.wholeFileOnDisk(t.path)
+	if !ok {
+		// Отметка обязана нести замер после последнего прерывания (design.md
+		// D2): состояние файла после отказа замера неизвестно — прежняя
+		// отметка снята, продолжение по ней не строится.
+		p.clearWholeFileInterrupted(t.fileID)
+		logger.Debugf("%s", fetchWholeFileResumeText(t.fileID, t.size, 0, "unarmed")+" reason=measure-failed")
+		return
+	}
+	now := p.clock.Now()
+	p.wholeFileMu.Lock()
+	if p.wholeFileInterrupted == nil {
+		p.wholeFileInterrupted = make(map[uint64]wholeFileInterrupt)
+	}
+	for id, m := range p.wholeFileInterrupted {
+		// Срок «10 минут и более» (design.md D4): отметка мертва ровно в
+		// момент at+TTL и позже — сравнение !Before, а не After.
+		if !now.Before(m.at.Add(wholeFileResumeTTL)) {
+			delete(p.wholeFileInterrupted, id)
+		}
+	}
+	p.wholeFileInterrupted[t.fileID] = wholeFileInterrupt{size: t.size, onDisk: onDisk, at: now}
+	p.wholeFileMu.Unlock()
+	logger.Debugf("%s", fetchWholeFileResumeText(t.fileID, t.size, onDisk, "armed"))
+}
+
+// clearWholeFileInterrupted — снятие отметки: успех задачи, отказ без кода
+// отмены, отказ замера (arm, event=unarmed), удаление/замена файла (события),
+// Stop.
+func (p *Provider) clearWholeFileInterrupted(fileID uint64) {
+	p.wholeFileMu.Lock()
+	delete(p.wholeFileInterrupted, fileID)
+	p.wholeFileMu.Unlock()
+}
+
+// rebaseWholeFileInterrupted — пересчёт базы живой отметки того же размера
+// (change fix-cfapi-whole-file-resume, design.md D3, правка итерации 2):
+// задача продолжения, завершившаяся посадкой (skip), делает свой последний
+// замер новой базой — чужое чтение файла не расходует продолжение, следующий
+// успешный ranged-ответ сравнивает замер со свежим состоянием файла. Момент
+// постановки не меняется: срок остаётся 10 минут от прерывания. Отметки нет
+// или размер иной — ничего не записывает (снятая отметка не оживает):
+// false. Задачи V2 не вызывают (I1).
+func (p *Provider) rebaseWholeFileInterrupted(fileID uint64, size, onDisk int64) bool {
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	m, ok := p.wholeFileInterrupted[fileID]
+	if !ok || m.size != size {
+		return false
+	}
+	m.onDisk = onDisk
+	p.wholeFileInterrupted[fileID] = m
+	return true
+}
+
+// wholeFileInterruptedLive — живая отметка файла с тем же размером. Срок
+// истёк или размер иной — отметка снята, false. Без I/O: чтение часов и одна
+// короткая критическая секция — вызывается с пути ответа.
+func (p *Provider) wholeFileInterruptedLive(fileID uint64, size int64) (wholeFileInterrupt, bool) {
+	if fileID == 0 {
+		return wholeFileInterrupt{}, false
+	}
+	now := p.clock.Now()
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	m, ok := p.wholeFileInterrupted[fileID]
+	if !ok {
+		return wholeFileInterrupt{}, false
+	}
+	// Срок «10 минут и более» (design.md D4) и несовпадение размера файла:
+	// отметка снята, false.
+	if !now.Before(m.at.Add(wholeFileResumeTTL)) || m.size != size {
+		delete(p.wholeFileInterrupted, fileID)
+		return wholeFileInterrupt{}, false
+	}
+	return m, true
 }
 
 // startWholeFileHydrators — горутины-исполнители вне пула FETCH (изоляция:
@@ -193,7 +365,24 @@ func (p *Provider) wholeFileSettle(ctx context.Context, stop chan struct{}, t wh
 		if !ok {
 			return wholeFileSettlePending
 		}
-		if wholeFileLanding(t.size, onDisk, prevOnDisk) {
+		if t.resume && waited == 0 {
+			// Продолжение прерванного требования (change
+			// fix-cfapi-whole-file-resume, design.md D3): первый замер
+			// сравнивается с базовым, а не с «рост не по чему»: данные
+			// читателя, севшие до замера, — посадка. Задача, завершившаяся
+			// посадкой, пересчитывает базу отметки на свой последний замер
+			// (design.md D3, правка итерации 2): чужое чтение файла не
+			// расходует продолжение; момент постановки не меняется.
+			if wholeFileResumeLanded(onDisk, t.onDiskBase) {
+				p.rebaseWholeFileInterrupted(t.fileID, t.size, onDisk)
+				return wholeFileSettleLanded
+			}
+		} else if wholeFileLanding(t.size, onDisk, prevOnDisk) {
+			// Посадка на позднем замере задачи продолжения — тот же пересчёт
+			// базы (задачи V2 без resume не трогают отметку).
+			if t.resume {
+				p.rebaseWholeFileInterrupted(t.fileID, t.size, onDisk)
+			}
 			return wholeFileSettleLanded
 		}
 		if waited >= wholeFileSettleMax {
@@ -243,8 +432,26 @@ func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, 
 		// Вызов ПОСЛЕ записи result=err: ссылка в note= на «предшествующую
 		// запись» верна; ошибка передаётся как есть, без оборачивания.
 		p.noteAVScanHydrateFailed(t.fileID, err)
+		// Продолжение прерванного требования (change
+		// fix-cfapi-whole-file-resume, design.md D2): отмена потребителем
+		// ставит файлу отметку. Снятие с учёта — ТОЛЬКО отложенный
+		// wholeFileDone задачи (design.md D2, инвариант I12): явный вызов до
+		// отметки вместе с отложенным снимал бы регистрацию задачи,
+		// поставленной триггером в окно одной Debug-записи между записью
+		// отметки и возвратом; такой триггер отброшен дедупом без записи и
+		// повторяется следующим ranged-ответом.
+		if avScanHydrateAborted(err) {
+			p.armWholeFileInterrupted(t)
+		} else {
+			// Отказ без кода отмены — не признак спроса: отметка снята,
+			// повторов нет (design.md D4, Execution Flow D).
+			p.clearWholeFileInterrupted(t.fileID)
+		}
 		return
 	}
+	// Файл гидратирован — продолжение не нужно (change
+	// fix-cfapi-whole-file-resume, design.md D4).
+	p.clearWholeFileInterrupted(t.fileID)
 	logger.Infof("%s", fetchWholeFileText(t.fileID, t.path, t.size, "ok", waited, dur, ""))
 }
 

@@ -42,7 +42,7 @@
 
 ### Requirement: Продолжение прерванного требования весь файл
 
-Задача «весь файл», чей `Hydrate` завершился ошибкой с кодом отмены, SHALL ставить файлу отметку «требование прервано»: размер файла, базовый замер `OnDiskDataSize` после отказа, момент. Пока отметка жива, успешный ответ неявного ranged-задания того же файла вне сессии SHALL ставить задачу «весь файл» с базовым замером; отличие первого замера от базового SHALL считаться посадкой. Отметку SHALL снимать успех задачи, отказ без кода отмены, удаление или замена файла, `Stop` и срок 10 минут.
+Задача «весь файл» с отказом `Hydrate` по коду отмены SHALL ставить файлу отметку «требование прервано»: размер файла, база `OnDiskDataSize` после отказа, момент. Пока отметка жива, успешный неявный ranged-ответ SHALL ставить задачу продолжения: посадка — отличие первого замера от базы; задача без `Hydrate` SHALL переназначить базу последним замером, момент не меняя. Отметку SHALL снимать успех задачи, отказ без кода отмены, отказ замера, удаление или замена файла, `Stop` и срок 10 минут.
 
 #### Scenario: Отметка по прерванной гидратации
 - **WHEN** задача «весь файл» файла F завершила `Hydrate` ошибкой, код которой входит в таблицу кодов отмены (`0x8007018e` либо другой код `avScanHydrateAbortCodes`), и замер `OnDiskDataSize` после отказа успешен
@@ -53,9 +53,9 @@
 
 #### Scenario: Отметка не ставится
 - **WHEN** `Hydrate` задачи вернул ошибку без кода отмены, либо вернул код отмены, но замер `OnDiskDataSize` после отказа не удался
-- **THEN** отметки нет; во втором случае в логе одна Debug-запись `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=0 event=unarmed reason=measure-failed`, в первом — записей `FETCH_WHOLE_RESUME` нет
+- **THEN** отметки нет, в том числе поставленной раньше; во втором случае в логе одна Debug-запись `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=0 event=unarmed reason=measure-failed`, в первом — записей `FETCH_WHOLE_RESUME` нет
 - **AND WHEN** serve остановлен во время наблюдения посадки задачи
-- **THEN** `Hydrate` не вызван, отметки нет
+- **THEN** `Hydrate` не вызван, задача отметки не поставила
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileInterruptedNotArmed [НОВЫЙ ТЕСТ]
 
 #### Scenario: Продолжение по успешному ranged-ответу
@@ -71,15 +71,23 @@
 #### Scenario: Читатель уже посадил данные
 - **WHEN** первый замер задачи продолжения файла F дал `OnDiskDataSize` больше базового
 - **THEN** задача завершена на первом замере без вызова `Hydrate`, в логе одна Debug-запись `FETCH_WHOLE_FILE` с `result=skip` и `waited=250ms`
-- **AND** отметка F сохранена; следующий успешный ranged-ответ F ставит новую задачу продолжения
+- **AND** отметка F сохранена, её базовый замер равен этому замеру, момент постановки прежний
+- **AND WHEN** затем файл F дал ещё один успешный ranged-ответ, и посадки между задачами не было
+- **THEN** поставленная им задача продолжения дошла до `Hydrate`
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeReaderLandedSkip [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeRebasedThenHydrate [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestWholeFileResumeLanded [НОВЫЙ ТЕСТ]
 - **Verified-by**: openspec/changes/fix-cfapi-whole-file-resume/tasks.md::5.6 (G-R6) [СТЕНД-ГЕЙТ]
 - **Verified-by**: openspec/changes/fix-cfapi-whole-file-resume/tasks.md::5.7 (G-R7) [СТЕНД-ГЕЙТ]
 
+#### Scenario: Рост между замерами
+- **WHEN** первый замер задачи продолжения файла F равен базовому, а второй дал `OnDiskDataSize` больше первого
+- **THEN** задача завершена на втором замере без вызова `Hydrate`, в логе одна Debug-запись `FETCH_WHOLE_FILE` с `result=skip`; базовый замер отметки F равен второму замеру
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeGrowthSkip [НОВЫЙ ТЕСТ]
+
 #### Scenario: Файл дегидрирован
 - **WHEN** первый замер задачи продолжения файла F дал `OnDiskDataSize` меньше базового
-- **THEN** задача завершена на первом замере без вызова `Hydrate`
+- **THEN** задача завершена на первом замере без вызова `Hydrate`; базовый замер отметки F равен этому замеру
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeDehydratedSkip [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestWholeFileResumeLanded [НОВЫЙ ТЕСТ]
 
@@ -88,6 +96,11 @@
 - **THEN** до пятого замера `Hydrate` не вызван, на пятом замере `Hydrate` вызван ровно один раз
 - **AND** в логе одна запись `FETCH_WHOLE_FILE` с `result=ok` и `waited=1000ms` и одна `HYDRATE_SUMMARY` с `result=ok`
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeTriggeredByRangedAnswer [НОВЫЙ ТЕСТ]
+
+#### Scenario: Чтение без посадки
+- **WHEN** чужой процесс открыл файл F с живой отметкой с `FILE_FLAG_SEQUENTIAL_SCAN` и читает 64 КиБ через ReadFile
+- **THEN** чтение завершается не дольше 2 секунд без ошибки; задача продолжения вызвала `Hydrate` ровно один раз, в логе одна запись `FETCH_WHOLE_FILE` с `result=ok` и нет записей с `result=err`; отметка F снята, после повторной правки новых записей `event=trigger` по файлу нет
+- **Verified-by**: openspec/changes/fix-cfapi-whole-file-resume/tasks.md::5.12 (G-R10) [СТЕНД-ГЕЙТ]
 
 #### Scenario: Исход продолжения
 - **WHEN** задача продолжения файла F завершила `Hydrate` успешно
@@ -103,12 +116,12 @@
 - **WHEN** задача продолжения файла F находится в работе либо в очереди, и файл F дал ещё три успешных ranged-ответа
 - **THEN** новых задач нет, записей `event=trigger` по-прежнему одна
 - **AND WHEN** задача продолжения завершилась `result=skip`
-- **THEN** следующий успешный ranged-ответ F ставит новую задачу
+- **THEN** следующий успешный ranged-ответ F ставит новую задачу с базовым замером отметки
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeSingleFlight [НОВЫЙ ТЕСТ]
 
 #### Scenario: Продолжение не строится
 - **WHEN** у файла F стоит живая отметка и задание F отвечает хотя бы одному условию: флаг `CallbackFetchDataFlagExplicitHydration` установлен, задание принадлежит сессии, ответ не успешен либо `CfExecute` вернул ошибочный HRESULT, задание отменено, у файла стоит метка «битый», очередь задач полна
-- **THEN** задача продолжения не поставлена, записи `event=trigger` нет
+- **THEN** задача продолжения не поставлена, записи `event=trigger` нет; при полной очереди в логе одна Debug-запись `FETCH_WHOLE_FILE … result=drop reason=queue-full`, задача файла не числится в работе
 - **AND WHEN** задание F — требование «весь файл»
 - **THEN** поставлена одна задача по действующему правилу, без базового замера
 - **AND WHEN** у файла F нет отметки
@@ -127,12 +140,27 @@
 - **THEN** отметка действует
 - **AND WHEN** прошло 10 минут и более
 - **THEN** запись отметки удалена, успешный ranged-ответ F задачи не ставит
+- **AND WHEN** задача продолжения F переназначила базу отметки
+- **THEN** момент постановки отметки прежний
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeMarkTTL [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestWholeFileResumeSpecConstants [НОВЫЙ ТЕСТ]
+
+#### Scenario: Пересчёт базы
+- **WHEN** задача продолжения файла F завершилась без вызова `Hydrate` и отметка F стоит с размером, равным размеру задачи
+- **THEN** база отметки F равна последнему замеру задачи, момент постановки прежний
+- **AND WHEN** отметки F нет либо её размер отличен от размера задачи
+- **THEN** запись отметки не создана и не изменена
+- **AND WHEN** задача без базы (требование «весь файл») завершилась без вызова `Hydrate` при стоящей отметке F
+- **THEN** база отметки F прежняя
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeRebaseGuards [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeRebasedThenHydrate [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeGrowthSkip [НОВЫЙ ТЕСТ]
 
 #### Scenario: Удаление и замена файла
 - **WHEN** к файлу F с отметкой применено событие замены содержания записи либо удаления или замены файла
 - **THEN** отметка F снята
+- **AND WHEN** событие по пути файла F относится к другому inode
+- **THEN** отметка F сохранена
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeForgetOnEvent [НОВЫЙ ТЕСТ]
 - **Verified-by**: openspec/changes/fix-cfapi-whole-file-resume/tasks.md::3.3 (grep точек вызова)
 
@@ -143,8 +171,10 @@
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileStopDrainsQueue
 
 #### Scenario: Пауза файла не обходится
-- **WHEN** у файла F с отметкой есть запись паузы backoff и задача продолжения поставлена
-- **THEN** запись паузы не изменена, явная джоба F удерживается в полосе до конца паузы по действующему требованию
+- **WHEN** у файла F с отметкой есть запись паузы backoff и неявное ranged-задание F отвечено успешно
+- **THEN** терминал `completed` снял паузу F по действующему требованию до постановки задачи продолжения; постановка задачи продолжения запись паузы не изменяет
+- **AND WHEN** после постановки задачи продолжения у файла F возникла запись паузы backoff
+- **THEN** явные джобы F удерживаются в полосе до конца паузы по действующему требованию
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeKeepsLaneBackoff [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_lanes_antihang_test.go::TestFetchLanesBackoffHoldsAndResets
 
@@ -157,11 +187,14 @@
 #### Scenario: Диагностика FETCH_WHOLE_RESUME
 - **WHEN** отметка файла F поставлена либо не поставлена из-за отказа замера либо задача продолжения F поставлена
 - **THEN** в логе по одной Debug-записи `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=<замер> event=<armed|unarmed|trigger>` на событие; для `unarmed` — с `reason=measure-failed`
+- **AND WHEN** задача продолжения F переназначила базу отметки
+- **THEN** отдельных записей нет; новая база видна в `onDisk=` следующей записи `event=trigger`
 - **AND** запись `FETCH_WHOLE_FILE` задачи продолжения имеет прежний формат и уровни; новых маркеров `[progress]` нет; форматы `FETCH_WHOLE_FILE`, `HYDRATE_SUMMARY`, `FETCH_JOB`, `CANCEL_FETCH_DATA`, `FETCH_BACKOFF` не изменились
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestWholeFileResumeSpecConstants [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileInterruptedMarkArmed [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileInterruptedNotArmed [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeTriggeredByRangedAnswer [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeRebasedThenHydrate [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileTextGolden
 
 #### Scenario: Нет синхронного I/O на пути ответа
@@ -171,6 +204,7 @@
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileNoSyncIOOnAnswerPath
 
 #### Scenario: Сборка без гидратации требования
-- **WHEN** задача продолжения ставится в сборке с тегом `nowholefile`
+- **WHEN** задача продолжения ставится в сборке с тегом `nowholefile` — прямым вызовом постановки либо по успешному ranged-ответу файла с живой отметкой
 - **THEN** задача не поставлена, в логе одна Debug-запись `FETCH_WHOLE_FILE … result=drop reason=disabled-by-build-tag`, записи `event=trigger` нет
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_off_test.go::TestFetchWholeFileResumeDisabledByBuildTag [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_off_test.go::TestFetchWholeFileResumeRangedAnswerDroppedByBuildTag [НОВЫЙ ТЕСТ]

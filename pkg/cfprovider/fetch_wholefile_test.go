@@ -31,12 +31,14 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
+	"github.com/juicedata/juicefs/pkg/meta/pb"
 )
 
 // mutate_test_job_number: 50
@@ -1196,5 +1198,1637 @@ func TestFetchWholeFileRangedReadUnchanged(t *testing.T) {
 				t.Errorf("записей FETCH_WHOLE_FILE = %d, ожидается 0", n)
 			}
 		})
+	}
+}
+
+// wholeFileResumeAbortHResult — код отмены операции гидратации 0x8007018e
+// (change fix-cfapi-whole-file-resume): HRESULT — int32, константой такой
+// бит-паттерн не записать (переполнение); переменная — усечение при
+// преобразовании uint32→int32 во время исполнения, как в avstall_test.go
+// (там hr — runtime-значение из карты).
+var wholeFileResumeAbortHResult = uint32(0x8007018e)
+
+// wholeFileResumeAbortErr — ошибка Hydrate с кодом отмены (CfHydratePlaceholder
+// 0x8007018e — образец avstall_test.go:461): предикат avScanHydrateAborted
+// опознаёт, задача ставит отметку «требование прервано».
+func wholeFileResumeAbortErr() error {
+	return &cfapi.HRESULTError{Call: "CfHydratePlaceholder", Code: cfapi.HRESULT(wholeFileResumeAbortHResult)}
+}
+
+// resumeStore — обёртка *fakeStore для тестов продолжения (change
+// fix-cfapi-whole-file-resume): Hydrate сажает заданный OnDiskDataSize пути и
+// возвращает заданную ошибку, считает вызовы; failStandard — STANDARD-запрос
+// после отказа даёт ошибку (базовый замер отметки не удался). Остальные
+// операции — обычная fakeStore.
+type resumeStore struct {
+	*fakeStore
+	mu           sync.Mutex
+	onDisk       int64 // OnDiskDataSize, который сажает Hydrate (< 0 — диск не меняет)
+	err          error // ответ Hydrate
+	failStandard bool  // StandardInfoOf отвечает ошибкой
+	hydrateCnt   int   // число вызовов Hydrate
+}
+
+func (s *resumeStore) Hydrate(path string) error {
+	s.mu.Lock()
+	s.hydrateCnt++
+	onDisk, hErr := s.onDisk, s.err
+	s.mu.Unlock()
+	if onDisk >= 0 {
+		wholeFileOnDiskSet(s.fakeStore, path, onDisk)
+	}
+	_ = s.fakeStore.Hydrate(path) // фиксация вызова в журнале fakeStore; ответ переопределён
+	return hErr
+}
+
+// hydrateCount — число вызовов Hydrate через обёртку.
+func (s *resumeStore) hydrateCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hydrateCnt
+}
+
+func (s *resumeStore) StandardInfoOf(path string) (*cfapi.CFPlaceholderStandardInfo, bool, error) {
+	s.mu.Lock()
+	fail := s.failStandard
+	s.mu.Unlock()
+	if fail {
+		return nil, false, errFake("fake: resume measure failed")
+	}
+	return s.fakeStore.StandardInfoOf(path)
+}
+
+// resumeArmMark — отметка «требование прервано» для теста продолжения: диск
+// показывает базовый замер base, отметка ставится методом
+// armWholeFileInterrupted задачей, эквивалентной прерванной (path/size).
+// Возвращает поставленную отметку.
+func resumeArmMark(t *testing.T, p *Provider, store *fakeStore, fileID uint64, size int64, path string, base int64) wholeFileInterrupt {
+	t.Helper()
+	wholeFileStoreSet(store, path, base)
+	p.armWholeFileInterrupted(wholeFileTask{fileID: fileID, path: path, size: size})
+	m, ok := p.wholeFileInterruptedLive(fileID, size)
+	if !ok {
+		t.Fatal("отметка «требование прервано» не поставлена")
+	}
+	return m
+}
+
+// resumeRangedJob — неявное ranged-задание продолжения: поддиапазон файла
+// (не требование «весь файл»), флаг 0, FileSize = размер отметки.
+func resumeRangedJob(fileID uint64, size int64, path string) *cfapi.FetchDataJob {
+	job := wholeFileJob(fileID, size, path)
+	job.RequiredOffset = 65536
+	job.RequiredLength = 65536
+	return job
+}
+
+// resumeTickUntilHydrate — тики наблюдения до факта Hydrate с избытком: в
+// тестах, где с задачей соседствует цикл наблюдения детектора AV-stall,
+// срабатывания фейковых часов делятся с ним (общий канал) и точный
+// «тик-на-замер» не гарантирован; избыток тиков покрывает возможную потерю,
+// факт Hydrate — оракул (диск без посадки — лишние тики исход не меняют).
+func resumeTickUntilHydrate(t *testing.T, fc *fakeClock, store *fakeStore, want int) {
+	t.Helper()
+	for i := 0; i < 4*wholeFileSettleTicks && len(store.hydrateCalls()) < want; i++ {
+		fc.advance(wholeFileSettlePoll)
+		time.Sleep(2 * time.Millisecond)
+	}
+	waitFor(t, func() bool { return len(store.hydrateCalls()) >= want })
+}
+
+// TestWholeFileResumeSpecConstants — литералы и золотые строки продолжения
+// (спека «Диагностика FETCH_WHOLE_RESUME», design.md D4/D6): срок отметки
+// 10 минут; дословные тексты armed/trigger/unarmed; ни одна запись не содержит
+// чужих маркеров.
+func TestWholeFileResumeSpecConstants(t *testing.T) {
+	if wholeFileResumeTTL != 10*time.Minute {
+		t.Errorf("wholeFileResumeTTL = %s, ожидается 10m", wholeFileResumeTTL)
+	}
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{
+			"armed",
+			fetchWholeFileResumeText(101, 1048576, 65536, "armed"),
+			"FETCH_WHOLE_RESUME fileID=101 size=1048576 onDisk=65536 event=armed",
+		},
+		{
+			"trigger",
+			fetchWholeFileResumeText(101, 1048576, 65536, "trigger"),
+			"FETCH_WHOLE_RESUME fileID=101 size=1048576 onDisk=65536 event=trigger",
+		},
+		{
+			"unarmed",
+			fetchWholeFileResumeText(101, 1048576, 0, "unarmed") + " reason=measure-failed",
+			"FETCH_WHOLE_RESUME fileID=101 size=1048576 onDisk=0 event=unarmed reason=measure-failed",
+		},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s:\n got %q\nwant %q", tc.name, tc.got, tc.want)
+		}
+		for _, forbidden := range []string{"FETCH_AV_STALL", "[progress]", "fetch-watchdog", "fetch-first-byte"} {
+			if strings.Contains(tc.got, forbidden) {
+				t.Errorf("%s: запись содержит %q", tc.name, forbidden)
+			}
+		}
+	}
+}
+
+// TestWholeFileResumeJob — таблица предиката задания-кандидата продолжения
+// (спека «Продолжение не строится», форма задания): ranged-джобы и чтение
+// хвоста — истина; требование «весь файл», флаг explicit, нулевой размер и
+// нулевой FileID — ложь.
+func TestWholeFileResumeJob(t *testing.T) {
+	cases := []struct {
+		name     string
+		fileID   uint64
+		off, len int64
+		size     int64
+		explicit bool
+		want     bool
+	}{
+		{"ranged-джоба продолжения (стенд W5ka)", 7, 53129216, 36347904, 268435456, false, true},
+		{"чтение хвоста файла", 7, 65536, 128<<10 - 65536, 128 << 10, false, true},
+		{"ranged с нулевым offset", 7, 0, 65536, 1 << 30, false, true},
+		{"требование весь файл", 7, 0, 1 << 20, 1 << 20, false, false},
+		{"флаг явной гидратации", 7, 0, 65536, 1 << 20, true, false},
+		{"нулевой размер файла", 7, 0, 65536, 0, false, false},
+		{"нулевой FileID", 0, 0, 65536, 1 << 20, false, false},
+	}
+	for _, tc := range cases {
+		job := fetchJob(tc.fileID, tc.off, tc.len)
+		job.FileSize = tc.size
+		if tc.explicit {
+			job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+		}
+		if got := wholeFileResumeJob(job); got != tc.want {
+			t.Errorf("%s: wholeFileResumeJob = %v, ожидается %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestWholeFileResumeLanded — таблица правила первого замера задачи
+// продолжения (спеки «Читатель уже посадил данные», «Файл дегидрирован»,
+// «Посадки нет»): равенство базе — платформа данные не сажает; любое
+// отличие (больше, меньше, весь размер) — посадка.
+func TestWholeFileResumeLanded(t *testing.T) {
+	const base = int64(65536)
+	const size = int64(1 << 20)
+	cases := []struct {
+		name         string
+		onDisk, base int64
+		want         bool
+	}{
+		{"равен базе — платформа данные не сажает", base, base, false},
+		{"читатель досадил", base + 65536, base, true},
+		{"меньше базы — дегидратирован", base - 1, base, true},
+		{"весь размер на диске", size, base, true},
+	}
+	for _, tc := range cases {
+		if got := wholeFileResumeLanded(tc.onDisk, tc.base); got != tc.want {
+			t.Errorf("%s: wholeFileResumeLanded(%d, %d) = %v, ожидается %v", tc.name, tc.onDisk, tc.base, got, tc.want)
+		}
+	}
+}
+
+// TestFetchWholeFileInterruptedMarkArmed — спека «Отметка по прерванной
+// гидратации»: задача V2, чей Hydrate завершился кодом отмены, снимается с
+// учёта и ставит отметку с базовым замером ПОСЛЕ отказа (не последний замер
+// наблюдения); порядок записей result=err → av-stall → event=armed.
+func TestFetchWholeFileInterruptedMarkArmed(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	path := filepath.Join(p.root, "armed.bin")
+	wholeFileStoreSet(store, path, 0) // посадки нет — задача дойдёт до Hydrate
+	// Наблюдение посадки детектора AV-stall (действующее: монолит поставил бы
+	// файл под наблюдение) — без land-записи noteAVScanHydrateFailed не пишет
+	// Debug-запись отмены. Цикл наблюдения не запущен — запись сидит в реестре.
+	now := time.Now()
+	p.avScan.mu.Lock()
+	p.avScan.land[101] = &avScanLand{seen: avScanSeen{fsPath: path, fileSize: size, length: size, at: now}, onDisk: -1, lastProgress: now}
+	p.avScan.mu.Unlock()
+	p.store = &resumeStore{fakeStore: store, onDisk: 262144, err: wholeFileResumeAbortErr()}
+	hook := wholeFileLogCapture(t)
+
+	if !p.scheduleWholeFileHydration(wholeFileJob(101, size, path)) {
+		t.Fatal("задача V2 не поставлена")
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+	waitFor(t, func() bool { return p.store.(*resumeStore).hydrateCount() == 1 })
+	wholeFileWaitDone(t, done)
+
+	// Отметка поставлена: жива, размер файла задачи и базовый замер 262144
+	// (замер ПОСЛЕ отказа Hydrate — диск уже досажен отказавшей гидратацией).
+	m, ok := p.wholeFileInterruptedLive(101, size)
+	if !ok {
+		t.Fatal("отметки «требование прервано» нет после отказа с кодом отмены")
+	}
+	if m.onDisk != 262144 || m.size != size {
+		t.Errorf("отметка = %+v, ожидается {size %d onDisk 262144}", m, size)
+	}
+	if wholeFileInflightHolds(p, 101) {
+		t.Error("задача не снята с учёта после постановки отметки")
+	}
+	// Записи: result=err (Warn) → av-stall: canceled suppressed (Debug) →
+	// event=armed (Debug, ровно одна).
+	if n := hook.count("av-stall: whole-file hydration canceled, event suppressed"); n != 1 {
+		t.Errorf("записей av-stall: canceled suppressed = %d, ожидается 1", n)
+	}
+	armed := wholeFileLogRecords(hook, "event=armed")
+	if len(armed) != 1 || !strings.Contains(armed[0], "fileID=101") || !strings.Contains(armed[0], "onDisk=262144") {
+		t.Fatalf("записей event=armed файла 101 с onDisk=262144 = %d (%v), ожидается 1", len(armed), armed)
+	}
+	if levels := wholeFileLogLevels(hook, "event=armed"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+		t.Errorf("уровень записи armed = %v, ожидается [Debug]", levels)
+	}
+	hook.mu.Lock()
+	order := make([]int, 0, 3)
+	for i, msg := range hook.messages {
+		if strings.Contains(msg, "result=err") || strings.Contains(msg, "av-stall: whole-file hydration canceled") || strings.Contains(msg, "event=armed") {
+			order = append(order, i)
+		}
+	}
+	hook.mu.Unlock()
+	if len(order) != 3 || order[0] >= order[1] || order[1] >= order[2] {
+		t.Errorf("порядок записей нарушен: индексы %v, ожидается result=err → av-stall → event=armed", order)
+	}
+}
+
+// TestFetchWholeFileInterruptedNotArmed — спека «Отметка не ставится»:
+// (а) отказ без кода отмены — ни отметки, ни записей FETCH_WHOLE_RESUME,
+// в том числе прежде стоявшей (замечание 2 ревью); (б) код отмены, но замер
+// базы не удался — отметки нет, одна Debug-запись event=unarmed
+// reason=measure-failed; (в) остановка serve во время наблюдения — Hydrate
+// не вызван, отметки нет; (г) прежде стоявшая отметка снята неудачным
+// замером (design.md D2, правка итерации 2).
+func TestFetchWholeFileInterruptedNotArmed(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(1 << 20)
+
+	t.Run("отказ без кода отмены", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "noarm.bin")
+		// Прежняя отметка стоит: отказ без кода отмены снимает и её
+		// (design.md D4, замечание 2 ревью).
+		resumeArmMark(t, p, store, 101, size, path, 65536)
+		p.store = &resumeStore{fakeStore: store, onDisk: 0, err: errFake("fake: backend недоступен")}
+		// Хук ПОСЛЕ армирования: проверяются записи отказа, не записи
+		// постановки прежней отметки.
+		hook := wholeFileLogCapture(t)
+
+		if !p.scheduleWholeFileHydration(wholeFileJob(101, size, path)) {
+			t.Fatal("задача V2 не поставлена")
+		}
+		task := wholeFileDrain(t, p)
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+		waitFor(t, func() bool { return p.store.(*resumeStore).hydrateCount() == 1 })
+		wholeFileWaitDone(t, done)
+
+		if _, ok := p.wholeFileInterruptedLive(101, size); ok {
+			t.Error("отметка поставлена отказом без кода отмены")
+		}
+		p.wholeFileMu.Lock()
+		left := len(p.wholeFileInterrupted)
+		p.wholeFileMu.Unlock()
+		if left != 0 {
+			t.Errorf("записей отметок после отказа без кода отмены = %d, ожидается 0", left)
+		}
+		if n := hook.count("FETCH_WHOLE_RESUME"); n != 0 {
+			t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("код отмены без замера", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "unarmed.bin")
+		wholeFileStoreSet(store, path, 0)
+		p.store = &resumeStore{fakeStore: store, onDisk: 262144, err: wholeFileResumeAbortErr(), failStandard: true}
+		hook := wholeFileLogCapture(t)
+
+		if !p.scheduleWholeFileHydration(wholeFileJob(101, size, path)) {
+			t.Fatal("задача V2 не поставлена")
+		}
+		task := wholeFileDrain(t, p)
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		// Отказ STANDARD-запроса прекращает наблюдение на первом замере.
+		fc.advance(wholeFileSettlePoll)
+		waitFor(t, func() bool { return p.store.(*resumeStore).hydrateCount() == 1 })
+		waitFor(t, func() bool { return hook.count("event=unarmed reason=measure-failed") == 1 })
+		wholeFileWaitDone(t, done)
+
+		if _, ok := p.wholeFileInterruptedLive(101, size); ok {
+			t.Error("отметка поставлена с несостоявшимся базовым замером")
+		}
+		if n := hook.count("event=unarmed reason=measure-failed"); n != 1 {
+			t.Errorf("записей event=unarmed reason=measure-failed = %d, ожидается 1", n)
+		}
+		if levels := wholeFileLogLevels(hook, "event=unarmed"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+			t.Errorf("уровень записи unarmed = %v, ожидается [Debug]", levels)
+		}
+	})
+
+	// (г) Правка итерации 2 (замечание 2 ревью): прежде стоявшая отметка
+	// снята неудачным замером новой постановки — состояние файла после
+	// отказа замера неизвестно, продолжение по ней не строится.
+	t.Run("неудачный замер снимает прежнюю отметку", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "unarmedprev.bin")
+		resumeArmMark(t, p, store, 101, size, path, 65536)
+		p.store = &resumeStore{fakeStore: store, onDisk: 262144, err: wholeFileResumeAbortErr(), failStandard: true}
+		hook := wholeFileLogCapture(t)
+
+		if !p.scheduleWholeFileHydration(wholeFileJob(101, size, path)) {
+			t.Fatal("задача V2 не поставлена")
+		}
+		task := wholeFileDrain(t, p)
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		// Отказ STANDARD-запроса прекращает наблюдение на первом замере.
+		fc.advance(wholeFileSettlePoll)
+		waitFor(t, func() bool { return p.store.(*resumeStore).hydrateCount() == 1 })
+		waitFor(t, func() bool { return hook.count("event=unarmed reason=measure-failed") == 1 })
+		wholeFileWaitDone(t, done)
+
+		if _, ok := p.wholeFileInterruptedLive(101, size); ok {
+			t.Error("прежде стоявшая отметка осталась после неудачного замера")
+		}
+		p.wholeFileMu.Lock()
+		left := len(p.wholeFileInterrupted)
+		p.wholeFileMu.Unlock()
+		if left != 0 {
+			t.Errorf("записей отметок после неудачного замера = %d, ожидается 0", left)
+		}
+		if n := hook.count("event=unarmed reason=measure-failed"); n != 1 {
+			t.Errorf("записей event=unarmed reason=measure-failed = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("остановка в наблюдении", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "stoparm.bin")
+		wholeFileStoreSet(store, path, 0)
+		p.store = &resumeStore{fakeStore: store, onDisk: 262144, err: wholeFileResumeAbortErr()}
+		hook := wholeFileLogCapture(t)
+
+		if !p.scheduleWholeFileHydration(wholeFileJob(101, size, path)) {
+			t.Fatal("задача V2 не поставлена")
+		}
+		task := wholeFileDrain(t, p)
+		stop := make(chan struct{})
+		done := wholeFileRunAsync(p, context.Background(), stop, task)
+		for i := 1; i <= 2; i++ {
+			fc.advance(wholeFileSettlePoll)
+			waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= i })
+		}
+		close(stop)
+		wholeFileWaitDone(t, done)
+
+		if n := p.store.(*resumeStore).hydrateCount(); n != 0 {
+			t.Errorf("Hydrate вызван после остановки: %d раз", n)
+		}
+		if _, ok := p.wholeFileInterruptedLive(101, size); ok {
+			t.Error("отметка поставлена без Hydrate")
+		}
+		if n := hook.count("FETCH_WHOLE_RESUME"); n != 0 {
+			t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 0", n)
+		}
+	})
+}
+
+// TestFetchWholeFileResumeTriggeredByRangedAnswer — спеки «Продолжение по
+// успешному ranged-ответу», «Посадки нет», «Нет синхронного I/O на пути
+// ответа»: успешный ответ ranged-задания файла с отметкой ставит одну задачу
+// продолжения (без I/O на пути ответа); пять замеров равны базе → Hydrate
+// ровно один раз с waited=1000ms; успех снимает отметку.
+func TestFetchWholeFileResumeTriggeredByRangedAnswer(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/resume.bin"] = patternBytes(int(size))
+	if err := idx.Put(102, "/resume.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "resume.bin")
+	m := resumeArmMark(t, p, store, 102, size, path, 65536)
+	hook := wholeFileLogCapture(t)
+
+	stdBase := standardOfCallsSnapshot(store)
+	store.mu.Lock()
+	statBase := store.statOfCalls
+	store.mu.Unlock()
+	hydrateBase := len(store.hydrateCalls())
+	job := resumeRangedJob(102, size, path)
+	handleFetchData(context.Background(), p, job)
+
+	// Ответ прежними правилами: ровно один успешный ответ с данными.
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || len(calls[0].data) == 0 {
+		t.Fatalf("ответ ranged-задания: %+v, ожидается один успешный с данными", calls)
+	}
+	// На пути ответа синхронного I/O нет: счётчик STANDARD-запросов не вырос.
+	if n := standardOfCallsSnapshot(store); n != stdBase {
+		t.Errorf("StandardInfoOf на пути ответа: %d → %d, ожидается без роста", stdBase, n)
+	}
+	// Замечание 4d ревью: StatOf и Hydrate тоже не вызываются на пути ответа
+	// (спека «Нет синхронного I/O на пути ответа»).
+	store.mu.Lock()
+	statNow := store.statOfCalls
+	store.mu.Unlock()
+	if statNow != statBase {
+		t.Errorf("StatOf на пути ответа: %d → %d, ожидается без роста", statBase, statNow)
+	}
+	if n := len(store.hydrateCalls()); n != hydrateBase {
+		t.Errorf("Hydrate на пути ответа: %d → %d, ожидается без роста", hydrateBase, n)
+	}
+	// Задача продолжения поставлена: ровно одна, с базовым замером отметки.
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1 (продолжение не распознано)", n)
+	}
+	task := wholeFileDrain(t, p)
+	if !task.resume || task.onDiskBase != m.onDisk || task.size != size || task.fileID != 102 || task.path != path {
+		t.Errorf("задача %+v не совпала с продолжением (resume/onDiskBase/size/fileID/path)", task)
+	}
+	if n := hook.count("event=trigger"); n != 1 {
+		t.Errorf("записей event=trigger = %d, ожидается 1", n)
+	}
+	// Исполнитель: пять замеров равны базе (платформа данные не сажает) —
+	// Hydrate на пятом замере (дошёл до потолка наблюдения).
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	wholeFileTickPerMeasure(t, fc, store, stdBase, wholeFileSettleTicks)
+	waitFor(t, func() bool { return len(store.hydrateCalls()) == 1 })
+	wholeFileWaitDone(t, done)
+	if got := store.hydrateCalls(); len(got) != 1 || got[0] != path {
+		t.Errorf("Hydrate вызван %v, ожидается [%s]", got, path)
+	}
+	okRecords := wholeFileLogRecords(hook, "result=ok")
+	// waited= на записях — wall-clock исполнителя; на фейковых часах пять
+	// замеров проходят за миллисекунды, потолок наблюдения доказан числом
+	// замеров (stdBase+5) — как в существующих тестах V2.
+	if len(okRecords) != 1 || !strings.Contains(okRecords[0], "result=ok waited=") {
+		t.Fatalf("записей result=ok = %d (%v), ожидается 1", len(okRecords), okRecords)
+	}
+	if levels := wholeFileLogLevels(hook, "result=ok"); len(levels) != 1 || levels[0] != logrus.InfoLevel {
+		t.Errorf("уровень записи ok = %v, ожидается [Info]", levels)
+	}
+	// Успех снял отметку.
+	if _, live := p.wholeFileInterruptedLive(102, size); live {
+		t.Error("отметка не снята успехом задачи продолжения")
+	}
+}
+
+// TestFetchWholeFileResumeReaderLandedSkip — спека «Читатель уже посадил
+// данные»: данные читателя сели до наблюдения — первый замер отличается от
+// базы → skip на первом замере без Hydrate; отметка сохранена, её база
+// пересчитана на замер читателя, момент постановки прежний (design.md D3,
+// правка итерации 2). Поведение следующего ranged-ответа — тест
+// TestFetchWholeFileResumeRebasedThenHydrate.
+func TestFetchWholeFileResumeReaderLandedSkip(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/reader.bin"] = patternBytes(int(size))
+	if err := idx.Put(104, "/reader.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "reader.bin")
+	m0 := resumeArmMark(t, p, store, 104, size, path, 65536)
+	stdBase := standardOfCallsSnapshot(store)
+	// Данные читателя сели до ranged-ответа и наблюдения.
+	wholeFileOnDiskSet(store, path, 131072)
+	hook := wholeFileLogCapture(t)
+
+	job := resumeRangedJob(104, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	// Один тик — один замер: отличие от базы — посадка, задача завершена.
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+	wholeFileWaitDone(t, done)
+
+	if n := len(store.hydrateCalls()); n != 0 {
+		t.Errorf("Hydrate вызван %d раз, ожидается 0 (данные сажает читатель)", n)
+	}
+	if n := standardOfCallsSnapshot(store); n != stdBase+1 {
+		t.Errorf("замеров StandardInfoOf = %d, ожидается ровно %d (один замер задачи)", n, stdBase+1)
+	}
+	skipRecords := wholeFileLogRecords(hook, "result=skip")
+	// waited= — wall-clock исполнителя (на фейковых часах — миллисекунды):
+	// первый замер доказан одним срабатыванием таймера — как в тестах V2.
+	if len(skipRecords) != 1 || !strings.Contains(skipRecords[0], "result=skip waited=") {
+		t.Fatalf("записей result=skip = %d (%v), ожидается 1", len(skipRecords), skipRecords)
+	}
+	if levels := wholeFileLogLevels(hook, "result=skip"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+		t.Errorf("уровень записи skip = %v, ожидается [Debug]", levels)
+	}
+	// Отметка жива: чужое чтение не израсходовало продолжение; база
+	// пересчитана на замер читателя, момент постановки прежний (design.md
+	// D3, правка итерации 2).
+	m, ok := p.wholeFileInterruptedLive(104, size)
+	if !ok {
+		t.Fatal("отметка снята задачей skip, ожидается сохранена")
+	}
+	if m.onDisk != 131072 {
+		t.Errorf("база отметки после skip = %d, ожидается 131072 (последний замер задачи)", m.onDisk)
+	}
+	if !m.at.Equal(m0.at) {
+		t.Errorf("момент отметки после пересчёта базы = %v, ожидается прежний %v", m.at, m0.at)
+	}
+}
+
+// TestFetchWholeFileResumeRebasedThenHydrate — тест ревью итерации 2 (спеки
+// «Читатель уже посадил данные», «Пересчёт базы»): читатель досадил до
+// ranged-ответа → задача 1 завершается skip с пересчётом базы (момент
+// прежний); повторное открытие потребителя — второй ranged-ответ БЕЗ новой
+// посадки ставит задачу 2 с пересчитанной базой, и она доходит до Hydrate
+// (с замороженной базой итерации 1 задача 2 снова ушла бы в skip).
+func TestFetchWholeFileResumeRebasedThenHydrate(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/rebase.bin"] = patternBytes(int(size))
+	if err := idx.Put(104, "/rebase.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "rebase.bin")
+	m0 := resumeArmMark(t, p, store, 104, size, path, 65536)
+	stdBase := standardOfCallsSnapshot(store)
+	// Читатель посадил 131072 до ranged-ответа и наблюдения.
+	wholeFileOnDiskSet(store, path, 131072)
+	hook := wholeFileLogCapture(t)
+
+	// Задача 1: первый замер 131072 ≠ базе 65536 — skip с пересчётом базы.
+	job := resumeRangedJob(104, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+	wholeFileWaitDone(t, done)
+	if n := len(store.hydrateCalls()); n != 0 {
+		t.Errorf("Hydrate вызван %d раз, ожидается 0 (посадка читателя)", n)
+	}
+	m1, ok := p.wholeFileInterruptedLive(104, size)
+	if !ok {
+		t.Fatal("отметка не жива после skip задачи 1")
+	}
+	if m1.onDisk != 131072 {
+		t.Errorf("база отметки после skip = %d, ожидается 131072", m1.onDisk)
+	}
+	if !m1.at.Equal(m0.at) {
+		t.Errorf("момент отметки после пересчёта = %v, ожидается прежний %v", m1.at, m0.at)
+	}
+
+	// Задача 2 (повторное открытие потребителя): ranged-ответ без новой
+	// посадки — база задачи равна пересчитанной базе отметки 131072.
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh после второго ответа = %d, ожидается 1", n)
+	}
+	task2 := wholeFileDrain(t, p)
+	if !task2.resume || task2.onDiskBase != 131072 {
+		t.Errorf("задача 2 %+v не продолжение с базой 131072", task2)
+	}
+	// Пять замеров на 131072 равны базе — Hydrate на пятом замере.
+	done2 := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task2)
+	wholeFileTickPerMeasure(t, fc, store, stdBase+1, wholeFileSettleTicks)
+	waitFor(t, func() bool { return len(store.hydrateCalls()) == 1 })
+	wholeFileWaitDone(t, done2)
+
+	if n := hook.count("event=trigger"); n != 2 {
+		t.Errorf("записей event=trigger = %d, ожидается 2", n)
+	}
+	if n := hook.count("FETCH_WHOLE_RESUME"); n != 2 {
+		t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 2 (отдельной записи пересчёта базы нет)", n)
+	}
+	triggers := wholeFileLogRecords(hook, "event=trigger")
+	if len(triggers) != 2 || !strings.Contains(triggers[1], "onDisk=131072") {
+		t.Errorf("вторая запись event=trigger %v не несёт пересчитанную базу onDisk=131072", triggers)
+	}
+	okRecords := wholeFileLogRecords(hook, "result=ok")
+	if len(okRecords) != 1 {
+		t.Errorf("записей result=ok = %d, ожидается 1", len(okRecords))
+	}
+	if _, live := p.wholeFileInterruptedLive(104, size); live {
+		t.Error("отметка не снята успехом задачи 2")
+	}
+}
+
+// TestFetchWholeFileResumeDehydratedSkip — спека «Файл дегидрирован»: первый
+// замер меньше базы — посадка (состояние менял кто-то другой), skip на первом
+// замере без Hydrate.
+func TestFetchWholeFileResumeDehydratedSkip(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/dehydr.bin"] = patternBytes(int(size))
+	if err := idx.Put(105, "/dehydr.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "dehydr.bin")
+	resumeArmMark(t, p, store, 105, size, path, 65536)
+	stdBase := standardOfCallsSnapshot(store)
+	// Файл дегидратирован: OnDiskDataSize 0 (запись снимка заменяется целиком).
+	wholeFileOnDiskSet(store, path, 0)
+
+	job := resumeRangedJob(105, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+	wholeFileWaitDone(t, done)
+
+	if n := len(store.hydrateCalls()); n != 0 {
+		t.Errorf("Hydrate вызван %d раз, ожидается 0 (файл дегидратирован — skip)", n)
+	}
+	if n := standardOfCallsSnapshot(store); n != stdBase+1 {
+		t.Errorf("замеров StandardInfoOf = %d, ожидается ровно %d (skip на первом замере)", n, stdBase+1)
+	}
+	// База отметки пересчитана на замер задачи (0): без этой проверки мутация
+	// «пересчёт только при росте базы» неотличима (ревью итерации 2, minor 1).
+	if m, ok := p.wholeFileInterruptedLive(105, size); !ok || m.onDisk != 0 {
+		t.Errorf("отметка после skip = %+v (живая %t), ожидается живая отметка с базой 0", m, ok)
+	}
+}
+
+// TestFetchWholeFileResumeGrowthSkip — спеки «Рост между замерами»,
+// «Пересчёт базы»: первый замер равен базе (платформа данные не сажает),
+// читатель досаживает между замерами — второй замер больше первого, посадка
+// по правилу V2, skip на втором замере без Hydrate; база отметки
+// пересчитана на последний замер задачи (design.md D3, правка итерации 2).
+func TestFetchWholeFileResumeGrowthSkip(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/growth.bin"] = patternBytes(int(size))
+	if err := idx.Put(106, "/growth.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "growth.bin")
+	resumeArmMark(t, p, store, 106, size, path, 65536)
+	stdBase := standardOfCallsSnapshot(store)
+	hook := wholeFileLogCapture(t)
+
+	job := resumeRangedJob(106, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	// Тик 1: замер 65536 равен базе — платформа данные не сажает.
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+	// Читатель досаживает между замерами.
+	wholeFileOnDiskSet(store, path, 131072)
+	// Тик 2: рост между замерами — посадка, skip на втором замере.
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+2 })
+	wholeFileWaitDone(t, done)
+
+	if n := len(store.hydrateCalls()); n != 0 {
+		t.Errorf("Hydrate вызван %d раз, ожидается 0 (посадка между замерами)", n)
+	}
+	if n := standardOfCallsSnapshot(store); n != stdBase+2 {
+		t.Errorf("замеров StandardInfoOf = %d, ожидается ровно %d (skip на втором замере)", n, stdBase+2)
+	}
+	if n := hook.count("result=skip"); n != 1 {
+		t.Errorf("записей result=skip = %d, ожидается 1", n)
+	}
+	// База отметки пересчитана на второй (последний) замер задачи.
+	m, ok := p.wholeFileInterruptedLive(106, size)
+	if !ok {
+		t.Fatal("отметка не жива после skip задачи")
+	}
+	if m.onDisk != 131072 {
+		t.Errorf("база отметки после skip = %d, ожидается 131072 (последний замер)", m.onDisk)
+	}
+}
+
+// TestFetchWholeFileResumeRebaseGuards — спека «Пересчёт базы» (правка
+// итерации 2, design.md D3/I11): прямые вызовы rebaseWholeFileInterrupted —
+// (а) отметки нет: false и запись не создана; (б) размер иной: false, база
+// прежняя; (в) тот же размер: true, база новая, момент прежний; (г) отметка
+// снята между триггером и замером: skip задачи запись не восстанавливает;
+// (д) задача V2 (resume == false), завершившаяся skip при живой отметке:
+// база прежняя.
+func TestFetchWholeFileResumeRebaseGuards(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(1 << 20)
+	markLen := func(p *Provider) int {
+		p.wholeFileMu.Lock()
+		defer p.wholeFileMu.Unlock()
+		return len(p.wholeFileInterrupted)
+	}
+
+	t.Run("отметки нет", func(t *testing.T) {
+		p, _, _, _, _ := newFetchTestProvider(t)
+		if p.rebaseWholeFileInterrupted(107, size, 131072) {
+			t.Error("пересчёт без отметки вернул true")
+		}
+		if n := markLen(p); n != 0 {
+			t.Errorf("записей отметок после пересчёта = %d, ожидается 0 (запись не создана)", n)
+		}
+	})
+
+	t.Run("иной размер", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "rgsize.bin")
+		m0 := resumeArmMark(t, p, store, 107, size, path, 65536)
+		// Фейковые часы идут вперёд ДО пересчёта: разрешение реальных часов
+		// не различает соседние Now() — ход времени делает проверку момента
+		// чувствительной к переносу at (мутация m20).
+		fc.advance(time.Second)
+		if p.rebaseWholeFileInterrupted(107, size+4096, 131072) {
+			t.Error("пересчёт с чужим размером вернул true")
+		}
+		m, ok := p.wholeFileInterruptedLive(107, size)
+		if !ok {
+			t.Fatal("отметка снята пересчётом с чужим размером")
+		}
+		if m.onDisk != 65536 || !m.at.Equal(m0.at) {
+			t.Errorf("отметка = %+v, ожидается база 65536 и прежний момент %v", m, m0.at)
+		}
+	})
+
+	t.Run("тот же размер", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "rgsame.bin")
+		m0 := resumeArmMark(t, p, store, 107, size, path, 65536)
+		// Ход времени до пересчёта (см. «иной размер»).
+		fc.advance(time.Second)
+		if !p.rebaseWholeFileInterrupted(107, size, 131072) {
+			t.Fatal("пересчёт живой отметки того же размера вернул false")
+		}
+		m, ok := p.wholeFileInterruptedLive(107, size)
+		if !ok {
+			t.Fatal("отметка не жива после пересчёта")
+		}
+		if m.onDisk != 131072 {
+			t.Errorf("база после пересчёта = %d, ожидается 131072", m.onDisk)
+		}
+		if !m.at.Equal(m0.at) {
+			t.Errorf("момент после пересчёта = %v, ожидается прежний %v", m.at, m0.at)
+		}
+	})
+
+	t.Run("отметка снята между триггером и замером", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rgclear.bin"] = patternBytes(int(size))
+		if err := idx.Put(107, "/rgclear.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rgclear.bin")
+		resumeArmMark(t, p, store, 107, size, path, 65536)
+		stdBase := standardOfCallsSnapshot(store)
+		// Читатель посадил до ответа — задача завершится skip.
+		wholeFileOnDiskSet(store, path, 131072)
+		job := resumeRangedJob(107, size, path)
+		handleFetchData(context.Background(), p, job)
+		if n := len(p.wholeFileCh); n != 1 {
+			t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+		}
+		task := wholeFileDrain(t, p)
+		// Отметка снята (событием) между триггером и замером задачи.
+		p.clearWholeFileInterrupted(107)
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		fc.advance(wholeFileSettlePoll)
+		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+		wholeFileWaitDone(t, done)
+		if n := len(store.hydrateCalls()); n != 0 {
+			t.Errorf("Hydrate вызван %d раз, ожидается 0", n)
+		}
+		// skip задачи запись отметки не восстановил.
+		if n := markLen(p); n != 0 {
+			t.Errorf("записей отметок после skip снятой отметки = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("задача V2 базу не трогает", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rgv2.bin"] = patternBytes(int(size))
+		if err := idx.Put(107, "/rgv2.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rgv2.bin")
+		resumeArmMark(t, p, store, 107, size, path, 65536)
+		stdBase := standardOfCallsSnapshot(store)
+		hook := wholeFileLogCapture(t)
+
+		// Задача V2 (требование «весь файл», resume == false) при живой
+		// отметке: посадка между замерами — skip, база отметки прежняя.
+		if !p.scheduleWholeFileHydration(wholeFileJob(107, size, path)) {
+			t.Fatal("задача V2 не поставлена")
+		}
+		task := wholeFileDrain(t, p)
+		if task.resume {
+			t.Fatalf("требование поставлено как продолжение: %+v", task)
+		}
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		// Тик 1: замер 65536 — без посадки (prevOnDisk ещё -1).
+		fc.advance(wholeFileSettlePoll)
+		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+		// Посадка между замерами: рост — skip на втором замере.
+		wholeFileOnDiskSet(store, path, 131072)
+		fc.advance(wholeFileSettlePoll)
+		waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+2 })
+		wholeFileWaitDone(t, done)
+		if n := len(store.hydrateCalls()); n != 0 {
+			t.Errorf("Hydrate вызван %d раз, ожидается 0", n)
+		}
+		if n := hook.count("event=trigger"); n != 0 {
+			t.Errorf("записей event=trigger = %d, ожидается 0 (задача V2)", n)
+		}
+		m, ok := p.wholeFileInterruptedLive(107, size)
+		if !ok {
+			t.Fatal("отметка не жива после skip задачи V2")
+		}
+		if m.onDisk != 65536 {
+			t.Errorf("база отметки после skip задачи V2 = %d, ожидается прежняя 65536", m.onDisk)
+		}
+	})
+}
+
+// TestFetchWholeFileResumeNotTriggered — спеки «Продолжение не строится»,
+// «Размер файла изменился», «Срок отметки»: живая отметка, но гвард/форма/срок
+// не прошли — задач 0 и записей event=trigger нет (включая активную сессию
+// явной гидратации и полную очередь — гварды ветки V2, замечания 4a/4b ревью);
+// требование «весь файл» при живой отметке идёт по ветке V2 — одна задача
+// без базы.
+func TestFetchWholeFileResumeNotTriggered(t *testing.T) {
+	const size = int64(1 << 20)
+	cases := []struct {
+		name   string
+		wiring func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock)
+	}{
+		{"флаг explicit", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+		}},
+		{"ответ отвергнут CfExecute", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			p.store = &transferFailStore{fakeStore: p.store.(*fakeStore)}
+		}},
+		{"отменённое задание", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			job.Cancel.Store(true)
+		}},
+		{"метка битый", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			mark := BrokenMark{Ino: job.FileID, Path: job.Path, Reason: "missing", Since: time.Now()}
+			if _, err := p.broken.Mark(mark); err != nil {
+				t.Fatalf("broken mark: %v", err)
+			}
+		}},
+		{"иной размер файла", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			job.FileSize = size + 4096
+		}},
+		{"истёкший срок отметки", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			fc.advance(wholeFileResumeTTL)
+		}},
+		{"без отметки", func(t *testing.T, p *Provider, job *cfapi.FetchDataJob, fc *fakeClock) {
+			p.clearWholeFileInterrupted(job.FileID)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, idx, _ := newFetchTestProvider(t)
+			fc := newFakeClock(time.Now())
+			p.clock = fc
+			backend.files["/notrig.bin"] = patternBytes(int(size))
+			if err := idx.Put(106, "/notrig.bin"); err != nil {
+				t.Fatalf("idx put: %v", err)
+			}
+			path := filepath.Join(p.root, "notrig.bin")
+			resumeArmMark(t, p, store, 106, size, path, 65536)
+			hook := wholeFileLogCapture(t)
+			job := resumeRangedJob(106, size, path)
+			tc.wiring(t, p, job, fc)
+
+			handleFetchData(context.Background(), p, job)
+
+			if n := len(p.wholeFileCh); n != 0 {
+				t.Errorf("задач в wholeFileCh = %d, ожидается 0", n)
+			}
+			if n := hook.count("event=trigger"); n != 0 {
+				t.Errorf("записей event=trigger = %d, ожидается 0", n)
+			}
+			if n := len(store.hydrateCalls()); n != 0 {
+				t.Errorf("Hydrate вызван: %d", n)
+			}
+		})
+	}
+	// Иной размер файла снимает отметку (спека «Размер файла изменился»).
+	t.Run("иной размер снимает отметку", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/resize.bin"] = patternBytes(int(size))
+		if err := idx.Put(106, "/resize.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "resize.bin")
+		resumeArmMark(t, p, store, 106, size, path, 65536)
+
+		job := resumeRangedJob(106, size+4096, path)
+		handleFetchData(context.Background(), p, job)
+		if _, live := p.wholeFileInterruptedLive(106, size+4096); live {
+			t.Error("отметка с чужим размером жива")
+		}
+		// Снимок карты под wholeFileMu: запись отметки снята гвардом размера.
+		p.wholeFileMu.Lock()
+		left := len(p.wholeFileInterrupted)
+		p.wholeFileMu.Unlock()
+		if left != 0 {
+			t.Errorf("записей отметок после задания чужого размера = %d, ожидается 0", left)
+		}
+	})
+
+	// Активная сессия явной гидратации (замечание 4a ревью, образец
+	// TestFetchWholeFileNotScheduledOutsideScope): сессия файла исключает
+	// продолжение, как и задачу V2. Ответ задания не проверяется — сессия
+	// меняет путь ответа (widening), предмет теста — постановка.
+	t.Run("активная сессия явной гидратации", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/sess.bin"] = patternBytes(int(size))
+		if err := idx.Put(106, "/sess.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "sess.bin")
+		resumeArmMark(t, p, store, 106, size, path, 65536)
+		hook := wholeFileLogCapture(t)
+		job := resumeRangedJob(106, size, path)
+		job.FileKey = 555
+		p.hydration.add(job.FileKey, 0, size, hydrationBlock)
+
+		handleFetchData(context.Background(), p, job)
+
+		if n := len(p.wholeFileCh); n != 0 {
+			t.Errorf("задач в wholeFileCh = %d, ожидается 0", n)
+		}
+		if n := hook.count("event=trigger"); n != 0 {
+			t.Errorf("записей event=trigger = %d, ожидается 0", n)
+		}
+		if n := len(store.hydrateCalls()); n != 0 {
+			t.Errorf("Hydrate вызван: %d", n)
+		}
+	})
+
+	// Очередь полна (замечание 4b ревью, образец TestFetchWholeFileQueueFullDrops):
+	// продолжение отброшено той же Debug-записью queue-full, inflight файла
+	// свободен; ответ задания данными — постановка на ответ не влияет.
+	// Гвард включённой гидратации: в сборке nowholefile заполнение очереди
+	// через scheduleWholeFileHydration невозможно (запись drop по тегу) —
+	// как у теста-образца.
+	t.Run("очередь полна", func(t *testing.T) {
+		requireWholeFileHydration(t)
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		hook := wholeFileLogCapture(t)
+		for i := 0; i < wholeFileQueueCap; i++ {
+			path := filepath.Join(p.root, fmt.Sprintf("f%d.bin", i))
+			if !p.scheduleWholeFileHydration(wholeFileJob(uint64(1000+i), 1<<20, path)) {
+				t.Fatalf("постановка %d отклонена на пустом канале", i)
+			}
+		}
+		backend.files["/qfull.bin"] = patternBytes(int(size))
+		if err := idx.Put(106, "/qfull.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "qfull.bin")
+		resumeArmMark(t, p, store, 106, size, path, 65536)
+
+		handleFetchData(context.Background(), p, resumeRangedJob(106, size, path))
+
+		calls := store.transferCalls()
+		if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || len(calls[0].data) == 0 {
+			t.Fatalf("ответ ranged-задания при полной очереди: %+v, ожидается один успешный с данными", calls)
+		}
+		if n := len(p.wholeFileCh); n != wholeFileQueueCap {
+			t.Errorf("длина очереди = %d, ожидается %d (продолжение не поставлено)", n, wholeFileQueueCap)
+		}
+		if wholeFileInflightHolds(p, 106) {
+			t.Error("файл числится в работе — отказ постановки должен был оставить inflight свободным")
+		}
+		if n := hook.count("result=drop reason=queue-full"); n != 1 {
+			t.Errorf("записей result=drop reason=queue-full = %d, ожидается 1", n)
+		}
+		if n := hook.count("event=trigger"); n != 0 {
+			t.Errorf("записей event=trigger = %d, ожидается 0", n)
+		}
+		if n := len(store.hydrateCalls()); n != 0 {
+			t.Errorf("Hydrate вызван: %d", n)
+		}
+	})
+
+	// Срок истёк — отметка снята (спека «Срок отметки»).
+	t.Run("срок снимает отметку", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "ttlmark.bin")
+		resumeArmMark(t, p, store, 106, size, path, 65536)
+		fc.advance(wholeFileResumeTTL)
+		if _, live := p.wholeFileInterruptedLive(106, size); live {
+			t.Error("отметка жива по истечении срока")
+		}
+		p.wholeFileMu.Lock()
+		left := len(p.wholeFileInterrupted)
+		p.wholeFileMu.Unlock()
+		if left != 0 {
+			t.Errorf("записей отметок после срока = %d, ожидается 0", left)
+		}
+	})
+
+	// Требование «весь файл» при живой отметке — ветка V2: одна задача без
+	// базы (спека «Продолжение не строится», AND WHEN задание — требование).
+	t.Run("требование идёт по ветке V2", func(t *testing.T) {
+		requireWholeFileHydration(t)
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/v2req.bin"] = patternBytes(int(size))
+		if err := idx.Put(106, "/v2req.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "v2req.bin")
+		resumeArmMark(t, p, store, 106, size, path, 65536)
+		hook := wholeFileLogCapture(t)
+
+		handleFetchData(context.Background(), p, wholeFileJob(106, size, path))
+		if n := len(p.wholeFileCh); n != 1 {
+			t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+		}
+		task := wholeFileDrain(t, p)
+		if task.resume || task.onDiskBase != 0 {
+			t.Errorf("требование поставлено как продолжение: %+v, ожидается задача V2", task)
+		}
+		if n := hook.count("event=trigger"); n != 0 {
+			t.Errorf("записей event=trigger = %d, ожидается 0", n)
+		}
+	})
+}
+
+// TestFetchWholeFileResumeSingleFlight — спека «Дедупликация продолжения»:
+// три ranged-ответа, пока задача продолжения в работе, — новых задач нет и
+// event=trigger по-прежнему одна; после завершения задачи (skip, база
+// пересчитана) следующий ответ ставит новую с пересчитанной базой, и она
+// снова skip на первом замере при дальнейшей посадке читателя.
+func TestFetchWholeFileResumeSingleFlight(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/single.bin"] = patternBytes(int(size))
+	if err := idx.Put(107, "/single.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "single.bin")
+	resumeArmMark(t, p, store, 107, size, path, 65536)
+	hook := wholeFileLogCapture(t)
+
+	job := resumeRangedJob(107, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+
+	// Три ответа, пока задача в работе: дедуп по FileID — задач в очереди нет.
+	for i := 0; i < 3; i++ {
+		handleFetchData(context.Background(), p, job)
+	}
+	if n := len(p.wholeFileCh); n != 0 {
+		t.Errorf("задач в wholeFileCh во время работы = %d, ожидается 0 (дедуп)", n)
+	}
+	if n := hook.count("event=trigger"); n != 1 {
+		t.Errorf("записей event=trigger = %d, ожидается 1", n)
+	}
+
+	// Завершение задачи: читатель досадил — skip (первый замер отличается),
+	// база отметки пересчитана в 131072 (design.md D3, правка итерации 2).
+	wholeFileOnDiskSet(store, path, 131072)
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= 1 })
+	wholeFileWaitDone(t, done)
+	if n := hook.count("result=skip"); n != 1 {
+		t.Fatalf("записей result=skip = %d, ожидается 1", n)
+	}
+
+	// После завершения: ranged-ответ ставит новую задачу с ПЕРЕСЧИТАННОЙ
+	// базой 131072. Читатель сажает дальше (196608) — новая задача снова
+	// skip на первом замере (иначе до Hydrate пятого тика
+	// wholeFileWaitDone не дождётся).
+	wholeFileOnDiskSet(store, path, 196608)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("после skip задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task2 := wholeFileDrain(t, p)
+	if !task2.resume || task2.onDiskBase != 131072 {
+		t.Errorf("повторная задача %+v не продолжение с пересчитанной базой 131072", task2)
+	}
+	done3 := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task2)
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= 2 })
+	wholeFileWaitDone(t, done3)
+	if n := hook.count("result=skip"); n != 2 {
+		t.Errorf("записей result=skip = %d, ожидается 2 (вторая задача — skip на первом замере)", n)
+	}
+	if _, live := p.wholeFileInterruptedLive(107, size); !live {
+		t.Fatal("отметка не жива после второй задачи")
+	}
+	p.wholeFileMu.Lock()
+	m := p.wholeFileInterrupted[107]
+	p.wholeFileMu.Unlock()
+	if m.onDisk != 196608 {
+		t.Errorf("база отметки после второй задачи = %d, ожидается 196608", m.onDisk)
+	}
+}
+
+// TestFetchWholeFileResumeOutcomeRearmed — спека «Исход продолжения»:
+// отказ Hydrate кодом отмены ставит отметку заново с новой базой (замер
+// после отказа); отказ без кода отмены — Warn result=err, отметка снята,
+// новых event=armed нет.
+func TestFetchWholeFileResumeOutcomeRearmed(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	path := filepath.Join(p.root, "rearm.bin")
+	// Хук ДО армирования: обе записи event=armed (исходная и перевставленная)
+	// в журнале теста.
+	hook := wholeFileLogCapture(t)
+	resumeArmMark(t, p, store, 108, size, path, 65536)
+	job := wholeFileJob(108, size, path)
+
+	// Первое продолжение: Hydrate сажает 327680 и завершается отменой —
+	// отметка перевставлена с базой 327680.
+	p.store = &resumeStore{fakeStore: store, onDisk: 327680, err: wholeFileResumeAbortErr()}
+	m1, ok := p.wholeFileInterruptedLive(108, size)
+	if !ok {
+		t.Fatal("отметки нет перед продолжением")
+	}
+	if !p.scheduleWholeFileResume(job, m1) {
+		t.Fatal("задача продолжения не поставлена")
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	wholeFileTickPerMeasure(t, fc, store, standardOfCallsSnapshot(store), wholeFileSettleTicks)
+	waitFor(t, func() bool { return len(store.hydrateCalls()) == 1 })
+	wholeFileWaitDone(t, done)
+
+	m2, ok := p.wholeFileInterruptedLive(108, size)
+	if !ok {
+		t.Fatal("отметка не перевставлена отказом продолжения с кодом отмены")
+	}
+	if m2.onDisk != 327680 || m2.size != size {
+		t.Errorf("перевставленная отметка = %+v, ожидается {size %d onDisk 327680}", m2, size)
+	}
+	if n := hook.count("event=armed"); n != 2 {
+		t.Errorf("записей event=armed = %d, ожидается 2 (исходная + перевставленная)", n)
+	}
+
+	// Второе продолжение: Hydrate с отказом без кода отмены — Warn result=err,
+	// отметка снята, новых event=armed нет.
+	p.store = &resumeStore{fakeStore: store, onDisk: 327680, err: errFake("fake: backend недоступен")}
+	m3, ok := p.wholeFileInterruptedLive(108, size)
+	if !ok {
+		t.Fatal("отметки нет перед вторым продолжением")
+	}
+	if !p.scheduleWholeFileResume(job, m3) {
+		t.Fatal("вторая задача продолжения не поставлена")
+	}
+	task2 := wholeFileDrain(t, p)
+	done2 := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task2)
+	wholeFileTickPerMeasure(t, fc, store, standardOfCallsSnapshot(store), wholeFileSettleTicks)
+	waitFor(t, func() bool { return len(store.hydrateCalls()) == 2 })
+	wholeFileWaitDone(t, done2)
+
+	if _, live := p.wholeFileInterruptedLive(108, size); live {
+		t.Error("отметка не снята отказом без кода отмены")
+	}
+	if n := hook.count("event=armed"); n != 2 {
+		t.Errorf("записей event=armed = %d, ожидается по-прежнему 2", n)
+	}
+	// Warn result=err две: первый отказ — код отмены, второй — без него
+	// (обе задачи доведены до Hydrate).
+	if n := hook.count("result=err"); n != 2 {
+		t.Errorf("записей result=err = %d, ожидается 2", n)
+	}
+	if n := hook.count("err=fake: backend недоступен"); n != 1 {
+		t.Errorf("записей отказа без кода отмены = %d, ожидается 1", n)
+	}
+	if levels := wholeFileLogLevels(hook, "result=err"); len(levels) != 2 || levels[0] != logrus.WarnLevel || levels[1] != logrus.WarnLevel {
+		t.Errorf("уровни записей err = %v, ожидается [Warn Warn]", levels)
+	}
+}
+
+// TestFetchWholeFileResumeMarkTTL — спека «Срок отметки»: пересчёт базы
+// задачей продолжения момент постановки не меняет — срок истекает в момент
+// постановки + wholeFileResumeTTL; ровно в срок запись удалена;
+// ranged-ответ задачи не ставит.
+func TestFetchWholeFileResumeMarkTTL(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/ttl.bin"] = patternBytes(int(size))
+	if err := idx.Put(109, "/ttl.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "ttl.bin")
+	// Отметка через прерванную задачу: Hydrate сажает 65536 и завершается
+	// кодом отмены — база равна замеру после отказа.
+	wholeFileStoreSet(store, path, 0)
+	p.store = &resumeStore{fakeStore: store, onDisk: 65536, err: wholeFileResumeAbortErr()}
+	if !p.scheduleWholeFileHydration(wholeFileJob(109, size, path)) {
+		t.Fatal("задача V2 не поставлена")
+	}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+	waitFor(t, func() bool { return p.store.(*resumeStore).hydrateCount() == 1 })
+	wholeFileWaitDone(t, done)
+	m, ok := p.wholeFileInterruptedLive(109, size)
+	if !ok {
+		t.Fatal("отметка не поставлена прерванной задачей")
+	}
+
+	// Продолжение с посадкой читателя: skip на первом замере — база
+	// пересчитана, момент постановки прежний (design.md D3, правка
+	// итерации 2: пересчёт базы срок не продлевает). Журнал Hydrate уже
+	// несёт вызов прерванной задачи — сверка с снимком до продолжения.
+	wholeFileOnDiskSet(store, path, 131072)
+	stdBase := standardOfCallsSnapshot(store)
+	armHydrates := len(store.hydrateCalls())
+	handleFetchData(context.Background(), p, resumeRangedJob(109, size, path))
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	task2 := wholeFileDrain(t, p)
+	if !task2.resume || task2.onDiskBase != 65536 {
+		t.Fatalf("задача %+v не продолжение с базой 65536", task2)
+	}
+	done2 := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task2)
+	fc.advance(wholeFileSettlePoll)
+	waitFor(t, func() bool { return standardOfCallsSnapshot(store) >= stdBase+1 })
+	wholeFileWaitDone(t, done2)
+	if n := len(store.hydrateCalls()); n != armHydrates {
+		t.Fatalf("Hydrate вызван %d раз после продолжения, ожидается %d (посадка читателя)", n, armHydrates)
+	}
+	m2, ok := p.wholeFileInterruptedLive(109, size)
+	if !ok {
+		t.Fatal("отметка не жива после skip задачи продолжения")
+	}
+	if m2.onDisk != 131072 {
+		t.Errorf("база отметки после skip = %d, ожидается 131072", m2.onDisk)
+	}
+	if !m2.at.Equal(m.at) {
+		t.Errorf("момент отметки после пересчёта базы = %v, ожидается прежний %v", m2.at, m.at)
+	}
+
+	// За наносекунду до срока — жива. Наблюдение задачи продолжения
+	// израсходовало один тик wholeFileSettlePoll; момент отметки не
+	// пересчитывался, поэтому срок истекает в t0 + wholeFileResumeTTL.
+	fc.advance(wholeFileResumeTTL - wholeFileSettlePoll - time.Nanosecond)
+	if m3, live := p.wholeFileInterruptedLive(109, size); !live || !m3.at.Equal(m.at) {
+		t.Errorf("отметка за 1нс до срока: live=%v m=%+v, ожидается жива с прежним моментом", live, m3)
+	}
+	// Ровно в срок («10 минут и более») — запись удалена.
+	fc.advance(time.Nanosecond)
+	if _, live := p.wholeFileInterruptedLive(109, size); live {
+		t.Error("отметка жива ровно в момент истечения срока")
+	}
+	p.wholeFileMu.Lock()
+	left := len(p.wholeFileInterrupted)
+	p.wholeFileMu.Unlock()
+	if left != 0 {
+		t.Errorf("записей отметок после срока = %d, ожидается 0", left)
+	}
+	// Ranged-ответ по истечении срока — задач 0.
+	hook := wholeFileLogCapture(t)
+	handleFetchData(context.Background(), p, resumeRangedJob(109, size, path))
+	if n := len(p.wholeFileCh); n != 0 {
+		t.Errorf("задач в wholeFileCh = %d, ожидается 0 (срок истёк)", n)
+	}
+	if n := hook.count("event=trigger"); n != 0 {
+		t.Errorf("записей event=trigger = %d, ожидается 0", n)
+	}
+}
+
+// TestFetchWholeFileResumeForgetOnEvent — спека «Удаление и замена файла»
+// (правка итерации 2, замечание 4e ревью): событие применяется ПРИМЕНИТЕЛЕМ
+// (applyWatchEvent — те же точки clearWholeFileInterrupted, что в проде):
+// FILE_WRITTEN своего inode (размер события отличен от локального — мимо
+// noop-проверки) снимает отметку, FILE_DELETED своего inode — applied и
+// снимает, FILE_DELETED чужого inode — skipped и отметка цела; отметка
+// другого FileID не затронута. StandardInfoOf фикстуры отдаёт плейсхолдер
+// (seedPlaceholder кладёт стандарт-запись) — отметка ставится
+// armWholeFileInterrupted.
+func TestFetchWholeFileResumeForgetOnEvent(t *testing.T) {
+	p, e, _, fstore, _, _ := newApplyEvents(t, nil)
+	const size = int64(1 << 20)
+	const ino = uint64(880)
+	const otherID = uint64(881)
+	local := seedPlaceholder(t, p, fstore, "/ev.bin", ino, 3, baseTime(), true, false)
+	p.armWholeFileInterrupted(wholeFileTask{fileID: ino, path: local, size: size})
+	p.armWholeFileInterrupted(wholeFileTask{fileID: otherID, path: local, size: size})
+	if _, live := p.wholeFileInterruptedLive(ino, size); !live {
+		t.Fatal("отметка файла не поставлена")
+	}
+	if _, live := p.wholeFileInterruptedLive(otherID, size); !live {
+		t.Fatal("отметка другого FileID не поставлена")
+	}
+
+	// FILE_WRITTEN своего inode: точка замены содержания записи (рядом с
+	// resetByIno) снимает отметку; чужая отметка цела.
+	evWritten := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_WRITTEN, "/ev.bin", ino, 9, baseTime().Add(time.Hour).UnixNano())
+	_ = applyOne(e, evWritten)
+	if _, live := p.wholeFileInterruptedLive(ino, size); live {
+		t.Error("FILE_WRITTEN своего inode не снял отметку")
+	}
+	if _, live := p.wholeFileInterruptedLive(otherID, size); !live {
+		t.Error("отметка другого FileID затронута FILE_WRITTEN чужой записи")
+	}
+
+	// FILE_DELETED своего inode: verdict applied, точка удаления снимает
+	// отметку. Пересев фикстуры: собственные мутации предыдущих событий
+	// меняют запись/файл.
+	seedPlaceholder(t, p, fstore, "/ev.bin", ino, 3, baseTime(), true, false)
+	p.armWholeFileInterrupted(wholeFileTask{fileID: ino, path: local, size: size})
+	evDel := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/ev.bin", ino, 0, 0)
+	if v := applyOne(e, evDel); v != verdictApplied {
+		t.Fatalf("verdict FILE_DELETED своего inode = %v, ожидается applied", v)
+	}
+	if _, live := p.wholeFileInterruptedLive(ino, size); live {
+		t.Error("FILE_DELETED своего inode не снял отметку")
+	}
+	if _, live := p.wholeFileInterruptedLive(otherID, size); !live {
+		t.Error("отметка другого FileID затронута удалением файла")
+	}
+
+	// FILE_DELETED чужого inode: identity-гвард применителя — skipped ДО
+	// точки сброса, отметка цела. Пересев: own-DELETED снял запись индекса
+	// и локальный файл (образец TestFetchAggEventsResetByIno).
+	seedPlaceholder(t, p, fstore, "/ev.bin", ino, 3, baseTime(), true, false)
+	p.armWholeFileInterrupted(wholeFileTask{fileID: ino, path: local, size: size})
+	evDelForeign := evFile(pb.WatchEventType_WATCH_EVENT_TYPE_FILE_DELETED, "/ev.bin", 555, 0, 0)
+	if v := applyOne(e, evDelForeign); v != verdictSkipped {
+		t.Fatalf("verdict FILE_DELETED чужого inode = %v, ожидается skipped", v)
+	}
+	if _, live := p.wholeFileInterruptedLive(ino, size); !live {
+		t.Error("чужой inode FILE_DELETED снял отметку файла")
+	}
+	if _, live := p.wholeFileInterruptedLive(otherID, size); !live {
+		t.Error("отметка другого FileID затронута чужим удалением")
+	}
+}
+
+// TestFetchWholeFileStopClearsResumeMarks — спека «Остановка serve»: Stop
+// очищает отметки (по образцу TestFetchWholeFileStopDrainsQueue).
+func TestFetchWholeFileStopClearsResumeMarks(t *testing.T) {
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	// Провайдер в состоянии «как после Start».
+	p.stopMu.Lock()
+	p.stop = make(chan struct{})
+	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
+	p.stopMu.Unlock()
+	p.conn = &cfapi.Connection{SyncRootPath: p.root, Key: cfapi.ConnectionKey{Internal: 1}}
+	p.running = true
+	p.startWholeFileHydrators(context.Background(), p.stopChan())
+
+	const size = int64(1 << 20)
+	path := filepath.Join(p.root, "stopmarks.bin")
+	resumeArmMark(t, p, store, 101, size, path, 65536)
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	p.wholeFileMu.Lock()
+	marks := p.wholeFileInterrupted
+	p.wholeFileMu.Unlock()
+	if marks != nil {
+		t.Errorf("после Stop отметки = %v, ожидается nil", marks)
+	}
+}
+
+// TestFetchWholeFileResumeNoAVScanEvent — спека «Нет события AV-stall по
+// продолжению»: монолит поставил seen/land, задача V2 прервана отменой
+// (наблюдение снято — действующее), продолжение с отказом без кода отмены —
+// Warn result=err, FETCH_AV_STALL нет, счётчик событий не вырос.
+func TestFetchWholeFileResumeNoAVScanEvent(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	t.Cleanup(p.avScan.stopLanding)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(256 << 10) // монолит: не меньше AVScanMonolithFloor
+	data := patternBytes(int(size))
+	backend.files["/avfile.bin"] = data
+	if err := idx.Put(103, "/avfile.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "avfile.bin")
+	wholeFileStoreSet(store, path, 65536)
+	store.mu.Lock()
+	store.stats = map[string]fakeStat{path: {size: size}}
+	store.mu.Unlock()
+	hook := wholeFileLogCapture(t)
+
+	// Монолит через handleFetchData: снимок в seen, наблюдение в land.
+	handleFetchData(context.Background(), p, wholeFileJob(103, size, path))
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+	}
+	if seen, inLand := landHold(p, 103); !seen || !inLand {
+		t.Fatalf("монолит не запомнен: seen=%t land=%t", seen, inLand)
+	}
+	// Цикл наблюдения посадки детектора остановлен: он делит с наблюдением
+	// задачи срабатывания фейковых часов (канал один) и свои STANDARD-замеры
+	// с тем же счётчиком — синхронизация тиков задачи потеряла бы смысл.
+	// stopLanding идемпотентен; seen/land для проверок отмены ниже сидят в
+	// реестре до удаления ветвью отмены.
+	p.avScan.stopLanding()
+
+	// Задача V2 прервана кодом отмены: seen/land сняты (действующее правило),
+	// отметка поставлена с базой — замером после отказа (65536).
+	p.store = &resumeStore{fakeStore: store, onDisk: 65536, err: wholeFileResumeAbortErr()}
+	task := wholeFileDrain(t, p)
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	resumeTickUntilHydrate(t, fc, store, 1)
+	wholeFileWaitDone(t, done)
+	if seen, inLand := landHold(p, 103); seen || inLand {
+		t.Fatalf("наблюдение файла не снято отменой: seen=%t land=%t", seen, inLand)
+	}
+	m, ok := p.wholeFileInterruptedLive(103, size)
+	if !ok {
+		t.Fatal("отметки нет после прерванной задачи V2")
+	}
+
+	// Продолжение по ranged-ответу: задача с базой отметки; Hydrate с отказом
+	// без кода отмены — Warn result=err, события нет (наблюдение снято
+	// прерыванием, отказ — не код отмены).
+	p.store = &resumeStore{fakeStore: store, onDisk: 65536, err: errFake("fake: backend недоступен")}
+	job := resumeRangedJob(103, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач продолжения в wholeFileCh = %d, ожидается 1", n)
+	}
+	task2 := wholeFileDrain(t, p)
+	if !task2.resume || task2.onDiskBase != m.onDisk {
+		t.Fatalf("задача %+v не продолжение с базой %d", task2, m.onDisk)
+	}
+	done2 := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task2)
+	resumeTickUntilHydrate(t, fc, store, 2)
+	wholeFileWaitDone(t, done2)
+
+	if n := hook.count("FETCH_AV_STALL"); n != 0 {
+		t.Errorf("записей FETCH_AV_STALL = %d, ожидается 0", n)
+	}
+	if w := p.avScanSnapshotForTest(); w.Events != 0 {
+		t.Errorf("событий детектора = %d, ожидается 0", w.Events)
+	}
+	// Warn result=err две (прерванная задача V2 с кодом отмены и продолжение
+	// с errFake), события детектора нет ни по одной.
+	if n := hook.count("result=err"); n != 2 {
+		t.Errorf("записей result=err = %d, ожидается 2", n)
+	}
+}
+
+// TestFetchWholeFileResumeKeepsLaneBackoff — спека «Пауза файла не
+// обходится» (правка итерации 2, замечание 3 ревью — реальная
+// последовательность): планировщик полос опубликован ДО ranged-ответа;
+// пауза, стоявшая у файла к триггеру, снята терминалом completed самого
+// ranged-задания (действующее «успех снимает паузу»), постановка
+// продолжения запись паузы не читает и не пишет; пауза, возникшая ПОСЛЕ
+// триггера, удерживает явную джобу файла в полосе до конца паузы.
+func TestFetchWholeFileResumeKeepsLaneBackoff(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	backend.files["/lane.bin"] = patternBytes(int(size))
+	if err := idx.Put(102, "/lane.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "lane.bin")
+	resumeArmMark(t, p, store, 102, size, path, 65536)
+	hook := wholeFileLogCapture(t)
+
+	// Планировщик полос с фейковыми часами, опубликован ДО ranged-ответа.
+	p.WithFetchLanes(true, "")
+	lanes, laneClock := newTestLanes(t, 2, nil)
+	p.fetchLanesPtr.Store(lanes)
+
+	// Пауза файла ДО триггера: два abandon — attempts=2.
+	lanes.noteOutcome(102, fetchOutcomeAbandoned)
+	lanes.noteOutcome(102, fetchOutcomeAbandoned)
+	lanes.mu.Lock()
+	b0, held := lanes.backoff[102]
+	lanes.mu.Unlock()
+	if !held || b0.attempts != 2 {
+		t.Fatalf("запись backoff после двух abandon: held=%t b=%+v, ожидается attempts=2", held, b0)
+	}
+
+	// Ranged-ответ с отметкой: терминал completed ranged-джобы снимает паузу
+	// (действующий путь noteFetchOutcome → OK), задача продолжения ставится.
+	job := resumeRangedJob(102, size, path)
+	handleFetchData(context.Background(), p, job)
+	if n := len(p.wholeFileCh); n != 1 {
+		t.Fatalf("задач в wholeFileCh = %d, ожидается 1 (продолжение не распознано)", n)
+	}
+	if n := hook.count("event=trigger"); n != 1 {
+		t.Errorf("записей event=trigger = %d, ожидается 1", n)
+	}
+	wholeFileDrain(t, p)
+
+	// Запись backoff снята терминалом completed ranged-джобы; постановка
+	// продолжения её не восстанавливает и не пишет.
+	lanes.mu.Lock()
+	_, heldAfter := lanes.backoff[102]
+	lanes.mu.Unlock()
+	if heldAfter {
+		t.Error("запись backoff жива после успешного ranged-ответа, ожидается снята терминалом completed")
+	}
+
+	// Пауза, возникшая ПОСЛЕ триггера: два abandon — новая серия attempts=2.
+	lanes.noteOutcome(102, fetchOutcomeAbandoned)
+	lanes.noteOutcome(102, fetchOutcomeAbandoned)
+	lanes.mu.Lock()
+	b1, held := lanes.backoff[102]
+	lanes.mu.Unlock()
+	if !held || b1.attempts != 2 {
+		t.Fatalf("запись backoff после двух abandon: held=%t b=%+v, ожидается attempts=2", held, b1)
+	}
+
+	// Явная джоба файла удерживается в полосе до until, берётся после —
+	// постановка продолжения паузу не снимает (защита 17.12).
+	explicit := fetchJob(102, 131072, 65536)
+	lanes.admit(explicit, 65536, true, false, true)
+	waiter := acquireAsync(lanes, false)
+	laneClock.set(lanes, b1.until.Add(-time.Second))
+	lanes.tick(laneClock.now)
+	assertBlockedAcquire(t, waiter, 100*time.Millisecond)
+	laneClock.set(lanes, b1.until.Add(time.Second))
+	lanes.tick(laneClock.now)
+	select {
+	case r := <-waiter:
+		if !r.ok || r.lj.job.FileID != 102 {
+			t.Fatalf("после паузы получено %+v, ожидается джоба fileID=102", r)
+		}
+		lanes.done(r.lj)
+	case <-time.After(3 * time.Second):
+		t.Fatal("явная джоба не взята после истечения паузы")
 	}
 }
