@@ -150,6 +150,11 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 		// воркером) минуют handleFetchData — здесь повторяются оба его
 		// отменных действия (fetchLanesOnDrop).
 		lanes.onDrop = p.fetchLanesOnDrop(d)
+		// Наблюдатель отмены (change fix-cfapi-backoff-after-interrupted-
+		// hydration): только при полосах — в legacy FIFO пауз и отметок нет.
+		// Диспетчер живёт с момента подключения — поле читается и пишется
+		// под его mu.
+		d.SetOnFetchCancel(p.fetchLanesOnCancel(lanes))
 		// Публикация до старта воркеров: репортер маркеров читает без
 		// блокировок (атомарный указатель).
 		p.fetchLanesPtr.Store(lanes)
@@ -233,6 +238,33 @@ func (p *Provider) fetchLanesOnDrop(d *cfapi.Dispatcher) func(*cfapi.FetchDataJo
 			p.fetchAgg.resetFile(j.FileKey, aggResetCancel)
 		}
 		d.Complete(j)
+	}
+}
+
+// fetchLanesOnCancel — наблюдатель отмены для планировщика полос (change
+// fix-cfapi-backoff-after-interrupted-hydration, design.md D1–D3, D6):
+// отмена, отнесённая диспетчером к заданию файла моложе
+// fetchConsumerGoneMaxAge (задание адресовано либо диапазон отмены вложен
+// в его диапазон) и не помеченная флагом IO timeout, ставит файлу отметку
+// «потребитель ушёл» — отвергнутые ответы заданий, поставленных в очередь
+// до отметки, серию паузы не строят. Вызывается на стеке колбэка
+// CANCEL_FETCH_DATA вне mu диспетчера: только арифметика времени и короткая
+// критическая секция планировщика. Планировщик снят (Stop: p.fetchLanesPtr
+// больше не указывает на него) — no-op: наблюдатель переживает остановку
+// пула, снятый планировщик — нет.
+func (p *Provider) fetchLanesOnCancel(lanes *fetchLanes) func(*cfapi.FetchDataJob, *cfapi.CancelFetchDataJob) {
+	return func(hit *cfapi.FetchDataJob, cancel *cfapi.CancelFetchDataJob) {
+		if p.fetchLanesPtr.Load() != lanes {
+			return
+		}
+		if hit.FileID == 0 || hit.QueuedAt.IsZero() {
+			return // без FileID или момента постановки признака нет
+		}
+		age := time.Since(hit.QueuedAt)
+		if !consumerGoneCancel(age, cancel.Flags) {
+			return
+		}
+		lanes.noteConsumerGone(hit.FileID, age, cancel.Flags)
 	}
 }
 
@@ -453,7 +485,7 @@ func (p *Provider) noteFetchOutcome(job *cfapi.FetchDataJob, run *fetchRun, term
 		return
 	}
 	if l := p.fetchLanesPtr.Load(); l != nil {
-		l.noteOutcome(job.FileID, fetchOutcomeOf(run, term))
+		l.noteOutcome(job.FileID, fetchOutcomeOf(run, term), job.QueuedAt)
 	}
 }
 
