@@ -423,7 +423,7 @@ golangci-lint run --build-tags "$TAGS" ./pkg/cfprovider/...
       недоступен, ветки design §7);
       `grep -n 'retireUnconfirmedUpload' pkg/cfprovider/journal.go` — 3 совпадения (объявление,
       вызов и doc-комментарий функции).
-- [ ] 8.6 Живой стенд Windows (основная сессия / владелец; требует зарегистрированного sync
+- [x] 8.6 Живой стенд Windows (основная сессия / владелец; требует зарегистрированного sync
       root и движка). Контрольные числа зонда 17:50: 1750 plain-файлов вне индекса, из них
       1163 новее по mtime, 72 равны, 15 старше (итого 1250 с именами в hub), 500 в 151 каталоге
       отсутствуют в hub. Проверки после запуска `serve`:
@@ -442,6 +442,41 @@ golangci-lint run --build-tags "$TAGS" ./pkg/cfprovider/...
       старта; ход — по `[progress] ingest:`;
       (д) в каталоге, созданном при остановленном `serve`, файл выгружается после старта;
       (е) cold-плейсхолдеры in-sync не получают задач выгрузки.
+      Отмечено оркестратором 2026-12-20 00:33 (Integration #2, часть 3 и
+      после неё; app-режим, сборка линии `2c26169c`; таблица —
+      `integration-2-results.md`, раздел «write-meta-create, задача
+      8.6»). Контрольные числа дрейфовали с зонда 17:50 (стенд живой):
+      сейчас `plain-kept=1178` при `queued-upload=0`, и это же число
+      строк `[scan_plain_kept] reason=name_in_hub` на проход (1178 и
+      1178 в двух проходах ручного сеанса int2h, 2356 и 4712 за два
+      прохода); строка `local scan:` — ровно одна за проход; пересечение
+      `ingest <путь>` (1409 строк) с сохранёнными файлами — 0, все
+      `ingest /clockwork/…` — тестовые (а). `status` трёх plain-файлов с
+      именем в hub (`.xml`, `.exr`, `.prproj`): без META — `Hub: not
+      checked`; с META — `State: plain (0x00000000)`, `Hub: name in hub;
+      local older|newer; not uploaded by the scan …`; `Path:`, `Index
+      path:`, `Index:` прежнего формата; у плейсхолдера строки `Hub:`
+      нет — 12/12 (б). Свидетели владельца в `_clockwork_test`: `status`
+      — `State: placeholder, dehydrated (in-sync)`, `Broken: no`; сверка
+      `clouddrive hash` с сайдкарами 3/3 — `clockwork-2-1GB.bin` =
+      `clockwork-2.sha256` (`f93701b9…`), `clockwork-3-1GB.bin` =
+      `clockwork-3-1GB.bin.sha256` (`1dcbbc8d…`),
+      `clockwork-test-1GB.bin` = `clockwork-test.sha256` (`26b86e68…`),
+      124–142 с на 1 ГиБ (`gates-witness-hash.ps1`, `app2-witness.log`);
+      после сверки файлы возвращены в холодное состояние командой
+      `dehydrate` (в). Local-only файлы выгружены при первом старте:
+      18.12 23:20:39 первый скан `queued-upload=102 adopted=5
+      journal-held=2`, за час 23 — 500 файлов и 14 каталогов
+      `/04_projects/…` (`ingest …: uploaded … in sync`), далее
+      `queued-upload=0` (г). Файл, созданный при остановленном serve
+      (`clockwork\mc-230038\stopped.bin`, 1 МиБ, 23:00:38): `ingest …:
+      uploaded 1048576 bytes, in sync` в 23:01:28 (5 с после
+      готовности), `status` — плейсхолдер in-sync (inode 123906),
+      `clouddrive hash` = sha256 локального файла до старта (д).
+      `queued-upload=0` в каждом скане при 1178 plain и тысячах холодных
+      плейсхолдеров (е). Попутно: `clouddrive hash` требует путь
+      относительно корня (с абсолютным Windows-путём отвечает `FATAL:
+      open /C:/…`).
 
 ## Definition of Done
 
