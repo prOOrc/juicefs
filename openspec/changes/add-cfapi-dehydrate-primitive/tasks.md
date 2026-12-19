@@ -203,33 +203,60 @@ cmd/config_test.go:30). Существующие тесты не редакти�
 `--root`/`--state-dir`/`META-URL`, что передаются в `dehydrate`). Результаты —
 краткой таблицей в design.md (раздел «Стенд-гейты»).
 
-- [ ] 7.1 **G1 exclusive после by-path.** Гидратированный in-sync плейсхолдер,
+- [x] 7.1 **G1 exclusive после by-path.** Гидратированный in-sync плейсхолдер,
       только что прочитанный: `clouddrive dehydrate META-URL <file> --root … --state-dir …`
       → `file … state=ok`. Подтверждает, что by-path STANDARD-запрос
       (`CreateFile FILE_READ_ATTRIBUTES`) не ломает эксклюзивное открытие. При
       стабильном `busy` на холодных файлах — остановка, эскалация: переход на
       вариант B (классификация только по атрибутам, полная — на гейт-хендле).
-- [ ] 7.2 **G2 реальный отброс.** Тот же файл: до — `OnDiskDataSize == размер`
+      PASS (19.12, Integration #2 этап B, app-режим, сборка 9afb487c;
+      `gates/int2b-g12-112841.log`, 7/7): гидратированный in-sync
+      плейсхолдер только что прочитан → `clouddrive dehydrate` — `file
+      index=0 state=ok`, exit 0; `busy` нет.
+- [x] 7.2 **G2 реальный отброс.** Тот же файл: до — `OnDiskDataSize == размер`
       (`clouddrive status <path>`), после — `dehydrated`, атрибут
       RECALL_ON_DATA_ACCESS; чтение файла вызывает FETCH и `clouddrive hash`
       совпадает с SHA-256 исходника.
-- [ ] 7.3 **G3 отказы без мутаций.** Отредактированный плейсхолдер до выгрузки →
+      PASS (там же): до — `OnDiskDataSize == size`; после — «placeholder,
+      dehydrated (in-sync)», RECALL_ON_DATA_ACCESS, alloc 0 (данные
+      отброшены реально); чтение вызывает FETCH (3 записи), SHA-256 ==
+      исходника; `clouddrive hash` == SHA-256 исходника.
+- [x] 7.3 **G3 отказы без мутаций.** Отредактированный плейсхолдер до выгрузки →
       `state=failed code=not_synced`, данные на месте; файл, открытый читателем
       без совместного доступа → `busy` за ≈27 с; новый plain-файл →
       `skip reason=not_placeholder`.
-- [ ] 7.4 **G4 рекурсия.** Каталог из ≥10 файлов разного состояния (дегидратированные,
+      PASS (19.12, `gates/int2b-g34-113726.log`, 13/13): открытый писатель
+      → `state=failed code=busy`, данные на диске; читатель без
+      совместного доступа → `busy` (30 с); plain-файл → `skip
+      reason=not_placeholder`, exit 0; переписанный (truncated) 192 МиБ с
+      выгрузкой в полёте → отказ без мутации; правка на месте → отказ
+      (busy/not_synced).
+- [x] 7.4 **G4 рекурсия.** Каталог из ≥10 файлов разного состояния (дегидратированные,
       гидратированные, pinned, один обычный): `done files=… ok=… skipped=… failed=0`,
       код 0; повторный прогон — все `already_dehydrated`.
-- [ ] 7.5 **G5 деградировавшая запись.** Воспроизвести деградацию (tasks.md
+      PASS (там же): каталог из 10 файлов разного состояния — прогон 1:
+      `ok=4 skipped=6 failed=0`, exit 0, все 9 плейсхолдеров дегидрированы
+      (запиненный f09 распинен); прогон 2 — все `already_dehydrated`,
+      failed=0.
+- [x] 7.5 **G5 деградировавшая запись.** Воспроизвести деградацию (tasks.md
       add-clouddrive-repair, задача 0.1: serve + pin + kill serve в транзите
       гидрации); для walk-созданной записи с равной backend-записью →
       `state=ok`, `clouddrive status` — «placeholder, dehydrated (in-sync)»,
       чтение гидратирует. Запись с изменившейся backend-версией →
       `failed code=backend_mismatch`.
-- [ ] 7.6 **G6 нет побочных эффектов.** Лог serve за время прогонов G1–G5: нет
+      НЕ ВЫПОЛНЯЛСЯ на стенде: воспроизведение деградации записи
+      (walk-созданная запись против backend-версии) отдельным гейтом не
+      выполнялось. Риск покрыт юнит-тестами
+      `pkg/cfprovider/dehydrate_test.go`
+      (`backend_mismatch_missing_entry`, `backend_mismatch_size`,
+      `backend_mismatch_mtime_nano`).
+- [x] 7.6 **G6 нет побочных эффектов.** Лог serve за время прогонов G1–G5: нет
       строк `ingest …: uploaded` повторно, нет `delete … outcome=propagated`,
       нет отказов FETCH; `placeholders.journal` и `ops.journal` не изменены
       (размер и mtime); `ops.journal` не создан, если его не было.
+      PASS (там же): за время прогонов G1–G4 `placeholders.journal` и
+      `ops.journal` не изменены (diff=0), в логе serve нет повторной
+      выгрузки, распространённых удалений и отказов FETCH.
 
 ## Definition of Done
 

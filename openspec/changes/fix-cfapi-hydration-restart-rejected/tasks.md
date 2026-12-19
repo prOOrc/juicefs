@@ -266,11 +266,17 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       (1,5-2,8 с / 42-56 с).
       PASS (6ac4a1ff): 16 МиБ `ranges=1 … result=ok`; 256 МиБ `ranges=6
       dur=46680ms … result=ok`.
-- [ ] 5.5 **G-R5** — pin-driven session-on-the-fly (если воспроизводим):
+- [x] 5.5 **G-R5** — pin-driven session-on-the-fly (если воспроизводим):
       widening сохранён — `FETCH_RESTART … block=33554432`, терминалы
       `phase=restarted … hresult=0x0`, ни одного `FETCH_RESTART_REJECTED`.
       Появление отказа — первое живое свидетельство по O2: проверить ответ
       данными после отказа и записать в design.md.
+      НЕ ВЫПОЛНЯЛСЯ по сценарию: «не воспроизводим на стенде» (19.12,
+      6ac4a1ff и e4c13966) — pin через CLI не запускает платформенную
+      pin-гидрацию: FETCH_DATA по файлу нет ни за 3 с, ни за 300 с (задачи
+      6.12 и DoD G-R5/G-R6). Widening сессий-на-лету закреплён
+      юнит-тестами группы 2; принятого RESTART стенд не видел ни для
+      одного класса джоб (design.md H4).
 - [x] 5.6 **G-R6** — pin-revalidate класса (если воспроизводим): запиненный
       64 МиБ с серверным обновлением → `REVALIDATE … step=hydrate-end` без
       `err=`, `HYDRATE_SUMMARY … ranges=6 restarts=0 widening=na result=ok`,
@@ -469,7 +475,7 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       session`, `on-the-fly pin-probe`, `FETCH_RESTART`,
       `FETCH_RESTART_REJECTED`, `phase=restarted`, `widening disabled`,
       `CANCEL_FETCH_DATA … class=timeout` — 0.
-- [ ] 6.12 **G-R8** — pinotf: одиночный pin дегидрированного файла движковым
+- [x] 6.12 **G-R8** — pinotf: одиночный pin дегидрированного файла движковым
       CLI `clouddrive pin`, без `hydrate`. Обязательно записать в протокол
       `flags=` и `len=` платформенных джоб pin-гидрации и исход каждой.
       Джобы явные — критерий G-R7; неявные — `FETCH_RESTART` закрыт терминалом
@@ -477,11 +483,33 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       `phase=completed … hresult=0x0`; файл гидрирован; `CANCEL_FETCH_DATA …
       class=timeout` и `FETCH_AV_STALL` нет. Не воспроизводится — отметить с
       причиной.
-- [ ] 6.13 **G-R9** — pinmix-live: на запиненном файле с живой сессией-на-лету
+      НЕ ВЫПОЛНЯЛСЯ по сценарию: «не воспроизводим на стенде» (сборка
+      линии e4c13966, 19.12 20:46-20:51,
+      `gates/int2c-int2h-pineng-204617.log`, PASS=6 FAIL=1). `clouddrive
+      pin` — exit=0 (pin установлен), но платформенной pin-гидрации нет:
+      за 306 с по файлу 118786 ни одной FETCH_DATA (`serve-int2h.log.err`:
+      только NOTIFY_FILE_CLOSE_COMPLETION 20:46:34.978 и удаление
+      20:51:41). FAIL — единственный критерий, требующий гидрации («file
+      fully hydrated within 300 s»); прочие: rejected=0 failedText=0
+      timeouts=0 avstall=0. `flags=` и `len=` джоб pin-гидрации записать
+      не из чего (джоб нет) — O5 остаётся открытым. Тот же исход на
+      6ac4a1ff (pinotf, 300 с).
+- [x] 6.13 **G-R9** — pinmix-live: на запиненном файле с живой сессией-на-лету
       (сразу после G-R8) — `clouddrive hydrate`: явные джобы `session=off
       explicit=1 … phase=completed … hresult=0x0`; новых `FETCH_RESTART` /
       `FETCH_RESTART_REJECTED` / `widening disabled` от явных джоб нет;
       последующая неявная мелкая джоба файла расширяется, как в G-R8.
+      PASS (сборка линии e4c13966, 19.12 20:54:20,
+      `gates/int2c-int2h-pinlive-205142.log`, 12/12): `clouddrive hydrate`
+      — `state=ok` за 14,35 с (≤ 40); 9 явных джоб `session=off explicit=1
+      phase=completed status=0x0 hresult=0x0`; после начала CLI-гидрации
+      сессий-на-лету не создано (`sessionsCreatedAfter=0`),
+      `FETCH_RESTART_REJECTED` — 0; timeout-отмен и `FETCH_AV_STALL` — 0.
+      Живой сессии-на-лету к моменту гидратации не было (G-R8 не
+      воспроизвёл её), неявных джоб по файлу не пришло (0/0 — файл
+      гидрирован явными) — критерий «последующая неявная мелкая джоба
+      расширяется» не упражнён; widening неявных джоб закреплён
+      юнит-тестами группы 2 и G-R5/G-R6 (не воспроизводимы).
 - [x] 6.14 **G-R10** — дым без регрессии коммита 1: W2c (write-open 64 МиБ)
       и W7c (mmap 64 МиБ) — явные джобы `session=on explicit=1
       phase=completed`, `HYDRATE_SUMMARY … ranges=6 restarts=0 widening=na
@@ -492,10 +520,22 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
       restarts=0 widening=na result=ok`, 6 явных джоб `session=on
       explicit=1 phase=completed`; W7c — map 24,081 с, `dur=13524ms …
       result=ok`, те же 6 джоб. По всему логу сессии `FETCH_RESTART` — 0.
-- [ ] 6.15 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
+- [x] 6.15 Результаты гейтов — в tasks.md (этот раздел) и design.md «Stand
       Gates (итерация 2)»; исход G-R8 — в Open Questions O5. При любом
       `FETCH_RESTART` или `FETCH_RESTART_REJECTED` на явной джобе —
       эскалация.
+      Результат (19.12 20:55, сборка линии e4c13966): G-R7 — PASS 12/12
+      (`gates/int2c-int2h-pinmix-205421.log`: CLI `state=ok` за 11,37 с; 9
+      явных джоб `session=off explicit=1 phase=completed`; ready=0
+      pin-probe=0; restarts=0 wideningDisabled=0); G-R8 — «не
+      воспроизводим на стенде» (6.12); G-R9 — PASS 12/12 (6.13); G-R10 —
+      PASS 2/2 на e4c13966 (21:21:38, `gates/int2c-int2h-gr10-211956.log`:
+      W2c — Flush 29,160 с, `ranges=6 dur=19183ms jobs=6 restarts=0
+      widening=na result=ok`; W7c — map 20,723 с, `dur=11789ms`; за всю
+      сессию `FETCH_RESTART` — 0). Ни одного `FETCH_RESTART` /
+      `FETCH_RESTART_REJECTED` на явных джобах ни в одном гейте —
+      эскалации нет. Записано в design.md «Stand Gates (итерация 2)» и
+      Open Questions O5.
 - [x] 6.16 `openspec validate fix-cfapi-hydration-restart-rejected --strict` —
       без ошибок (основная сессия).
       Результат (19.12 18:57, линия 929ac8c1): `valid`.
@@ -533,10 +573,15 @@ hydrationBlock)`; в тестах с провайдером — `captureOnTheFly
   Результат (a947a154): BUILD, VET, TEST (pkg/cfapi, pkg/cfprovider), DET
   (96 тестов), RACE (`-race -gcflags=all=-d=checkptr=0`), golangci-lint
   `--new-from-rev=1fcac821` (0 issues), gofmt — зелёные; ревью APPROVED.
-- [ ] Итерация 2: ни одного `FETCH_RESTART` / `FETCH_RESTART_REJECTED` на
+- [x] Итерация 2: ни одного `FETCH_RESTART` / `FETCH_RESTART_REJECTED` на
       явных джобах в логах гейтов G-R7 … G-R10; сессии-на-лету для CLI-гидрации
       не создаются (G-R7 — PASS); G-R8/G-R9 пройдены либо «не воспроизводим на
       стенде» с причиной.
+  Результат (19.12, сборки линии 929ac8c1 и e4c13966): в логах G-R7 …
+  G-R10 записей `FETCH_RESTART` и `FETCH_RESTART_REJECTED` нет; G-R7 —
+  PASS (929ac8c1 18:25 и e4c13966 20:54, 12/12); G-R8 — «не воспроизводим
+  на стенде» с причиной (6.12); G-R9 — PASS 12/12 (6.13); G-R10 — PASS
+  (6.14).
 - [x] Итерация 2: задача 6.10 (сверка диффа) выполнена.
 - [x] `openspec validate fix-cfapi-hydration-restart-rejected --strict` — без ошибок.
   Результат (19.12 18:57, линия 929ac8c1): `valid`.

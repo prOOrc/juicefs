@@ -587,6 +587,13 @@ W < S < F·W (на стенде 32 < S < 192 МиБ; при дефолтных �
   отдельный change — вопрос владельцу). Проверка — гейт G-R8: pin одиночного
   дегидрированного файла движковым CLI `clouddrive pin` (cmd/clouddrive.go:429)
   без `hydrate`, с записью `flags=` и `len=` платформенных джоб в протокол.
+  **Исход G-R8 (19.12 20:46-20:51, сборка линии e4c13966):** не воспроизведена и
+  движковым CLI — pin установлен (`clouddrive pin` exit=0), FETCH_DATA по файлу
+  за 306 с нет (fileID=118786; `gates/int2c-int2h-pineng-204617.log`, 6/7, FAIL —
+  только критерий гидрации). Флаги `flags=` и `len=` джоб pin-гидрации записать
+  не из чего; R9 остаётся открытым (вопрос владельцу). На платформенном
+  поведении это не сказывается: CLI-гидрация запиненного файла идёт явными
+  джобами вне сессий-на-лету (G-R9).
 
 ## Итерация 2 (стенд G-R6)
 
@@ -845,6 +852,19 @@ func (p *Provider) sessionOnTheFly(job *cfapi.FetchDataJob) *hydrationSession {
 | G-R8 | pinotf: одиночный pin дегидрированного файла движковым CLI `clouddrive pin`, без `hydrate` | Обязательное: в протокол записаны `flags=` и `len=` платформенных джоб pin-гидрации и исход каждой. Джобы явные (`flags=0x2`) — критерий G-R7. Джобы неявные — `FETCH_RESTART` закрыт терминалом `phase=restarted … hresult=0x0` либо `FETCH_RESTART_REJECTED` + `phase=completed … hresult=0x0` (D3); файл гидрирован. Ни в одном случае — `CANCEL_FETCH_DATA … class=timeout`, `FETCH_AV_STALL`. Если платформенная гидратация по pin не возникает — «не воспроизводим на стенде» с причиной (как 19.12: pin через CLI приложения не дал джоб за 3 с). Результат — в Open Questions O5 |
 | G-R9 | pinmix-live: на запиненном файле с живой сессией-на-лету (сразу после G-R8) — `clouddrive hydrate` | Явные джобы — `session=off explicit=1 … phase=completed … hresult=0x0` (сессию-на-лету не обслуживают); новых `FETCH_RESTART`, `FETCH_RESTART_REJECTED`, `widening disabled` от явных джоб нет; последующая неявная мелкая джоба файла расширяется, как в G-R8 |
 | G-R10 | Дым: W2c (write-open 64 МиБ) и W7c (mmap 64 МиБ) | Без регрессии коммита 1: явные джобы `session=on explicit=1 phase=completed`, `HYDRATE_SUMMARY … ranges=6 restarts=0 widening=na result=ok`, `dur` ≈ 11-12 с |
+
+Результаты (19.12; сборки линии `929ac8c1` и `e4c13966` — с итерацией 5
+`fix-cfapi-av-scan-stall`; журналы `gates/int2c-int2e-*`, `gates/int2c-int2h-*`):
+
+| Гейт | Сборка | Исход |
+|---|---|---|
+| G-R7 | 929ac8c1 / e4c13966 | PASS 12/12: CLI `state=ok` за 8,78 с / 11,37 с (≤ 40); 9 явных джоб `session=off explicit=1 phase=completed … hresult=0x0`; записей `on-the-fly hydration session`, `on-the-fly pin-probe`, `FETCH_RESTART`, `FETCH_RESTART_REJECTED`, `phase=restarted`, `widening disabled`, `CANCEL_FETCH_DATA … class=timeout` — 0 |
+| G-R8 | e4c13966 | «Не воспроизводим на стенде»: pin через движковый CLI (exit=0) не запускает платформенную pin-гидрацию — за 306 с FETCH_DATA по файлу 118786 нет; `flags=`/`len=` её джоб неизвестны (O5) |
+| G-R9 | e4c13966 | PASS 12/12: `state=ok` за 14,35 с; 9 явных джоб `session=off explicit=1 phase=completed`; `sessionsCreatedAfter=0`, `rejectedAfter=0`; неявных джоб по файлу не пришло — расширение неявной мелкой джобы не упражнено (закреплено юнит-тестами) |
+| G-R10 | 929ac8c1 / e4c13966 | PASS: 929ac8c1 — W2c Flush 22,999 с, `dur=14030ms`; W7c map 24,081 с, `dur=13524ms`; e4c13966 — W2c Flush 29,160 с, `dur=19183ms`; W7c map 20,723 с, `dur=11789ms`; везде `ranges=6 jobs=6 restarts=0 widening=na result=ok` |
+
+Ни одного `FETCH_RESTART` / `FETCH_RESTART_REJECTED` на явных джобах ни в одном
+гейте — эскалации по задаче 6.15 нет.
 
 ### Risks (итерация 2)
 
