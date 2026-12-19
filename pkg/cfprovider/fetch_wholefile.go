@@ -99,10 +99,18 @@ func wholeFileLanding(size, onDisk, prevOnDisk int64) bool {
 
 // scheduleWholeFileHydration — постановка задачи после успешного ответа:
 // неблокирующе, не более одной задачи на FileID одновременно. Возврат false —
-// задача не поставлена (путь не раскрыт, задача файла уже в работе, очередь
-// полна); на ответ джобы не влияет никак. Запись FETCH_WHOLE_FILE на задачу
-// одна — по решению исполнителя; здесь — только отказ постановки (Debug).
+// задача не поставлена (гидратация отключена тегом сборки nowholefile, путь
+// не раскрыт, задача файла уже в работе, очередь полна); на ответ джобы не
+// влияет никак. Запись FETCH_WHOLE_FILE на задачу одна — по решению
+// исполнителя; здесь — только отказ постановки (Debug).
 func (p *Provider) scheduleWholeFileHydration(job *cfapi.FetchDataJob) bool {
+	// Тег сборки nowholefile — только тест-сборка гейта S10 (change
+	// fix-cfapi-av-scan-stall, итерация 3): воспроизведение stall на линии
+	// с влитой V2; в прод и релизные сборки тег не входит.
+	if !wholeFileHydrationEnabled() {
+		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, p.onTheFlyPathOf(job), job.FileSize, "disabled-by-build-tag"))
+		return false
+	}
 	if p.wholeFileCh == nil {
 		return false
 	}
@@ -123,7 +131,7 @@ func (p *Provider) scheduleWholeFileHydration(job *cfapi.FetchDataJob) bool {
 		p.wholeFileInflight[job.FileID] = struct{}{}
 		return true
 	default:
-		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, path, job.FileSize))
+		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, path, job.FileSize, "queue-full"))
 		return false
 	}
 }
@@ -226,6 +234,13 @@ func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, 
 	dur := time.Since(hydrateStart)
 	if err != nil {
 		logger.Warnf("%s", fetchWholeFileText(t.fileID, t.path, t.size, "err", waited, dur, err.Error()))
+		// Детектор AV-stall, основа C (change fix-cfapi-av-scan-stall,
+		// итерация 3): неудачная гидратация требования — событие сразу
+		// (основа basis=whole-file-hydration-failed); отмена гидратации
+		// потребителем — без события (предикат avScanHydrateAborted).
+		// Вызов ПОСЛЕ записи result=err: ссылка в note= на «предшествующую
+		// запись» верна; ошибка передаётся как есть, без оборачивания.
+		p.noteAVScanHydrateFailed(t.fileID, err)
 		return
 	}
 	logger.Infof("%s", fetchWholeFileText(t.fileID, t.path, t.size, "ok", waited, dur, ""))
@@ -246,7 +261,9 @@ func fetchWholeFileText(fileID uint64, path string, size int64, result string, w
 	return text
 }
 
-// fetchWholeFileDropText — задача не поставлена: очередь полна.
-func fetchWholeFileDropText(fileID uint64, path string, size int64) string {
-	return fmt.Sprintf("FETCH_WHOLE_FILE fileID=%d path=%s size=%d result=drop reason=queue-full", fileID, path, size)
+// fetchWholeFileDropText — задача не поставлена: reason называет причину
+// (queue-full — очередь полна; disabled-by-build-tag — гидратация
+// требования отключена тегом сборки nowholefile).
+func fetchWholeFileDropText(fileID uint64, path string, size int64, reason string) string {
+	return fmt.Sprintf("FETCH_WHOLE_FILE fileID=%d path=%s size=%d result=drop reason=%s", fileID, path, size, reason)
 }

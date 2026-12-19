@@ -1,6 +1,6 @@
 ## Purpose
 
-Дельта к `domain-cfapi-provider`: CANCEL_FETCH_DATA применяется только к адресату — не более чем к одному активному заданию той же передачи, опознанному по `RequestKey` либо по равенству обязательного диапазона диапазону отмены; поздняя отмена на уже отвеченный запрос, отмена с чужим диапазоном и отмена без диапазона не отменяют ни одного задания. Явная гидратация файла из CLI-процесса открывает файл одним защищённым хендлом и закрывает его после последнего диапазона.
+Дельта к `domain-cfapi-provider`: CANCEL_FETCH_DATA применяется только к адресату — не более чем к одному активному заданию той же передачи, опознанному по `RequestKey` либо по равенству обязательного диапазона диапазону отмены; поздняя отмена на уже отвеченный запрос, отмена с чужим диапазоном и отмена без диапазона не отменяют ни одного задания. Явная гидратация файла из CLI-процесса открывает файл одним защищённым хендлом и закрывает его после последнего диапазона. Защищённый хендл закрывается ровно одним `CfCloseHandle`; результат вызова не трактуется.
 
 ## MODIFIED Requirements
 
@@ -68,17 +68,19 @@ CANCEL_FETCH_DATA SHALL останавливать адресованное за
 
 ### Requirement: Защищённые хендлы освобождаются CfCloseHandle
 
-Всякое значение, возвращённое `CfOpenFileWithOplock` (защищённый хендл), SHALL закрываться вызовом `CfCloseHandle` по завершении операции над ним; для гидратации файла из CLI-процесса — после последнего диапазона файла. Kernel `CloseHandle` к защищённому хендлу SHALL NOT применяться. Хендлы, открытые `CreateFile`, SHALL закрываться `CloseHandle`, как прежде.
+Всякое значение, возвращённое `CfOpenFileWithOplock` (защищённый хендл), SHALL закрываться ровно одним вызовом `CfCloseHandle` по завершении операции над ним; для гидратации файла из CLI-процесса — после последнего диапазона файла. Вызов `CfCloseHandle` не имеет результата: регистр возврата SHALL NOT трактоваться как HRESULT. Kernel `CloseHandle` к защищённому хендлу SHALL NOT применяться. Хендлы, открытые `CreateFile`, SHALL закрываться `CloseHandle`, как прежде.
 
 #### Scenario: Закрытие по документации API
 
 - **WHEN** выполнен `grep -n "CfOpenFileWithOplock(" -A 8 pkg/cfapi/operations.go pkg/cfapi/gate.go pkg/cfprovider/hydration.go cmd/clouddrive.go`
-- **THEN** в каждом блоке значение хендла закрывается `CfCloseHandle` (гейт — через `cloudDriveCfCloseHandle` в `cmd/clouddrive.go`); `OpenHydrateHandle` в `pkg/cfapi/operations.go` — хендл закрывается в `(*HydrateHandle).Close` того же файла после последнего диапазона; `HydrateRangeByPath` в коде отсутствует
+- **THEN** в каждом блоке значение хендла закрывается `CfCloseHandle` ровно одним вызовом без разбора результата (гейт — через `cloudDriveCfCloseHandle` в `cmd/clouddrive.go`); `OpenHydrateHandle` в `pkg/cfapi/operations.go` — хендл закрывается в `(*HydrateHandle).Close` того же файла после последнего диапазона; `HydrateRangeByPath` в коде отсутствует
 
-#### Scenario: Отказ закрытия гейта
+#### Scenario: Закрытие без результата
 
-- **WHEN** `CfCloseHandle` гейта дегидратации вернул ошибку после успешного обновления цели
-- **THEN** исход цели не изменился, в логе одна Warn-запись с путём цели
+- **WHEN** закрыт защищённый хендл — гейт дегидратации после успешного обновления цели либо хендл гидратации CLI после последнего диапазона
+- **THEN** `CfCloseHandle` вызван ровно один раз со значением, возвращённым `CfOpenFileWithOplock`, ни одной Warn-записи о закрытии, исход цели и файла определён операцией, а не закрытием
+- **AND WHEN** `Close` гейта либо `(*HydrateHandle).Close` вызван повторно
+- **THEN** второго вызова `CfCloseHandle` нет, `windows.CloseHandle` к значению не применялся
 
 #### Scenario: Обычные хендлы
 
@@ -86,7 +88,7 @@ CANCEL_FETCH_DATA SHALL останавливать адресованное за
 - **THEN** их хендлы `CreateFile` закрыты `windows.CloseHandle`
 
 Verified-by: pkg/cfapi/cfapi_test.go::TestByPathPlainHandlesClosed [НОВЫЙ ТЕСТ]
-Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateClosedWithCfCloseHandle [НОВЫЙ ТЕСТ]
+Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateClosedWithCfCloseHandle [НОВЫЙ ТЕСТ — изменён коммитом 3]
 Verified-by: pkg/cfprovider/hydrate_handle_test.go::TestRunHydrateSingleHandlePerFile [НОВЫЙ ТЕСТ]
 
 ## ADDED Requirements

@@ -91,7 +91,9 @@ type HydrateFile interface {
 	// до завершения гидрации диапазона.
 	Range(off, length int64) error
 	// Close — закрыть хендл ровно одним CfCloseHandle; вызывается один раз
-	// при любом выходе.
+	// при любом выходе. Возвращаемая ошибка всегда nil: результат закрытия
+	// не трактуется (change fix-cfapi-cancel-key-aliasing, design.md D12 —
+	// CfCloseHandle VOID) — вызывающий его не разбирает.
 	Close() error
 }
 
@@ -317,11 +319,7 @@ func runHydrateFile(ctx context.Context, ops HydrateOps, o *hydrateOut, e hydrat
 		o.printf("[progress] hydrate-tree: file index=%d state=failed code=hydrate_failed size=%d path=%s\n", e.index, e.size, e.path)
 		return
 	}
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			logger.Warnf("hydrate-tree %s: close hydrate handle: %v", e.path, cerr)
-		}
-	}()
+	defer f.Close() // одно CfCloseHandle при любом выходе; результат не разбирается (D12)
 	failed := false
 	aborted := false
 	for off := int64(0); off < e.size; off += HydrateChunk {

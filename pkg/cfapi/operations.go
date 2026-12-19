@@ -284,16 +284,20 @@ func CfOpenFileWithOplock(filePath string, flags uint32, protectedHandle *syscal
 }
 
 // CfCloseHandle закрывает защищённый хендл, полученный из
-// CfOpenFileWithOplock (cfapi.h: ProtectedHandle). Kernel CloseHandle к такому
-// значению неприменим — ERROR_INVALID_HANDLE, и «закрытие» им ничего не
-// освобождало: незакрытый ProtectedHandle живёт до выхода процесса (стенд
-// 19.12.2026, факт F25 proposal fix-cfapi-av-scan-stall — утечка ~3
+// CfOpenFileWithOplock (cfapi.h: ProtectedHandle). Контракт платформы — без
+// результата: STDAPI_(VOID) CfCloseHandle(HANDLE) (Windows SDK 10.0.26100.0,
+// cfapi.h:786-789); значение регистра возврата не определено и не читается
+// (change fix-cfapi-cancel-key-aliasing, design.md D12: на стенде после
+// успешного закрытия регистр равен 0x00000001 — чтение его как HRESULT
+// давало ложный отказ на каждом успешном закрытии). Kernel CloseHandle к
+// такому значению неприменим — ERROR_INVALID_HANDLE, и «закрытие» им ничего
+// не освобождало: незакрытый ProtectedHandle живёт до выхода процесса
+// (стенд 19.12.2026, факт F25 proposal fix-cfapi-av-scan-stall — утечка ~3
 // дескрипторов ядра на вызов). Обязателен для ВСЕХ значений
 // CfOpenFileWithOplock; хендлы windows.CreateFile закрываются
 // windows.CloseHandle, как прежде.
-func CfCloseHandle(handle syscall.Handle) error {
-	r, _, _ := procCfCloseHandle.Call(uintptr(handle))
-	return hresult(r, "CfCloseHandle")
+func CfCloseHandle(handle syscall.Handle) {
+	_, _, _ = procCfCloseHandle.Call(uintptr(handle)) // регистр возврата не читается: STDAPI_(VOID)
 }
 
 // CfRevertPlaceholder откатывает запись в обычный (не-плейсхолдер) файл
@@ -440,7 +444,7 @@ func SetInSyncStateByPath(path string, inSyncState uint32) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = CfCloseHandle(h)
+		CfCloseHandle(h)
 	}()
 	if err := CfSetInSyncState(h, inSyncState, SetInSyncFlagNone, nil); err != nil {
 		return fmt.Errorf("CfSetInSyncState(%s, %d): %w", path, inSyncState, err)
@@ -477,7 +481,7 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = CfCloseHandle(h)
+		CfCloseHandle(h)
 	}()
 	if err := CfSetPinState(h, pinState, pinFlags, 0); err != nil {
 		return fmt.Errorf("CfSetPinState(%s): %w", path, err)
@@ -528,10 +532,13 @@ func (s *HydrateHandle) Range(off, length int64) error {
 }
 
 // Close — закрыть хендл одним CfCloseHandle; повторный вызов — no-op.
+// Возвращает nil всегда: у CfCloseHandle нет результата (change
+// fix-cfapi-cancel-key-aliasing, design.md D12) — вызывающий его не разбирает.
 func (s *HydrateHandle) Close() error {
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	return CfCloseHandle(s.h)
+	CfCloseHandle(s.h)
+	return nil
 }

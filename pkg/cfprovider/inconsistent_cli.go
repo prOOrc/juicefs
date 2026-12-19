@@ -234,9 +234,7 @@ func RepairInconsistent(ctx context.Context, ops InconsistentOps, req Inconsiste
 			return
 		}
 		closed = true
-		if cerr := hf.Close(); cerr != nil {
-			logger.Warnf("repair-inconsistent %s: hydrate close: %v", req.Path, cerr)
-		}
+		hf.Close() // результат не разбирается (D12): у закрытия нет результата
 	}
 	defer closeHandle() // страховка: любой выход после открытия закрывает хендл
 	for off := int64(0); off < size; off += HydrateChunk {
