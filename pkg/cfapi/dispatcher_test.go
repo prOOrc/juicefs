@@ -222,18 +222,20 @@ func TestDispatcherOverflow(t *testing.T) {
 }
 
 // TestDispatcherCancelFetchData — CANCEL_FETCH_DATA ставит флаг отмены
-// активному заданию по TransferKey.
+// активному заданию по равному обязательному диапазону (адресация
+// change fix-cfapi-cancel-key-aliasing: RequestKey у всех запросов платформы
+// равен CF_REQUEST_KEY_DEFAULT, единственный адрес — диапазон).
 func TestDispatcherCancelFetchData(t *testing.T) {
 	d := NewDispatcher(DefaultQueueOptions())
 
-	job := &FetchDataJob{TransferKey: 42}
+	job := &FetchDataJob{TransferKey: 42, RequiredOffset: 0, RequiredLength: 4096}
 	if err := d.OnFetchData(job); err != nil {
 		t.Fatalf("OnFetchData: %v", err)
 	}
 	if job.Cancel.Load() {
 		t.Fatal("флаг отмены установлен до CANCEL_FETCH_DATA")
 	}
-	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 42}); err != nil {
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 42, FileOffset: 0, Length: 4096}); err != nil {
 		t.Fatalf("OnCancelFetchData: %v", err)
 	}
 	if !job.Cancel.Load() {
@@ -244,7 +246,7 @@ func TestDispatcherCancelFetchData(t *testing.T) {
 	}
 
 	// Отмена по незнакомому ключу (задание завершено) — не ошибка и не паника.
-	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 777}); err != nil {
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 777, FileOffset: 0, Length: 4096}); err != nil {
 		t.Errorf("cancel незнакомого ключа вернул %v", err)
 	}
 
@@ -254,11 +256,11 @@ func TestDispatcherCancelFetchData(t *testing.T) {
 	if d.ActiveFetch() != 0 {
 		t.Errorf("ActiveFetch после Complete = %d, ожидается 0", d.ActiveFetch())
 	}
-	job2 := &FetchDataJob{TransferKey: 42}
+	job2 := &FetchDataJob{TransferKey: 42, RequiredOffset: 0, RequiredLength: 4096}
 	if err := d.OnFetchData(job2); err != nil {
 		t.Fatalf("повторный OnFetchData с тем же ключом: %v", err)
 	}
-	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 999}); err != nil {
+	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 999, FileOffset: 0, Length: 4096}); err != nil {
 		t.Fatalf("cancel по чужому ключу: %v", err)
 	}
 	if job2.Cancel.Load() {
@@ -267,12 +269,12 @@ func TestDispatcherCancelFetchData(t *testing.T) {
 	d.Complete(job2)
 }
 
-// TestDispatcherCancelFetchDataRequestKey — контракт этапа 3 (design.md D7):
-// два конкурентных FETCH_DATA по одному файлу (общий TransferKey, разные
-// RequestKey) отменяются адресно по RequestKey; отмена с точным RequestKey
-// не задевает соседнее задание. Запас на непроверенную семантику: точный
-// промах при ровно одном активном задании с этим TransferKey отменяет его;
-// при нескольких — никто (чужой запрос не отменяется).
+// TestDispatcherCancelFetchDataRequestKey — адресация по RequestKey (change
+// fix-cfapi-cancel-key-aliasing, D7): активный RequestKey, совпавший ровно с
+// одним заданием передачи, адресует отмену; отмена с непустым чужим
+// RequestKey не задевает соседнее задание. Отмена без диапазона
+// (Length <= 0) при точном промахе по ключу не применяется ни к одному
+// заданию — угадывание отменяло бы чужой пользовательский запрос (D3).
 func TestDispatcherCancelFetchDataRequestKey(t *testing.T) {
 	d := NewDispatcher(DefaultQueueOptions())
 
@@ -306,8 +308,9 @@ func TestDispatcherCancelFetchDataRequestKey(t *testing.T) {
 		t.Error("неоднозначная отмена (2 активных, чужой RequestKey) задела job2")
 	}
 
-	// Запас: после Complete job2 остаётся ровно одно активное задание с
-	// этим TransferKey — отмена с чужим RequestKey его отменяет.
+	// Без адреса отмены не применяется: после Complete job2 остаётся одно
+	// активное задание, но отмена с чужим RequestKey и без диапазона
+	// (Length = 0) адресата не имеет — задание не отменяется (D3).
 	d.Complete(job1)
 	if d.ActiveFetch() != 1 {
 		t.Fatalf("ActiveFetch после Complete job1 = %d, ожидается 1", d.ActiveFetch())
@@ -315,8 +318,8 @@ func TestDispatcherCancelFetchDataRequestKey(t *testing.T) {
 	if err := d.OnCancelFetchData(&CancelFetchDataJob{TransferKey: 42, RequestKey: 99}); err != nil {
 		t.Fatalf("OnCancelFetchData одиночного: %v", err)
 	}
-	if !job2.Cancel.Load() {
-		t.Error("отмена одиночного активного задания (точный промах RequestKey) не сработала")
+	if job2.Cancel.Load() {
+		t.Error("отмена без диапазона и с чужим RequestKey задела одиночное задание")
 	}
 	d.Complete(job2)
 	if d.ActiveFetch() != 0 {
