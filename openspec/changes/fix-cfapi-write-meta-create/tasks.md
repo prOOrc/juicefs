@@ -490,8 +490,16 @@ golangci-lint run --build-tags "$TAGS" ./pkg/cfprovider/...
 
 - 8.4: golangci-lint v2 на машине запуска недоступен — LINT не выполнялся;
   обязательные проверки GOFMT (эквивалент `diff <(gofmt <file>) <(tr -d '
-' <file)`
+  ' <file)`
   по каждому изменённому/новому .go — пусто) и VET (exit 0) — выполнены.
+- 8.4 (дополнение 2026-12-19, Integration #2): golangci-lint v2.1.6 доступен. Прогон
+  `golangci-lint run --build-tags T --new-from-rev=7f687aae ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...`
+  по всей волне: единственные новые замечания — pkg/cfprovider/rescan.go (errcheck: непроверенная
+  ошибка `runLocalScan` в горутине точечных пересканов; unused: `pendingDirReconciles` — тестовый
+  хелпер в производственном коде, `.golangci.yml` `run.tests: false`). Устранены follow-up-коммитом
+  (ревью APPROVED): ошибка логируется Debug (наружу `runLocalScan` отдаёт только отмену ctx, отказы
+  скана логирует сама), хелпер перенесён в rescan_test.go без изменений; `--new-from-rev` — 0 замечаний.
+  Остальные замечания линтера в пакете — пре-существующие, вне строк change.
 - 8.5: текст критериев приведён в соответствие с кодом (4 вхождения
   `journal_source_gone` / 3 `retireUnconfirmedUpload`, итерация 2 ревью).
 - 1.4, уточнение «повторный скан — listCalls тот же»: повторный проход

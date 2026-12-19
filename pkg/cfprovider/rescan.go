@@ -96,17 +96,6 @@ func (p *Provider) pendingRescan() (string, bool) {
 	return p.rescanReason, p.rescanPending
 }
 
-// pendingDirReconciles — снимок очереди точечных сверок (диагностика/тесты).
-func (p *Provider) pendingDirReconciles() map[string]string {
-	p.rescanMu.Lock()
-	defer p.rescanMu.Unlock()
-	out := make(map[string]string, len(p.rescanDirs))
-	for dir, reason := range p.rescanDirs {
-		out[dir] = reason
-	}
-	return out
-}
-
 // takeDirRequests — забрать очередь точечных сверок (цикл обрабатывает
 // все накопленные каталоги за одну фазу).
 func (p *Provider) takeDirRequests() map[string]string {
@@ -221,7 +210,11 @@ func (p *Provider) reconcileOnce(ctx context.Context, stop chan struct{}) bool {
 			return true
 		}
 		p.dropRescanRequest()
-		p.runLocalScan(ctx, reason)
+		if err := p.runLocalScan(ctx, reason); err != nil {
+			// Отказы скана логирует сама (Debug/Warn); наружу — только
+			// отмена ctx, итог прохода уже в логе.
+			logger.Debugf("local rescan %s: %v", reason, err)
+		}
 		return true
 	}
 }

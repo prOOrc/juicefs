@@ -913,3 +913,14 @@ func TestLocalScanQueuedUploadsOriginScan(t *testing.T) {
 		})
 	}
 }
+
+// pendingDirReconciles — снимок очереди точечных сверок (диагностика/тесты).
+func (p *Provider) pendingDirReconciles() map[string]string {
+	p.rescanMu.Lock()
+	defer p.rescanMu.Unlock()
+	out := make(map[string]string, len(p.rescanDirs))
+	for dir, reason := range p.rescanDirs {
+		out[dir] = reason
+	}
+	return out
+}
