@@ -187,11 +187,25 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
       int2c-int2cn-s1nv-165702.log, int2c-int2cn-s2nv-171627.log,
       int2c-int2c2-s2v-172619.log. Исключение владельца возвращено 17:40 и
       проверено.
-- [ ] 8.2 S3–S5: ложные срабатывания исключены (явная гидратация, self-fetch,
+- [x] 8.2 S3–S5: ложные срабатывания исключены (явная гидратация, self-fetch,
   mmap без Defender); `AV stall:   none` без файла состояния.
-- [ ] 8.3 S6–S7: защищённые хендлы — рост `HandleCount` serve за 100 выгрузок;
+  Отмечено оркестратором 2026-12-19 23:58 (Integration #2, часть 3,
+  app-режим, сборка линии `2c26169c`, гейт av —
+  `gates/int2c-app-av-230306.log`, 8/0): S3 — явная гидратация, pin,
+  unpin: `hydrate=0 pin=0 unpin=0 stall=0`; S4 — mmap-требование «весь
+  файл» отвечено (`alloc == size`), `stall=0`; S5 — `status` печатает
+  строку `AV stall:` без файла состояния: `AV stall: none`. Те же
+  проверки зелёные в ручных сеансах int2b…int2i с `--verbose` (журнал
+  `integration-2-results.md`); полный S11 — 3/3 (`AV stall: none`).
+- [x] 8.3 S6–S7: защищённые хендлы — рост `HandleCount` serve за 100 выгрузок;
   гейт закрывается `CfCloseHandle`, цель открывается сразу после `state=ok`
   (Defender исключён).
+  Отмечено оркестратором 2026-12-19 23:58 (там же, гейт av 8/0): S6 —
+  `HandleCount` serve за 100 выгрузок растёт на единицы: `noise=-2
+  growth=2 uploads=100`; S7 — исключающее открытие цели сразу после
+  `hydrate … state=ok` — 3 мс; после `dehydrate … state=ok` — 705 мс
+  (первое чтение 65536); ошибок закрытия гейта в журнале serve и выводе
+  CLI — 0 (`errors=0`). Defender исключён (исключение владельца).
 - [ ] 8.4 S8–S9: `repair-inconsistent` — отчёт по 7 «зомби» и здоровому; ремонт
   `--apply` со сверкой SHA-256 против `clouddrive hash`.
 
