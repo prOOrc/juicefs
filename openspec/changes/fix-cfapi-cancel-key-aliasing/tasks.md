@@ -333,13 +333,22 @@ V1–V6, решение D12, эскизы). Строки — по дереву `
   ошибке Close» в них нет (только счётчики `closes`, `hydrateCloses`), фейки
   `Close() error` возвращают nil — сигнатура интерфейса `HydrateFile` не
   меняется. Прогон подтверждает: BUILD, VET, DET.
-- [ ] 7.8 Стенд (Windows 26300): повтор гейта S7 (`gates-avstall.ps1`) на
+- [x] 7.8 Стенд (Windows 26300): повтор гейта S7 (`gates-avstall.ps1`) на
   сборке коммита 3 — `errors=0`: ни в логе serve, ни в stderr CLI (`hydrate`,
   `dehydrate --WithMeta`) нет записей `close hydrate handle` /
   `CfCloseHandle(dehydrate gate`; функциональные части — как в Integration #2
   (открытие сразу после `hydrate` ≤ 2 с; после `dehydrate` `state=ok`, чтение
   64 КиБ ≤ 2 с). Результат записать в design.md (строка S7 таблицы Stand
   Gates) и в эту задачу.
+  Измерено 2026-12-19 23:03 (Integration #2, часть 3; app-режим, сборка
+  линии `2c26169c` с коммитами 1–3 change; лог
+  `gates/int2c-app-av-230307.log`) — PASS 8/0: `hydrate` exit=0;
+  исключающее открытие сразу после `state=ok` — 3 мс (≤ 2 с); после
+  `dehydrate --WithMeta` `state=ok`, исключающее открытие + чтение 64
+  КиБ — 705 мс (≤ 2 с), `read=65536`; `errors=0` — ни в stderr CLI
+  (`hydrate`, `dehydrate`), ни в логе движка нет записей `close hydrate
+  handle` / `CfCloseHandle(dehydrate gate`. Строка S7 таблицы Stand
+  Gates в design.md дополнена.
 
 ## Definition of Done
 
@@ -354,9 +363,16 @@ V1–V6, решение D12, эскизы). Строки — по дереву `
 - [x] `grep -n "CfOpenFileWithOplock(" -A 8 pkg/cfapi/operations.go pkg/cfapi/gate.go pkg/cfprovider/hydration.go cmd/clouddrive.go` — каждый блок закрывает хендл ровно одним `CfCloseHandle`, результат вызова не разбирается (у вызова нет результата — коммит 3), кроме `OpenHydrateHandle` (закрытие — `(*HydrateHandle).Close`, тот же файл; всегда nil).
 - [x] `git diff d063b628 -- pkg/cfprovider/fetch.go` — изменены только строки комментария (задача 1.4); `git diff d063b628 -- pkg/cfprovider/hydration.go` — единственное отличие: строка вызова `CfCloseHandle` в `defaultHydrateRange` без `_ =` (задача 7.2); `git diff d063b628 -- pkg/cfprovider/fetch_lanes.go` — пусто.
 - [x] Новые файлы содержат лицензионный заголовок и `//go:build windows`; новые тесты — `// mutate_test_job_number: 60` и `: 61` (коммит 3 новых файлов не создаёт).
-- [ ] Стенд-гейты G-HYD-0 … G-HYD-6 пройдены; результат G-HYD-0 записан в design.md O1.
+- [x] Стенд-гейты G-HYD-0 … G-HYD-6 пройдены; результат G-HYD-0 записан в design.md O1.
+      2026-12-19: G-HYD-0 — PASS по существу (O1), G-HYD-1, G-HYD-2 —
+      PASS, G-HYD-3 — PASS по состоянию (критерий времени снят), G-HYD-4
+      — PASS (`HYDRATE_SUMMARY … result=ok`, 55,6 с), G-HYD-5 — PASS,
+      G-HYD-6 — PASS 4/4; результаты — в таблице Stand Gates design.md и
+      в задачах 5.1–5.7.
 - [x] (коммит 3) `grep -rn "_ = CfCloseHandle\|_ = cfapi.CfCloseHandle\|return CfCloseHandle\|:= CfCloseHandle\|:= cloudDriveCfCloseHandle\|:= cfapi.CfCloseHandle" pkg/ cmd/ --exclude='*_test.go'` — пусто: результат `CfCloseHandle` нигде не читается (в тесте cmd/clouddrive_dehydrate_test.go строка `prev := cloudDriveCfCloseHandle` хранит seam — саму функцию, не результат закрытия); `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=HEAD ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/` — без новых замечаний (вызов `procCfCloseHandle.Call` записан как `_, _, _ =`, регистр возврата не читается: `STDAPI_(VOID)`).
 - [x] (коммит 3) `grep -rn "close hydrate handle\|: hydrate close:\|CfCloseHandle(dehydrate gate" pkg/ cmd/` — пусто: веток «отказ закрытия» нет — ни в коде, ни в комментариях.
 - [x] (коммит 3) `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'Clouddrive' -count=1 ./cmd/` — зелёные (CMDCL).
-- [ ] (коммит 3) Повтор гейта S7 (`gates-avstall.ps1`) на сборке коммита 3 — `errors=0`.
+- [x] (коммит 3) Повтор гейта S7 (`gates-avstall.ps1`) на сборке коммита 3 — `errors=0`.
+      2026-12-19 23:03, app-режим, сборка линии `2c26169c`: PASS 8/0,
+      `errors=0` (задача 7.8).
 - [x] `openspec validate fix-cfapi-cancel-key-aliasing --strict` — без ошибок.
