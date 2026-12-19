@@ -257,7 +257,7 @@ func TestFetchLanesLowSlotsAndReserve(t *testing.T) {
 	assertBlockedAcquire(t, parked[0], 150*time.Millisecond)
 	// Истечение HighGrace: tick с новыми часами — reserve 0; один сигнал +
 	// цепочка после выборки раздаёт l9..l12 всем паркующимся.
-	clock.now = clock.now.Add(61 * time.Second)
+	clock.set(l, clock.now.Add(61*time.Second))
 	l.tick(clock.now)
 	// Порядок пробуждения паркующихся не детерминирован — сверяем НАБОР
 	// выданных джоб (все четыре должны получить ровно l9..l12).

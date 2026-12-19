@@ -1003,7 +1003,11 @@ func TestFetchLanesNeutralOutcomeKeepsExistingPause(t *testing.T) {
 		t.Fatalf("серия двух abandon'ов: attempts=%d пауза=%s held=%t, ожидается 2/4s/true", b0.attempts, b0.until.Sub(b0.lastFailure), held)
 	}
 
-	// Отметка (молодая отмена без флага IO timeout).
+	// Отметка (молодая отмена без флага IO timeout). Часы сдвинуты на 1 с
+	// (припаркованных горутин ещё нет): иначе abandons и нейтральный исход
+	// приходят в одно мгновение часов и проверка «lastFailure не сдвинут»
+	// вырождается — мутация сдвига только lastFailure выживает.
+	clock.set(l, clock.now.Add(time.Second))
 	l.noteConsumerGone(99, time.Second, 0)
 
 	// Отвергнутый ответ задания до отметки — нейтрален относительно
