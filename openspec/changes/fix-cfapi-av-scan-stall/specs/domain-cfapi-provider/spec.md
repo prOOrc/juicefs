@@ -126,8 +126,9 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandOneRequirementOn
 
 ### Requirement: Детектор AV-stall распознаёт отсутствие посадки данных
 
-После успешного монолитного ответа движок SHALL замерять OnDiskDataSize файла каждые AVScanLandPoll. Прогресс — рост OnDiskDataSize либо успешная explicit-джоба того же файла. Событие AV-stall SHALL фиксироваться, если с последнего прогресса прошло не меньше AVScanLandGrace, а OnDiskDataSize меньше размера файла.
-AVScanLandGrace SHALL быть больше wholeFileSettleMax, а AVScanLandGrace плюс AVScanLandPoll — меньше 60 с.
+После успешного монолитного ответа движок SHALL замерять OnDiskDataSize файла каждые AVScanLandPoll. Прогресс — рост OnDiskDataSize либо успешная explicit-джоба того же файла. Событие AV-stall SHALL фиксироваться, если с последнего прогресса прошло не меньше AVScanLandGrace, замер тика успешен и OnDiskDataSize меньше размера файла.
+Тик с отказавшим замером SHALL продолжать наблюдение без события.
+AVScanLandGrace SHALL превышать wholeFileSettleMax; AVScanLandGrace + AVScanLandPoll — меньше 60 с.
 
 #### Scenario: Нет посадки
 
@@ -146,18 +147,37 @@ AVScanLandGrace SHALL быть больше wholeFileSettleMax, а AVScanLandGra
 
 #### Scenario: Замер недоступен
 
-- **WHEN** STANDARD-запрос отказал на всех замерах и с последнего прогресса прошло больше AVScanLandGrace
-- **THEN** зафиксировано одно событие с `on_disk=-1`
+- **WHEN** STANDARD-запрос отказал на всех замерах ошибкой, отличной от «пути нет», и с последнего прогресса прошло больше AVScanLandGrace
+- **THEN** событий нет, счётчики `events` и `files` не изменились, наблюдение продолжается и снимается без события при возрасте AVScanLandMaxAge
+
+#### Scenario: Отказ замера в тике решения
+
+- **WHEN** посадка файла под наблюдением росла, затем STANDARD-запрос отказывал дольше AVScanLandGrace, а следующий замер успешен и посадка не выросла
+- **THEN** за время отказов событий нет, а на первом успешном замере зафиксировано одно событие с `basis=whole-file-fetch-answered-no-landing` и `on_disk=` этого замера
+
+#### Scenario: Замер восстановился с ростом
+
+- **WHEN** STANDARD-запрос отказал в тике, на который истекла AVScanLandGrace, а следующий замер показал рост OnDiskDataSize
+- **THEN** зафиксирован прогресс, событий нет, отсчёт AVScanLandGrace начат заново
+
+#### Scenario: Файл исчез во время наблюдения
+
+- **WHEN** посадка файла под наблюдением росла, затем файл удалён или перемещён и с последнего прогресса прошло больше AVScanLandGrace
+- **THEN** событий нет: запись с `on_disk=` прежнего замера не выводится, счётчики `events` и `files` не изменились, маркера нет
 
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandClassify [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandSpecConstants [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandNoLanding [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandProgressQuiet [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandMeasureUnavailable [НОВЫЙ ТЕСТ, итерация 4 — сценарии «Замер недоступен», «Отказ замера в тике решения», «Замер восстановился с ростом»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandFileGone [НОВЫЙ ТЕСТ, итерация 4 — сценарий «Файл исчез во время наблюдения»]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandExplicitJobProgress [НОВЫЙ ТЕСТ]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — файл исчез во время наблюдения посадки) — сценарии «Отказ замера в тике решения», «Файл исчез во время наблюдения»; S12c (подгейт S12, S10 на тест-сборке с итерацией 4) — сценарий «Нет посадки» по успешному замеру [СТЕНД-ГЕЙТ]
 
 ### Requirement: Наблюдение посадки ограничено
 
-Наблюдение посадки SHALL сниматься без события, когда OnDiskDataSize не меньше размера файла, запись перестала быть плейсхолдером, возраст наблюдения достиг AVScanLandMaxAge. Число файлов под наблюдением SHALL не превышать AVScanLandWatchLimit: файл сверх потолка не наблюдается.
+Наблюдение посадки SHALL сниматься без события, когда OnDiskDataSize не меньше размера файла, запись перестала быть плейсхолдером, STANDARD-запрос ответил, что пути файла нет, возраст наблюдения достиг AVScanLandMaxAge.
+STANDARD-запрос SHALL считаться ответившим «пути нет», когда его ошибка разворачивается в `fs.ErrNotExist`; ошибка иного рода SHALL NOT снимать наблюдение. Число файлов под наблюдением SHALL не превышать AVScanLandWatchLimit: файл сверх потолка не наблюдается.
 
 #### Scenario: Потолок числа файлов
 
@@ -174,6 +194,23 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandExplicitJobProgr
 - **WHEN** STANDARD-запрос ответил, что запись файла не плейсхолдер
 - **THEN** наблюдение снято, событий нет
 
+#### Scenario: Файл удалён или перемещён
+
+- **WHEN** файл под наблюдением удалён или перемещён и STANDARD-запрос пути из снимка монолита ответил ERROR_FILE_NOT_FOUND либо ERROR_PATH_NOT_FOUND
+- **THEN** наблюдение снято без события на этом тике, счётчики `events` и `files` не изменились, дальнейших замеров по файлу нет, выведена одна Debug-запись `av-stall: landing watch dropped, file gone fileID=<FileID>`
+- **AND WHEN** путь файла появился снова и монолит того же `FileID` отвечен успешно
+- **THEN** файл поставлен под наблюдение заново, отсутствие посадки по нему фиксируется событием, как прежде
+
+#### Scenario: Запись заменена во время замера
+
+- **WHEN** во время замера, ответившего «пути нет», монолит того же `FileID` отвечен успешно и заменил запись наблюдения
+- **THEN** новое наблюдение остаётся в реестре, событий нет, Debug-записи снятия нет
+
+#### Scenario: Ошибка замера иного рода
+
+- **WHEN** STANDARD-запрос отказал ошибкой, отличной от «пути нет» (отказ доступа, занятость, отказ `CfGetPlaceholderInfo`)
+- **THEN** наблюдение не снято, событий нет, выведена одна Debug-запись `av-stall: landing watch measure failed fileID=<FileID>` на наблюдение
+
 #### Scenario: Остановка serve
 
 - **WHEN** serve остановлен
@@ -182,6 +219,10 @@ Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandExplicitJobProgr
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandWatchLimit [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandMaxAgeAndNotPlaceholder [НОВЫЙ ТЕСТ]
 Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandLoopStopsAndRestarts [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanPathGone [НОВЫЙ ТЕСТ, итерация 4 — предикат «пути нет» по формам ошибки]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandFileGone [НОВЫЙ ТЕСТ, итерация 4 — сценарии «Файл удалён или перемещён», «Запись заменена во время замера»]
+Verified-by: pkg/cfprovider/avstall_land_test.go::TestAVScanLandMeasureUnavailable [НОВЫЙ ТЕСТ, итерация 4 — сценарий «Ошибка замера иного рода»]
+Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::11.5 (S12 — файл исчез во время наблюдения посадки) — сценарий «Файл удалён или перемещён» [СТЕНД-ГЕЙТ]
 
 ### Requirement: Неудачная гидратация требования — событие AV-stall
 
@@ -354,7 +395,7 @@ Stall требования «весь файл» SHALL считаться не �
 
 - **WHEN** путь sync root исключён из Defender и чужой процесс на движке без гидратации требования правит холодный плейсхолдер либо создаёт секцию после `FILE_FLAG_SEQUENTIAL_SCAN`
 - **THEN** операция длится 60–121 с и завершается ошибкой, детектор зафиксировал событие AV-stall
-- **AND** событие зафиксировано не позднее AVScanLandGrace плюс AVScanLandPoll после ответа движка с `basis=whole-file-fetch-answered-no-landing`
+- **AND** пока замеры посадки успешны, событие зафиксировано не позднее AVScanLandGrace плюс AVScanLandPoll после ответа движка с `basis=whole-file-fetch-answered-no-landing`
 
 Verified-by: pkg/cfprovider/avstall_test.go::TestAVScanStallTextGolden [НОВЫЙ ТЕСТ]
 Verified-by: openspec/changes/fix-cfapi-av-scan-stall/tasks.md::9.7 (S10) [СТЕНД-ГЕЙТ]

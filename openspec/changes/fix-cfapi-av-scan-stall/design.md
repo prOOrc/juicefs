@@ -139,6 +139,8 @@ O4).
 | pkg/cfprovider/fetch_wholefile_on.go, pkg/cfprovider/fetch_wholefile_off.go | `wholeFileHydrationEnabled` | `[НОВЫЙ]` | Переключатель тега сборки `nowholefile` (только тест-сборка гейта S10) |
 | pkg/cfprovider/provider.go (итерация 3) | `Stop`: `p.avScan.stopLanding()` до `p.awaitWorkers()` | изменён | Остановка цикла наблюдения |
 | pkg/cfprovider/avstall_land_test.go | тесты итерации 3 | `[НОВЫЙ]` | `// mutate_test_job_number: 62` |
+| pkg/cfprovider/avstall.go (итерация 4) | поле `avScanLandSample.gone`, поле `avScanLand.failNoted`, `avScanLandGone`, `avScanPathGone`; правки `avScanLandClassify` (первая проверка `gone`; Stall — только при `measured`) и `avScanLandTick` (поле `probe.err`, ветка `avScanLandGone`, Debug-записи снятия и первого отказа замера) | изменён | Файл исчез из-под наблюдения — снятие без события; событие B — только по успешному замеру тика решения (раздел «Итерация 4») |
+| pkg/cfprovider/avstall_land_test.go (итерация 4) | `landNotFoundErrors`, `TestAVScanPathGone`, `TestAVScanLandFileGone`, `TestAVScanLandMeasureUnavailable`; правки `TestAVScanLandClassify`, `TestAVScanLandProgressQuiet` | изменён | — |
 
 ## Execution Flow
 
@@ -837,7 +839,7 @@ Follow-up по гейту S10 итерации 2 (Integration #2, этап A, 20
 | Основа | `basis=` | Условие | Момент | Снимает |
 |---|---|---|---|---|
 | A — пара (итерация 2, сохранена) | `whole-file-fetch-answered-then-request-timeout` | Монолит отвечен успешно; в течение `AVScanPairWindow` другая джоба того же файла отвергнута `0x8007018e` без CANCEL_FETCH_DATA до неё | Приход отвергнутой джобы | `seen` и `land` того же `FileID` |
-| B — нет посадки | `whole-file-fetch-answered-no-landing` | Монолит отвечен успешно; с последнего признака прогресса прошло не меньше `AVScanLandGrace`, посадка не завершена | Не позднее `AVScanLandGrace` + `AVScanLandPoll` после последнего прогресса | то же |
+| B — нет посадки | `whole-file-fetch-answered-no-landing` | Монолит отвечен успешно; с последнего признака прогресса прошло не меньше `AVScanLandGrace`, замер тика решения успешен, посадка не завершена | Не позднее `AVScanLandGrace` + `AVScanLandPoll` после последнего прогресса (при успешных замерах) | то же |
 | C — неудачная гидратация | `whole-file-hydration-failed` | Монолит отвечен успешно, наблюдение живо; `FETCH_WHOLE_FILE … result=err` того же `FileID`, кроме отмены гидратации (предикат `avScanHydrateAborted`, раздел «Отмена гидратации — не событие») | Сразу при `result=err`; отмена — без события | то же |
 
 Признаки прогресса посадки (обновляют `lastProgress` наблюдения): момент
@@ -878,11 +880,13 @@ const (
 )
 
 // avScanLand — наблюдение посадки одного файла (итерация 3): снимок монолита
-// (путь и размер для записи), последний замер и момент последнего прогресса.
+// (путь и размер для записи), последний замер и момент последнего прогресса
+// (ответ монолита, рост OnDiskDataSize, успешная explicit-джоба).
 type avScanLand struct {
 	seen         avScanSeen
 	onDisk       int64     // последний замер; -1 — замера не было
-	lastProgress time.Time // ответ монолита, рост OnDiskDataSize, успешная explicit-джоба
+	lastProgress time.Time // последний признак прогресса посадки
+	failNoted    bool      // первый отказ замера иного рода уже записан в Debug (итерация 4)
 }
 
 // avScanWatch — новые поля (остальные — итерации 1–2):
@@ -899,7 +903,8 @@ type avScanLand struct {
 - при `len(land) >= AVScanLandWatchLimit` новое наблюдение не ставится
   (файл сверх потолка остаётся только на парной основе); вытеснения нет;
 - снимается без события: посадка завершена (`OnDiskDataSize >= size`),
-  запись перестала быть плейсхолдером, возраст достиг `AVScanLandMaxAge`;
+  запись перестала быть плейсхолдером, путь файла перестал существовать
+  (`avScanPathGone`, итерация 4), возраст достиг `AVScanLandMaxAge`;
 - остановка serve: `stopLanding` завершает цикл (события не фиксируются),
   оставшиеся записи очищает `reset()` в `Start`;
 - снимается событием: класс `avScanLandStall` (основа B), основа C, основа A
@@ -1582,6 +1587,7 @@ Warn имеет маркер `[progress] av-stall:`; `status` → `events > 0`. 
 |---|---|---|
 | S10 | Defender исключён; тест-сборка линии с тегом `nowholefile`; чужой процесс создаёт секцию холодных 16 МиБ после `FILE_FLAG_SEQUENTIAL_SCAN` (либо правит холодный 4 МиБ — для варианта с правкой учитывается повторный монолит через ~120 с) | не позднее 31 с после ответа монолита — Warn `FETCH_AV_STALL` с `basis=whole-file-fetch-answered-no-landing timeout_off=-1 timeout_len=-1 on_disk=0 elapsed=30s events=1 files=1`, маркер `[progress] av-stall: events=1 files=1 last=…`; `clouddrive status` → `events=1 files=1 …`; операция потребителя длится 60–121 с и завершается ошибкой (V2 отключён — не лечится); в журнале `result=drop reason=disabled-by-build-tag`, ни одной `result=skip\|ok\|err` |
 | S11 | Финальная сборка линии (без тега): правка холодного 4 МиБ, рабочее mmap (flags 0), seq-mmap 16 МиБ, `clouddrive hydrate`, pin-revalidate; файл 1 ГиБ (seq-mmap или правка — гидратация идёт минуты); W5 — закрыть редактор во время гидратации требования (правка холодного 256 МиБ, `Close` до завершения `Flush`) | событий нет (`AV stall:   none`); событие — только при `FETCH_WHOLE_FILE … result=err` (`basis=whole-file-hydration-failed`, сразу за записью `result=err`) либо отсутствии прогресса посадки ≥ 30 с (`basis=…-no-landing`); на файле 1 ГиБ — ни одного события на всём времени гидратации; W5 — `FETCH_WHOLE_FILE … result=err err=…` записан, Debug `av-stall: whole-file hydration canceled, event suppressed … hresult=<код>`, `FETCH_AV_STALL` нет, `status` — `none`; код HRESULT зафиксировать в отчёте (O12): код вне таблицы — задача 10.4 дополняет её; на файле 1 ГиБ Debug-записи подавления при ошибке потребителя нет (иначе R14 — эскалация) |
+| S12 (итерация 4) | Defender исключён; финальная сборка линии с итерацией 4; **S12a** — W5k: правка холодного 256 МиБ (редактора убить на 12 с → повторная правка), после `FETCH_WHOLE_FILE … result=ok` и `alloc` = размер удалить файл с каталогом сразу (≤ 5 с), наблюдение ≥ 90 с после удаления; **S12b** — та же правка без удаления; **S12c** — S10 на тест-сборке `nowholefile` с итерацией 4 | **S12a:** ни одной записи `FETCH_AV_STALL` любой основы, ни одного `[progress] av-stall:`, `clouddrive status` → `AV stall:   none`; в течение 3 с после удаления — Debug `av-stall: landing watch dropped, file gone fileID=<FileID>` (serve `--verbose`), далее по файлу ни событий, ни второй записи снятия. **S12b:** `result=ok`, ни событий, ни маркера, ни Debug-записей `av-stall: landing watch`. **S12c:** порог S10 без изменений — Warn `basis=whole-file-fetch-answered-no-landing … on_disk=0 elapsed=30s` не позднее 31 с (детектор не онемел). Подробные PASS/FAIL и оговорка по ошибке иного класса — tasks.md 11.5, design.md «Итерация 4», «Стенд-гейт S12» |
 
 ### Open Questions итерации 3
 
@@ -1632,3 +1638,457 @@ proposal.md и этого design.md выполнена (задача 10.8).
   fetch_wholefile_test.go и парные файлы fetch_wholefile_on_test.go / fetch_wholefile_off_test.go
   (build constraints); DoD-grep имени тега считается по производственному коду
   (`--exclude='*_test.go'`).
+
+## Итерация 4 — файл исчез из-под наблюдения
+
+Follow-up по промежуточному S11 (задача 9.8, Integration #2 этап C, 2026-12-19):
+ложное событие основы B на файле, удалённом сразу после успешной гидратации
+требования. Меняет только детектор (`pkg/cfprovider/avstall.go`), его тесты
+(`pkg/cfprovider/avstall_land_test.go`), два собственных ADDED-требования
+дельты спеки и один пункт runbook. Цикл наблюдения и его блокировки, константы
+льготного периода, счётчики, маркер, `status`, файл состояния, формат записи
+`FETCH_AV_STALL`, основы A и C, `pkg/cfapi`, гидратация требования — без
+изменений. Задачи — tasks.md, группа 11. Строки кода — по worktree итерации 4
+(`feature/fix-cfapi-followups` @fcf7cbc8; `avstall.go` тот же, что в сборке
+факта).
+
+### Факты (стенд 2026-12-19, manual serve; Defender исключён; лог verbose)
+
+Сборка линии `1.5.0+20261219.6ac4a1ff`. Гейт W5k — правка холодного 256 МиБ,
+редактора убивают на 12 с → повторная правка.
+
+| Время | Событие | Значение для детектора |
+|---|---|---|
+| 16:29:35 | ответ монолита повторной правки — постановка наблюдения посадки | T0 наблюдения |
+| 16:30:30 | explicit-джобы 6 поддиапазонов завершены; `HYDRATE_SUMMARY … size=268435456 ranges=6 dur=54365ms jobs=6 … result=ok`; `FETCH_WHOLE_FILE … result=ok` | гидратация требования отработала; каждая explicit-джоба продлевала `lastProgress` |
+| 16:30:33 | гейт зафиксировал `alloc` = размер и удалил файл вместе с каталогом; движок в ту же секунду — «The system cannot find the path specified» | путь из снимка `seen.fsPath` перестал существовать |
+| 16:31:01 | `FETCH_AV_STALL fileID=112667 … size=268435456 … elapsed=86s on_disk=262840320 events=1 files=1 basis=whole-file-fetch-answered-no-landing` и маркер | ЛОЖНОЕ событие: `elapsed` — от ответа монолита; событие — ровно через 30 с после последней explicit-джобы; `on_disk` — последний УСПЕШНЫЙ замер до удаления |
+
+Контроль (16:41–16:47, та же правка без удаления, dur 46,7 с): события нет —
+посадка дорастает до размера, наблюдение снимается по `avScanLandDone`. То же
+с `on_disk=257245184` виделось в части 1 на 98a2cbce: дефект итерации 3, а не
+сборки. Для пользователя ложное событие — ложный «AV stall» в `status` и
+трее; критерий S11 «нет ложных событий при рабочей гидратации» нарушен.
+
+### Корень (по коду)
+
+Фаза замеров `avScanLandTick` (avstall.go:553-564) выполняется вне
+мьютекса:
+
+```go
+		info, isPlaceholder, err := p.store.StandardInfoOf(pr.fsPath)
+		if err != nil {
+			continue // замера нет: placeholder=true, measured=false — не прогресс и не доказательство
+		}
+```
+
+`continue` оставляет пробу с начальными `placeholder = true, measured = false`.
+В применении тика (:574-580) `l.onDisk` не обновляется — устаревшее значение
+остаётся в записи, `sinceProg` пересчитывается по `lastProgress`, и
+`avScanLandClassify` попадает в ветку :241-242:
+
+```go
+	case s.sinceProg >= AVScanLandGrace:
+		return avScanLandStall
+```
+
+— по одному `sinceProg`, без замера в тике решения. Комментарий «не прогресс и
+не доказательство» верен наполовину: отказ замера не обновляет `lastProgress`
+(не прогресс), но доказательством «посадки нет» его объявляет сам
+классификатор. Два самостоятельных дефекта:
+
+1. «файла по пути нет» трактуется как отказ, который стоит пережидать, —
+   хотя наблюдать нечего: удаление с каталогом даёт 28 с отказов и событие
+   с устаревшим `on_disk`;
+2. событие B не требует замера в тике решения — любой устойчивый отказ замера
+   иного рода (delete pending, права) даёт то же ложное событие под рабочей
+   гидратацией.
+
+### Доставка ошибки «пути нет» (проверено по коду и Go 1.26.5)
+
+`p.store.StandardInfoOf` → `osStore.StandardInfoOf` (pkg/cfprovider/
+placeholders.go:571-573) → `cfapi.StandardInfoOfPath` (pkg/cfapi/identity.go:
+93-106). Три источника ошибки:
+
+| Источник | Форма ошибки | Коды |
+|---|---|---|
+| `os.Lstat(path)` (identity.go:94-97) — ошибка возвращается как есть | `*fs.PathError` с `syscall.Errno`; в Go 1.26.5 для «не найдено» — `&PathError{Op: "GetFileAttributesEx", …}` (src/os/stat_windows.go:38-40), иначе `&PathError{Op: "CreateFile", …}` (:88) | ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3) — каталог удалён вместе с файлом |
+| `openPlaceholderQueryHandle` (cfapi.go:431-442) — `windows.CreateFile` вернул ошибку | `fmt.Errorf("open %s: %w", path, err)` (:439), `err` — `syscall.Errno` (x/sys v0.47.0, windows/zsyscall_windows.go:1881-1888: `errnoErr(e1)`) | 2, 3 — файл удалён между Lstat и CreateFile; 5 — delete pending; 32 — sharing violation |
+| `PlaceholderStandardInfoByHandle` | `*cfapi.HRESULTError` | ERROR_NOT_A_CLOUD_FILE — сентинел «не плейсхолдер» (identity.go:100-102); прочие — ошибка запроса |
+
+`syscall.Errno.Is(oserror.ErrNotExist)` на Windows (Go 1.26.5,
+src/syscall/syscall_windows.go:189-215) истинно для ERROR_FILE_NOT_FOUND,
+_ERROR_BAD_NETPATH, ERROR_PATH_NOT_FOUND и ENOENT; `errors.Is` разворачивает
+и `*fs.PathError`, и `%w`-цепочку `open …`. Отсюда предикат —
+`errors.Is(err, fs.ErrNotExist)` (конвенция пакета: cleanup.go:730,
+hydrate_cli.go:161, dehydrate.go:310-311). `os.IsNotExist` НЕ годится: он
+разворачивает только `*PathError`, `*LinkError` и `*SyscallError`, для формы
+`open %s: %w` вернул бы false — «пути нет» распознавалось бы лишь по ошибке
+Lstat.
+
+Delete pending (файл удалён, хендл жив): открытие отвечает STATUS_DELETE_PENDING
+→ ERROR_ACCESS_DENIED (5), `fs.ErrNotExist` в цепочке нет. Ожидание для W5k —
+код 2 или 3: на NTFS Windows 10 1809+ удаление, по имеющимся сведениям,
+отсоединяет имя сразу даже при живых хендлах (POSIX-семантика по умолчанию) —
+это предположение, не проверенное на стенде; фактический код в трассе не
+зафиксирован (Debug-записи снятия не было) — S12a выносит его в отчёт (R15).
+Отсюда второе правило: одно распознавание «пути нет» не закрывает класс
+ложных событий.
+
+### Решения итерации 4
+
+| # | Решение | Обоснование | Альтернатива, отклонённая |
+|---|---|---|---|
+| D17 | Ошибка замера, разворачивающаяся в `fs.ErrNotExist`, — класс `avScanLandGone`: наблюдение снимается без события на этом тике (`land` очищается, `seen` не трогается — как у Done, Drop, Expired) | Файла по пути нет — наблюдать нечего; событие по нему ничего не говорит пользователю. Снятие применяется под `mu` после проверки `w.land[id] == ptr`: вердикт по старому снимку не трогает наблюдение, заменённое повторным монолитом | Пережидать отказ (дефект итерации 3); относить к `avScanLandDrop` «не плейсхолдер» (смешивает классы, Debug-запись снятия не отличить); разрешать путь заново по `p.idx.Path(fileID)` (индекс отстаёт от события переименования, путь из снимка — единственный канал по I3, случай редок — R16) |
+| D18 | Событие B — только при успешном замере тика решения: `measured && sinceProg >= AVScanLandGrace`; отказ замера — наблюдение продолжается (Wait), по возрасту — Expired без события. Допустимое число отказавших тиков подряд перед тиком решения N = 0: тик решения сам обязан быть измеренным | Запись B утверждает «посадка не растёт» — это видно только из замера; без замера утверждение опирается на устаревший `onDisk` (W5k). Цена — задержка события на длительность отказа: реальный stall идёт с проходящим замером (S10 — Warn с `on_disk=0`, замер успешен), ложных событий класс «замера нет ≥ льготы» больше не даёт; для детектора ложный «AV stall» в `status` и трее дороже пропуска (stall пользователь видит сам — 60–121 с и ошибка) | Считать stall по одному `sinceProg` (дефект); допускать N ≥ 1 отказавших тиков (новое состояние и константа ради 1 с — при опросе раз в секунду выгоды нет); событие с `on_disk=-1` при отказе на всех замерах (сценарий «Замер недоступен» итерации 3 — ложное событие под рабочей гидратацией при правах или delete pending) |
+| D19 | Две Debug-записи детектора (после снятия `mu`): снятие по «пути нет» — `av-stall: landing watch dropped, file gone fileID=<id> err=<ошибка>`; первый на наблюдение отказ замера иного рода — `av-stall: landing watch measure failed fileID=<id> err=<ошибка>` (`avScanLand.failNoted`). Без имени `FETCH_AV_STALL` и префикса `[progress]` — по ним гейты ищут событие | Гейт S12 отличает «снято по „пути нет“» от «событие подавлено правилом свежести» и выносит фактический код ошибки в отчёт (O13); ветка «замера нет — события нет» без записи тихая. Форма — как у `av-stall: whole-file hydration canceled, event suppressed` (D16) | Warn-запись (ложная тревога в логе); запись на каждом отказавшем тике (до 600 строк на файл за `AVScanLandMaxAge`) |
+
+### Чистая функция классификации — правка (итерация 4)
+
+Эскиз раздела «Чистая функция классификации» (итерация 3) не переписан; в
+коде после итерации 4 блоки выглядят так:
+
+```go
+// avScanLandSample — один замер посадки для классификатора.
+type avScanLandSample struct {
+	placeholder bool          // STANDARD-запрос отвечал и запись — плейсхолдер
+	measured    bool          // OnDiskDataSize известен (placeholder == true)
+	gone        bool          // пути файла нет (avScanPathGone) — снять без события (итерация 4)
+	onDisk      int64         // замер
+	sinceProg   time.Duration // с последнего признака прогресса
+	age         time.Duration // с ответа монолита
+}
+
+// avScanLandClass — решение классификатора посадки по одному замеру.
+type avScanLandClass int
+
+const (
+	avScanLandWait     avScanLandClass = iota // наблюдение продолжается
+	avScanLandProgress                        // OnDiskDataSize растёт
+	avScanLandDone                            // посадка завершена — снять без события
+	avScanLandDrop                            // не плейсхолдер — снять без события
+	avScanLandGone                            // файла по пути замера нет — снять без события (итерация 4)
+	avScanLandExpired                         // возраст достиг AVScanLandMaxAge — снять без события
+	avScanLandStall                           // прогресса нет дольше AVScanLandGrace при успешном замере — событие
+)
+
+// avScanLandClassify — решение по замеру; prevOnDisk < 0 — замер первый
+// (роста судить не по чему). «Нет посадки» — отсутствие ПРОГРЕССА, а не
+// «меньше размера»: гидратация крупного файла идёт минутами, и событие
+// возникает только когда прогресса нет дольше AVScanLandGrace — и только по
+// успешному замеру этого тика (итерация 4): отказ замера не доказывает
+// «посадки нет», запись с устаревшим onDisk не выводится. Порядок проверок
+// существенен: пути нет — снять (наблюдать нечего) прежде любых выводов по
+// возрасту и льготе; завершённая посадка снимает наблюдение даже при истёкшей
+// льготе; запись старше потолка снимается без события даже при отсутствии
+// прогресса (design.md «Чистая функция классификации»).
+func avScanLandClassify(size, prevOnDisk int64, s avScanLandSample) avScanLandClass {
+	switch {
+	case s.gone:
+		return avScanLandGone
+	case !s.placeholder:
+		return avScanLandDrop
+	case s.measured && s.onDisk >= size:
+		return avScanLandDone
+	case s.age >= AVScanLandMaxAge:
+		return avScanLandExpired
+	case s.measured && prevOnDisk >= 0 && s.onDisk > prevOnDisk:
+		return avScanLandProgress
+	case s.measured && s.sinceProg >= AVScanLandGrace:
+		return avScanLandStall
+	}
+	return avScanLandWait
+}
+
+// avScanPathGone — чистый предикат: ошибка замера посадки означает «файла по
+// пути нет» (удалён, перемещён, удалён родительский каталог). Коды приходят
+// двумя формами (pkg/cfapi/identity.go, StandardInfoOfPath): os.Lstat —
+// *fs.PathError с syscall.Errno; запросный хендл — fmt.Errorf("open …: %w") с
+// syscall.Errno (cfapi.go, openPlaceholderQueryHandle). Обе разворачивает
+// errors.Is: Errno.Is(fs.ErrNotExist) на Windows покрывает ERROR_FILE_NOT_FOUND
+// и ERROR_PATH_NOT_FOUND; %w-цепочку второй формы разворачивает только
+// errors.Is. Прочие неуспехи (access denied — в том числе delete pending,
+// sharing violation, отказ CfGetPlaceholderInfo) — false: определённого
+// ответа «файла нет» нет, наблюдение продолжает ждать замера.
+func avScanPathGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist)
+}
+```
+
+`avScanLand` получает поле `failNoted bool` (первый отказ замера иного рода
+уже записан в Debug); создаётся только `watchAVScanLandingLocked` (:438) —
+нулевое значение, новых констант и состояний нет.
+
+### Один тик цикла — правка (итерация 4)
+
+Изменения относительно эскиза «Один тик цикла»: поле `probe.err`, пометка
+`gone` в фазе замеров, ветка `avScanLandGone`, первая на наблюдение Debug-запись
+отказа, вывод Debug-записей после `w.mu.Unlock()`. Порядок захватов прежний:
+снимок под `mu` → замеры вне мьютекса и вне пути ответа (I1) → применение под
+`mu` с повторной проверкой `w.land[id] == ptr`.
+
+```go
+func (p *Provider) avScanLandTick(stop <-chan struct{}) bool {
+	w := p.avScan
+	w.mu.Lock()
+	if len(w.land) == 0 {
+		if w.landStop == stop {
+			w.landStop = nil
+		}
+		w.mu.Unlock()
+		return false
+	}
+	type probe struct {
+		id         uint64
+		ptr        *avScanLand
+		fsPath     string
+		size       int64
+		prevOnDisk int64
+		err        error // ошибка StandardInfoOf; avScanPathGone(err) — файла по пути нет (итерация 4)
+		sample     avScanLandSample
+	}
+	now := p.clock.Now()
+	probes := make([]probe, 0, len(w.land))
+	for id, l := range w.land {
+		pr := probe{id: id, ptr: l, fsPath: l.seen.fsPath, size: l.seen.fileSize, prevOnDisk: l.onDisk}
+		pr.sample.placeholder = true
+		pr.sample.sinceProg = now.Sub(l.lastProgress)
+		pr.sample.age = now.Sub(l.seen.at)
+		probes = append(probes, pr)
+	}
+	w.mu.Unlock()
+	for i := range probes {
+		pr := &probes[i]
+		info, isPlaceholder, err := p.store.StandardInfoOf(pr.fsPath)
+		if err != nil {
+			pr.err = err
+			if avScanPathGone(err) {
+				pr.sample.gone = true // файла по пути нет: снятие — в применении тика, под mu, после проверки записи
+			}
+			continue // замера нет: placeholder=true, measured=false — не прогресс и не доказательство (Stall требует measured)
+		}
+		pr.sample.placeholder = isPlaceholder
+		pr.sample.measured = isPlaceholder
+		if isPlaceholder && info != nil {
+			pr.sample.onDisk = info.OnDiskDataSize // не плейсхолдер — размер не читается
+		}
+	}
+	w.mu.Lock()
+	now = p.clock.Now() // свежий снимок времени: замеры за пределами мьютекса могли идти долго
+	var emissions []avScanEmission
+	var dropped, failed []*probe // Debug-записи снятия и первого отказа замера — после снятия mu
+	for i := range probes {
+		pr := &probes[i]
+		l, ok := w.land[pr.id]
+		if !ok || l != pr.ptr {
+			continue // снято (событие/Stop/reset) или заменено (повторный монолит) во время замера
+		}
+		if pr.sample.measured {
+			l.onDisk = pr.sample.onDisk // последний замер — в запись события (on_disk=)
+		}
+		if pr.err != nil && !pr.sample.gone && !l.failNoted {
+			// Первая на наблюдение Debug-запись отказа замера иного рода:
+			// событие по нему не встаёт (Stall требует measured) — ветка не тихая.
+			l.failNoted = true
+			failed = append(failed, pr)
+		}
+		// Свежий снимок прогресса: lastProgress мог быть продлён
+		// успешной explicit-джобой (noteAVScan) во время замеров.
+		pr.sample.sinceProg = now.Sub(l.lastProgress)
+		switch avScanLandClassify(pr.size, pr.prevOnDisk, pr.sample) {
+		case avScanLandWait:
+		case avScanLandProgress:
+			l.lastProgress = now
+		case avScanLandGone:
+			// Файл удалён или перемещён во время наблюдения (итерация 4, D17):
+			// наблюдать нечего — снять без события, счётчики не меняются (I2).
+			// seen не трогается — как у Done/Drop/Expired: парная основа того же
+			// FileID доживает окно AVScanPairWindow.
+			delete(w.land, pr.id)
+			dropped = append(dropped, pr)
+		case avScanLandDone, avScanLandDrop, avScanLandExpired:
+			delete(w.land, pr.id)
+		case avScanLandStall:
+			// Основа B (design.md «Основы события»): замер этого тика успешен,
+			// прогресса нет дольше льготы. Одно требование — одно событие (I2) —
+			// ожидания того же файла сняты до учёта.
+			rec := avScanStallRecord{fileID: pr.id, fsPath: l.seen.fsPath, size: l.seen.fileSize,
+				monolithLen: l.seen.length, timeoutOff: -1, timeoutLen: -1, onDisk: l.onDisk,
+				elapsed: now.Sub(l.seen.at), basis: avScanBasisNoLanding, note: avScanNoteNoLanding, root: p.root}
+			delete(w.land, pr.id)
+			delete(w.seen, pr.id)
+			state, emit := w.accountStallLocked(pr.id, now)
+			rec.events, rec.files = state.Events, state.Files
+			emissions = append(emissions, avScanEmission{rec: rec, emit: emit})
+		}
+	}
+	w.mu.Unlock()
+	for _, pr := range dropped {
+		logger.Debugf("av-stall: landing watch dropped, file gone fileID=%d err=%v", pr.id, pr.err)
+	}
+	for _, pr := range failed {
+		logger.Debugf("av-stall: landing watch measure failed fileID=%d err=%v", pr.id, pr.err)
+	}
+	for _, e := range emissions {
+		p.emitAVScanStall(e.rec, e.emit) // Warn + маркер — только при emit
+	}
+	return true // реестр мог опустеть — цикл проверит это под mu на следующем тике
+}
+```
+
+Ветка `avScanLandStall` телом не менялась: `l.onDisk` к моменту
+классификации уже равен замеру этого тика (`measured == true`), поэтому
+дословный текст S10 `… on_disk=0 elapsed=30s events=1 files=1` сохраняется.
+
+### Что итерация 4 не меняет
+
+- Инварианты I1 (наблюдение, не вмешательство: замеры — только в цикле, вне
+  пула FETCH и пути ответа), I2 (одно требование — одно событие: Gone — не
+  событие, счётчики и `seen` не трогает; событие по любой основе по-прежнему
+  снимает `seen` и `land`), I3 (честная запись: B больше не печатает
+  устаревший `on_disk` как текущий).
+- Блокировки: `mu` реестра на снимке и применении, замеры вне мьютекса,
+  повторная проверка `w.land[id] == ptr`; `stateMu → mu` в эмиссии.
+- Правила реестра `land` (раздел «Состояние») пополняются одним пунктом
+  «снимается без события: путь файла перестал существовать»; условие основы B
+  (раздел «Основы события») уточнено: «замер тика решения успешен, измеренная
+  посадка не завершена». Константы `AVScanLandPoll`, `AVScanLandGrace`,
+  `AVScanLandMaxAge`, `AVScanLandWatchLimit` — прежние (`TestAVScanLandSpecConstants`).
+- Точки встраивания: `noteAVScan` (fetch.go:840), `noteAVScanHydrateFailed`
+  (fetch_wholefile.go:245), `stopLanding` (provider.go:898-904), `reset`,
+  `watchAVScanLandingLocked` — без изменений. `pkg/cfapi` не меняется:
+  предикат «пути нет» живёт в `avstall.go`, как и предикат отмены гидратации.
+
+### Тесты итерации 4
+
+Полный перечень с ожиданиями — tasks.md, задача 11.2; все — в существующем
+pkg/cfprovider/avstall_land_test.go. Красный-до → зелёный-после:
+
+| Тест | До 11.1 | После 11.1 |
+|---|---|---|
+| `TestAVScanPathGone` | не компилируется (нет `avScanPathGone`) | зелёный |
+| `TestAVScanLandClassify` — случаи `gone_*`, `measure_unavailable_*_wait` | не компилируются; `measure_unavailable_grace_elapsed_wait` красный (сейчас `avScanLandStall`) | зелёные |
+| `TestAVScanLandFileGone` — «удалён после роста посадки» (обе формы ошибки), «исчез к истечению льготы», «перемещён» | красные: Warn `basis=…-no-landing` с устаревшим `on_disk` на 30-м тике от последнего прогресса | зелёные |
+| `TestAVScanLandFileGone` — «запись заменена во время замера», «файл появился снова» | зелёные (повторная проверка записи и повторная постановка уже есть) — охрана | зелёные |
+| `TestAVScanLandMeasureUnavailable` — три подтеста | красные: событие на 30-м тике (`on_disk=-1` либо устаревший) | зелёные |
+| Прочие `TestAVScanLand*`, `TestAVScan*`, `TestRunWholeFileHydrateErrNotifiesAVScan` | зелёные | зелёные без правки |
+
+Два прежних тестовых случая кодировали противоположное (случай
+`measure_unavailable_grace_elapsed_stall` в `TestAVScanLandClassify` и подтест
+«отказ STANDARD-запроса — событие с on_disk=-1» в `TestAVScanLandProgressQuiet`,
+avstall_land_test.go:229-231 и :396-421): они меняются вместе со сценарием
+«Замер недоступен» (D18) — это смена спеки, а не ослабление тестов.
+
+### Дельта спеки итерации 4
+
+Правка собственных ADDED-требований (change не архивирован, MODIFIED не
+требуется; заголовки требований не переименованы) —
+specs/domain-cfapi-provider/spec.md:
+
+- «Детектор AV-stall распознаёт отсутствие посадки данных»: в текст — «замер
+  этого тика успешен и измеренный OnDiskDataSize меньше размера файла; тик с
+  отказавшим замером SHALL продолжать наблюдение»; сценарий «Замер недоступен»
+  переписан (отказ на всех замерах — событий нет, наблюдение до
+  `AVScanLandMaxAge`); добавлены сценарии «Отказ замера в тике решения»,
+  «Замер восстановился с ростом», «Файл исчез во время наблюдения»;
+- «Наблюдение посадки ограничено»: в список снятий без события — «STANDARD-запрос
+  ответил, что пути файла нет», в текст — правило распознавания (`fs.ErrNotExist`;
+  ошибка иного рода наблюдение не снимает); добавлены сценарии «Файл удалён или
+  перемещён», «Запись заменена во время замера», «Ошибка замера иного рода».
+
+Остальные требования дельты без изменений: «Запись FETCH_AV_STALL различает
+основы события» (`on_disk=` — последний замер либо −1) остаётся верным — у
+основы B замер теперь всегда есть, `−1` возможен только у C; «Stall требования
+весь файл не зависит от антивируса» (событие не позднее `AVScanLandGrace +
+AVScanLandPoll` после ответа) — верно для стендовых условий, где замеры
+проходят.
+
+### Runbook итерации 4
+
+docs/en/deployment/agio-drive-antivirus-exclusion.md, Limits — пункт после
+пункта об отменённой гидратации (остальное — без изменений):
+
+> - A file deleted or moved while the engine still watches its landing is not
+>   reported: the watch is dropped and the engine writes a Debug line
+>   `av-stall: landing watch dropped, file gone`. A landing watch whose
+>   measurement keeps failing for another reason is not reported either: the
+>   `…-no-landing` ground requires a successful measurement in the second the
+>   event is recorded (the first failure — Debug line
+>   `av-stall: landing watch measure failed`).
+
+### Отношение к туру A «Defender активен»
+
+Уточнение по стенду Integration #2 этап C (тур A, линия 98a2cbce) и
+скорректированные критерии S1V/S2V записаны в разделе «Одно окно "Defender
+активен"» — здесь не повторяются. Итерация 4 их не меняет: оба правила (D17,
+D18) срабатывают только на отказ замера, а в описании тура A файл на месте и
+отказов замера нет — события основы B зачитываются, как записано, парной
+основы по-прежнему нет. Это вывод по описанию тура, не по новой трассе
+(значение `on_disk` записей тура A в отчёте не приведено): если S1V на сборке
+с итерацией 4 покажет `av-stall: landing watch measure failed`, события B
+могли быть зачтены иначе, чем раньше — эскалация архитектору.
+
+### Стенд-гейт S12
+
+Строка S12 — таблица «Гейты итерации 3». Подробные условия, PASS/FAIL и
+оговорка по ошибке иного класса — tasks.md, задача 11.5; сводка:
+
+- S12a (повтор W5k с удалением) — PASS: за время от повторной правки до +90 с
+  после удаления нет ни `FETCH_AV_STALL` любой основы, ни `[progress]
+  av-stall:`; `clouddrive status` → `AV stall:   none`; в течение 3 с после
+  удаления — Debug `av-stall: landing watch dropped, file gone fileID=<FileID>`
+  и по этому FileID далее ни событий, ни второй записи снятия. FAIL — любая
+  запись `FETCH_AV_STALL` или маркер, `status` ≠ `none`. Оговорка: события нет,
+  записи снятия нет, есть `av-stall: landing watch measure failed … err=<…>` —
+  событие подавлено правилом свежести, «пути нет» не распознано (R15): текст
+  `err=` в отчёт.
+- S12b (контроль без удаления) — PASS: `FETCH_WHOLE_FILE … result=ok`, ни
+  событий, ни маркера, ни Debug-записей `av-stall: landing watch`.
+- S12c (детектор не онемел) — S10 на тест-сборке `nowholefile` с итерацией 4,
+  порог задачи 9.7 без изменений; FAIL блокирует влитие.
+- Полный S11 — на итоговой сборке с итерацией 4 (задача 11.6).
+
+### Риски итерации 4
+
+| # | Риск | Митигация |
+|---|---|---|
+| R15 | Файл удалён при живом хендле (delete pending): запросный хендл отвечает ERROR_ACCESS_DENIED — не `fs.ErrNotExist`; D17 не срабатывает, наблюдение живёт до `AVScanLandMaxAge` с одним отказом замера в секунду | Ложного `FETCH_AV_STALL` нет — событие подавлено D18; S12a выносит фактический код в отчёт по Debug-записям (O13); при устойчивом ACCESS_DENIED на стенде — расширить `avScanPathGone` по факту (отдельная правка предиката и его таблицы) |
+| R16 | Пропуск события: файл удалён или перемещён до истечения льготы при реально не растущей посадке — основа B не фиксируется (по старому пути наблюдать нечего, путь из снимка — единственный канал по I3) | Принято: файл пользователя исчез — stall для него не наблюдаем; основа A остаётся (`seen` сохранён: джобы того же FileID по живому хендлу delete pending), C после снятия невозможна (хук не находит наблюдения); переименование во время наблюдения — редкий случай; повторное разрешение пути по индексу отклонено (D17) |
+| R17 | Окно не длиннее `AVScanLandPoll` между удалением файла и тиком снятия: хук C (`FETCH_WHOLE_FILE … result=err` с кодом вне `avScanHydrateAbortCodes`) при ещё живом наблюдении даёт основу C — ложную, если отказ гидратации вызван удалением | Не измерено; проба S12 (tasks.md 11.5) фиксирует код `result=err` и наличие события; при проявлении — follow-up: проверка пути в `noteAVScanHydrateFailed` (I/O вне `mu`, повторная проверка записи) |
+| R18 | Пропуск события: реальный stall с постоянно отказывающим замером иного рода (права, отказ `CfGetPlaceholderInfo`) не фиксируется — движок не заявляет того, что не видит | В стендовом stall-сценарии S10 замер проходит — Warn с `on_disk=0`; тур A — см. «Отношение к туру A» (вывод по описанию); первый отказ виден в verbose-логе (D19); наблюдение снимается по возрасту |
+| R19 | Следствие R15/D18: наблюдение с устойчивой ошибкой замера иного рода держит слот до `AVScanLandMaxAge` (10 мин) вместо 30 с; 256 таких файлов исчерпывают `AVScanLandWatchLimit` — новые монолиты остаются только на парной основе; до 256 отказавших `StandardInfoOf` в секунду | Принято: вероятность низкая; первый отказ каждого наблюдения виден в verbose-логе (`av-stall: landing watch measure failed`) |
+| R20 | Подслучай R18: sharing violation предикат относит к «не gone — ждать»; сканер, держащий файл с ограниченным share mode во время реального stall, оставляет событие B незафиксированным | Принято; в verbose-логе видно как `measure failed` (оговорка тура A в разделе «Отношение к туру A») |
+
+### Open Questions итерации 4
+
+- **O13 — фактический код ошибки замера при удалении файла на стенде**
+  (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND против ERROR_ACCESS_DENIED у
+  delete pending) не зафиксирован: S12a выносит текст `err=` Debug-записи
+  снятия в отчёт; отсутствие записи снятия при отсутствии события — R15.
+- **O14 — удаление файла во время гидратации требования** (R17): код
+  `FETCH_WHOLE_FILE … result=err` и наличие события C — проба S12; при
+  событии — follow-up (проверка пути в хуке C).
+- **O15 — решение D18 переписывает сценарий «Замер недоступен» итерации 3**
+  (`on_disk=-1` → событие; теперь — без события): подтвердить оркестратору;
+  порядок вырезания — следующий раздел.
+
+### Что добавлено сверх запрошенного объёма и как это вырезать
+
+- **D18 (правило свежести замера).** Запрошено как оценка смежного вопроса;
+  принято: без него класс ложных событий «замера нет ≥ льготы» остаётся для
+  любых ошибок, кроме «пути нет» (W5k закрывается только для кодов 2/3 — R15),
+  а комментарии «не доказательство» и ветка Stall остаются в противоречии.
+  Если оркестратор отклоняет D18: (а) в `avScanLandClassify` вернуть `case
+  s.sinceProg >= AVScanLandGrace` без операнда `s.measured`; (б) в спеке
+  вернуть формулировку «…а OnDiskDataSize меньше размера файла» и сценарий
+  «Замер недоступен» в редакции «зафиксировано одно событие с `on_disk=-1`»,
+  удалить сценарии «Отказ замера в тике решения» и «Замер восстановился с
+  ростом»; (в) тесты: `measure_unavailable_*` → `avScanLandStall`,
+  `TestAVScanLandMeasureUnavailable` не добавлять, подтест «отказ
+  STANDARD-запроса — событие с on_disk=-1» вернуть в `TestAVScanLandProgressQuiet`;
+  (г) из S12a убрать оговорку про `measure failed` — при ошибке иного класса
+  событие вернётся, и R15 станет дефектом. D17 при этом остаётся.
+- **D19 (Debug-запись отказа замера иного рода).** Отделима от D17/D18 (поле
+  `failNoted`, ветка `failed`): без неё ветка «замера нет — события нет»
+  тихая; тест 11.2 «отказ на всех замерах» — без проверки этой записи.
+- **Проба R17** (удаление во время гидратации) — вне PASS/FAIL, только замер.
