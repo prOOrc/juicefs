@@ -77,10 +77,39 @@ serve `--verbose`, Defender исключён (лог
   данным стенда размеры класса гейтами не проверялись (проверялись 1, 4, 16 и
   256 МиБ). Регрессией последних правок дефект не является.
 
+Итерация 2 — стенд G-R6 на сборке с коммитом 1 (линия `1fcac821`,
+`1.5.0+20261219.6ac4a1ff`; лог `serve-int2d.log.err`, строки ниже — этого
+файла; код — по дереву `1fcac821`):
+
+- **F9 — путь в widening, не закрытый D1/D2.** pinmix: файл 64 МиБ запинен,
+  через 3 с — `clouddrive hydrate`. Первая явная джоба платформы (`off=0
+  len=8388608 flags=0x2 initiator=self`, :11748) не нашла сессии (:11750) и
+  сама создала сессию-на-лету (:11751) → `FETCH_RESTART` (:11753) → Warn
+  `FETCH_RESTART_REJECTED … hresult=0x8007017c` (:11755). Файл гидрирован
+  страховкой D3 (джоба обслужена данными за 938 мс, :11765; CLI — за ~9,3 с),
+  но по критерию гейта это FAIL: RESTART на явной джобе.
+- **F10 — корень.** D1/D2 классифицировали сессии по происхождению, а не
+  джобы по роду: `sessionOnTheFly` (pkg/cfprovider/fetch.go:917-933)
+  вызывается для любой джобы без сессии, если инициатор self и плейсхолдер
+  запинен (fetch.go:600-602); `lookup` (pkg/cfprovider/hydration.go:310-322)
+  подбирает сессию только по диапазону. Все колбэки приходят на подключение
+  движка (`initiator=self`), а CLI-гидрация — отдельный процесс без сессии
+  `osStore.Hydrate`. Флаг ExplicitHydration на пути сессии не читал никто —
+  только фидер полос (fetch.go:277), `fetchJobText`, детектор AV-stall и
+  предикат «весь файл».
+- **F11 — охват.** За сессию int2d: одна сессия-на-лету, один `FETCH_RESTART`
+  и один `FETCH_RESTART_REJECTED` — все на явной джобе; гейты класса
+  W < S < F·W на сборке с коммитом 1 — PASS (`restarts=0 widening=na
+  result=ok` на 48–160 МиБ). Побочные эффекты пути: синхронный
+  STANDARD-запрос на пути ответа и девять pin-наблюдателей на девять джоб
+  файла.
+
 Что следует для дизайна: расширять имеет смысл только джобы, размеры которых
 выбирает платформа (мелкие self-fetch запиненного файла — сессия-на-лету);
-джобы, размеры которых выбрал движок, обслуживаются данными. Отказ
-`CfExecute` любого типа не освобождает от ответа на колбэк.
+джобы, размеры которых выбрал движок, обслуживаются данными. Род джобы — флаг
+ExplicitHydration колбэка — критерий наравне с происхождением сессии: явные
+джобы в widening не участвуют. Отказ `CfExecute` любого типа не освобождает от
+ответа на колбэк.
 
 ## What Changes
 
@@ -91,7 +120,16 @@ serve `--verbose`, Defender исключён (лог
   диапазона) обслуживаются общим путём — монолитом либо порциями ≤ P.
 - **Сессия явной гидратации гасит widening перекрытых сессий-на-лету.** При
   открытии сессии `osStore.Hydrate` расширение сессий-на-лету того же файла,
-  перекрытых её диапазоном, отключается до их конца (`hydrationRegistry.add`).
+  перекрытых её диапазоном, отключается до их конца (`hydrationRegistry.add`) —
+  правило для неявных мелких джоб файла на время гидратации.
+- **Явные джобы не участвуют в widening (итерация 2).** Явная джоба (флаг
+  ExplicitHydration колбэка) не создаёт сессию-на-лету (`sessionOnTheFly`
+  возвращает nil до любого I/O — pkg/cfprovider/fetch.go:917) и не
+  обслуживается ею: `hydrationRegistry.lookupFor(fileKey, offset, explicit)`
+  пропускает сессии-на-лету. Явная джоба обслуживается сессией `osStore.Hydrate`,
+  если она есть, иначе — общим путём без сессии (как CLI-гидрация незапиненного
+  файла). `FETCH_JOB … session=` считается по тому же правилу: для CLI-гидрации
+  запиненного файла — `session=off explicit=1`.
 - **Отказ RESTART не оставляет джобу без ответа.** Если
   `CfExecute(RESTART_HYDRATION)` вернул ошибку, расширение сессии отключается
   до её конца, часы прогресса взводятся заново, джоба обслуживается общим
@@ -103,11 +141,11 @@ serve `--verbose`, Defender исключён (лог
   (расширение неприменимо).
 
 Не меняется: `splitRanges`, fanout, блок W и порция P; widening и guard'ы
-сессий-на-лету (один RESTART на offset, неэффективность, бюджет); порционная
-доставка; форматы `FETCH_JOB`, `FETCH_RESTART`, `FETCH_AV_STALL`,
-`FETCH_WHOLE_FILE`; детектор AV-stall (pkg/cfprovider/avstall.go), задача
-«весь файл» (fetch_wholefile*.go), планировщик полос, агрегатор, диспетчер,
-`pkg/cfapi`.
+сессий-на-лету для НЕявных джоб (один RESTART на offset, неэффективность,
+бюджет); порционная доставка; форматы `FETCH_JOB`, `FETCH_RESTART`,
+`FETCH_AV_STALL`, `FETCH_WHOLE_FILE`; детектор AV-stall
+(pkg/cfprovider/avstall.go), задача «весь файл» (fetch_wholefile*.go),
+планировщик полос, агрегатор, диспетчер, `pkg/cfapi`.
 
 ## Non-goals
 
@@ -118,8 +156,17 @@ serve `--verbose`, Defender исключён (лог
 - НЕ менять `osStore.Hydrate`, `hydrateRanges`, `defaultHydrateRange`: сессия
   по-прежнему регистрируется (порционная доставка, `session=on`, счётчик
   `jobs=`, сброс окон агрегатора на удаление).
-- НЕ менять widening сессий-на-лету и его guard'ы (спека «Session-on-the-fly
-  for pinned self-fetch» без изменений); НЕ повторять RESTART после отказа.
+- НЕ менять widening и guard'ы сессий-на-лету для НЕявных джоб (спека
+  «Session-on-the-fly for pinned self-fetch» меняется только в части явных
+  джоб); НЕ повторять RESTART после отказа.
+- НЕ снимать widening сессий-на-лету целиком и НЕ менять правило для неявных
+  джоб: принятого RESTART стенд 19.12 не видел, но и свидетельства о вреде нет
+  (design.md, Open Questions O5, гейт G-R8).
+- НЕ выводить явные джобы из общего пути без сессии: окно агрегатора и предикат
+  «весь файл» (`wholeFileRequirement`) работают для них как для любой джобы без
+  сессии.
+- НЕ классифицировать по длине джобы или инициатору и НЕ ограничиваться guard'ом
+  вокруг самого RESTART (design.md, «Сравнение с альтернативами»).
 - НЕ отвечать данными после принятого RESTART; НЕ менять обработку
   отвергнутого `TRANSFER_DATA` (Length=0, 0x8007018e) и ответов отмены.
 - НЕ добавлять поля в `FETCH_JOB` и `FETCH_RESTART`; НЕ менять формат
@@ -133,11 +180,13 @@ serve `--verbose`, Defender исключён (лог
   коммита.
 - НЕ выяснять правило cldflt, по которому отклонён RESTART (design.md, Open
   Questions O1): изменение не зависит от причины.
-- Вне change — смежные наблюдения стенда (design.md, Open Questions O4):
-  событие `FETCH_AV_STALL` на контроле 256 МиБ с `result=ok`; выравнивание
-  explicit-джобов к страницам относительно диапазонов `CfHydratePlaceholder`;
-  двойное чтение backend для требования «весь файл»; мелкие чужие чтения внутри
-  сессии двумя GET блока.
+- Вне change — смежные наблюдения стенда (design.md, Open Questions O4 и
+  раздел «Наблюдения стенда»): событие `FETCH_AV_STALL` после успешной
+  гидратации контроля 256 МиБ с `result=ok` (int2c :496626, int2d :10896 —
+  кандидат на отдельный change детектора); критерий гейта W5 неприменим к фазе
+  монолита (W5k-1); выравнивание explicit-джобов к страницам относительно
+  диапазонов `CfHydratePlaceholder`; двойное чтение backend для требования
+  «весь файл»; мелкие чужие чтения внутри сессии двумя GET блока.
 
 ## Related Requirements
 
@@ -152,10 +201,10 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
 | Терминальность FETCH-гидрации | spec.md:1357 | Дефект нарушал (джоба без ответа до таймаута фильтра); восстанавливается ADDED-требованием |
 | Явная гидратация pinned-плейсхолдеров движком | spec.md:1872 | Не меняется |
 | Явная гидратация веером по смежным поддиапазонам | spec.md:1895 | Не меняется (смена резки отклонена) |
-| Расширение мелких FETCH-джобов сессии явной гидратации | spec.md:1912 | MODIFIED: widening только сессий-на-лету |
+| Расширение мелких FETCH-джобов сессии явной гидратации | spec.md:1912 | MODIFIED: widening только сессий-на-лету и только для неявных джоб |
 | Порционная доставка сессионных джобов крупнее порции | spec.md:1956 | Не меняется: поддиапазоны короче W доставляются порциями либо монолитом |
 | Итоговый лог-поток явной гидратации | spec.md:2006 | MODIFIED: `widening=na`, `restarts=0` для потока `osStore.Hydrate` |
-| Session-on-the-fly for pinned self-fetch | spec.md:2031 | Не меняется: widening и guard'ы сохранены; отказ RESTART получает страховку ADDED-требованием |
+| Session-on-the-fly for pinned self-fetch | spec.md:2031 | MODIFIED (итерация 2): явные джобы не создают сессию-на-лету и не обслуживаются ею; widening и guard'ы для неявных джоб сохранены; отказ RESTART получает страховку ADDED-требованием |
 | fetch-job-diagnostics | spec.md:1819 | Формат `FETCH_JOB` без изменений; `phase=restarted` — только принятый RESTART |
 | fix-cfapi-write-cold-placeholder (дельта не архивирована) | openspec/changes/fix-cfapi-write-cold-placeholder/specs/domain-cfapi-provider/spec.md | Пост-шаг «весь файл» вызывает `osStore.Hydrate`: класс W < S < F·W закрыт; гейты W2/W7 дополняются развёрткой размеров (tasks.md, группа 5) |
 | fix-cfapi-av-scan-stall (дельта не архивирована) | openspec/changes/fix-cfapi-av-scan-stall/specs/domain-cfapi-provider/spec.md | Ложное для класса основание «нет посадки» исчезает с устранением дефекта; код детектора не меняется |
@@ -172,14 +221,18 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
 ### Modified Capabilities
 
 - `domain-cfapi-provider`: `## MODIFIED Requirements` — «Расширение мелких
-  FETCH-джобов сессии явной гидратации» (widening только сессий-на-лету;
-  сценарий «Сессия явной гидратации движка»), «Итоговый лог-поток явной
-  гидратации» (`widening=na`, `restarts=0`); `## ADDED Requirements` —
+  FETCH-джобов сессии явной гидратации» (widening только сессий-на-лету и
+  только для неявных джоб; сценарии «Сессия явной гидратации движка», «Явная
+  джоба вне сессии явной гидратации», «Явная джоба при живой
+  сессии-на-лету»), «Итоговый лог-поток явной гидратации» (`widening=na`,
+  `restarts=0`), «Session-on-the-fly for pinned self-fetch» (итерация 2:
+  явные джобы не создают сессию-на-лету и не обслуживаются ею — сценарий
+  «Явная джоба не создаёт сессию-на-лету»); `## ADDED Requirements` —
   «Отвергнутый RESTART_HYDRATION не оставляет джобу без ответа».
 
 ## Impact
 
-- Код: `pkg/cfprovider/hydration.go` (`hydrationSession.widening`,
+- Код (коммит 1): `pkg/cfprovider/hydration.go` (`hydrationSession.widening`,
   `hydrationSession.summaryState`, `hydrationSession.wideningOff` `[НОВЫЙ]`,
   `hydrationRegistry.add`, комментарии заголовка и `Hydrate`),
   `pkg/cfprovider/fetch.go` (ветка RESTART в `serveFetchJob`, комментарий
@@ -188,7 +241,14 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
   `pkg/cfprovider/fetch_wholefile.go`, `pkg/cfprovider/placeholders.go`,
   `pkg/cfprovider/events_apply.go` — только комментарии (задача 1.8,
   решение оркестратора по O3 design.md).
-- Тесты: `pkg/cfprovider/fetch_restart_rejected_test.go` `[НОВЫЙ]`
+- Код (коммит 2, итерация 2): `pkg/cfprovider/hydration.go`
+  (`hydrationRegistry.lookupFor` `[НОВЫЙ]`, `lookup` — обёртка,
+  `fetchSessionStateOf` — параметр `explicit`, комментарий `add`),
+  `pkg/cfprovider/fetch.go` (`serveFetchJob` — `lookupFor`, `sessionOnTheFly`
+  — guard для явной джобы, комментарии), `pkg/cfprovider/fetch_diagnostics.go`
+  (`fetchExplicitOf` `[НОВЫЙ]`, `logFetchJob`). Строки и роли — design.md
+  «Component Map (итерация 2)».
+- Тесты (коммит 1): `pkg/cfprovider/fetch_restart_rejected_test.go` `[НОВЫЙ]`
   (`// mutate_test_job_number: 65`); правки `pkg/cfprovider/fetch_widen_test.go`
   (сессии widening-сценариев — на-лету), `pkg/cfprovider/fetch_run_test.go`
   (`TestFetchRestartStopsProgressClock`), `pkg/cfprovider/fetch_broken_test.go`
@@ -197,10 +257,19 @@ ADR напрямую). SRS-001 (шифрование) к предмету отн
   `widening=na`; комментарий `TestHydrateExplicitBeforeRead`),
   `pkg/cfprovider/placeholders_test.go` (поле `fakeStore.restartErr` —
   инъекция отказа CfExecute(RESTART_HYDRATION) в юнитах).
+- Тесты (коммит 2): в том же `fetch_restart_rejected_test.go` — новые
+  `TestFetchExplicitJobDoesNotCreateOnTheFlySession`,
+  `TestFetchExplicitJobSkipsOnTheFlySession`,
+  `TestFetchExplicitJobMixedCountsOnExplicitSession`,
+  `TestFetchSessionStateOfExplicitJob`; правка
+  `TestFetchExplicitSessionDisablesOnTheFlyWidening` (неявная джоба).
 - Стенд (Windows 26300): гейты G-R1 … G-R6 (tasks.md, группа 5): повтор W2c и
   W7c, развёртка 48/96/128/160 МиБ, контроли 16 и 256 МиБ, pin-driven
-  session-on-the-fly, pin-revalidate класса. Замена бинарника и рестарт
-  движка — только по объявлению.
+  session-on-the-fly, pin-revalidate класса; итерация 2 — гейты G-R7 … G-R10
+  (группа 6): повтор pinmix и pinotf на сборке коммита 2 (критерий — ни одного
+  `FETCH_RESTART` / `FETCH_RESTART_REJECTED` на явных джобах, сессии-на-лету
+  для CLI-гидрации не создаются), pinmix-live, дым W2c/W7c. Замена бинарника и
+  рестарт движка — только по объявлению.
 - Персистентного состояния изменение не имеет; каталог состояния, journal'ы,
   метки «битый», argv, маркеры `[progress]`, `pkg/meta`, `pkg/fs`,
   gRPC-контракты — без изменений.
