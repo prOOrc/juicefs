@@ -1088,8 +1088,9 @@ func cloudDriveRepair(c *cli.Context) error {
 // источник, что cloudDriveRepairOps.Lstat: os.Lstat на плейсхолдере
 // открывает хендл и блокируется на локе фильтра); OnDiskDataSize —
 // STANDARD-запрос (не плейсхолдер — ошибка, классификация даёт skip
-// not_placeholder); диапазоны — cfapi.HydrateRangeByPath из ЭТОГО
-// CLI-процесса (изоляция пула гидратации: вне воркеров serve).
+// not_placeholder); файл — cfapi.OpenHydrateHandle из ЭТОГО CLI-процесса:
+// один защищённый хендл на всю гидратацию файла (изоляция пула гидратации:
+// вне воркеров serve; change fix-cfapi-cancel-key-aliasing).
 type cloudDriveHydrateOps struct{}
 
 // Lstat — атрибуты/размер/тип записи БЕЗ открытия файла (GetFileAttributesEx;
@@ -1123,9 +1124,16 @@ func (o cloudDriveHydrateOps) OnDisk(path string) (int64, error) {
 	return int64(info.OnDiskDataSize), nil
 }
 
-// Range — CfHydratePlaceholder одного диапазона (без serve — CLI-процесс).
-func (o cloudDriveHydrateOps) Range(path string, off, length int64) error {
-	return cfapi.HydrateRangeByPath(path, off, length)
+// Open — открыть файл одним защищённым хендлом для гидратации всех его
+// диапазонов (cfapi.OpenHydrateHandle; без serve — CLI-процесс). При ошибке
+// возвращается именно nil-интерфейс (typed-nil (*HydrateHandle) в
+// HydrateFile был бы != nil).
+func (o cloudDriveHydrateOps) Open(path string) (cfprovider.HydrateFile, error) {
+	h, err := cfapi.OpenHydrateHandle(path)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 // cloudDriveHydrate — подкоманда `hydrate PATH [--recursive]` (change
@@ -1551,8 +1559,10 @@ func cloudDriveDehydrate(c *cli.Context) error {
 // что cloudDriveHydrateOps.Lstat); STANDARD-запрос, индекс и журнал
 // операций, листинг backend и блокер битых плейсхолдеров — общая
 // cloudDriveDehydrateOps (read-only состояние движка, инвариант I5);
-// выделение — cfapi.FileAllocationSize; диапазоны — cfapi.HydrateRangeByPath
-// из ЭТОГО CLI-процесса (вне пула воркеров serve); SHA-256 backend —
+// выделение — cfapi.FileAllocationSize; файл для гидратации —
+// cfapi.OpenHydrateHandle из ЭТОГО CLI-процесса (один защищённый хендл на
+// всю гидратацию файла, вне пула воркеров serve; change
+// fix-cfapi-cancel-key-aliasing); SHA-256 backend —
 // cloudDriveBackendSHA256 (вынос тела `clouddrive hash`), SHA-256 локальной
 // гидратированной записи — потоковое чтение файла; дегидратация — примитив
 // cfprovider.Dehydrate над той же cloudDriveDehydrateOps (блокер меток
@@ -1582,10 +1592,15 @@ func (o cloudDriveInconsistentOps) Lstat(path string) (uint32, int64, bool, erro
 		nil
 }
 
-// HydrateRange — CfHydratePlaceholder одного диапазона из этого CLI-процесса
-// (изоляция пула гидратации, как у `clouddrive hydrate`).
-func (o cloudDriveInconsistentOps) HydrateRange(path string, off, length int64) error {
-	return cfapi.HydrateRangeByPath(path, off, length)
+// HydrateOpen — открыть файл одним защищённым хендлом для гидратации всех
+// его диапазонов из этого CLI-процесса (изоляция пула гидратации, как у
+// `clouddrive hydrate`); при ошибке — nil-интерфейс (не typed-nil).
+func (o cloudDriveInconsistentOps) HydrateOpen(path string) (cfprovider.HydrateFile, error) {
+	h, err := cfapi.OpenHydrateHandle(path)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 // BackendSHA256 — SHA-256 содержимого файла backend (`clouddrive hash`).

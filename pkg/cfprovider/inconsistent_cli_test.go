@@ -89,6 +89,19 @@ type fakeInconsistentOps struct {
 	hydrateFailOff int64 // -1 — гидрация не падает
 	dehydResult    DehydrateResult
 
+	// Открытия/закрытия гидратации — счётчики отдельными полями (change
+	// fix-cfapi-cancel-key-aliasing), в журнал record не пишутся.
+	hydrateOpens   int
+	hydrateCloses  int
+	hydrateOpenErr error                       // не nil — HydrateOpen отвечает этой ошибкой
+	hydratedFiles  []*fakeInconsistentOpenFile // открытые файлы в порядке вызовов HydrateOpen
+
+	// seq-счётчик событий close/dehydrate (порядок закрытия хендла
+	// гидратации относительно дегидратации; в record не пишется).
+	seq              int64
+	lastCloseSeq     int64
+	lastDehydrateSeq int64
+
 	// Модель платформы после «успешной» дегидратации (спека «Пост-состояние
 	// не достигнуто»): -1 — значение по умолчанию модели (OnDiskDataSize 0,
 	// выделение 0 — F26); не-нулевое — платформа не сняла пост-состояние.
@@ -229,22 +242,57 @@ func (f *fakeInconsistentOps) BackendList(ctx context.Context, dir string) ([]Ba
 	return f.entries[dir], nil
 }
 
-func (f *fakeInconsistentOps) HydrateRange(path string, off, length int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.record(fmt.Sprintf("hydrate:%s:[%d,%d)", path, off, off+length))
-	if f.hydrateFailOff == off {
+// fakeInconsistentOpenFile — открытый для гидратации файл (HydrateFile):
+// тело прежнего HydrateRange без изменений (журнал hydr:<path>:[off,end));
+// закрытия — счётчиком, в record не пишутся.
+type fakeInconsistentOpenFile struct {
+	ops    *fakeInconsistentOps
+	path   string
+	closes int
+}
+
+func (f *fakeInconsistentOpenFile) Range(off, length int64) error {
+	f.ops.mu.Lock()
+	defer f.ops.mu.Unlock()
+	f.ops.record(fmt.Sprintf("hydrate:%s:[%d,%d)", f.path, off, off+length))
+	if f.ops.hydrateFailOff == off {
 		return errors.New("CfHydratePlaceholder failed")
 	}
 	// Модель фильтра: гидратированный диапазон поднимает OnDiskDataSize.
-	if info := f.standard[path]; info != nil && info.OnDiskDataSize < f.sizes[path] {
+	if info := f.ops.standard[f.path]; info != nil && info.OnDiskDataSize < f.ops.sizes[f.path] {
 		onDisk := info.OnDiskDataSize + length
-		if onDisk > f.sizes[path] {
-			onDisk = f.sizes[path]
+		if onDisk > f.ops.sizes[f.path] {
+			onDisk = f.ops.sizes[f.path]
 		}
-		f.standard[path] = zombieStandardInfo(f.currentIno(path), onDisk)
+		f.ops.standard[f.path] = zombieStandardInfo(f.ops.currentIno(f.path), onDisk)
 	}
 	return nil
+}
+
+func (f *fakeInconsistentOpenFile) Close() error {
+	f.ops.mu.Lock()
+	defer f.ops.mu.Unlock()
+	f.closes++
+	f.ops.hydrateCloses++
+	f.ops.seq++
+	f.ops.lastCloseSeq = f.ops.seq
+	return nil
+}
+
+// HydrateOpen — выдача файлового объекта гидратации; hydrateOpens — счётчик
+// вызовов (инкрементируется и при отказе), в record не пишется
+// (существующие проверки порядка остаются зелёными).
+func (f *fakeInconsistentOps) HydrateOpen(path string) (HydrateFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hydrateOpens++
+	if f.hydrateOpenErr != nil {
+		return nil, f.hydrateOpenErr
+	}
+	f.seq++
+	file := &fakeInconsistentOpenFile{ops: f, path: path}
+	f.hydratedFiles = append(f.hydratedFiles, file)
+	return file, nil
 }
 
 // currentIno — inode из текущей identity (гидратация перезаписывает только
@@ -281,6 +329,8 @@ func (f *fakeInconsistentOps) LocalSHA256(path string) (string, error) {
 func (f *fakeInconsistentOps) Dehydrate(ctx context.Context, target DehydrateTarget) DehydrateResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.seq++
+	f.lastDehydrateSeq = f.seq
 	f.record(fmt.Sprintf("dehydrate:%s class=%d size=%d", target.Path, target.Class, target.Size))
 	if f.dehydResult.Outcome != DehydrateOk {
 		return f.dehydResult
