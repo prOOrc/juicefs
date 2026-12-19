@@ -156,8 +156,9 @@ func assertRangesCovered(t *testing.T, what string, calls [][2]int64, size int64
 
 // TestHydrateExplicitBeforeRead — спека «Pinned dehydrated файл»:
 // Hydrate выпускает CfHydratePlaceholder-вызовы, покрывающие [0, S_p), ДО
-// любого чтения через sync root; сессия widening'а открыта в момент вызовов
-// (fetch'и гидратации видны реестру) и снята после; чтения нет — Hydrate
+// любого чтения через sync root; сессия открыта в момент вызовов (порционная
+// доставка, session=on; widening неприменим — change
+// fix-cfapi-hydration-restart-rejected) и снята после; чтения нет — Hydrate
 // на несуществующем пути завершился успехом.
 func TestHydrateExplicitBeforeRead(t *testing.T) {
 	h := &hydrateHooks{size: 96 << 20, onDisk: 0, fileKey: 4242}
@@ -171,7 +172,7 @@ func TestHydrateExplicitBeforeRead(t *testing.T) {
 	if len(h.recordedCalls()) != 2 {
 		t.Errorf("вызовов CfHydratePlaceholder = %d, ожидается 2 (fanout F=2)", len(h.recordedCalls()))
 	}
-	// Сессия открыта в момент каждого вызова (fetch'и гидратации расширяются).
+	// Сессия открыта в момент каждого вызова (fetch'и гидратации видны реестру).
 	for i, in := range h.recordedInSession() {
 		if !in {
 			t.Errorf("вызов %d вне сессии widening'а (сессия обязана быть открыта ДО вызовов)", i)
@@ -300,7 +301,7 @@ func TestHydrationSummaryLog(t *testing.T) {
 		"dur=",           // длительность
 		"jobs=0",         // обслуженных джобов (в юните fetch'ей нет)
 		"restarts=0",     // RESTART'ов
-		"widening=on",    // расширение не отключалось
+		"widening=na",    // расширение к потоку osStore.Hydrate неприменимо (change fix-cfapi-hydration-restart-rejected)
 		"result=ok",      // результат
 	} {
 		if !strings.Contains(line, key) {

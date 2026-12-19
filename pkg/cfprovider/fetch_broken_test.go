@@ -495,6 +495,9 @@ func TestFetchBrokenPlaceholderRefusedInstantly(t *testing.T) {
 
 // TestFetchBrokenRefusalBypassesAggregatorAndWidening — при метке отказ идёт
 // мимо окна агрегации и мимо сессии (без RESTART и без открытия backend).
+// Сессия сценария — на-лету (change fix-cfapi-hydration-restart-rejected),
+// иначе «0 RESTART» выполнялся бы тривиально (widening не-на-лету сессий
+// выключен вовсе).
 func TestFetchBrokenRefusalBypassesAggregatorAndWidening(t *testing.T) {
 	p, backend, store, _, _ := newFetchTestProvider(t)
 	p.WithFetchAggregate(true)
@@ -509,7 +512,8 @@ func TestFetchBrokenRefusalBypassesAggregatorAndWidening(t *testing.T) {
 	if _, err := p.broken.Mark(mark); err != nil {
 		t.Fatalf("Mark: %v", err)
 	}
-	sess := p.hydration.add(int64(61), 0, size, hydrationBlock)
+	hook := captureOnTheFlyLog(t)
+	sess := p.hydration.addOnTheFly(int64(61), 0, size, hydrationBlock)
 	if sess == nil {
 		t.Fatal("сессия не создана")
 	}
@@ -533,6 +537,8 @@ func TestFetchBrokenRefusalBypassesAggregatorAndWidening(t *testing.T) {
 	if backend.opens() != 0 {
 		t.Fatalf("backend открыт %d раз, ожидается 0", backend.opens())
 	}
+	// Сессионный терминал (отказ) — один pin-наблюдатель.
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
 }
 
 // TestFetchBrokenCanceledJobAnswersCanceled — отменённое задание помеченного

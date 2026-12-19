@@ -570,12 +570,15 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	broken := !job.Cancel.Load() && p.fetchBroken(job, diag)
 	// Сессия явной гидратации (change add-explicit-self-hydration, дизайн
 	// C2): widening-решение ДО чтения backend — RESTART отвечает без данных,
-	// платформа пере-запрашивает гидратацию своими порциями. served считает
-	// каждую обслуженную джобу сессии (HYDRATE_SUMMARY, T7); observe гасит
-	// расширение при неэффективности платформы; guard'ы — в widening.
-	// Отменённая джоба (спека «Отмена гидратации» — SoT
-	// domain-cfapi-provider) widening НЕ получает: проваливается в readFetch
-	// с его cancel-веткой — cancel-ответ, а не рестарт.
+	// платформа пере-запрашивает гидратацию своими порциями; widening —
+	// только сессий-НА-ЛЕТУ (change fix-cfapi-hydration-restart-rejected):
+	// джобы сессии osStore.Hydrate (поддиапазоны выбрал движок) доставляются
+	// общим путём. served считает каждую обслуженную джобу сессии
+	// (HYDRATE_SUMMARY, T7); observe гасит расширение при неэффективности
+	// платформы; guard'ы — в widening. Отменённая джоба (спека «Отмена
+	// гидратации» — SoT domain-cfapi-provider) widening НЕ получает:
+	// проваливается в readFetch с его cancel-веткой — cancel-ответ, а не
+	// рестарт.
 	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
 	// Детектор AV-stall (change fix-cfapi-av-scan-stall, инвариант I1):
 	// факты джобы собираются до обслуживания БЕЗ I/O (флаг explicit, сеанс;
@@ -611,34 +614,38 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 			restarts, budget := sess.restartStats()
 			logger.Debugf("%s", fetchRestartText(job, n, restarts, budget))
 			rerr := p.store.RestartHydration(job.ConnectionKey, job.TransferKey, job.RequestKey, job.FileIdentity, cfapi.OperationRestartHydrationFlagNone)
-			term := &fetchTerm{status: cfapi.StatusSuccess, respLen: 0}
-			if rerr != nil {
-				// CfExecute отверг рестарт: ответа у фильтра нет — исходный
-				// запрос завершится таймаутом фильтра и пере-запросом; отказ
-				// учитывается как неудачная гидрация (change
-				// add-progress-markers) и логируется.
-				logger.Warnf("FETCH_DATA fileID=%d: restart hydration failed: %v", job.FileID, rerr)
-				p.progress.hydrateFailed.Add(1)
-				if hr, ok := hresultOfErr(rerr); ok {
-					term.hresult = hr
-					term.hrFail = true
+			if rerr == nil {
+				// Терминальная FETCH_JOB phase=restarted (C7): данных джоба не
+				// несла — bytes=0, respLen=0; сессия видна в session=on.
+				term := &fetchTerm{status: cfapi.StatusSuccess, respLen: 0}
+				p.logFetchJob(job, "restarted", diag, term, time.Now())
+				// Хук терминала в планировщик полос (design.md D8): RESTART —
+				// исход OK, пауза файла снимается (не начинается).
+				p.noteFetchOutcome(job, run, term)
+				// Асинхронная проверка pin — и на RESTART-пути (change
+				// add-session-on-the-fly): без неё unpin между рестартами не
+				// снимал бы сессию никогда (ранний return минует post-finish
+				// watcher ниже).
+				if sess.isOnTheFly() {
+					p.watchOnTheFlyPin(job, sess)
 				}
-				term.errText = rerr.Error()
+				return nil
 			}
-			// Терминальная FETCH_JOB phase=restarted (C7): данных джоба не
-			// несла — bytes=0, respLen=0; сессия видна в session=on.
-			p.logFetchJob(job, "restarted", diag, term, time.Now())
-			// Хук терминала в планировщик полос (design.md D8): RESTART —
-			// исход OK, пауза файла снимается (не начинается).
-			p.noteFetchOutcome(job, run, term)
-			// Асинхронная проверка pin — и на RESTART-пути (change
-			// add-session-on-the-fly): без неё unpin между рестартами не
-			// снимал бы сессию никогда (ранний return минует post-finish
-			// watcher ниже).
-			if sess.isOnTheFly() {
-				p.watchOnTheFlyPin(job, sess)
-			}
-			return nil
+			// CfExecute отверг рестарт (change fix-cfapi-hydration-restart-
+			// rejected): ответа у фильтра нет. Джоба НЕ бросается — иначе
+			// фильтр ждёт свой таймаут (~60 с) и пере-запрашивает (стенд
+			// 19.12: 0x8007017c на explicit-джобах, минуты вместо секунд).
+			// Расширение сессии отключается до её конца, часы взводятся
+			// заново, джоба обслуживается данными общим путём — ровно один
+			// TRANSFER_DATA на запрошенный диапазон либо код отказа. Отказ
+			// учитывается записью FETCH_RESTART_REJECTED, не счётчиком
+			// неудачных гидратаций; исход полос — по финальному ответу.
+			sess.wideningOff(fmt.Sprintf("restart rejected off=%d len=%d", job.RequiredOffset, job.RequiredLength))
+			hr, hrKnown := hresultOfErr(rerr)
+			logger.Warnf("%s", fetchRestartRejectedText(job, n, hr, hrKnown))
+			phase.Store("read")
+			logger.Debugf("fetch %s: fetch-phase=restart-rejected off=%d len=%d: serving data", job.Path, job.RequiredOffset, job.RequiredLength)
+			run.arm(run.limitOf())
 		}
 	}
 	// Обслуживание джобы: окно агрегации (change add-fetch-aggregator,

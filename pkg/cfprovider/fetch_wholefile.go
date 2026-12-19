@@ -26,8 +26,10 @@
 // Ответ джобе не меняется; после успешного ответа (fetch.go, после finish())
 // задача ставится в очередь, исполнители вне пула FETCH наблюдают посадку
 // данных (OnDiskDataSize каждые 250 мс, не дольше 1 с) и при её отсутствии
-// явно гидратируют файл существующим osStore.Hydrate (сессия widening'а,
-// CfHydratePlaceholder через CfOpenFileWithOplock, сводка HYDRATE_SUMMARY).
+// явно гидратируют файл существующим osStore.Hydrate (сессия явной
+// гидратации — widening её джобам неприменим, change
+// fix-cfapi-hydration-restart-rejected; CfHydratePlaceholder через
+// CfOpenFileWithOplock, сводка HYDRATE_SUMMARY).
 package cfprovider
 
 import (
@@ -214,8 +216,8 @@ func (p *Provider) wholeFileOnDisk(path string) (int64, bool) {
 
 // runWholeFileHydrate — задача: наблюдение посадки, затем явная гидратация
 // файла вне пула FETCH существующим примитивом osStore.Hydrate (хендл
-// CfOpenFileWithOplock, сессия widening'а, сводка HYDRATE_SUMMARY, no-op для
-// гидратированного). Одна строка FETCH_WHOLE_FILE на задачу: result=skip
+// CfOpenFileWithOplock, сессия явной гидратации, сводка HYDRATE_SUMMARY, no-op
+// для гидратированного). Одна строка FETCH_WHOLE_FILE на задачу: result=skip
 // (Debug), result=ok (Info), result=err (Warn). Отмена явных джоб и ошибка
 // backend — ошибка Hydrate: задача снята с учёта.
 func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, t wholeFileTask) {

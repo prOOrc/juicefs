@@ -234,6 +234,20 @@ func fetchRestartText(job *cfapi.FetchDataJob, block int64, restarts, budget int
 		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength, block, restarts, budget)
 }
 
+// fetchRestartRejectedText — чистая сборка Warn-записи FETCH_RESTART_REJECTED
+// (change fix-cfapi-hydration-restart-rejected): RESTART_HYDRATION отвергнут
+// платформой, джоба обслуживается данными. block — запрошенный платформе
+// блок; hresult — код HRESULT отказа (hrKnown=false — ошибка без HRESULT:
+// na). Запись дополнительная: форматы FETCH_JOB и FETCH_RESTART не меняются.
+func fetchRestartRejectedText(job *cfapi.FetchDataJob, block int64, hresult uint32, hrKnown bool) string {
+	hr := "na"
+	if hrKnown {
+		hr = fmt.Sprintf("%#x", hresult)
+	}
+	return fmt.Sprintf("FETCH_RESTART_REJECTED fileID=%d xfer=%s off=%d len=%d block=%d hresult=%s",
+		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength, block, hr)
+}
+
 // fetchCancelText — чистая сборка текста FETCH_CANCEL (spec, задача 2.2):
 // fileID и xfer задания. NTSTATUS в колбэке не несётся (CancelFetchDataJob
 // содержит только ключи/флаги/диапазон — cancel-флаги классифицирует

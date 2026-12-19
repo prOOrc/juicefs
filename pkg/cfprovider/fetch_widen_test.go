@@ -17,12 +17,15 @@
  * limitations under the License.
  */
 
-// Тесты расширения мелких FETCH_DATA активной сессии явной гидратации
-// (change add-explicit-self-hydration, дизайн C2, задача T3; якоря спеки —
-// имена тестов): решение widening'а и guard'ы — один RESTART на offset,
-// отключение при неэффективности (повторный fetch с len < W/2), бюджет
+// Тесты расширения мелких FETCH_DATA активной сессии (change
+// add-explicit-self-hydration, дизайн C2, задача T3; якоря спеки — имена
+// тестов): решение widening'а и guard'ы — один RESTART на offset, отключение
+// при неэффективности (повторный fetch с len < W/2), бюджет
 // 2×ceil(диапазон/W)+8, хвост сессии и крупная джоба — без RESTART, нет
-// сессии — обычный монолит. Пакет cfprovider, последовательные; реальный
+// сессии — обычный монолит. Widening — ТОЛЬКО сессий-на-лету (change
+// fix-cfapi-hydration-restart-rejected): сессии сценариев открываются
+// addOnTheFly, каждый тест с провайдером дожидается своего pin-наблюдателя
+// (onTheFlyToken). Пакет cfprovider, последовательные; реальный
 // CfExecute невоспроизводим — store подменный (fakeStore.RestartHydration),
 // backend — fakeFetchBackend (инвариант «Движок проверяется без CfAPI»).
 package cfprovider
@@ -59,7 +62,8 @@ func TestFetchWideningDecision(t *testing.T) {
 		t.Fatalf("index put: %v", err)
 	}
 	const fileKey = int64(7001)
-	sess := p.hydration.add(fileKey, 0, 216<<20, hydrationBlock) // спека: сессия [0, 216 МиБ)
+	hook := captureOnTheFlyLog(t)
+	sess := p.hydration.addOnTheFly(fileKey, 0, 216<<20, hydrationBlock) // спека: сессия [0, 216 МиБ)
 
 	handleFetchData(context.Background(), p, widenJob(71, fileKey, 0, 4096))
 
@@ -99,6 +103,9 @@ func TestFetchWideningDecision(t *testing.T) {
 	if calls[0].status != cfapi.StatusSuccess || calls[0].length != 4096 || !bytes.Equal(calls[0].data, patternBytes(4 << 20)[:4096]) {
 		t.Errorf("вне сессии джоба: status=%#x len=%d (ожидается монолит 4096 с данными)", uint32(calls[0].status), calls[0].length)
 	}
+	// Один сессионный терминал (рестарт) — один pin-наблюдатель; вторая джоба
+	// вне сессии наблюдателя не заводит.
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
 }
 
 // TestFetchWideningTailAndLarge — спека «Хвост сессии» и «Уже крупный
@@ -113,7 +120,8 @@ func TestFetchWideningTailAndLarge(t *testing.T) {
 		t.Fatalf("index put: %v", err)
 	}
 	const fileKey = int64(7002)
-	sess := p.hydration.add(fileKey, 0, end, hydrationBlock)
+	hook := captureOnTheFlyLog(t)
+	sess := p.hydration.addOnTheFly(fileKey, 0, end, hydrationBlock)
 
 	// Хвост: off+len == конец сессии — без RESTART, монолит 4096.
 	handleFetchData(context.Background(), p, widenJob(72, fileKey, end-4096, 4096))
@@ -144,6 +152,8 @@ func TestFetchWideningTailAndLarge(t *testing.T) {
 		}
 	}
 	p.hydration.remove(fileKey, sess)
+	// Обе джобы сессионные (хвост и крупная) — два pin-наблюдателя.
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 2 })
 }
 
 // TestFetchWideningOnePerOffset — спека «Один restart на offset»: повторный
@@ -156,7 +166,8 @@ func TestFetchWideningOnePerOffset(t *testing.T) {
 		t.Fatalf("index put: %v", err)
 	}
 	const fileKey = int64(7003)
-	sess := p.hydration.add(fileKey, 0, 216<<20, hydrationBlock)
+	hook := captureOnTheFlyLog(t)
+	sess := p.hydration.addOnTheFly(fileKey, 0, 216<<20, hydrationBlock)
 
 	handleFetchData(context.Background(), p, widenJob(73, fileKey, 0, 4096))
 	if n := len(store.restartCalls()); n != 1 {
@@ -171,6 +182,8 @@ func TestFetchWideningOnePerOffset(t *testing.T) {
 		t.Errorf("повторный fetch обслужен %d ответами (%+v), ожидается один обычный 4096", len(calls), calls)
 	}
 	p.hydration.remove(fileKey, sess)
+	// Обе джобы сессионные (рестарт и повтор) — два pin-наблюдателя.
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 2 })
 }
 
 // TestFetchWideningCanceledJob — спека «Отмена гидратации» (SoT
@@ -184,7 +197,8 @@ func TestFetchWideningCanceledJob(t *testing.T) {
 		t.Fatalf("index put: %v", err)
 	}
 	const fileKey = int64(7004)
-	sess := p.hydration.add(fileKey, 0, 216<<20, hydrationBlock)
+	hook := captureOnTheFlyLog(t)
+	sess := p.hydration.addOnTheFly(fileKey, 0, 216<<20, hydrationBlock)
 
 	job := widenJob(74, fileKey, 0, 4096)
 	job.Cancel.Store(true) // отмена в очереди: воркер обнаружит до старта
@@ -208,6 +222,8 @@ func TestFetchWideningCanceledJob(t *testing.T) {
 		t.Errorf("backend открыт при отменённом задании: %d", backend.opens())
 	}
 	p.hydration.remove(fileKey, sess)
+	// Сессионный терминал (cancel-ответ) — один pin-наблюдатель.
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
 }
 
 // TestFetchWideningIneffectiveGuard — спека «Неэффективный restart»
@@ -215,7 +231,9 @@ func TestFetchWideningCanceledJob(t *testing.T) {
 // расширение ДО КОНЦА сессии — любые offsets, включая нерасширенные, больше
 // не рестартуют; observe без повтора на расширенном offset флаг не гасит.
 func TestFetchWideningIneffectiveGuard(t *testing.T) {
-	s := newHydrationSession(0, 216<<20, hydrationBlock)
+	// Сессия widening-сценария — на-лету (change
+	// fix-cfapi-hydration-restart-rejected): guard'ы принадлежат сессиям-на-лету.
+	s := newHydrationRegistry().addOnTheFly(1, 0, 216<<20, hydrationBlock)
 
 	// Первый fetch мелкий — расширение активно.
 	if ok, n := s.widening(0, 4096); !ok || n != hydrationBlock {
@@ -236,7 +254,7 @@ func TestFetchWideningIneffectiveGuard(t *testing.T) {
 
 	// Control: свежая сессия — повторный fetch на НЕрасширенном offset флаг
 	// не гасит (guard срабатывает только на расширённом offset).
-	fresh := newHydrationSession(0, 216<<20, hydrationBlock)
+	fresh := newHydrationRegistry().addOnTheFly(1, 0, 216<<20, hydrationBlock)
 	if ok, _ := fresh.widening(0, 4096); !ok {
 		t.Fatal("control: первый widening не прошёл")
 	}
@@ -251,7 +269,9 @@ func TestFetchWideningIneffectiveGuard(t *testing.T) {
 // offsets исчерпывают бюджет — следующий widening отказывает (до конца
 // сессии).
 func TestFetchWideningBudget(t *testing.T) {
-	s := newHydrationSession(0, hydrationBlock, hydrationBlock)
+	// Сессия widening-сценария — на-лету (change
+	// fix-cfapi-hydration-restart-rejected).
+	s := newHydrationRegistry().addOnTheFly(1, 0, hydrationBlock, hydrationBlock)
 	wantCap := 2*1 + 8
 	if _, budget := s.restartStats(); budget != wantCap {
 		t.Fatalf("бюджет = %d, ожидается %d (2×ceil(range/W)+8)", budget, wantCap)
