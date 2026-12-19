@@ -218,8 +218,11 @@ func TestHydrationSessionWideningOnlyOnTheFly(t *testing.T) {
 // TestFetchExplicitSessionDisablesOnTheFlyWidening — якорь D2 (перекрытие):
 // сессия-на-лету файла, затем сессия явной гидратации того же диапазона
 // (pin-revalidate — основной путь) — расширение сессии-на-лету гасится до её
-// конца; explicit-джоба через lookup попадает в сессию-на-лету и обслуживается
-// данными ровно диапазона (0 RESTART).
+// конца. D2 — правило для НЕявных джоб: НЕявная джоба через lookupFor(…, false)
+// попадает в сессию-на-лету (первая в списке файла) и доставляется данными
+// ровно диапазона (0 RESTART — расширение уже погашено); явная джоба после
+// итерации 2 сессий-на-лету не обслуживает — она числится на сессии
+// osStore.Hydrate (покрыто TestFetchExplicitJobMixedCountsOnExplicitSession).
 func TestFetchExplicitSessionDisablesOnTheFlyWidening(t *testing.T) {
 	p, backend, store, idx, _ := newFetchTestProvider(t)
 	const size = 12 << 20
@@ -241,9 +244,10 @@ func TestFetchExplicitSessionDisablesOnTheFlyWidening(t *testing.T) {
 		t.Fatalf("summaryState сессии-на-лету = %s, ожидается off", widening)
 	}
 
-	// explicit-джоба (lookup находит сессию-на-лету — первая в списке файла):
-	// 0 RESTART, порции с данными ровно диапазона.
-	job := explicitJob(6502, fileKey, 0, 11182080)
+	// НЕявная джоба (lookupFor(…, false) находит сессию-на-лету — первая в
+	// списке файла): 0 RESTART (widening погашен D2), порции с данными ровно
+	// диапазона; watcher сессии-на-лету дожидается (pin активен).
+	job := widenJob(6502, fileKey, 0, 11182080)
 	job.Path = local
 	if err := handleFetchData(context.Background(), p, job); err != nil {
 		t.Fatalf("handleFetchData: %v", err)
@@ -547,4 +551,273 @@ func TestFetchRestartRejectedLaneOutcomeFollowsFinalAnswer(t *testing.T) {
 		}
 		waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
 	})
+}
+
+// TestFetchExplicitJobDoesNotCreateOnTheFlySession — итерация 2, D9a (форма
+// стенда G-R6 — pinmix): явная джоба (CLI-гидрация запиненного файла, сессии
+// osStore.Hydrate нет) сессию-на-лету НЕ создаёт — ни прямым вызовом, ни на
+// fetch-пути: guard до любого I/O (ни STANDARD-запроса, ни регистрации), джоба
+// обслуживается общим путём ровно диапазона (один SUCCESS [0, 8388608)),
+// без RESTART, RESTART_REJECTED и watcher'а; проверка FETCH_WHOLE_FILE
+// декларативная — FileSize джобы равен 0, требование «весь файл» ложно.
+func TestFetchExplicitJobDoesNotCreateOnTheFlySession(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	p.ownConnKey = cfapi.ConnectionKey{Internal: 1}
+	const size = 64 << 20
+	local := onTheFlyFile(t, p, backend, store, idx, 6508, "no-otf.bin", size, cfapi.PinStatePinned)
+	const fileKey = int64(8508)
+	hook := captureOnTheFlyLog(t)
+
+	// Прямая проверка guard'а (до любого I/O): сессии нет, реестр пуст,
+	// STANDARD-запросов нет.
+	if sess := p.sessionOnTheFly(explicitJob(6508, fileKey, 0, 8388608)); sess != nil {
+		t.Fatalf("sessionOnTheFly создал сессию для явной джобы: [%d,%d)", sess.start, sess.end)
+	}
+	if n := registrySessionCount(p.hydration, fileKey); n != 0 {
+		t.Fatalf("сессий в реестре = %d, ожидается 0 (явная джоба сессию-на-лету не создаёт)", n)
+	}
+	if n := standardOfCallsSnapshot(store); n != 0 {
+		t.Errorf("StandardInfoOf = %d, ожидается 0 (guard до pin-проверки)", n)
+	}
+
+	// Та же джоба на fetch-пути: без сессии — общий путь, монолит ровно
+	// диапазона.
+	job := explicitJob(6508, fileKey, 0, 8388608)
+	job.Path = local
+	if err := handleFetchData(context.Background(), p, job); err != nil {
+		t.Fatalf("handleFetchData err = %v, ожидается nil (джоба обслужена данными)", err)
+	}
+	if n := len(store.restartCalls()); n != 0 {
+		t.Errorf("RESTART'ов = %d, ожидается 0", n)
+	}
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != 8388608 {
+		t.Fatalf("ответов = %d (%+v), ожидается ровно один SUCCESS [0, 8388608)", len(calls), calls)
+	}
+	if !bytes.Equal(calls[0].data, backend.files["/no-otf.bin"][:8388608]) {
+		t.Error("ответ не совпал с backend (данные байт-в-байт)")
+	}
+	if n := len(fetchLines(hook, "FETCH_JOB", "session=off", "explicit=1", "phase=completed", "status=0x0", "respLen=8388608", "hresult=0x0")); n != 1 {
+		t.Fatalf("терминалов completed session=off explicit=1 = %d, ожидается 1: %v", n, fetchLines(hook, "FETCH_JOB", "phase="))
+	}
+	for _, tok := range []string{"phase=restarted", "on-the-fly hydration session", "FETCH_RESTART fileID=", onTheFlyToken, "FETCH_WHOLE_FILE"} {
+		if n := hook.count(tok); n != 0 {
+			t.Errorf("записей %q = %d, ожидается 0 (явная джоба вне widening)", tok, n)
+		}
+	}
+	if n := hook.countWarn("FETCH_RESTART_REJECTED"); n != 0 {
+		t.Errorf("Warn FETCH_RESTART_REJECTED = %d, ожидается 0", n)
+	}
+	if n := standardOfCallsSnapshot(store); n != 0 {
+		t.Errorf("StandardInfoOf = %d, ожидается 0 (ни pin-проверки, ни watcher'а)", n)
+	}
+	if n := p.progress.hydrateDone.Load(); n != 1 {
+		t.Errorf("hydrateDone = %d, ожидается 1", n)
+	}
+	if n := p.progress.hydrateFailed.Load(); n != 0 {
+		t.Errorf("hydrateFailed = %d, ожидается 0", n)
+	}
+	if busy := p.bufs.Busy(); busy != 0 {
+		t.Errorf("буферы не возвращены в пул: Busy = %d", busy)
+	}
+}
+
+// TestFetchExplicitJobSkipsOnTheFlySession — итерация 2, D9b (путь П2): явная
+// джоба при живой сессии-на-лету файла её НЕ обслуживает (нет served/observe/
+// widening/watcher'а) — идёт общим путём; НЕявная мелкая джоба того же файла
+// по-прежнему попадает в сессию-на-лету и расширяется RESTART'ом (I12 —
+// неявные джобы без изменений).
+func TestFetchExplicitJobSkipsOnTheFlySession(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const size = 64 << 20
+	local := onTheFlyFile(t, p, backend, store, idx, 6509, "skip-otf.bin", size, cfapi.PinStatePinned)
+	const fileKey = int64(8509)
+	hook := captureOnTheFlyLog(t)
+	otf := p.hydration.addOnTheFly(fileKey, 0, size, hydrationBlock)
+	defer p.hydration.remove(fileKey, otf)
+
+	// Явная джоба: сессию-на-лету пропускает — общий путь, монолит ровно
+	// диапазона; счётчики и guard'ы сессии-на-лету не тронуты.
+	job := explicitJob(6509, fileKey, 0, 8388608)
+	job.Path = local
+	if err := handleFetchData(context.Background(), p, job); err != nil {
+		t.Fatalf("явная джоба: handleFetchData err = %v", err)
+	}
+	if n := len(store.restartCalls()); n != 0 {
+		t.Fatalf("RESTART'ов = %d, ожидается 0 (явная джоба сессию-на-лету не обслуживает)", n)
+	}
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != 8388608 || !bytes.Equal(calls[0].data, backend.files["/skip-otf.bin"][:8388608]) {
+		t.Fatalf("явная джоба: %+v, ожидается один SUCCESS [0, 8388608) с данными backend", calls)
+	}
+	if jobs, restarts, widening := otf.summaryState(); jobs != 0 || restarts != 0 || widening != "on" {
+		t.Errorf("summaryState сессии-на-лету = (%d,%d,%s), ожидается (0,0,on)", jobs, restarts, widening)
+	}
+	if n := len(fetchLines(hook, "FETCH_JOB", "session=off", "explicit=1", "phase=completed", "hresult=0x0")); n != 1 {
+		t.Errorf("терминалов completed session=off explicit=1 = %d, ожидается 1", n)
+	}
+	if n := hook.count(onTheFlyToken); n != 0 {
+		t.Errorf("watcher'ов сессии-на-лету = %d, ожидается 0", n)
+	}
+	if n := standardOfCallsSnapshot(store); n != 0 {
+		t.Errorf("StandardInfoOf = %d, ожидается 0", n)
+	}
+
+	// НЕявная мелкая джоба: прежнее поведение — widening сессии-на-лету,
+	// RESTART (flags NONE), watcher keep.
+	widen := widenJob(6509, fileKey, 8388608, 4096)
+	widen.Path = local
+	if err := handleFetchData(context.Background(), p, widen); err != nil {
+		t.Fatalf("неявная джоба: handleFetchData err = %v", err)
+	}
+	rests := store.restartCalls()
+	if len(rests) != 1 {
+		t.Fatalf("RESTART'ов после неявной джобы = %d, ожидается 1", len(rests))
+	}
+	if r := rests[0]; r.flags != cfapi.OperationRestartHydrationFlagNone {
+		t.Errorf("flags рестарта = %#x, ожидается NONE", r.flags)
+	}
+	if n := len(fetchLines(hook, "FETCH_JOB", "session=on", "explicit=0", "phase=restarted")); n != 1 {
+		t.Errorf("терминалов restarted session=on explicit=0 = %d, ожидается 1", n)
+	}
+	if jobs, restarts, widening := otf.summaryState(); jobs != 1 || restarts != 1 || widening != "on" {
+		t.Errorf("summaryState сессии-на-лету = (%d,%d,%s), ожидается (1,1,on)", jobs, restarts, widening)
+	}
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
+	if n := standardOfCallsSnapshot(store); n != 1 {
+		t.Errorf("StandardInfoOf = %d, ожидается 1 (watcher keep)", n)
+	}
+}
+
+// TestFetchExplicitJobMixedCountsOnExplicitSession — итерация 2, путь П3
+// (pin-revalidate: сессия-на-лету открыта раньше сессии osStore.Hydrate):
+// явная джоба числится на сессии движка, которая её обслужила (I11 — точный
+// jobs= в HYDRATE_SUMMARY); сессия-на-лету её не обслуживает и не расширяет
+// (widening погашен D2). НЕявная мелкая джоба — на сессии-на-лету (первая в
+// списке), доставляется данными без RESTART.
+func TestFetchExplicitJobMixedCountsOnExplicitSession(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const size = 64 << 20
+	local := onTheFlyFile(t, p, backend, store, idx, 6510, "mixed-otf.bin", size, cfapi.PinStatePinned)
+	const fileKey = int64(8510)
+	hook := captureOnTheFlyLog(t)
+	otf := p.hydration.addOnTheFly(fileKey, 0, size, hydrationBlock)
+	exp := p.hydration.add(fileKey, 0, size, hydrationBlock)
+	defer p.hydration.remove(fileKey, otf)
+	defer p.hydration.remove(fileKey, exp)
+
+	// Явная джоба: обслужена сессией osStore.Hydrate (сессия-на-лету в списке
+	// первая — пропущена по роду джобы).
+	job := explicitJob(6510, fileKey, 0, 8388608)
+	job.Path = local
+	if err := handleFetchData(context.Background(), p, job); err != nil {
+		t.Fatalf("явная джоба: handleFetchData err = %v", err)
+	}
+	if n := len(store.restartCalls()); n != 0 {
+		t.Fatalf("RESTART'ов = %d, ожидается 0", n)
+	}
+	calls := store.transferCalls()
+	if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != 8388608 || !bytes.Equal(calls[0].data, backend.files["/mixed-otf.bin"][:8388608]) {
+		t.Fatalf("явная джоба: %+v, ожидается один SUCCESS [0, 8388608) с данными backend", calls)
+	}
+	// Точный счётчик jobs= (I11): явная джоба числится на сессии движка.
+	if jobs, _, _ := exp.summaryState(); jobs != 1 {
+		t.Fatalf("jobs сессии osStore.Hydrate = %d, ожидается 1 (явная джоба обслужена и числится на сессии движка)", jobs)
+	}
+	if _, restarts, widening := exp.summaryState(); restarts != 0 || widening != "na" {
+		t.Errorf("summaryState сессии osStore.Hydrate = (restarts=%d, widening=%s), ожидается (0, na)", restarts, widening)
+	}
+	if jobs, restarts, widening := otf.summaryState(); jobs != 0 || restarts != 0 || widening != "off" {
+		t.Errorf("summaryState сессии-на-лету = (%d,%d,%s), ожидается (0,0,off) — гашение D2", jobs, restarts, widening)
+	}
+	if n := len(fetchLines(hook, "FETCH_JOB", "session=on", "explicit=1", "phase=completed", "hresult=0x0")); n != 1 {
+		t.Errorf("терминалов completed session=on explicit=1 = %d, ожидается 1", n)
+	}
+	if n := hook.count(onTheFlyToken); n != 0 {
+		t.Errorf("watcher'ов сессии-на-лету = %d, ожидается 0", n)
+	}
+
+	// НЕявная мелкая джоба: сессия-на-лету (первая в списке) обслужила данными,
+	// RESTART нет (widening погашен D2), watcher keep.
+	widen := widenJob(6510, fileKey, 8388608, 4096)
+	widen.Path = local
+	if err := handleFetchData(context.Background(), p, widen); err != nil {
+		t.Fatalf("неявная джоба: handleFetchData err = %v", err)
+	}
+	calls = store.transferCalls()
+	if len(calls) != 2 || calls[1].status != cfapi.StatusSuccess || calls[1].offset != 8388608 || calls[1].length != 4096 || !bytes.Equal(calls[1].data, backend.files["/mixed-otf.bin"][8388608:8392704]) {
+		t.Fatalf("неявная джоба: %+v, ожидается один SUCCESS [8388608, 8392704) с данными", calls)
+	}
+	if n := len(store.restartCalls()); n != 0 {
+		t.Errorf("RESTART'ов = %d, ожидается 0 (widening перекрытой сессии погашен D2)", n)
+	}
+	if jobs, restarts, widening := otf.summaryState(); jobs != 1 || restarts != 0 || widening != "off" {
+		t.Errorf("summaryState сессии-на-лету = (%d,%d,%s), ожидается (1,0,off)", jobs, restarts, widening)
+	}
+	if jobs, _, _ := exp.summaryState(); jobs != 1 {
+		t.Errorf("jobs сессии osStore.Hydrate = %d, ожидается 1", jobs)
+	}
+	waitFor(t, func() bool { return hook.count(onTheFlyToken) == 1 })
+}
+
+// TestFetchSessionStateOfExplicitJob — итерация 2, D9b/D9c (чистый реестр):
+// session= и lookupFor классифицируют по роду джобы — явная джоба считается
+// только на сессии osStore.Hydrate (сессии-на-лету пропускаются), неявная —
+// на первой покрывающей сессии списка; lookup — прежняя обёртка (неявные).
+// nil-реестр и ключ 0 — na/nil.
+func TestFetchSessionStateOfExplicitJob(t *testing.T) {
+	reg := newHydrationRegistry()
+	otf := reg.addOnTheFly(8509, 0, 4<<20, hydrationBlock)
+
+	// Только сессия-на-лету: неявная джоба — on, явная — off.
+	if st := fetchSessionStateOf(reg, 8509, 0, false); st != "on" {
+		t.Errorf("session= неявной джобы = %s, ожидается on", st)
+	}
+	if st := fetchSessionStateOf(reg, 8509, 0, true); st != "off" {
+		t.Errorf("session= явной джобы = %s, ожидается off (сессия-на-лету пропущена)", st)
+	}
+
+	// Обе сессии (сессия-на-лету в списке первая): явная — на сессии
+	// osStore.Hydrate, неявная — на сессии-на-лету.
+	exp := reg.add(8509, 0, 4<<20, hydrationBlock)
+	if st := fetchSessionStateOf(reg, 8509, 0, false); st != "on" {
+		t.Errorf("session= неявной джобы = %s, ожидается on", st)
+	}
+	if st := fetchSessionStateOf(reg, 8509, 0, true); st != "on" {
+		t.Errorf("session= явной джобы = %s, ожидается on", st)
+	}
+	if s := reg.lookupFor(8509, 0, true); s != exp {
+		t.Error("lookupFor(true) вернул не сессию osStore.Hydrate")
+	}
+	if s := reg.lookupFor(8509, 0, false); s != otf {
+		t.Error("lookupFor(false) вернул не первую сессию списка (сессию-на-лету)")
+	}
+	if s := reg.lookup(8509, 0); s != otf {
+		t.Error("lookup (обёртка неявной джобы) вернул не сессию-на-лету")
+	}
+
+	// Реестр только с сессией add (ключ 8510): джоба любого рода — на сессии.
+	reg2 := newHydrationRegistry()
+	exp2 := reg2.add(8510, 0, 4<<20, hydrationBlock)
+	if s := reg2.lookupFor(8510, 0, true); s != exp2 {
+		t.Error("lookupFor(true) вернул не сессию add (ключ 8510)")
+	}
+	if st := fetchSessionStateOf(reg2, 8510, 0, false); st != "on" {
+		t.Errorf("session= неявной джобы = %s, ожидается on", st)
+	}
+	if st := fetchSessionStateOf(reg2, 8510, 0, true); st != "on" {
+		t.Errorf("session= явной джобы = %s, ожидается on", st)
+	}
+
+	// nil-реестр и ключ 0 — определять не по чему.
+	if st := fetchSessionStateOf(nil, 1, 0, true); st != "na" {
+		t.Errorf("session= без реестра = %s, ожидается na", st)
+	}
+	if st := fetchSessionStateOf(reg, 0, 0, true); st != "na" {
+		t.Errorf("session= с ключом 0 = %s, ожидается na", st)
+	}
+	var nilReg *hydrationRegistry
+	if s := nilReg.lookupFor(1, 0, true); s != nil {
+		t.Error("lookupFor без реестра вернул сессию")
+	}
 }

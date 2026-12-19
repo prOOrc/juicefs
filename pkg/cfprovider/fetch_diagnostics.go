@@ -104,6 +104,14 @@ func fetchInitiatorOf(conn, own cfapi.ConnectionKey) string {
 	return "foreign"
 }
 
+// fetchExplicitOf — чистый предикат явной гидратации задания: флаг
+// CallbackFetchDataFlagExplicitHydration колбэка (change
+// fix-cfapi-hydration-restart-rejected, итерация 2): такие джобы не создают
+// сессию-на-лету и не обслуживаются ею (fetch.go, hydration.go).
+func fetchExplicitOf(job *cfapi.FetchDataJob) bool {
+	return job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0
+}
+
 // fetchCauseOf — причина отмены для терминальной записи (design.md D3):
 // filter-cancel — CANCEL-колбэк дошёл до джобы; deadline/shutdown — из
 // ошибки контекста джобы на терминальной записи (истёк дедлайн / отменён
@@ -214,10 +222,12 @@ func (p *Provider) logFetchJob(job *cfapi.FetchDataJob, phase string, diag *fetc
 	if !warn && !logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
-	// session= — принадлежность джобы активной сессии явной гидратации
-	// (change add-explicit-self-hydration, C7): реестр опрашивается на
-	// каждой FETCH_JOB-записи — стенд-гейт T8.3 отличает сессионные джобы.
-	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset), phase, diag, p.fetchInflight.Load(), now, term)
+	// session= — сессия, обслуживающая джобу (change add-explicit-self-
+	// hydration, C7; итерация 2 fix-cfapi-hydration-restart-rejected — по
+	// роду джобы: явная джоба считается только на сессии osStore.Hydrate):
+	// реестр опрашивается на каждой FETCH_JOB-записи — стенд-гейт T8.3
+	// отличает сессионные джобы.
+	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset, fetchExplicitOf(job)), phase, diag, p.fetchInflight.Load(), now, term)
 	if warn {
 		logger.Warnf("%s", text)
 	} else {

@@ -579,7 +579,10 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// гидратации» — SoT domain-cfapi-provider) widening НЕ получает:
 	// проваливается в readFetch с его cancel-веткой — cancel-ответ, а не
 	// рестарт.
-	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
+	// Род джобы (итерация 2): явная гидратация в widening не участвует —
+	// сессию-на-лету не создаёт и сессией-на-лету не обслуживается.
+	explicit := fetchExplicitOf(job)
+	sess := p.hydration.lookupFor(job.FileKey, job.RequiredOffset, explicit)
 	// Детектор AV-stall (change fix-cfapi-av-scan-stall, инвариант I1):
 	// факты джобы собираются до обслуживания БЕЗ I/O (флаг explicit, сеанс;
 	// инициатор не участвует — итерация 2); путь и размер файла читаются
@@ -913,10 +916,13 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 // путь ответа (раз на файл, до регистрации сессии; перепроверок на джобах
 // нет — pendинг-FETCH блокируется на локе фильтра, инцидент 12.12; снятие —
 // watchOnTheFlyPin). Не pinned/не плейсхолдер/путь не раскрыт/пустой файл —
-// nil: текущее поведение (монолит).
+// nil: текущее поведение (монолит). Явная гидратация (итерация 2 change
+// fix-cfapi-hydration-restart-rejected) сессию-на-лету не создаёт вовсе:
+// guard первой строкой, ДО любого I/O (pin-проверки и Lstat) — у явной джобы
+// вне сессии osStore.Hydrate нет синхронного запроса состояния на пути ответа.
 func (p *Provider) sessionOnTheFly(job *cfapi.FetchDataJob) *hydrationSession {
-	if job.FileKey == 0 || job.RequiredOffset < 0 {
-		return nil
+	if job.FileKey == 0 || job.RequiredOffset < 0 || fetchExplicitOf(job) {
+		return nil // явная гидратация сессию-на-лету не создаёт — до любого I/O
 	}
 	path := p.onTheFlyPathOf(job)
 	if path == "" {

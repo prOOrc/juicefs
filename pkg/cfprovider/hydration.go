@@ -240,9 +240,14 @@ func newHydrationRegistry() *hydrationRegistry {
 
 // add — открыть сессию файла (ДО вызовов CfHydratePlaceholder потока).
 // Расширение сессий-на-лету того же файла, перекрытых диапазоном [start, end),
-// отключается до их конца: диапазон гидратирует движок, RESTART на его
-// поддиапазонах платформа отвергает (change fix-cfapi-hydration-restart-
-// rejected). Порядок блокировок mu реестра → mu сессии; обратного нет.
+// отключается до их конца — правило для НЕявных мелких джоб файла на время
+// явной гидратации (чужое чтение запиненного файла, платформенная pin-
+// гидрация): без D2 такая джоба нашла бы сессию-на-лету первой и выпустила
+// бы RESTART на поддиапазонах движка (приём RESTART для неявных джоб
+// неизвестен — design.md «Итерация 2», O5); явные джобы после итерации 2
+// сессий-на-лету не обслуживают (change fix-cfapi-hydration-restart-rejected).
+// Порядок блокировок
+// mu реестра → mu сессии; обратного нет.
 func (r *hydrationRegistry) add(fileKey int64, start, end, block int64) *hydrationSession {
 	s := newHydrationSession(start, end, block)
 	r.mu.Lock()
@@ -305,16 +310,28 @@ func (r *hydrationRegistry) remove(fileKey int64, s *hydrationSession) {
 	}
 }
 
-// lookup — сессия файла, покрывающая offset (nil — реестра нет, ключ 0 или
-// сессии с покрытием нет): fetch обслуживается обычным путём.
+// lookup — сессия файла, покрывающая offset, для НЕявной джобы (nil —
+// реестра нет, ключ 0 или сессии с покрытием нет): fetch обслуживается
+// обычным путём.
 func (r *hydrationRegistry) lookup(fileKey, offset int64) *hydrationSession {
+	return r.lookupFor(fileKey, offset, false)
+}
+
+// lookupFor — сессия файла, покрывающая offset, с учётом рода джобы (change
+// fix-cfapi-hydration-restart-rejected, итерация 2): явная джоба
+// (CallbackFetchDataFlagExplicitHydration) обслуживается только сессией
+// потока osStore.Hydrate — сессии-на-лету её не обслуживают (их widening
+// платформа на явных джобах отвергает — 0x8007017c, стенд 19.12). Неявная
+// джоба — первая покрывающая сессия списка, как прежде. Порядок блокировок
+// mu реестра → mu сессии (isOnTheFly), как в add.
+func (r *hydrationRegistry) lookupFor(fileKey, offset int64, explicit bool) *hydrationSession {
 	if r == nil || fileKey == 0 {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, s := range r.sessions[fileKey] {
-		if offset >= s.start && offset < s.end {
+		if offset >= s.start && offset < s.end && !(explicit && s.isOnTheFly()) {
 			return s
 		}
 	}
@@ -355,13 +372,14 @@ func splitRanges(size, fanout, block int64) [][2]int64 {
 }
 
 // fetchSessionStateOf — значение session= в FETCH_JOB (дизайн C7): on —
-// джоба внутри активной сессии; off — реестр опрошен, сессии нет; na —
+// джоба внутри активной сессии, обслуживающей её (явная джоба — только
+// сессия osStore.Hydrate); off — реестр опрошен, сессии нет; na —
 // определять не по чему (реестра нет или у задания нет FileKey).
-func fetchSessionStateOf(reg *hydrationRegistry, fileKey, offset int64) string {
+func fetchSessionStateOf(reg *hydrationRegistry, fileKey, offset int64, explicit bool) string {
 	if reg == nil || fileKey == 0 {
 		return "na"
 	}
-	if reg.lookup(fileKey, offset) != nil {
+	if reg.lookupFor(fileKey, offset, explicit) != nil {
 		return "on"
 	}
 	return "off"
