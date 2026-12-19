@@ -153,7 +153,7 @@ backend и не должен строить паузу.
 | pkg/cfprovider/fetch.go | `noteFetchOutcome` (:451-458) | изменён | Передаёт `job.QueuedAt` |
 | pkg/cfprovider/fetch_run.go, fetch_diagnostics.go, avstall.go, fetch_wholefile*.go, fetch_aggregator.go, hydration.go, provider.go; pkg/cfapi/callbacks.go, errorclass.go, consts.go; cmd/ | — | без изменений | Инварианты I6, I7 |
 | pkg/cfprovider/fetch_lanes_antihang_test.go | 15 тестов (13 — по дизайну; по ревью — `TestFetchLanesNeutralOutcomeKeepsExistingPause`, `TestFetchLanesConsumerGoneMarkRefresh`) | `[НОВЫЙ]` | Якоря MODIFIED/ADDED-требований |
-| pkg/cfprovider/fetch_lanes_test.go | `(*fakeLaneClock).set` | `[НОВЫЙ]` (по ревью) | Запись времени фиктивных часов под `l.mu`: пре-существующая DATA RACE в `TestFetchLanesBackoffHoldsAndResets` под `-race` |
+| pkg/cfprovider/fetch_lanes_test.go | `(*fakeLaneClock).set` | `[НОВЫЙ]` (по ревью) | Запись времени фиктивных часов под `l.mu`: пре-существующие DATA RACE часов в `TestFetchLanesBackoffHoldsAndResets` и `TestFetchLanesLowSlotsAndReserve` под `-race` (пять строк присваивания переведены на хелпер) |
 | pkg/cfapi/dispatcher_cancel_test.go | `TestDispatcherFetchCancelObserver` (+ конкурентный подтест), `TestContainFetchCancel` | `[НОВЫЙ]` | Контракт наблюдателя и атрибуции остатка |
 | docs/en/deployment/agio-drive-antivirus-exclusion.md | раздел Limits, один пункт | изменён | Условие распознавания и его граница |
 
@@ -714,12 +714,15 @@ func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome, queuedAt ...ti
   записи — красные четыре теста. Синхронизация артефактов без расхождений.
   Внесено по второму проходу: Impact proposal.md, отдельный сценарий спеки
   «Нейтральный исход не меняет существующую серию», DoD (шесть файлов),
-  красный-до 2.15/2.17 в задаче 2.14. Оставшееся (follow-up, не блокирует): проверка
-  `lastFailure` в новом тесте пустая — оба Abandoned и нейтральный Rejected идут
-  при одном времени часов (сдвиг часов перед отметкой); пре-существующие
-  гонки часов в `TestFetchLanesLowSlotsAndReserve` (лечится хелпером `set`) и
-  два отчёта в `TestFetchProbeSkippedWhileFileHydrating`,
-  `TestStateQueryLateResultLogged` — вне диффа, одинаковы на базе.
+  красный-до 2.15/2.17 в задаче 2.14.
+- **Follow-up второго прохода (только тесты).** В новом тесте часы сдвигаются
+  на 1 с перед отметкой — проверка `lastFailure` осмысленна (мутация «сдвигает
+  только `lastFailure`» убивается: «нейтральный исход сдвинул момент
+  последнего исхода»). Пре-существующая гонка часов в
+  `TestFetchLanesLowSlotsAndReserve` устранена хелпером `set` (одна строка);
+  RACE ×20 по пяти тестам часов — 0 DATA RACE. Вне change остаются два отчёта
+  в `TestFetchProbeSkippedWhileFileHydrating` и
+  `TestStateQueryLateResultLogged` (другой класс; одинаковы на базе).
 
 ## Stand Gates (Windows 26300)
 

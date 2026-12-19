@@ -227,12 +227,17 @@ avstall_test.go:438-445). fileID/ino новых тестов — 91 (серия 
       отметки: запись на месте, `attempts == 2`, `until` прежний; LOW-джобы
       файла удержаны до `until` и взяты после. Мутации «нейтральный исход
       удаляет запись» и «наращивает attempts у существующей записи» — красные.
+      По второму проходу: перед отметкой часы сдвигаются на 1 с (`clock.set`)
+      — проверка `lastFailure` осмысленна (мутация «сдвигает только
+      `lastFailure`» убивается).
 - [ ] 2.16 (по ревью, MINOR-2/MINOR-4) test-infra: `(*fakeLaneClock).set(l, now)`
       в `pkg/cfprovider/fetch_lanes_test.go` — запись времени часов под `l.mu`
       (припаркованный `acquire` читает `now`); переведены
       `TestFetchLanesBackoffHoldsAndResets` (две строки присваивания —
       пре-существующая DATA RACE, видна под `-race` на чистой базе e4c13966) и
-      `TestFetchLanesRejectedSeriesWithoutMarkControl` (две строки).
+      `TestFetchLanesRejectedSeriesWithoutMarkControl` (две строки); по второму
+      проходу — `TestFetchLanesLowSlotsAndReserve` (:260, та же гонка часов,
+      вне диффа первого прохода; всего пять строк присваивания).
 - [ ] 2.17 (по ревью, наблюдение A) `TestFetchLanesConsumerGoneMarkRefresh` — повторная
       отмена обновляет момент отметки: дважды `noteConsumerGone` — момент равен
       второму; нейтральность считается от него (design.md D4).
