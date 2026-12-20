@@ -619,7 +619,8 @@ type wholeFileHandshake struct {
 	size      int64 // FileSize постановки: чужой размер — не тот файл
 	early     bool  // задача раннего порядка (запрос до ответа)
 	mu        sync.Mutex
-	issued    bool          // вход в CfHydratePlaceholder состоялся
+	issuedFlag bool          // вход в CfHydratePlaceholder состоялся (поле — issuedFlag:
+	                       // имя issued занято методом интерфейса hydrateGate)
 	done      bool          // задача завершилась
 	err       error         // исход Hydrate (имеет смысл при done)
 	withdrawn bool          // путь ответа перестал ждать до выдачи
@@ -641,8 +642,8 @@ func (h *wholeFileHandshake) tryIssue() error {
 	if h.withdrawn {
 		return errWholeFileWithdrawn
 	}
-	if !h.issued {
-		h.issued = true
+	if !h.issuedFlag {
+		h.issuedFlag = true
 		if !h.done {
 			close(h.resolved) // единственный переход из ожидания
 		}
@@ -661,7 +662,7 @@ func (h *wholeFileHandshake) finish(err error) {
 		return
 	}
 	h.done, h.err = true, err
-	if !h.issued && !h.withdrawn {
+	if !h.issuedFlag && !h.withdrawn {
 		close(h.resolved)
 	}
 }
@@ -672,7 +673,7 @@ func (h *wholeFileHandshake) finish(err error) {
 // Идемпотентен.
 func (h *wholeFileHandshake) claim(p *Provider) bool {
 	h.mu.Lock()
-	if h.issued {
+	if h.issuedFlag {
 		h.mu.Unlock()
 		return true
 	}
@@ -848,6 +849,10 @@ func (p *Provider) finishWholeFileEarly(job *cfapi.FetchDataJob, gate *wholeFile
 	}
 	st := gate.hs.outcome()
 	if !st.issued {
+		// Задача завершилась без выдачи: запись реестра снимает её отложенный
+		// wholeFileDone; снимаем и здесь (по identity, идемпотентно) — иначе
+		// постановка отката видит запись занятой и молча не ставит задачу.
+		p.releaseWholeFileHandshake(job.FileID, gate.hs)
 		return false
 	}
 	if st.done && st.err != nil {
@@ -1133,7 +1138,9 @@ func defaultHydrateRangeIssued(path string, off, length int64, hook func() error
 `readFetch(ctx, job, diag, sess, yld, run, gate *wholeFileGate)`,
 `readFetchPortioned(mctx, job, diag, f, path, buf, release, yld, run, gate *wholeFileGate)`.
 
-Три точки ожидания — все до возврата `fetchOrRead`, до `stopClockIfActive`:
+Три точки ожидания — все до возврата `fetchOrRead`, до `stopClockIfActive`
+(каждая точка и её перепроверки — под `if gate != nil`: для задания без ранней
+задачи путь ответа дословно как в линии, I1):
 
 ```go
 	// fetchOrRead, ответ агрегатора (после a.serve, до возврата ответа):
