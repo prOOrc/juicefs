@@ -36,6 +36,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // hydrateHooks — подменные хуки явной гидратации osStore: фиксированные
@@ -474,6 +475,347 @@ func TestOsStoreHydrateRanges(t *testing.T) {
 		}
 		if !strings.Contains(errLines[0], "fake: lstat failed") {
 			t.Errorf("summary отказа без err=текста: %s", errLines[0])
+		}
+	})
+}
+
+// hydrateIssueLog — gate-обёртка wholeFileHandshake с журналом порядка
+// событий веера (тесты рукопожатия HydrateIssued, change
+// fix-cfapi-whole-file-single-read): запись -1 — уведомление о выдаче
+// (tryIssue), положительные — смещения вызовов хука платформы; вызовы хука
+// и уведомления пишут под одним замком, порядок сравним. allow != nil —
+// выдача блокируется до закрытия канала (тест задаёт момент выдачи);
+// issueErr != nil — tryIssue возвращает отказ без уведомления.
+type hydrateIssueLog struct {
+	*wholeFileHandshake
+	allow    chan struct{}
+	issueErr error
+	mu       sync.Mutex
+	events   []int64
+}
+
+func (g *hydrateIssueLog) tryIssue() error {
+	if g.allow != nil {
+		<-g.allow
+	}
+	if g.issueErr != nil {
+		return g.issueErr
+	}
+	g.mu.Lock()
+	g.events = append(g.events, -1)
+	g.mu.Unlock()
+	return g.wholeFileHandshake.tryIssue()
+}
+
+// recordCall — вызов хука платформы (тот же журнал, что и уведомления).
+func (g *hydrateIssueLog) recordCall(off int64) {
+	g.mu.Lock()
+	g.events = append(g.events, off)
+	g.mu.Unlock()
+}
+
+// snapshot — копия журнала событий.
+func (g *hydrateIssueLog) snapshot() []int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]int64(nil), g.events...)
+}
+
+// issueCount — число уведомлений о выдаче в журнале.
+func (g *hydrateIssueLog) issueCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := 0
+	for _, e := range g.events {
+		if e < 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// callCount — число вызовов хука платформы в журнале.
+func (g *hydrateIssueLog) callCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := 0
+	for _, e := range g.events {
+		if e >= 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// waitNoCall — отрицательное ожидание (окно 200 мс): если код правильный,
+// ни один поддиапазон не может войти в вызов до выдачи (гарантия
+// happens-before через канал рукопожатия); появившееся событие — баг ожидания.
+func waitNoCall(t *testing.T, entered <-chan int64) {
+	t.Helper()
+	select {
+	case off := <-entered:
+		t.Fatalf("поддиапазон %d вошёл в вызов до выдачи первого", off)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestHydrateIssuedSignalsBeforePlaceholderCall — спека «Уведомление
+// предшествует вызову платформы» (задача 2.24): уведомление (tryIssue)
+// вызвано один раз и до вызова хука поддиапазона с нулевым смещением;
+// поддиапазоны с иным смещением уведомление не вызывают; файл уже
+// гидратирован либо размер не измерен — уведомления и вызова нет,
+// HYDRATE_SUMMARY с jobs=0.
+func TestHydrateIssuedSignalsBeforePlaceholderCall(t *testing.T) {
+	const size = int64(96 << 20)
+	const path = `Z:\nonexistent\sync-root\issued.mov`
+
+	t.Run("уведомление до вызова нулевого поддиапазона", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: size, onDisk: 0, fileKey: 4260}
+		s, _ := newExplicitStore(h)
+		log := &hydrateIssueLog{wholeFileHandshake: newWholeFileHandshake(4260, size, true)}
+		// Журнал вызовов — тот же замок, что у уведомлений: порядок сравним.
+		s.hydratePlaceholder = func(path string, off, length int64) error {
+			log.recordCall(off)
+			return nil
+		}
+
+		if err := s.HydrateIssued(path, log); err != nil {
+			t.Fatalf("HydrateIssued: %v", err)
+		}
+		events := log.snapshot()
+		issue := -1
+		for i, e := range events {
+			if e < 0 {
+				if issue != -1 {
+					t.Fatalf("уведомлений о выдаче больше одного: %v", events)
+				}
+				issue = i
+			}
+		}
+		if issue == -1 {
+			t.Fatalf("уведомления о выдаче нет: %v", events)
+		}
+		if issue != 0 {
+			t.Errorf("уведомление не первое событие журнала: %v", events)
+		}
+		// fanout=2, size > W: два поддиапазона [0,48M) и [48M,96M); нулевой
+		// среди вызванных есть, иные уведомлений не вызывали (issueCount == 1).
+		if n := log.callCount(); n != 2 {
+			t.Errorf("вызовов платформы = %d, ожидается 2 (fanout=2)", n)
+		}
+		offsets := map[int64]bool{}
+		for _, e := range events {
+			if e >= 0 {
+				offsets[e] = true
+			}
+		}
+		if !offsets[0] {
+			t.Errorf("поддиапазон с нулевым смещением не вызван: %v", events)
+		}
+		if !offsets[48<<20] {
+			t.Errorf("второй поддиапазон не вызван: %v", events)
+		}
+		if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path, "result=ok", "jobs=0")); n != 1 {
+			t.Errorf("HYDRATE_SUMMARY result=ok jobs=0 записей = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("уже гидратирован", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: size, onDisk: size, fileKey: 4261}
+		s, _ := newExplicitStore(h)
+		log := &hydrateIssueLog{wholeFileHandshake: newWholeFileHandshake(4261, size, true)}
+		s.hydratePlaceholder = func(path string, off, length int64) error {
+			log.recordCall(off)
+			return nil
+		}
+
+		if err := s.HydrateIssued(path, log); err != nil {
+			t.Fatalf("HydrateIssued гидратированного: %v", err)
+		}
+		if n := log.issueCount(); n != 0 {
+			t.Errorf("уведомлений о выдаче = %d, ожидается 0", n)
+		}
+		if n := log.callCount(); n != 0 {
+			t.Errorf("вызовов платформы = %d, ожидается 0", n)
+		}
+		if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path, "jobs=0")); n != 1 {
+			t.Errorf("HYDRATE_SUMMARY jobs=0 записей = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("размер не измерен", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: size, onDisk: 0, fileKey: 4262, sizeErr: errors.New("fake: lstat failed")}
+		s, _ := newExplicitStore(h)
+		log := &hydrateIssueLog{wholeFileHandshake: newWholeFileHandshake(4262, size, true)}
+		s.hydratePlaceholder = func(path string, off, length int64) error {
+			log.recordCall(off)
+			return nil
+		}
+
+		err := s.HydrateIssued(path, log)
+		if err == nil || !strings.Contains(err.Error(), "fake: lstat failed") {
+			t.Fatalf("HydrateIssued = %v, ожидается отказ замера размера", err)
+		}
+		if n := log.issueCount(); n != 0 {
+			t.Errorf("уведомлений о выдаче = %d, ожидается 0", n)
+		}
+		if n := log.callCount(); n != 0 {
+			t.Errorf("вызовов платформы = %d, ожидается 0", n)
+		}
+		if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path, "result=err", "jobs=0")); n != 1 {
+			t.Errorf("HYDRATE_SUMMARY result=err jobs=0 записей = %d, ожидается 1", n)
+		}
+	})
+}
+
+// TestHydrateIssuedWithdrawnSkipsPlatformCall — спека «Отзыв до вызова
+// платформы» (задача 2.25): gate отозван до вызова — хук платформы не
+// вызван, HYDRATE_SUMMARY не записана, HydrateIssued вернул
+// errWholeFileWithdrawn; Hydrate с nil-gate — без изменений (сводка есть).
+func TestHydrateIssuedWithdrawnSkipsPlatformCall(t *testing.T) {
+	const size = int64(96 << 20)
+	const path = `Z:\nonexistent\sync-root\withdrawn.mov`
+	p := New(t.TempDir(), "early-vol", &fakeSyncRootAPI{registered: true}, nil)
+	hook := diagHook(t)
+	h := &hydrateHooks{size: size, onDisk: 0, fileKey: 4263}
+	s, _ := newExplicitStore(h)
+	log := &hydrateIssueLog{wholeFileHandshake: newWholeFileHandshake(4263, size, true)}
+	s.hydratePlaceholder = func(path string, off, length int64) error {
+		log.recordCall(off)
+		return nil
+	}
+
+	// Отзыв до вызова: claim закрывает канал рукопожатия и ставит признак.
+	if log.claim(p) {
+		t.Fatal("claim без выдачи вернул истину, ожидается false")
+	}
+	err := s.HydrateIssued(path, log)
+	if !errors.Is(err, errWholeFileWithdrawn) {
+		t.Fatalf("HydrateIssued = %v, ожидается errWholeFileWithdrawn", err)
+	}
+	if n := log.callCount(); n != 0 {
+		t.Errorf("вызовов платформы при отзыве = %d, ожидается 0", n)
+	}
+	if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path)); n != 0 {
+		t.Errorf("HYDRATE_SUMMARY записана при отзыве: %d записей, ожидается 0", n)
+	}
+
+	// Hydrate с nil-gate — поведение прежнее: веер и сводка на месте.
+	if err := s.Hydrate(path); err != nil {
+		t.Fatalf("Hydrate: %v", err)
+	}
+	if n := log.callCount(); n != 2 {
+		t.Errorf("вызовов платформы у Hydrate = %d, ожидается 2 (fanout=2)", n)
+	}
+	if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path)); n != 1 {
+		t.Errorf("HYDRATE_SUMMARY после Hydrate = %d записей, ожидается 1", n)
+	}
+}
+
+// TestHydrateIssuedSiblingRangesWaitForFirst — спека «Порядок поддиапазонов
+// веера» (задача 2.26): до входа первого поддиапазона (выдачи) ни один
+// другой в вызов не входит, после — входят все; отказ первого до входа —
+// остальные вызова не делают, HydrateIssued вернул ошибку первого.
+func TestHydrateIssuedSiblingRangesWaitForFirst(t *testing.T) {
+	const size = int64(96 << 20)
+	const path = `Z:\nonexistent\sync-root\siblings.mov`
+
+	t.Run("сиблинги ждут входа первого", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: size, onDisk: 0, fileKey: 4264}
+		s, _ := newExplicitStore(h)
+		s.fanout = 4 // поддиапазоны [0,24M),[24M,48M),[48M,72M),[72M,96M)
+		log := &hydrateIssueLog{wholeFileHandshake: newWholeFileHandshake(4264, size, true)}
+		entered := make(chan int64, 8)
+		s.hydratePlaceholder = func(path string, off, length int64) error {
+			log.recordCall(off)
+			entered <- off
+			return nil
+		}
+		allow := make(chan struct{})
+		log.allow = allow
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.HydrateIssued(path, log)
+		}()
+		// Выдача заблокирована — ни один поддиапазон не входит в вызов.
+		waitNoCall(t, entered)
+		close(allow) // выдача первого: resolved закрывается, сиблинги входят
+		waitFor(t, func() bool { return log.callCount() == 4 })
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("HydrateIssued: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("HydrateIssued не завершился за 3 c")
+		}
+		events := log.snapshot()
+		if log.issueCount() != 1 {
+			t.Errorf("уведомлений о выдаче = %d, ожидается 1 (hook только у первого)", log.issueCount())
+		}
+		if len(events) == 0 || events[0] >= 0 {
+			t.Fatalf("первое событие журнала не уведомление: %v", events)
+		}
+		offsets := map[int64]bool{}
+		for _, e := range events[1:] {
+			offsets[e] = true
+		}
+		for _, want := range []int64{0, 24 << 20, 48 << 20, 72 << 20} {
+			if !offsets[want] {
+				t.Errorf("поддиапазон %d не вызван после выдачи: %v", want, events)
+			}
+		}
+		if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path, "ranges=4", "result=ok")); n != 1 {
+			t.Errorf("HYDRATE_SUMMARY ranges=4 result=ok записей = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("отказ первого до входа", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: size, onDisk: 0, fileKey: 4265}
+		s, _ := newExplicitStore(h)
+		s.fanout = 4
+		log := &hydrateIssueLog{wholeFileHandshake: newWholeFileHandshake(4265, size, true)}
+		entered := make(chan int64, 8)
+		s.hydratePlaceholder = func(path string, off, length int64) error {
+			log.recordCall(off)
+			entered <- off
+			return nil
+		}
+		issueErr := errors.New("fake: issue refused")
+		log.allow = make(chan struct{})
+		log.issueErr = issueErr
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.HydrateIssued(path, log)
+		}()
+		// Пока выдача заблокирована — вызовов нет; отказ разрешается —
+		// сиблинги вызова не делают.
+		waitNoCall(t, entered)
+		close(log.allow)
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, issueErr) {
+				t.Fatalf("HydrateIssued = %v, ожидается ошибка первого поддиапазона (%v)", err, issueErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("HydrateIssued не завершился за 3 c")
+		}
+		if n := log.callCount(); n != 0 {
+			t.Errorf("вызовов платформы = %d, ожидается 0 (сиблинги отказали вместе с первым)", n)
+		}
+		if n := log.issueCount(); n != 0 {
+			t.Errorf("уведомлений о выдаче = %d, ожидается 0 (выдача не состоялась)", n)
+		}
+		if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path, "result=err")); n != 1 {
+			t.Errorf("HYDRATE_SUMMARY result=err записей = %d, ожидается 1", n)
 		}
 	})
 }

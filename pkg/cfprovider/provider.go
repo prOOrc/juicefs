@@ -112,8 +112,10 @@ type Provider struct {
 	// Исполнители явной гидратации по требованию «весь файл» (change
 	// fix-cfapi-write-cold-placeholder): очередь задач, реестр задач в работе
 	// (дедуп по FileID), мьютекс реестра. Канал создаётся в New.
-	wholeFileMu       sync.Mutex
-	wholeFileInflight map[uint64]struct{}
+	wholeFileMu sync.Mutex
+	// wholeFileInflight — реестр задач файла в работе: рукопожатие записи
+	// (change fix-cfapi-whole-file-single-read); тип значения — указатель.
+	wholeFileInflight map[uint64]*wholeFileHandshake
 	wholeFileCh       chan wholeFileTask
 	// Отметки «требование прервано» по FileID (change
 	// fix-cfapi-whole-file-resume): под wholeFileMu; nil — отметок нет (до
@@ -197,6 +199,11 @@ type Provider struct {
 	// DefaultFetchFirstByteTimeout, конфиг — WithFetchFirstByteTimeout
 	// (флаг --fetch-first-byte-timeout serve; опции — до Start).
 	fetchFirstByteTimeout time.Duration
+	// wholeFileIssueWait — предел ожидания уведомления о выдаче запроса
+	// гидратации до первого TransferData (change
+	// fix-cfapi-whole-file-single-read); DefaultWholeFileIssueWait в New,
+	// 0 — ранний порядок выключен (тесты порядка линии).
+	wholeFileIssueWait time.Duration
 	// fetchLive — живые fetch-джобы по FileID (change
 	// add-fetch-worker-release-antihang, design.md D9): счётчик под отдельным
 	// мьютексом (не p.mu — горячий путь каждого выполнения); инкремент в
@@ -468,6 +475,7 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 		stopWait:               ingestStopWait,
 		fetchWatchdogTimeout:   DefaultFetchWatchdogTimeout,
 		fetchFirstByteTimeout:  DefaultFetchFirstByteTimeout,
+		wholeFileIssueWait:     DefaultWholeFileIssueWait,
 		fetchLive:              make(map[uint64]int),
 		fetchAggWindows:        DefaultFetchAggWindows,
 		fetchLanesCfg:          defaultFetchLanesConfig(),
