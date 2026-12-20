@@ -425,7 +425,7 @@ change линии).
 `av-stall.txt` с момента запуска). Условия, ожидания и разбор журнала —
 design.md «Stand Gates». Красный-до зафиксирован сеансом v8 (K19–K24).
 
-- [ ] 6.1 **G1 — W5ka** (`gates-wholefile2.ps1 -Only W5ka`): Check 2 PASS
+- [x] 6.1 **G1 — W5ka** (`gates-wholefile2.ps1 -Only W5ka`): Check 2 PASS
       (Flush ≤ 160 с без ошибки, `allocEnd == 256 МиБ`); по журналу движка
       `--verbose` по FileID файла: `FETCH_WHOLE_RESUME … event=cancel-held`
       ≥ 1; `FETCH_AV_STALL` — 0; `[progress] av-stall:` — 0; число строк
@@ -434,20 +434,81 @@ design.md «Stand Gates». Красный-до зафиксирован сеан
       без `cause=filter-cancel`; значения `held=` — записать; каждая
       отвергнутая джоба файла имеет одну строку `FETCH_BACKOFF fileID=<id>:
       rejected outcome neutralized`, среди них есть `(cancel held …)`.
-- [ ] 6.2 **G2 — серия и status**: W5ka ×3–4 эпизода на одном serve, затем
+      Результат (20.12, v9 `1.5.0+20261220.c81c7150`, ручной serve --verbose
+      07:16-07:55, gates/int2c-int2m-w5ka3-071643.log и …-071817.log):
+      SUMMARY PASS=3 FAIL=0 в обоих прогонах, форма S1 (cancelHeld 1 и 3;
+      явные джобы completed, result=ok, armed 0); повторная правка после
+      убийства редактора - Flush 12 418 и 16 454 мс, allocEnd 256 МиБ. Разбор
+      журнала f1check.ps1 (int2m-f1check.out; повторно по полному журналу
+      сеанса - SUMMARY v9F1-full pass=4 fail=0): файлов с удержанием 5, строк
+      cancel-held 12, отвергнутых терминалов 0x8007018e без filter-cancel по
+      этим файлам 9, строк подавления reason=cancel-held 9 (неподавленных 0,
+      подавлений без отвергнутой джобы 0), FETCH_AV_STALL 0, `[progress]
+      av-stall:` 0, FETCH_BACKOFF `rejected outcome neutralized (cancel held
+      ...)` 9 (расхождений 0). По файлам: 136194 held=1 rejected=3
+      suppressed=3; 136196 held=3 rejected=3 suppressed=3; 136198 held=2
+      rejected=1 suppressed=1; 136201 held=3 rejected=1 suppressed=1; 136204
+      held=3 rejected=1 suppressed=1.
+- [x] 6.2 **G2 — серия и status**: W5ka ×3–4 эпизода на одном serve, затем
       `clouddrive status` → `AV stall:   none`.
-- [ ] 6.3 **G3 — s12p6**: PASS 3/0, в том числе clause `status → none`.
-- [ ] 6.4 **G4 — головы W5kaM/W5kaL/W5kaR**: clause `avStall=0` PASS во
+      Результат (20.12, v9 `1.5.0+20261220.c81c7150`, тот же serve): 5
+      эпизодов с удержанием на одном serve (W5ka ×2, W5kaR ×2, W5kaM);
+      `clouddrive status` после эпизодов - «AV stall: none» (f1check со
+      status - SUMMARY v9F1-status pass=5 fail=0); строк `[progress]
+      av-stall:` за весь сеанс 0. Сеанс v9b 08:10-08:29 (тот же бинарник):
+      ещё 3 файла с удержанием (W5kaL ×2, W5kaS), status в конце - «AV stall:
+      none» (SUMMARY v9bF1-status pass=4 fail=0). Файл состояния app-режима
+      av-stall.txt после сеансов: events=0, files=0.
+- [x] 6.3 **G3 — s12p6**: PASS 3/0, в том числе clause `status → none`.
+      Результат (20.12, v9 `1.5.0+20261220.c81c7150`,
+      gates/int2c-int2m-s12p6-072549.log, 07:25:51-07:30:55): SUMMARY PASS=3
+      FAIL=0, в том числе clause «`status` reports AV stall: none» - PASS
+      после пяти эпизодов с удержанием того же serve; подавление пары ровно
+      одно reason=path-gone. На v8 тот же гейт давал FAIL 2/1 по status
+      (ложные события K24).
+- [x] 6.4 **G4 — головы W5kaM/W5kaL/W5kaR**: clause `avStall=0` PASS во
       всех головах.
-- [ ] 6.5 **G5 — tail check** (`tailcheck.ps1` после эпизода): чтение 64
+      Результат (20.12, v9 `1.5.0+20261220.c81c7150`): сеанс 07:16-07:55 -
+      W5kaR ×2 (gates/int2c-int2m-w5kar-071955.log, …-072142.log) и W5kaM
+      (…-w5kam-072343.log): форма S1, cancelHeld 2/3/3, avStall=0,
+      watchdog=0, SUMMARY PASS=4 FAIL=0 каждый. Сеанс v9b 08:10-08:29 - W5kaL
+      (gates/int2c-int2n-w5kal-081050.log): оба эпизода (3 и 15 мин) - форма
+      S1, avStall=0, SUMMARY PASS=2 FAIL=0; W5kaS (…-w5kas-081411.log):
+      SUMMARY PASS=1 FAIL=0. Clause avStall=0 PASS во всех головах.
+- [x] 6.5 **G5 — tail check** (`tailcheck.ps1` после эпизода): чтение 64
       КиБ, mmap, правка внутри отвергнутой части — без ошибки, `FETCH_DATA`
       по файлу 0, как на v8.
-- [ ] 6.6 **G6 — регрессии**: s12 (9 проверок), s11, av — как на v8;
+      Результат (20.12, v9 `1.5.0+20261220.c81c7150`,
+      gates/int2c-int2m-w5kar-071955.log, …-072142.log, …-w5kam-072343.log):
+      tail check PASS 3/0 в каждом из трёх эпизодов с отвергнутым повторным
+      запросом (явная джоба 4 КиБ): чтение 64 КиБ внутри отвергнутой части
+      чужим процессом 353, 303 и 292 мс, md5 = эталон; mmap всего файла ok за
+      356, 352 и 359 мс; правка внутри отвергнутой части - Flush 2, 2 и 1 мс
+      без ошибки, alloc = 256 МиБ; FETCH_DATA по файлу во всех окнах 0. В
+      сеансе v9b (W5kaL ×2, W5kaS) отвергнутых повторных запросов не было -
+      проверка N/A.
+- [x] 6.6 **G6 — регрессии**: s12 (9 проверок), s11, av — как на v8;
       `FETCH_AV_STALL` — только по настоящим парам S12.
-- [ ] 6.7 Результаты гейтов — в этом разделе и в design.md «Stand Gates»;
+      Результат (20.12, v9 `1.5.0+20261220.c81c7150`, тот же serve): s12 -
+      SUMMARY PASS=8 FAIL=0 (gates/int2c-int2m-s12-073056.log; 8 проверок
+      вместо 9: в S12a landing watch завершился до удаления - INFO гейта,
+      ветвь «файл исчез» упражнялась в s12p6; status до и после - «AV stall:
+      none»); av - SUMMARY avstall pass=8 fail=0 (…-av-075103.log; S5 status:
+      none); S11 - PASS=3 FAIL=0 (…-s11-075332.log); pinmix PASS 12/0
+      (…-pinmix-075430.log). FETCH_AV_STALL за весь журнал сеанса - 0 (на v8
+      - 3 ложные), строк reason=cancel-held в окнах S12 - 0 (удержаний там
+      нет).
+- [x] 6.7 Результаты гейтов — в этом разделе и в design.md «Stand Gates»;
       значения `held=` — в design.md Open Questions O1; если встретился
       возраст больше 60 с — сообщить оркестратору до архивации (срок
       `wholeFileCancelHeldTTL` пересматривается).
+      Результат (20.12): результаты гейтов - в «Результат» задач 6.1-6.6 и в
+      design.md «Stand Gates»; значения held= (9 замеров, сеанс 07:16-07:55):
+      1.02s, 3.571s, 5.474s, 6.399s, 6.556s, 6.672s, 9.75s, 9.833s, 10.108s -
+      максимум 10.108 с, возрастов больше 60 с не встретилось (в сеансе v9b
+      подавлений не было - замеров нет); срок `wholeFileCancelHeldTTL`
+      остаётся 2 мин. Полные журналы сеансов и app-smoke - в
+      integration-2-results.md (Temp/jfs-build).
 
 ## Definition of Done
 
@@ -485,10 +546,16 @@ design.md «Stand Gates». Красный-до зафиксирован сеан
       (числа обновлены по итоговому диффу).
 - [x] Задача 5.1 (документация) выполнена.
       Результат (20.12): выполнена.
-- [ ] Стенд-гейты 6.1–6.6 пройдены; результаты — в задаче 6.7 и design.md
+- [x] Стенд-гейты 6.1–6.6 пройдены; результаты — в задаче 6.7 и design.md
       «Stand Gates».
-- [ ] `openspec validate fix-cfapi-avstall-reject-after-hold --strict` — без
+      Результат (20.12): G1-G6 пройдены на v9 (сеансы 07:16-07:55 и
+      08:10-08:29) - задачи 6.1-6.6.
+- [x] `openspec validate fix-cfapi-avstall-reject-after-hold --strict` — без
       предупреждений о длине тел; запускает оркестратор.
+      Результат (20.12): valid; единственное сообщение - INFO о порядке
+      архивации (MODIFIED «Событие пары подтверждается наличием файла»
+      применяется после архивации fix-cfapi-av-scan-stall), предупреждений о
+      длине тел нет.
 
 ## Workflow follow-up
 
