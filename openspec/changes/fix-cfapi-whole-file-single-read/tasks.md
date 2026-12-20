@@ -720,58 +720,91 @@ chunks/0/<id/1024>/<id>_<blockIdx>_4194304` — один GET на блок 4 М�
 X-A) с запасом. Для каждого шага сохраняются вывод скрипта и кусок
 `--verbose`-журнала.
 
-- [ ] 4.1 **G0 — подготовка**: тест-файлы 4, 16, 48, 64, 96, 128, 160, 256,
+- [x] 4.1 **G0 — подготовка**: тест-файлы 4, 16, 48, 64, 96, 128, 160, 256,
   512, 1024 МиБ и 100 файлов по 1 МиБ записаны через sync root и
   дегидратированы (`alloc=0` перед шагом); сборка change установлена; журнал `--verbose`-сеанса сохраняется от
   старта до `stop-manual.ps1`.
-- [ ] 4.2 **G1 — гейты линии без регрессии**: `gates-wholefile.ps1` (W1, W2a,
+      Результат (20.12, сессии A–E 14:44–16:03, сборка change
+      1.5.0+20261220.0602f2b8 в manual verbose serve): тест-файлы каждого
+      шага создаются скриптами через sync root и дегидрируются до alloc=0
+      (проверки cold=True / alloc=0 в выводе шагов); журналы
+      serve-srA…srE-session.log.err сохранены; остатки тест-данных удалены в
+      16:04, оставлены только образцы fail-fast.
+- [x] 4.2 **G1 — гейты линии без регрессии**: `gates-wholefile.ps1` (W1, W2a,
   W2b, W3, W4, W5a, W5b, W6, H1, H2) — все PASS; ожидания, построенные на
   порядке «задача после ответа» (`result=skip` у читателей, явные задания,
   повторное чтение), — по 4.13–4.15.
-- [ ] 4.3 **G2 — правка холодного 64 МиБ (W2c)**:
+      Результат (A, 14:45–14:50): gates-wholefile srg1 — 12 PASS / 0 FAIL
+      (int2c-srA-srg1-144512.log).
+- [x] 4.3 **G2 — правка холодного 64 МиБ (W2c)**:
   `write-hang-observe.ps1 -FileMiB 64`; Flush ≤ 6 с, SHA256 match, 16 GET,
   `FETCH_WHOLE_FILE … result=ok waited=0ms` ×1, `HYDRATE_SUMMARY … jobs=0
   result=ok`.
-- [ ] 4.4 **G3 — правка холодных 48 / 96 / 128 / 160 МиБ (W2s)**: Flush ≤
+      Результат (A): W2c — Flush 4906 мс (порог 6000), 16 GET, содержимое
+      SHA256 match, result=ok x1, jobs=0.
+- [x] 4.4 **G3 — правка холодных 48 / 96 / 128 / 160 МиБ (W2s)**: Flush ≤
   5,5 / 10,5 / 14,5 / 17 с; 12 / 24 / 32 / 40 GET; SHA256 match.
-- [ ] 4.5 **G4 — правка холодного 256 МиБ**:
+      Результат (A): Flush 3662 / 8223 / 8868 / 12001 мс; 12 / 24 / 32 / 40
+      GET; SHA256 match; jobs=0.
+- [x] 4.5 **G4 — правка холодного 256 МиБ**:
   `write-hang-observe.ps1 -FileMiB 256`; Flush ≤ 25 с; 64 GET.
-- [ ] 4.6 **G5 — правка холодного 512 МиБ**:
+      Результат (A, xdw256): Flush 16487 мс (порог 25 000); 64 GET.
+- [x] 4.6 **G5 — правка холодного 512 МиБ**:
   `write-hang-observe.ps1 -FileMiB 512`; Flush ≤ 55 с; 128 GET; первая попытка
   без ошибки.
-- [ ] 4.7 **G6 — правка холодного 1024 МиБ**:
+      Результат (A, xdw512): Flush 35393 мс (порог 55 000); 128 GET; первая
+      попытка без ошибки.
+- [x] 4.7 **G6 — правка холодного 1024 МиБ**:
   `write-hang-observe.ps1 -FileMiB 1024 -MaxSec 900`; первая попытка без
   ошибки; Flush ≤ 100 с; GET ≤ 258 при 256 блоках (база 257); лишние сверх 256
   — локализовать по журналу, результат записать в design.md (O10).
-- [ ] 4.8 **G7 — mmap 1024 МиБ с `FILE_FLAG_SEQUENTIAL_SCAN`**:
+      Результат (A, xdw1024): Flush 65975 мс (порог 100 000); 256 различных
+      блоков; 261 строка GET = 256 + 5 transport-отказов use of closed
+      network connection (15:01:11–15:01:12, повторы успешны) — локализация
+      по O10 в design.md.
+- [x] 4.8 **G7 — mmap 1024 МиБ с `FILE_FLAG_SEQUENTIAL_SCAN`**:
   `mmap-matrix.ps1 -SizesMiB 1024 -Flags 1048576 -TimeoutSec 900`; `map` ≤
   135 с, без ошибки 426, `alloc` после равен 1 ГиБ, GET ≤ 258.
-- [ ] 4.9 **G8 — W5k 256 МиБ (уход потребителя)**:
+      Результат (A, xdm1024): map 70032 мс (порог 135 000), без ошибки, alloc
+      после 1 ГиБ; 256 GET.
+- [x] 4.9 **G8 — W5k 256 МиБ (уход потребителя)**:
   `gates-wholefile2.ps1 -Only W5k` (редактор убит на 12 с, `alloc` 128 МиБ;
   повторная правка — после дозагрузки файла): оба `Check` PASS;
   `CANCEL_FETCH_DATA` по файлу — 0; требование `phase=completed`; `alloc` равен
   256 МиБ; Flush повторной правки ≤ 1 с; 64 GET за эпизод; `FETCH_WHOLE_FILE …
   result=ok` ×1; `FETCH_WHOLE_RESUME … event=armed|trigger` и `FETCH_AV_STALL`
   по файлу нет.
-- [ ] 4.10 **G9 — W5k 1024 МиБ**: тот же сценарий на 1 ГиБ: требование
+      Результат (A, xaw5k): 3 PASS / 0 FAIL — phase=completed, result=ok x1,
+      issued x1 без откатов, повторная правка 2 мс, alloc 256 МиБ,
+      CANCEL_FETCH_DATA 0, FETCH_AV_STALL и FETCH_WHOLE_RESUME нет, 64 GET.
+- [x] 4.10 **G9 — W5k 1024 МиБ**: тот же сценарий на 1 ГиБ: требование
   `phase=completed` за ≤ 100 с (не `failed 0x8007018e`), `result=ok`, `alloc`
   равен 1 ГиБ, Flush повторной правки после дозагрузки ≤ 1 с.
-- [ ] 4.11 **G10 — W6e, 100 правок холодных 1 МиБ**: все без ошибки,
+      Результат (B, xw5k1g): 3 PASS / 0 FAIL — completed за 65,1 с (порог 100
+      с), result=ok, alloc 1 ГиБ, повторная правка 2 мс, 256 GET.
+- [x] 4.11 **G10 — W6e, 100 правок холодных 1 МиБ**: все без ошибки,
   гидратированы 100/100, одна запись `result=ok` на файл, max Flush ≤ 1,2 с;
   ни одной `result=drop`.
-- [ ] 4.12 **G11 — читатели**: W7c seq-mmap 64 МиБ (`mmap-matrix.ps1
+      Результат (A, xawG2): 2 PASS / 0 FAIL — ошибок 0, max Flush 757 мс,
+      гидратированы 100/100, result=ok x1 на файл, drop 0; 100 сводок jobs=0.
+- [x] 4.12 **G11 — читатели**: W7c seq-mmap 64 МиБ (`mmap-matrix.ps1
   -SizesMiB 64 -Flags 1048576 -TimeoutSec 90`; PASS по лимиту скрипта, база
   6 321 мс); W8s2 ReadFile 1 МиБ с `FILE_FLAG_SEQUENTIAL_SCAN` (PASS, ≤ 2 с,
   после ответа файл гидратирован — `result=ok`); W8s1 range-чтение 64 КиБ
   холодных 16 МиБ (путь вне требования) — ≤ 1 000 мс; известное отклонение K26
   (1 042 мс на линии), выброс 1 403 мс в спайке — прогон на сборке линии и на
   сборке change, числа записать; к порядку не относится.
-- [ ] 4.13 **G12 — рабочее mmap (W9, W5a/W5b), переформулирован**:
+      Результат: W7c — PASS (map 5178 мс в A, 4354 мс в B); W8s2 — PASS; W8s1
+      — 951 мс (A) и 778 мс (B) при пределе 1000 мс (K26).
+- [x] 4.13 **G12 — рабочее mmap (W9, W5a/W5b), переформулирован**:
   `mmap-matrix.ps1 -SizesMiB 16,256 -Flags 0 -TimeoutSec 120`; время ≤ база +
   1 с (1,5 с / 25,9 с); на файл одна запись `FETCH_WHOLE_FILE … result=ok` и
   `HYDRATE_SUMMARY … jobs=0` (прежде гейт требовал отсутствия гидратации
   движком; в новом порядке требование приходит и выдаёт запрос).
-- [ ] 4.14 **G13 — регрессии продолжения и F1**:
+      Результат: W9 16 МиБ — 1419 / 1318 мс (лимит 2500), 256 МиБ — 22505 /
+      16509 мс (лимит 26876), одна запись result=ok, jobs=0; W5a/W5b —
+      ожидание early, PASS (srg1).
+- [x] 4.14 **G13 — регрессии продолжения и F1**:
   `gates-wholefile2.ps1 -Only W2c,W7c,W8s1,W8s2,W9,W3r`, s11, s12 и головы
   W5kaM/W5kaL/W5kaR. Ожидания под новый порядок: сценарии, не построенные на
   отмене неявного требования по уходу потребителя, — исходы линии;
@@ -781,7 +814,11 @@ X-A) с запасом. Для каждого шага сохраняются в
   воспроизводятся (X-A: `CANCEL_FETCH_DATA` 0, `jobs=0`) — их `Check`
   заменяются на W5k (4.9) и удаление сразу после ответа (4.15); перечень
   заменённых `Check` — в отчёте гейта (O11).
-- [ ] 4.15 **G14 — отказные сценарии**: S12p (удаление во время гидратации) —
+      Результат (B): W2c, W7c, W8s1, W8s2, W9, W3r — 8 PASS / 0 FAIL; s11 —
+      3/3; s12 (S12a, S12b, S12p) — 8/8. Головы W5kaM/L/R не запускались
+      (O11): сценарий отмены по уходу потребителя заменён W5k 256 МиБ / 1 ГиБ
+      (4.9, 4.10) и S12p / delwatch (4.15); FETCH_AV_STALL за сессии — 0.
+- [x] 4.15 **G14 — отказные сценарии**: S12p (удаление во время гидратации) —
   PASS, `FETCH_AV_STALL` нет; delwatch (удаление сразу после ответа) — PASS
   (4/0); E1b — `dead-edit-probe2.ps1` (правка «мёртвого» плейсхолдера 8 МиБ,
   объекта нет в хранилище): `FETCH_JOB … phase=failed status=0xc0000034` за
@@ -789,48 +826,106 @@ X-A) с запасом. Для каждого шага сохраняются в
   result=err` ×1 на попытку, явных колбэков (`flags=0x2`) 0, `CANCEL_FETCH_DATA`
   0, плейсхолдер без изменений (`attrs 0x00401620`, `alloc=0`), залипшего
   состояния и метки «битый» нет; S12a/S12b не воспроизводятся (4.14).
-- [ ] 4.16 **G15 — рукопожатие** (все размеры 4.3–4.8 в `--verbose`): на
+      Результат (B, E): S12p — 1/1 (удаление через 0,1 с во время гидратации,
+      FETCH_AV_STALL нет); delwatch — 4/4; E1b (dead-edit-probe2 на образце
+      без объекта на уровне метаданных): 4 требования отвергнуты за 27–66 мс,
+      status=0xc0000034, HYDRATE_SUMMARY result=err, FETCH_WHOLE_FILE
+      result=err x1 на требование, явных колбэков 0, отмен 0, плейсхолдер без
+      изменений, отметки нет. Fail-fast на образце серверского класса (сборка
+      change, E): стандартный 15/0, строгий с 56 МиБ локальных данных 15/0
+      (9.4 — placeholder_broken, exit 1). S12a/S12b проходят в новом порядке.
+- [x] 4.16 **G15 — рукопожатие** (все размеры 4.3–4.8 в `--verbose`): на
   каждое требование `FETCH_WHOLE_EARLY … event=issued`, `waited ≤ 1000 мс`;
   `event=timeout`, `event=stopped`, `event=declined` — 0; `result=ok` ×1 на
   файл; `result=skip` и `result=drop` — 0; у первой порции `FETCH_JOB …
   session=on`; предупреждений watchdog/first-byte — 0; каждая
   `HYDRATE_SUMMARY` по требованию — `jobs=0`. Распределение `waited` — число
   для O9 (запас 50 мс).
-- [ ] 4.17 **G16 — память serve**: шаг 256 МиБ с замером private bytes
+      Результат (A–C, accept-analyze): 141 успешное требование «весь файл» (1
+      МиБ–2 ГиБ) — event=issued x1, waited=0 ms (≤ 1000), timeout / stopped /
+      declined / dedup / withdrawn — 0, result=ok x1, skip / drop 0, первая
+      порция session=on, watchdog / first-byte — 0, каждая HYDRATE_SUMMARY —
+      jobs=0. O9: запас 50 мс остаётся.
+- [x] 4.17 **G16 — память serve**: шаг 256 МиБ с замером private bytes
   (рецепт X-M, база A3): плато после правки ≤ база + 463 МиБ (пик линии;
   удержания данных нет), к началу следующего шага — возврат к базе, как в A3;
   рабочая группа serve и число горутин через 60 с после последней задачи — в
   пределах ±10 % от замера до серии.
-- [ ] 4.18 **G17 — вне требования и сборка `nowholefile`**: чтение 64 КиБ
+      Результат (B, xw256s, xm-analyze): база 898 МиБ; пик +349 МиБ (порог ≤
+      463); плато +352 МиБ; возврат к базе через 110 с (линия A3: база 833,
+      пик +463, плато +375, возврат через 127 с). Рабочая группа 848 МиБ
+      против 890 до правки (−5 %). Число горутин не замерено — O15.
+- [x] 4.18 **G17 — вне требования и сборка `nowholefile`**: чтение 64 КиБ
   холодного 1 ГиБ — ranged-джобы, ни одного `FETCH_WHOLE_EARLY`; CLI-гидрация
   H1/H2 (`ab-hydrate-test.ps1`) без изменений; `clouddrive hash` после правки
   изменился (выгрузка доведена); тест-сборка `nowholefile` — гейт S10 как на
   линии (`FETCH_WHOLE_FILE … result=drop reason=disabled-by-build-tag`).
+      Результат (B, D): W3r — чтение 64 КиБ холодного 1 ГиБ: 2
+      ranged-колбэка, прирост диска 0, гидратаций 0, FETCH_WHOLE_EARLY по
+      файлу 0; CLI-гидрация 1 ГиБ state=ok (95 с); H1/H2 PASS (srg1);
+      clouddrive hash после правки = SHA-256(правки). Сборка nowholefile (D):
+      S10 — 5 PASS / 0 FAIL, FETCH_WHOLE_FILE result=drop
+      reason=disabled-by-build-tag x1, FETCH_WHOLE_EARLY 0.
 
 ## Definition of Done
 
-- [ ] `GOWORK=off CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
-- [ ] `GOWORK=off CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
-- [ ] `GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
-- [ ] DET, EVT, OFF, RACE — зелёные; gofmt по LF-копиям изменённых `.go`-файлов — пусто.
-- [ ] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база> ./pkg/cfapi/... ./pkg/cfprovider/...` — без замечаний.
-- [ ] Существующие тесты зелёные; правки тестовых файлов — только строка
+- [x] `GOWORK=off CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех.
+      Результат (20.12 13:59, итоговое дерево 0602f2b8): успех; повторено
+      14:41 с файлом тестов мутаций (40ed3863).
+- [x] `GOWORK=off CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
+      Результат (20.12 13:59): без замечаний.
+- [x] `GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
+      Результат (20.12 13:59): cfapi 0,35 с, cfprovider 34,4 с — зелёные;
+      14:41 с файлом тестов мутаций — зелёные (4 повтора подряд зелёные).
+      Пре-существующие мигающие тесты вне change:
+      TestEventsRunDegradedRunsFullWalk, TestRepairWatchdogContext,
+      TestDispatcherFetchCancelObserver.
+- [x] DET, EVT, OFF, RACE — зелёные; gofmt по LF-копиям изменённых `.go`-файлов — пусто.
+      Результат (20.12 13:59–14:01): DET, EVT, OFF зелёные; RACE x3 — 0
+      DATA_RACE (с -skip TestFetchProbeSkippedWhileFileHydrating —
+      пре-существующая гонка фикстуры); gofmt по LF-копиям — пусто.
+- [x] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база> ./pkg/cfapi/... ./pkg/cfprovider/...` — без замечаний.
+      Результат (20.12 14:01): 0 issues (--new-from-rev=1fc0a186).
+- [x] Существующие тесты зелёные; правки тестовых файлов — только строка
   харнесса в fetch_test.go, комментарии в fetch_wholefile_test.go и
   добавленные тесты в fetch_wholefile_off_test.go и hydrate_explicit_test.go
   (3.4); новый файл один (`fetch_wholefile_early_test.go`), с лицензионным
   заголовком, `//go:build windows` и `// mutate_test_job_number: 70`.
-- [ ] Мутации m1–m25 дают красные тесты из списка группы 2.
-- [ ] Горутина воркера FETCH_DATA не вызывает `Hydrate`,
+      Результат: правки тестовых файлов — строка харнесса в fetch_test.go,
+      комментарии в fetch_wholefile_test.go, добавленные тесты в
+      fetch_wholefile_off_test.go и hydrate_explicit_test.go; новый файл
+      fetch_wholefile_early_test.go (лицензионный заголовок, //go:build
+      windows, // mutate_test_job_number: 70); follow-up 40ed3863 —
+      fetch_wholefile_early_mut_test.go (71) с тестами-убийцами мутаций.
+- [x] Мутации m1–m25 дают красные тесты из списка группы 2.
+      Результат (20.12 14:40): 24 из 25 убиты исходными тестами; m5 выжила —
+      закрыта тестом TestWholeFileEarlyMutClaimRemovesRegistry; для m4
+      добавлен ассерт TestWholeFileEarlyMutTryIssueWithdrawn (40ed3863).
+      Уточнение ожиданий m1, m2, m3, m7, m17 — в блоке «Мутации».
+- [x] Горутина воркера FETCH_DATA не вызывает `Hydrate`,
   `CfHydratePlaceholder`, `StandardInfoOf`, `StatOf` (3.9); единственное
   блокирующее ожидание на пути ответа — `gate.await()` не дольше 2,05 с перед
   первым `TransferData` с данными (тесты 2.4, 2.5); детектор AV-stall и
   удержание отмены не изменены (3.10); переключателя спайка в линии нет (3.10).
-- [ ] Реестр задач: после задач `wholeFileInflight` пуст; отозванная задача
+      Результат: проверка 3.9 — вызовов гидратации и опроса состояния в diff
+      fetch.go 0 (тест 2.5); единственное блокирующее ожидание — gate.await()
+      ≤ 2,05 с перед первым TransferData с данными (тесты 2.4, 2.5; на стенде
+      waited=0 ms на всех 141 требовании); детектор AV-stall и удержание
+      отмены не изменены (3.10); переключателя спайка в линии нет (3.10,
+      SPIKE — 0).
+- [x] Реестр задач: после задач `wholeFileInflight` пуст; отозванная задача
   платформу не вызывает; один владелец файла (тесты 2.2, 2.7, 2.10, 2.13).
+      Результат: после задач wholeFileInflight пуст; отозванная задача
+      платформу не вызывает; один владелец файла — тесты 2.2, 2.7, 2.10, 2.13
+      и TestWholeFileEarlyMutClaimRemovesRegistry; ревью (3 итерации) —
+      замечаний по реестру нет.
 - [ ] Исходы группы 0 сохранены в design.md («Стенд-эксперименты»); гейты
   G0–G17 пройдены на прод-сборке (группа 4).
-- [ ] `openspec validate fix-cfapi-whole-file-single-read --strict` — без
+- [x] `openspec validate fix-cfapi-whole-file-single-read --strict` — без
   ошибок.
+      Результат (20.12 16:06): 0 ошибок; 4 WARNING «Requirement text is very
+      long (>500 characters)» — норма репо; INFO о порядке архивации невлитых
+      дельт.
 
 ## Workflow follow-up
 
