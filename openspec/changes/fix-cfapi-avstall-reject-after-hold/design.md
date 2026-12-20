@@ -150,7 +150,7 @@ design.md change `fix-cfapi-whole-file-resume`, I3.9 (K19–K24).
 |---|---|---|---|
 | pkg/cfprovider/fetch_wholefile.go | `wholeFileCancelHeldTTL` (= `fetchConsumerGoneTTL`) | `[НОВЫЙ]` | Срок отметки — 2 минуты с последнего удержания (D2) |
 | pkg/cfprovider/fetch_wholefile.go | `noteWholeFileCancelHeld`, `wholeFileCancelHeldLive` | `[НОВЫЙ]` | Постановка/продление отметки; чтение со сроком и ленивым удалением (D1, D2) |
-| pkg/cfprovider/fetch_wholefile.go | `enqueueWholeFileTask` (:322-324) | изменён (одна строка) | Новая задача «весь файл» того FileID снимает отметку (D2) |
+| pkg/cfprovider/fetch_wholefile.go | `enqueueWholeFileTask` (:322-324) | изменён (одна строка) | Новая задача «весь файл» того FileID снимает отметку при успешной постановке — в ветви успешного `select`, в той же критической секции, что и регистрация `wholeFileInflight`; отказ постановки (дедуп, queue-full) отметку не трогает (D2, ревью P2) |
 | pkg/cfprovider/provider.go | поле `wholeFileCancelHeld map[uint64]time.Time` | `[НОВЫЙ]` | Карта отметок под `wholeFileMu`; nil — отметок нет; создаётся лениво |
 | pkg/cfprovider/provider.go | `Stop` (:925-926) | изменён (одна строка) | `p.wholeFileCancelHeld = nil` в секции `wholeFileMu` |
 | pkg/cfprovider/fetch.go | `readFetchPortioned`, ветвь удержания (:1386-1390) | изменён (один вызов) | `p.noteWholeFileCancelHeld(job.FileID)` при каждом применении удержания (D1) |
@@ -278,14 +278,26 @@ func (p *Provider) wholeFileCancelHeldLive(fileID uint64) (time.Duration, bool) 
 	return 0, false
 }
 
-// fetch_wholefile.go, enqueueWholeFileTask — после проверки wholeFileInflight (:322-324)
-	if _, busy := p.wholeFileInflight[job.FileID]; busy {
+// fetch_wholefile.go, enqueueWholeFileTask — ветвь успешного select (:330-341)
+	select {
+	case p.wholeFileCh <- task:
+		if p.wholeFileInflight == nil {
+			p.wholeFileInflight = make(map[uint64]struct{})
+		}
+		p.wholeFileInflight[job.FileID] = struct{}{}
+		// Новое требование платформы «весь файл» (change
+		// fix-cfapi-avstall-reject-after-hold, design.md D2): прежний эпизод
+		// удержания закрыт — его отметка снята, в той же критической секции,
+		// что и регистрация wholeFileInflight. Снятие — только при УСПЕШНОЙ
+		// постановке: отказ (задача файла в работе выше, очередь полна)
+		// эпизод не закрывает, отметка остаётся до срока или следующей
+		// постановки. delete по nil-карте — no-op.
+		delete(p.wholeFileCancelHeld, job.FileID)
+		return true
+	default:
+		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, path, job.FileSize, "queue-full"))
 		return false
 	}
-	// Новое требование платформы «весь файл» (change
-	// fix-cfapi-avstall-reject-after-hold, design.md D2): прежний эпизод
-	// удержания закрыт — его отметка снята. delete по nil-карте — no-op.
-	delete(p.wholeFileCancelHeld, job.FileID)
 ```
 
 ```go
@@ -536,7 +548,8 @@ change — иначе MODIFIED адресует требование, котор
 | `TestFetchWholeFileStopClearsCancelHeldMarks` (fetch_wholefile_test.go) | «Остановка serve» | По образцу `TestFetchWholeFileStopClearsResumeMarks` (:2662-2688): отметка → `Stop` → `p.wholeFileCancelHeld == nil` | красный → зелёный |
 | `TestFetchWholeFileCancelHeldRejectIsNotEvent` (fetch_wholefile_test.go) | «Отметка ставится удержанием», «Повторный запрос после удержанной отмены», «Повторный запрос не строит паузу», «Срок отметки», «Подавление по отметке вне пути ответа» | Сквозной путь. `requireWholeFileHydration`; `p.clock = fc`; `p.WithFetchLanes(true, "")`, `lanes := p.newFetchLanesIfEnabled()`, `p.fetchLanesPtr.Store(lanes)`; `wholeFileStoreSet(store, path, size)` (24 МиБ — файл посажен, форма S1); `p.store = &avRejectStore{fakeStore: store, rejects: map[int64]uint32{65536: hresultCancelResponseRejected}}`; `scheduleWholeFileHydration(wholeFileJob(115, size, path))` → true; `p.noteAVScan(landMono(115, size, path))`; `cancelHoldJob(… 115 …, time.Now().Add(-3s), true)`; `handleFetchData` → `wholeFileCancelHeldLive(115)` true. Повторный запрос: `fetchJob(115, 65536, 4096)`, `FileSize = size`, `Path = path`, `QueuedAt = time.Now()`; `handleFetchData` → Warn `FETCH_JOB … phase=completed … hresult=0x8007018e` ×1 (отвергнут), `avScanSnapshotForTest()` 0/0, Warn `FETCH_AV_STALL` 0, Debug `… fileID=115 reason=cancel-held timeout_off=65536 timeout_len=4096 held=0s` ×1, `backoffOf(lanes, 115)` записи нет, Debug `FETCH_BACKOFF fileID=115: rejected outcome neutralized (cancel held 0s ago)` ×1, `landHold(115)` seen и land истинны, счётчики `StatOf` (`store.statOfCalls`) и `Hydrate` (`store.hydrateCalls()`) за `handleFetchData` повторного запроса не выросли (как в `TestFetchWholeFileResumeTriggeredByRangedAnswer`); в конце — дождаться финальных записей FETCH-пробы обеих джоб (`waitFor` по `fetch-phase=probe-ok|probe-fail|probe-skip`, как `TestFetchRejectedTerminalNeutralizedAfterConsumerGone` :1161-1167). Контроль «отметка истекла»: перед повторным запросом `fc.advance(wholeFileCancelHeldTTL)` → `landPairHold` true, `landTickDone` → events 1, Warn ×1, запись паузы `attempts == 1`, строк `cancel-held` и `cancel held` 0 | красный (отметки нет: событие тиком и запись паузы) → зелёный; контроль — зелёный до и после |
 | `TestFetchWholeFileCancelHeldMarkNotSetByBuildTag` (fetch_wholefile_off_test.go, тег `nowholefile`) | «Сборка без гидратации требования» | По образцу `TestFetchWholeFileCancelNotHeldByBuildTag`: отменённая явная джоба без задачи → ответ `StatusCloudFileRequestCanceled`, `wholeFileCancelHeldLive` false, `event=cancel-held` и `reason=cancel-held` ×0 | зелёный до и после (якорь) |
-| `TestFetchRejectedTerminalNeutralizedAfterHeldCancel` (fetch_lanes_antihang_test.go) | «Повторный запрос не строит паузу», «Отметка действует сверх отметки «потребитель ушёл»», «Нейтральный исход не меняет существующую серию», «Срок отметки», «Legacy FIFO» | По образцу `TestFetchRejectedTerminalNeutralizedAfterConsumerGone` (:1102). `p.clock = fc`; полосы включены и опубликованы; `avRejectStore` на смещении 65536. (а) `p.noteWholeFileCancelHeld(113)`; задание с `QueuedAt = now − 1с` (позже любой отметки «потребитель ушёл») → отвергнутый терминал: `backoffOf` записи нет, Debug `FETCH_BACKOFF fileID=113: rejected outcome neutralized (cancel held 0s ago)` ×1, `consumer gone mark set` ×0. (б) сама удержанная джоба: `QueuedAt = now − 4с`, затем отметка → нейтрален, записи нет. (в) существующая серия: `lanes.noteOutcome(113, fetchOutcomeAbandoned)` ×2 → attempts 2, `until` U; отвергнутый терминал при живой отметке → attempts 2, `until` U (без изменений); `completed`-терминал (смещение вне `rejects`) при живой отметке → запись удалена (действующее «успех снимает паузу»). (г) срок истёк: `fc.advance(wholeFileCancelHeldTTL)` → отвергнутый терминал → attempts 1, пауза 2 с, строки `cancel held` 0. (д) legacy FIFO (`fetchLanesPtr` nil): отвергнутый терминал при живой отметке → записей `FETCH_BACKOFF` 0 | (а), (б) красный (запись паузы появляется) → зелёный; (в), (г), (д) — зелёные до и после (якоря; (г) убивает m4) |
+| `TestFetchRejectedTerminalNeutralizedAfterHeldCancel` (fetch_lanes_antihang_test.go) | «Повторный запрос не строит паузу», «Отметка действует сверх отметки «потребитель ушёл»», «Нейтральный исход не меняет существующую серию», «Срок отметки», «Legacy FIFO» | По образцу `TestFetchRejectedTerminalNeutralizedAfterConsumerGone` (:1102). `p.clock = fc`; полосы включены и опубликованы; `avRejectStore` на смещении 65536. (а) `p.noteWholeFileCancelHeld(113)`; задание с `QueuedAt = now − 1с` (позже любой отметки «потребитель ушёл») → отвергнутый терминал: `backoffOf` записи нет, Debug `FETCH_BACKOFF fileID=113: rejected outcome neutralized (cancel held 0s ago)` ×1, `consumer gone mark set` ×0. (б) сама удержанная джоба: `QueuedAt = now − 4с`, затем отметка → нейтрален, записи нет. (в) существующая серия: `lanes.noteOutcome(113, fetchOutcomeAbandoned)` ×2 → attempts 2, `until` U; отвергнутый терминал при живой отметке → attempts 2, `until` U (без изменений); `completed`-терминал (смещение вне `rejects`) при живой отметке → запись удалена (действующее «успех снимает паузу»). (г) срок истёк: `fc.advance(wholeFileCancelHeldTTL)` → отвергнутый терминал → attempts 1, пауза 2 с, строки `cancel held` 0. (д) legacy FIFO (`fetchLanesPtr` nil): отвергнутый терминал при живой отметке → записей `FETCH_BACKOFF` 0. (е, ревью P3-2) задание с нулевым `QueuedAt` при живой отметке → нейтрален, Debug `cancel held` ×1. (ж, ревью P3-5) реальная отметка «потребитель ушёл» наблюдателем + живая отметка удержания → отвергнутый терминал: ровно одна Debug `cancel held`, `neutralized (consumer gone` 0, `consumer gone mark set` ×1 (только наблюдатель), серия не начата. (з, ревью P3-3) Abandoned-исход при живой отметке (прямой вызов `noteFetchOutcome` с abandon-run и cancel-терминалом) → серия растёт attempts 2, записей нейтрализации 0 | (а), (б) красный (запись паузы появляется) → зелёный; (в), (г), (д) — зелёные до и после (якоря; (г) убивает m4); (е) убивает m17, (ж) убивает m19, (з) убивает m18 |
+| `TestFetchWholeFileQueueFullKeepsCancelHeldMark` (fetch_wholefile_test.go) [ревью P2] | «Новая задача снимает отметку» (WHEN «поставлена») | `wholeFileQueueCap` задач разных файлов в очереди (воркеров нет); отметка 117; `scheduleWholeFileHydration(117)` → false, `result=drop reason=queue-full` ×1, `Live(117)` true; `wholeFileDrain` (слот свободен) → постановка true, `Live(117)` false | красный при m16 (delete до `select`) → зелёный |
 | `TestFetchBackoffRecordTexts` (fetch_lanes_antihang_test.go, дополнен) | «Диагностика» | Третья золотая строка: `fetchBackoffHeldNeutralizedText(117795, 1500*time.Millisecond)` = `FETCH_BACKOFF fileID=117795: rejected outcome neutralized (cancel held 1.5s ago)`; две прежние проверки без изменений | только после скелета 1.3 |
 
 **Мутации** (нумерация локальная для этого change; каждая откатывается после
@@ -576,7 +589,18 @@ change — иначе MODIFIED адресует требование, котор
 - m14 — добавлен лишний дискриминатор `job.QueuedAt` после отметки: красный
   `TestFetchRejectedTerminalNeutralizedAfterHeldCancel` (б);
 - m15 — подавление перенесено ниже ветви «снимок без пути» (событие сразу):
-  красный `TestAVScanPairRejectedAfterHeldCancel` (з).
+  красный `TestAVScanPairRejectedAfterHeldCancel` (з);
+- m16 — снятие отметки в `enqueueWholeFileTask` до `select` (и при отказе
+  queue-full тоже, ревью P2): красный
+  `TestFetchWholeFileQueueFullKeepsCancelHeldMark`;
+- m17 — нейтрализация только при ненулевом `QueuedAt` (ревью P3-2): красный
+  `TestFetchRejectedTerminalNeutralizedAfterHeldCancel` («задание без момента
+  постановки — нейтрален»);
+- m18 — нейтрализуется и Abandoned (`out != fetchOutcomeOK`, ревью P3-3):
+  красный тот же тест («исход Abandoned при живой отметке — серия растёт»);
+- m19 — обход раннего возврата в `noteFetchOutcome` (нейтрализация и
+  `noteOutcome`, ревью P3-5): красный тот же тест («обе отметки живы — одна
+  строка cancel held»; соседние подтесты тоже — по второй записи/серии).
 
 ## Stand Gates (Windows 26300)
 

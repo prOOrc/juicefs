@@ -42,7 +42,7 @@ change линии).
 
 ## 1. Скелет (design.md «Эскизы кода», решения D1, D2, D6)
 
-- [ ] 1.1 `pkg/cfprovider/fetch_wholefile.go` — в блок `const` (:44-84, рядом
+- [x] 1.1 `pkg/cfprovider/fetch_wholefile.go` — в блок `const` (:44-84, рядом
       с `wholeFileResumeRangesMax`) константа `wholeFileCancelHeldTTL =
       fetchConsumerGoneTTL` `[НОВЫЙ]` с комментарием; методы
       `noteWholeFileCancelHeld(fileID uint64)` и
@@ -55,20 +55,26 @@ change линии).
       `wholeFileCancelHeld map[uint64]time.Time` `[НОВЫЙ]` с комментарием
       рядом с `wholeFileInterrupted` (:118-121). Методы пока ниоткуда не
       вызываются. Проверка: BUILD, VET.
-- [ ] 1.2 `pkg/cfprovider/avstall.go` — чистая функция
+      Результат (20.12): реализовано (коммит bce9a924) - BUILD, VET зелёные;
+      DET 2.3/2.5 после встраивания.
+- [x] 1.2 `pkg/cfprovider/avstall.go` — чистая функция
       `avScanPairHeldSuppressedText(fileID uint64, off, leng int64, heldFor time.Duration) string`
       `[НОВЫЙ]` с комментарием — рядом с `avScanStallText` (:1119-1128),
       дословно по эскизу design.md: формат
       `av-stall: request timeout pair, event suppressed fileID=%d reason=cancel-held timeout_off=%d timeout_len=%d held=%s`,
       возраст — `heldFor.Truncate(time.Millisecond)`. Проверка: BUILD, VET;
       DET — `TestAVScanPairHeldSuppressedText` зелёный после 2.1.
-- [ ] 1.3 `pkg/cfprovider/fetch_lanes.go` — чистая функция
+      Результат (20.12): реализовано (коммит bce9a924) - BUILD, VET зелёные;
+      DET `TestAVScanPairHeldSuppressedText` зелёный.
+- [x] 1.3 `pkg/cfprovider/fetch_lanes.go` — чистая функция
       `fetchBackoffHeldNeutralizedText(fileID uint64, since time.Duration) string`
       `[НОВЫЙ]` с комментарием — рядом с `fetchBackoffNeutralizedText`
       (:185-190), дословно по эскизу design.md: формат
       `FETCH_BACKOFF fileID=%d: rejected outcome neutralized (cancel held %s ago)`.
       Логика полос не меняется. Проверка: BUILD, VET; DET —
       `TestFetchBackoffRecordTexts` зелёный после 2.6.
+      Результат (20.12): реализовано (коммит bce9a924) - BUILD, VET зелёные;
+      DET `TestFetchBackoffRecordTexts` зелёный.
 
 ## 2. Тесты (детали — design.md «Testing»)
 
@@ -84,13 +90,15 @@ change линии).
 (fetch_lanes_antihang_test.go). fileID: детектор — 7, полосы — 113–114,
 задача — 115–116; при коллизии в пакете кодер назначит свободный.
 
-- [ ] 2.1 `pkg/cfprovider/avstall_land_test.go`:
+- [x] 2.1 `pkg/cfprovider/avstall_land_test.go`:
       `TestAVScanPairHeldSuppressedText` `[НОВЫЙ ТЕСТ]` — дословный текст
       `avScanPairHeldSuppressedText(7, 65536, 4096, 1500*time.Millisecond)`
       равен `av-stall: request timeout pair, event suppressed fileID=7 reason=cancel-held timeout_off=65536 timeout_len=4096 held=1.5s`;
       подстрок `FETCH_AV_STALL`, `[progress]`, `fetch-watchdog`,
       `fetch-first-byte` нет. Проверка: DET.
-- [ ] 2.2 Тот же файл: `TestAVScanPairRejectedAfterHeldCancel` `[НОВЫЙ ТЕСТ]`
+      Результат (20.12): тест добавлен (коммит bce9a924) - DET зелёный;
+      мутации m8/m9 убиты им.
+- [x] 2.2 Тот же файл: `TestAVScanPairRejectedAfterHeldCancel` `[НОВЫЙ ТЕСТ]`
       — подтесты (а)–(з) по design.md «Testing»: (а) монолит
       `landMono(7, 1<<20, path)`, отметка `p.noteWholeFileCancelHeld(7)`,
       `landReject(7)` → счётчики 0/0, Warn `FETCH_AV_STALL` 0, маркер 0,
@@ -109,7 +117,10 @@ change линии).
       подавление → файл не существует; (з) снимок монолита без пути
       (`landMono(7, 1<<20, "")`), отметка, `landReject(7)` → 0/0, Warn 0,
       строка подавления ×1. Проверка: DET, RACE.
-- [ ] 2.3 `pkg/cfprovider/fetch_wholefile_test.go`:
+      Результат (20.12): тест добавлен, подтесты (а)-(з) (коммит bce9a924) -
+      DET зелёный, RACE 0 DATA_RACE; мутации m1, m4, m6, m7, m8, m15 убиты
+      им.
+- [x] 2.3 `pkg/cfprovider/fetch_wholefile_test.go`:
       `TestWholeFileCancelHeldMark` `[НОВЫЙ ТЕСТ]` — литералы
       `wholeFileCancelHeldTTL == 2*time.Minute` и `== fetchConsumerGoneTTL`;
       `p.clock = fc`; `noteWholeFileCancelHeld(116)` →
@@ -120,12 +131,21 @@ change линии).
       не затронута; `requireWholeFileHydration`:
       `scheduleWholeFileHydration(wholeFileJob(116, …))` → true → `Live(116)`
       false; задача в работе: повторная отметка + `scheduleWholeFileHydration`
-      → false, `Live(116)` true (якорь). Проверка: DET, RACE.
-- [ ] 2.4 Тот же файл: `TestFetchWholeFileStopClearsCancelHeldMarks` `[НОВЫЙ
+      → false, `Live(116)` true (якорь). Проверка: DET, RACE. Ревью P2 —
+      дополнительный тест `TestFetchWholeFileQueueFullKeepsCancelHeldMark`
+      `[НОВЫЙ ТЕСТ]` (тот же файл): очередь полна (`wholeFileQueueCap`) →
+      постановка отклонена (`result=drop reason=queue-full`), отметка жива;
+      после освобождения слота успешная постановка снимает.
+      Результат (20.12): тест добавлен (коммит bce9a924) - DET зелёный, RACE
+      0 DATA_RACE; мутации m3, m4, m5 убиты им; отдельный тест очереди -
+      `TestFetchWholeFileQueueFullKeepsCancelHeldMark` (м16).
+- [x] 2.4 Тот же файл: `TestFetchWholeFileStopClearsCancelHeldMarks` `[НОВЫЙ
       ТЕСТ]` — по образцу `TestFetchWholeFileStopClearsResumeMarks`
       (:2662-2688): отметка → `Stop` → `p.wholeFileCancelHeld == nil`.
       Проверка: DET, RACE.
-- [ ] 2.5 Тот же файл: `TestFetchWholeFileCancelHeldRejectIsNotEvent` `[НОВЫЙ
+      Результат (20.12): тест добавлен (коммит bce9a924) - DET зелёный, RACE
+      0 DATA_RACE; мутация m13 убита им.
+- [x] 2.5 Тот же файл: `TestFetchWholeFileCancelHeldRejectIsNotEvent` `[НОВЫЙ
       ТЕСТ]` — сквозной путь по design.md «Testing»: полосы включены и
       опубликованы; `avRejectStore` на смещении 65536; задача «весь файл»
       поставлена; монолит `landMono(115, size, path)`; явная удержанная
@@ -143,7 +163,10 @@ change линии).
       поставлена, `landTickDone` → events 1, Warn ×1, запись паузы
       `attempts == 1`, строк `cancel-held` и `cancel held` 0. Проверка: DET,
       RACE.
-- [ ] 2.6 `pkg/cfprovider/fetch_lanes_antihang_test.go`:
+      Результат (20.12): тест добавлен (основной подтест и контроль «отметка
+      истекла») (коммит bce9a924) - DET зелёный, RACE 0 DATA_RACE; мутации
+      m1, m2 убиты им.
+- [x] 2.6 `pkg/cfprovider/fetch_lanes_antihang_test.go`:
       `TestFetchRejectedTerminalNeutralizedAfterHeldCancel` `[НОВЫЙ ТЕСТ]` —
       по образцу `TestFetchRejectedTerminalNeutralizedAfterConsumerGone`
       (:1102-1168), подтесты (а)–(д) по design.md «Testing»: (а) задание
@@ -159,13 +182,18 @@ change линии).
       (`fetchBackoffHeldNeutralizedText(117795, 1500*time.Millisecond)` =
       `FETCH_BACKOFF fileID=117795: rejected outcome neutralized (cancel held 1.5s ago)`),
       две прежние проверки без изменений. Проверка: DET, RACE.
-- [ ] 2.7 `pkg/cfprovider/fetch_wholefile_off_test.go` (тег `nowholefile`):
+      Результат (20.12): тест добавлен, подтесты (а)-(з), третья золотая
+      строка `TestFetchBackoffRecordTexts` (коммит bce9a924) - DET зелёный,
+      RACE 0 DATA_RACE; мутации m4, m10, m11, m12, m14, m17, m18, m19 убиты
+      ими.
+- [x] 2.7 `pkg/cfprovider/fetch_wholefile_off_test.go` (тег `nowholefile`):
       `TestFetchWholeFileCancelHeldMarkNotSetByBuildTag` `[НОВЫЙ ТЕСТ]` — по
       образцу `TestFetchWholeFileCancelNotHeldByBuildTag`: отменённая явная
       джоба без задачи → ответ `StatusCloudFileRequestCanceled`,
       `wholeFileCancelHeldLive` false, `event=cancel-held` и
       `reason=cancel-held` ×0. Проверка: OFF.
-- [ ] 2.8 Красный-до/зелёный-после. На дереве с группой 1 и группой 2, но БЕЗ
+      Результат (20.12): тест добавлен (коммит bce9a924) - OFF зелёный.
+- [x] 2.8 Красный-до/зелёный-после. На дереве с группой 1 и группой 2, но БЕЗ
       группы 3, DET и OFF: красные ровно — 2.2 (а)–(г), (з) (пара ставится,
       в (з) событие сразу), 2.3 («новая задача снимает отметку»), 2.4
       (`wholeFileCancelHeld != nil` после `Stop`), 2.5 (основной подтест:
@@ -174,23 +202,57 @@ change линии).
       (якоря) — 2.1, 2.2 (д), (е), (ж), 2.3 (остальные проверки), 2.5
       (контроль «отметка истекла»), 2.6 (в), (г), (д), 2.7. После группы 3 —
       DET, OFF, RACE, TEST зелёные. Вывод зафиксировать здесь.
+      Результат (20.12): зафиксировано - текст выше (отклонение: 2.6 (в)
+      красный и до группы 3); ревью итерации 1-2 подтвердило.
+
+      Результат (красный-до, DET): красные — 2.2 (а) «повторный запрос
+      подавлен…» (строк подавления 0, пара ставится, seen/land сняты), (б)
+      «отвергнутая джоба явной сеансной гидратации…» (строк 0, пара), (в)
+      «ещё две отвергнутые джобы…» (строк 0 вместо 3), (г) «отвергнутая
+      удержанная джоба…» (строк 0, пара), (з) «снимок монолита без пути…»
+      (events=1 — событие сразу); 2.3 `TestWholeFileCancelHeldMark` (единственная
+      ошибка — «постановка новой задачи „весь файл“ не сняла отметку»,
+      остальные проверки зелёные); 2.4 `TestFetchWholeFileStopClearsCancelHeldMarks`
+      (`map[101:…] != nil` после `Stop`); 2.5 основной подтест
+      «отвергнутый повторный запрос…» (после удержания отметки нет), контроль
+      «отметка истекла» зелёный; 2.6 (а) «задание позже отметки…» и (б)
+      «сама удержанная джоба…» (запись паузы появляется). Зелёные якоря:
+      2.1, 2.2 (д), (е), (ж), 2.6 (г), (д), 2.7, TestFetchBackoffRecordTexts
+      (третья строка). OFF: красные — 2.3 (та же ошибка) и 2.4; зелёные —
+      2.1 и 2.7; 2.5 в OFF скипается (`requireWholeFileHydration`), 2.2/2.6
+      под регулярку OFF (`WholeFile|AVScanPairHeld`) не попадают. Отклонение
+      от списка выше: 2.6 (в) «существующая серия не изменена…» красный и в
+      этом состоянии (attempts 2→3) — подтест проверяет ровно нейтрализацию
+      отвергнутого исхода (группа 3.5): без неё отвергнутый терминал доходит
+      до `noteOutcome` и растит серию, поэтому якорем быть не может; после
+      группы 3 (в) зелёный и убивает m12. После группы 3 — DET, OFF, RACE,
+      TEST зелёные (прогоны в 3.6).
 
 ## 3. Встраивание (design.md «Эскизы кода», решения D1–D5)
 
-- [ ] 3.1 `pkg/cfprovider/fetch.go`, `readFetchPortioned`, ветвь удержания
+- [x] 3.1 `pkg/cfprovider/fetch.go`, `readFetchPortioned`, ветвь удержания
       (:1385-1390): при истинном `holdWholeFileCancel(job)` — вызов
       `p.noteWholeFileCancelHeld(job.FileID)` на каждом применении
       удержания, до условия `if !held`; Debug-запись `event=cancel-held` —
       по-прежнему одна на обслуживание; ветка ответа отменой без изменений.
       Проверка: BUILD, VET; DET 2.5 зелёный; RACE.
-- [ ] 3.2 `pkg/cfprovider/fetch_wholefile.go`, `enqueueWholeFileTask`
-      (:322-324): после проверки `wholeFileInflight` —
-      `delete(p.wholeFileCancelHeld, job.FileID)` с комментарием (по
-      nil-карте — no-op). Проверка: BUILD, VET; DET 2.3 зелёный.
-- [ ] 3.3 `pkg/cfprovider/provider.go`, `Stop`, секция `wholeFileMu`
+      Результат (20.12): встроено (коммит bce9a924) - BUILD, VET, DET 2.5,
+      RACE зелёные.
+- [x] 3.2 `pkg/cfprovider/fetch_wholefile.go`, `enqueueWholeFileTask`
+      (:322-324): в ветви успешного `select` — после регистрации
+      `wholeFileInflight` — `delete(p.wholeFileCancelHeld, job.FileID)` с
+      комментарием (по nil-карте — no-op); при отказе постановки (задача
+      файла в работе, очередь полна) отметку не трогать — снятие только
+      поставленной задачей (ревью P2). Проверка: BUILD, VET; DET 2.3 зелёный;
+      DET `TestFetchWholeFileQueueFullKeepsCancelHeldMark` зелёный.
+      Результат (20.12): встроено (коммит bce9a924) - delete перенесён в
+      ветвь успешного select по ревью P2; BUILD, VET, DET 2.3 зелёные.
+- [x] 3.3 `pkg/cfprovider/provider.go`, `Stop`, секция `wholeFileMu`
       (:925-926): `p.wholeFileCancelHeld = nil`; комментарий блока дополнить
       одним предложением. Проверка: BUILD, VET; DET 2.4 зелёный; RACE.
-- [ ] 3.4 `pkg/cfprovider/avstall.go`, `noteAVScan` (:476-566): до захвата
+      Результат (20.12): встроено (коммит bce9a924) - BUILD, VET, DET 2.4,
+      RACE зелёные.
+- [x] 3.4 `pkg/cfprovider/avstall.go`, `noteAVScan` (:476-566): до захвата
       `w.mu` — чтение отметки `wholeFileCancelHeldLive(av.fileID)` только
       для джоб формы второй половины пары (`av.hrFail`, `av.hresult ==
       hresultCancelResponseRejected`, `!av.cancelled`); в ветви
@@ -203,7 +265,11 @@ change линии).
       `TestAVScanPairFileGone`, `TestAVScanPairOneRequirementOneEvent`,
       `TestAVScanPairStopNoEmission`, `TestAVScanPairNoSyncIOOnAnswerPath`,
       `TestAVScanClassify` — без правок.
-- [ ] 3.5 `pkg/cfprovider/fetch.go`, `noteFetchOutcome` (:483-490): выход
+      Результат (20.12): встроено (коммит bce9a924) - BUILD, VET, DET
+      2.2/2.5, RACE зелёные; `TestAVScanPairFileGone`,
+      `…OneRequirementOneEvent`, `…StopNoEmission`, `…NoSyncIOOnAnswerPath`,
+      `TestAVScanClassify` - без правок и зелёные (ревью).
+- [x] 3.5 `pkg/cfprovider/fetch.go`, `noteFetchOutcome` (:483-490): выход
       при `p.fetchLanesPtr.Load() == nil` до чтения отметки; исход
       `fetchOutcomeRejected` и живая отметка → Debug-запись
       `fetchBackoffHeldNeutralizedText` и возврат без `noteOutcome`;
@@ -211,21 +277,65 @@ change линии).
       job.QueuedAt)`. `fetchOutcomeOf` не менять. Проверка: BUILD, VET;
       DET 2.5, 2.6 зелёные; RACE; `TestFetchRejectedTerminalNeutralizedAfterConsumerGone`,
       `TestFetchOutcomeOf`, `TestFetchLanesConsumerGone*` — без правок.
-- [ ] 3.6 DET, OFF, RACE, TEST — зелёные; красный-до → зелёный-после
+      Результат (20.12): встроено (коммит bce9a924) - BUILD, VET, DET
+      2.5/2.6, RACE зелёные;
+      `TestFetchRejectedTerminalNeutralizedAfterConsumerGone`,
+      `TestFetchOutcomeOf`, `TestFetchLanesConsumerGone*` - без правок
+      (ревью).
+- [x] 3.6 DET, OFF, RACE, TEST — зелёные; красный-до → зелёный-после
       зафиксирован (2.8). GOFMT по девяти файлам — пусто.
+      Результат (20.12, ревью итерации 2): BUILD (оба набора тегов) и VET -
+      exit 0; TEST - cfapi ok 0,5 с, cfprovider ok 34,2 с; DET 27 PASS / 0
+      FAIL; OFF 0 FAIL; RACE (`-count=3`) ok 6,2 с; GOFMT по девяти LF-копиям
+      - пусто.
 
 ## 4. Сверка
 
-- [ ] 4.1 Мутации (design.md «Testing», m1–m15): каждая убита указанным
+- [x] 4.1 Мутации (design.md «Testing», m1–m15): каждая убита указанным
       тестом и откачена; вывод зафиксировать здесь. Существующие тесты —
       без правки ожиданий.
-- [ ] 4.2 `git diff c858f461 --stat -- pkg/ cmd/` — изменены только:
+      Результат (20.12): мутации m1-m19 - см. выше; m16 и m19 перепроверены
+      оркестратором (покраснение и побайтовое восстановление).
+
+      Результат: все 15 мутаций применялись по одной, каждая убита указанным
+      тестом (m1 — 2.2 (а)–(г), (з) + 2.5; m2 — 2.5; m3 — 2.3 «в момент
+      срока»; m4 — 2.3 + 2.2 (д) + 2.6 (г); m5 — 2.3 «не сняла отметку»;
+      m6 — 2.2 (а) landHold; m7 — 2.2 (а) landPairHold; m8 — 2.2 (а) уровень
+      записи [warning], вариант «в тексте есть FETCH_AV_STALL» убивается
+      2.1; m9 — 2.1; m10 — 2.6 (а), (б); m11 — 2.6 (д) (записей FETCH_BACKOFF
+      1 вместо 0); m12 — 2.6 (в) «completed не снял»; m13 — 2.4; m14 — 2.6
+      (б); m15 — 2.2 (з)), и откачена: `git diff HEAD --numstat` по пяти
+      продакшен-файлам вернулся к номиналу change (31/23,4/9/63/8 добавленных
+      строк), маркеров мутаций в дереве нет. Существующие тесты — без правки
+      ожиданий. Ревью (P2, P3-2/3/5) — четыре дополнительные мутации, каждая
+      убита и откачена: m16 — снятие отметки до `select` (и при queue-full):
+      красен `TestFetchWholeFileQueueFullKeepsCancelHeldMark`
+      («отметка снята отклонённой queue-full постановкой»); m17 —
+      нейтрализация только при ненулевом `QueuedAt`: красен подтест «задание
+      без момента постановки — нейтрален»; m18 — нейтрализация и Abandoned
+      (`out != fetchOutcomeOK`): красен подтест «исход Abandoned при живой
+      отметке — серия растёт» (серия 1 вместо 2); m19 — обход раннего
+      возврата в `noteFetchOutcome`: красен подтест «обе отметки живы — одна
+      строка cancel held» (вторая запись `neutralized (consumer gone`)
+      и соседние.
+- [x] 4.2 `git diff c858f461 --stat -- pkg/ cmd/` — изменены только:
       `pkg/cfprovider/fetch_wholefile.go`, `fetch.go`, `avstall.go`,
       `fetch_lanes.go`, `provider.go`, `avstall_land_test.go`,
       `fetch_wholefile_test.go`, `fetch_wholefile_off_test.go`,
       `fetch_lanes_antihang_test.go`. `git diff c858f461 -- pkg/cfapi pkg/meta pkg/fs pkg/cfprovider/fetch_diagnostics.go pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_aggregator.go pkg/cfprovider/hydration.go pkg/cfprovider/events_apply.go go.mod go.sum openspec/specs/`
       — пусто.
-- [ ] 4.3 `grep -n "noteWholeFileCancelHeld\|wholeFileCancelHeldLive" pkg/cfprovider/*.go`
+      Результат (20.12): см. текст выше - ровно девять файлов, второй diff
+      пуст (числа обновлены по итоговому диффу).
+
+      Результат: `git diff c858f461 --stat -- pkg/ cmd/` — ровно девять
+      перечисленных файлов (продакшен: avstall.go +31, fetch.go +23/−4,
+      fetch_lanes.go +9, fetch_wholefile.go +63, provider.go +8; тесты:
+      avstall_land_test.go +225, fetch_wholefile_test.go +309 к HEAD,
+      fetch_wholefile_off_test.go +52, fetch_lanes_antihang_test.go +254 к
+      HEAD — против c858f461 тестовые файлы несут ещё правки самой линии);
+      второй diff (cfapi/meta/fs/диагностика/go.mod/go.sum/openspec/specs) —
+      0 строк.
+- [x] 4.3 `grep -n "noteWholeFileCancelHeld\|wholeFileCancelHeldLive" pkg/cfprovider/*.go`
       — определения в `fetch_wholefile.go`; продакшен-вызовы: `fetch.go` ×2
       (ветвь удержания, `noteFetchOutcome`), `avstall.go` ×1 (`noteAVScan`);
       `grep -n "delete(p.wholeFileCancelHeld" pkg/cfprovider/*.go` —
@@ -237,22 +347,47 @@ change линии).
       `git diff c858f461 --numstat -- pkg/cfprovider/fetch_lanes.go` — один
       hunk только с добавленными строками (функция
       `fetchBackoffHeldNeutralizedText` с комментарием), удалённых строк 0.
-- [ ] 4.4 `grep -n "reason=cancel-held\|cancel held" pkg/cfprovider/*.go` —
+      Результат (20.12): см. текст выше - grep-критерии сходятся, ссылки на
+      строки обновлены по bce9a924.
+
+      Результат: определения отметок — только `fetch_wholefile.go`
+      (`noteWholeFileCancelHeld` :461, `wholeFileCancelHeldLive` :485);
+      продакшен-вызовы — `fetch.go` ×2 (ветвь удержания :1405,
+      `noteFetchOutcome` :497), `avstall.go` ×1 (`noteAVScan` :490);
+      `delete(p.wholeFileCancelHeld…` — три: `enqueueWholeFileTask` :349 (ветвь успешного select — ревью P2),
+      `wholeFileCancelHeldLive` :499 и чистка срока внутри
+      `noteWholeFileCancelHeld` :475 (снятие сроком по design.md D2/J6);
+      `provider.go` — поле :125 и одна строка в `Stop` :934; diff avstall.go
+      по `avScanClassify` — 0 строк; `fetch_lanes.go` — numstat 9/0.
+- [x] 4.4 `grep -n "reason=cancel-held\|cancel held" pkg/cfprovider/*.go` —
       форматные строки только в `avstall.go` и `fetch_lanes.go` (по одной) и
       в тестах; ни одна новая форматная строка не содержит `FETCH_AV_STALL`,
       `[progress]`, `fetch-watchdog`, `fetch-first-byte`;
       `grep -n "FETCH_AV_STALL fileID=%d path=%s size=%d monolith_off=0" pkg/cfprovider/avstall.go`
       — одна строка (формат без изменений).
-- [ ] 4.5 Тела требований дельты — не длиннее 500 символов (MODIFIED
+      Результат (20.12): см. текст выше.
+
+      Результат: форматные строки `reason=cancel-held` / `cancel held` — по
+      одной в `avstall.go` (:1157, подавление пары) и `fetch_lanes.go` (:197,
+      нейтрализация), остальные совпадения grep — тесты; новые форматные
+      строки без `FETCH_AV_STALL`, `[progress]`, `fetch-watchdog`,
+      `fetch-first-byte` (совпадения grep по этим подстрокам в проде — только
+      прежние комментарии и формат маркера очереди); формат
+      `FETCH_AV_STALL fileID=%d path=%s size=%d monolith_off=0` — одна строка.
+- [x] 4.5 Тела требований дельты — не длиннее 500 символов (MODIFIED
       «Событие пары подтверждается наличием файла», ADDED «Отвергнутый
       ответ после удержанной отмены»); в артефактах change нет CJK-символов:
       `grep -rnP "[\x{3000}-\x{303F}\x{4E00}-\x{9FFF}\x{FF00}-\x{FFEF}]" openspec/changes/fix-cfapi-avstall-reject-after-hold/`
       — пусто. После кода сверить design.md (Architectural Context,
       Component Map, Testing) с деревом; расхождения — правкой design.md.
+      Результат (20.12): тела дельты - 474 и 419 символов (<= 500); CJK в
+      артефактах - 0; design.md сверен с деревом по bce9a924 (эскиз
+      `enqueueWholeFileTask`, Component Map, Testing - по ревью P2);
+      `openspec validate --strict` - valid.
 
 ## 5. Документация
 
-- [ ] 5.1 `docs/en/deployment/agio-drive-antivirus-exclusion.md`, раздел
+- [x] 5.1 `docs/en/deployment/agio-drive-antivirus-exclusion.md`, раздел
       Limits, пункт «When the whole-file request has already been answered
       and the application …» (:170-194): заменить выделенный фрагмент
       «(2) until the AV-stall detector is taught to tell these rejections
@@ -278,6 +413,10 @@ change линии).
       Проверка: `grep -c "reason=cancel-held" docs/en/deployment/agio-drive-antivirus-exclusion.md`
       — 2; `grep -c "until the AV-stall detector is taught" docs/en/deployment/agio-drive-antivirus-exclusion.md`
       — 0; `git diff c858f461 --stat -- docs/` — только этот файл.
+      Результат (20.12): пункт Limits переписан, в списке подавлений пары
+      добавлено предложение; `reason=cancel-held` - 2, «until the AV-stall
+      detector is taught» - 0; добавленные строки <= 79 символов (ревью);
+      `git diff HEAD --stat -- docs/` - только этот файл.
 
 ## 6. Стенд (Windows 26300) — гейты приёмки
 
@@ -312,14 +451,24 @@ design.md «Stand Gates». Красный-до зафиксирован сеан
 
 ## Definition of Done
 
-- [ ] `GOWORK=off CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех (с `,nowholefile` — тоже).
-- [ ] `GOWORK=off CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
-- [ ] `GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
-- [ ] DET, OFF и RACE — зелёные; красный-до зафиксирован по задаче 2.8;
+- [x] `GOWORK=off CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех (с `,nowholefile` — тоже).
+      Результат (20.12): BUILD exit 0 для обоих наборов тегов (кодер, ревью
+      итерации 1-2).
+- [x] `GOWORK=off CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
+      Результат (20.12): VET exit 0 для обоих наборов тегов (cfapi,
+      cfprovider, cmd).
+- [x] `GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
+      Результат (20.12): pkg/cfapi ok, pkg/cfprovider ok (ревью итерации 2:
+      0,500 с / 34,198 с).
+- [x] DET, OFF и RACE — зелёные; красный-до зафиксирован по задаче 2.8;
       мутации m1–m15 убиты (задача 4.1).
-- [ ] `gofmt -l` по девяти изменённым `.go`-файлам — пусто.
-- [ ] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=c858f461 ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
-- [ ] Существующие тесты зелёные без правки ожиданий: `TestAVScanClassify`,
+      Результат (20.12): DET 27 PASS / 0 FAIL; OFF 0 FAIL; RACE ok 0
+      DATA_RACE; красный-до - задача 2.8; мутации m1-m19 убиты (4.1).
+- [x] `gofmt -l` по девяти изменённым `.go`-файлам — пусто.
+      Результат (20.12): по LF-копиям девяти файлов - пусто.
+- [x] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=c858f461 ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
+      Результат (20.12): `--new-from-rev=HEAD` - 0 issues.
+- [x] Существующие тесты зелёные без правки ожиданий: `TestAVScanClassify`,
       `TestServeFetchJobNotifiesAVScan`, `TestAVScanPairFileGone`,
       `TestAVScanPairOneRequirementOneEvent`, `TestAVScanPairStopNoEmission`,
       `TestAVScanPairNoSyncIOOnAnswerPath`, `TestWholeFileCancelHold`,
@@ -328,8 +477,14 @@ design.md «Stand Gates». Красный-до зафиксирован сеан
       `TestFetchRejectedTerminalNeutralizedAfterConsumerGone`,
       `TestFetchOutcomeOf`; единственная правка существующего теста —
       дополнение `TestFetchBackoffRecordTexts` третьей проверкой.
-- [ ] Задачи 4.2–4.5 (сверка границ и grep-критерии) выполнены.
-- [ ] Задача 5.1 (документация) выполнена.
+      Результат (20.12, ревью): перечисленные тесты без правок и зелёные;
+      единственная правка существующего теста - третья проверка
+      `TestFetchBackoffRecordTexts`.
+- [x] Задачи 4.2–4.5 (сверка границ и grep-критерии) выполнены.
+      Результат (20.12): выполнены - тексты «Результат» в задачах 4.1-4.5
+      (числа обновлены по итоговому диффу).
+- [x] Задача 5.1 (документация) выполнена.
+      Результат (20.12): выполнена.
 - [ ] Стенд-гейты 6.1–6.6 пройдены; результаты — в задаче 6.7 и design.md
       «Stand Gates».
 - [ ] `openspec validate fix-cfapi-avstall-reject-after-hold --strict` — без
