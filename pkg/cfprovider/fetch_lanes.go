@@ -189,6 +189,15 @@ func fetchBackoffNeutralizedText(fileID uint64, since time.Duration) string {
 		fileID, since.Truncate(time.Millisecond))
 }
 
+// fetchBackoffHeldNeutralizedText — чистая сборка Debug-записи исхода,
+// нейтрализованного отметкой «отмена удержана» (change
+// fix-cfapi-avstall-reject-after-hold, design.md D6); since — возраст отметки
+// на момент исхода.
+func fetchBackoffHeldNeutralizedText(fileID uint64, since time.Duration) string {
+	return fmt.Sprintf("FETCH_BACKOFF fileID=%d: rejected outcome neutralized (cancel held %s ago)",
+		fileID, since.Truncate(time.Millisecond))
+}
+
 // fetchBackoff — пауза файла после неудачных исходов (design.md D8,
 // амендимент D8 17.12): число исходов в серии (удвоение с эскалацией капа
 // после третьего исхода), срок разблокировки, момент последнего исхода

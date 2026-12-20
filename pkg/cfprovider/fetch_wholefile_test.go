@@ -4061,3 +4061,312 @@ func TestFetchWholeFileResumePartialKeepsMark(t *testing.T) {
 		}
 	})
 }
+
+// TestWholeFileCancelHeldMark — сценарии «Отметка ставится удержанием»
+// (прямая постановка), «Срок отметки», «Новая задача снимает отметку»
+// (change fix-cfapi-avstall-reject-after-hold): отметка жива до срока —
+// 2 минуты от последней постановки/продления, ровно в момент срока мертва и
+// удалена лениво; нулевой FileID отметки не ставит; новая задача «весь файл»
+// снимает отметку, отклонённая дедупом повторная постановка (задача файла в
+// работе) — сохраняет.
+func TestWholeFileCancelHeldMark(t *testing.T) {
+	if wholeFileCancelHeldTTL != 2*time.Minute {
+		t.Fatalf("wholeFileCancelHeldTTL = %s, ожидается 2 минуты", wholeFileCancelHeldTTL)
+	}
+	if wholeFileCancelHeldTTL != fetchConsumerGoneTTL {
+		t.Fatalf("wholeFileCancelHeldTTL = %s, ожидается fetchConsumerGoneTTL (%s)", wholeFileCancelHeldTTL, fetchConsumerGoneTTL)
+	}
+	p, _, _, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+
+	p.noteWholeFileCancelHeld(116)
+	if age, live := p.wholeFileCancelHeldLive(116); !live || age != 0 {
+		t.Fatalf("после постановки отметки: age=%s live=%t, ожидается 0/true", age, live)
+	}
+	// Повторная постановка переносит момент: возраст снова нулевой.
+	fc.advance(10 * time.Second)
+	p.noteWholeFileCancelHeld(116)
+	if age, live := p.wholeFileCancelHeldLive(116); !live || age != 0 {
+		t.Fatalf("после продления отметки: age=%s live=%t, ожидается 0/true", age, live)
+	}
+	// Срок «2 минуты и более»: за 1 нс до срока отметка жива, в момент
+	// срока (at+TTL) — мертва ровно в момент срока и удалена.
+	fc.advance(wholeFileCancelHeldTTL - time.Nanosecond)
+	if _, live := p.wholeFileCancelHeldLive(116); !live {
+		t.Fatal("за 1 нс до срока отметка мертва, ожидается жива")
+	}
+	fc.advance(time.Nanosecond)
+	if _, live := p.wholeFileCancelHeldLive(116); live {
+		t.Fatal("в момент срока отметка жива, ожидается мертва (2 минуты и более)")
+	}
+	p.wholeFileMu.Lock()
+	left := len(p.wholeFileCancelHeld)
+	p.wholeFileMu.Unlock()
+	if left != 0 {
+		t.Errorf("записей отметок после истечения срока = %d, ожидается 0 (ленивое удаление)", left)
+	}
+	// Нулевой FileID — ничего не делает; отметка другого файла не затронута.
+	p.noteWholeFileCancelHeld(115)
+	p.noteWholeFileCancelHeld(0)
+	if _, live := p.wholeFileCancelHeldLive(0); live {
+		t.Fatal("нулевой FileID поставил отметку")
+	}
+	if _, live := p.wholeFileCancelHeldLive(115); !live {
+		t.Fatal("отметка другого FileID затронута вызовом с нулевым FileID")
+	}
+
+	// Новая задача «весь файл» снимает живую отметку; отклонённая дедупом
+	// повторная постановка (задача файла в работе) — сохраняет (якорь).
+	requireWholeFileHydration(t)
+	path := filepath.Join(p.root, "cancel-held-mark.bin")
+	p.noteWholeFileCancelHeld(116)
+	if !p.scheduleWholeFileHydration(wholeFileJob(116, 1<<20, path)) {
+		t.Fatal("задача «весь файл» не поставлена")
+	}
+	if _, live := p.wholeFileCancelHeldLive(116); live {
+		t.Error("постановка новой задачи «весь файл» не сняла отметку (сценарий «Новая задача снимает отметку»)")
+	}
+	p.noteWholeFileCancelHeld(116)
+	if p.scheduleWholeFileHydration(wholeFileJob(116, 1<<20, path)) {
+		t.Fatal("повторная задача того же файла поставлена (дедуп не сработал)")
+	}
+	if _, live := p.wholeFileCancelHeldLive(116); !live {
+		t.Error("отметка снята отклонённой дедупом повторной постановкой (задача файла в работе)")
+	}
+}
+
+// TestFetchWholeFileQueueFullKeepsCancelHeldMark — снятие отметки «отмена
+// удержана» (change fix-cfapi-avstall-reject-after-hold, design.md D2) —
+// только при УСПЕШНОЙ постановке задачи «весь файл» (сценарий «Новая задача
+// снимает отметку», WHEN «поставлена»): очередь полна — постановка
+// отклонена (result=drop reason=queue-full), отметка живого эпизода
+// сохранена до срока; после освобождения слота успешная постановка её
+// снимает.
+func TestFetchWholeFileQueueFullKeepsCancelHeldMark(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, _, _, _, _ := newFetchTestProvider(t)
+	path := filepath.Join(p.root, "queue-full-held.bin")
+	hook := wholeFileLogCapture(t)
+
+	// Заполнить очередь wholeFileQueueCap задачами разных файлов (воркеров
+	// нет — ни одна не исполняется).
+	for i := 0; i < wholeFileQueueCap; i++ {
+		if !p.scheduleWholeFileHydration(wholeFileJob(uint64(200+i), 1<<20, path)) {
+			t.Fatalf("задача %d не поставлена при заполнении очереди", i)
+		}
+	}
+
+	p.noteWholeFileCancelHeld(117)
+	if p.scheduleWholeFileHydration(wholeFileJob(117, 1<<20, path)) {
+		t.Fatal("задача поставлена в полную очередь")
+	}
+	if n := hook.count("result=drop reason=queue-full"); n != 1 {
+		t.Fatalf("записей result=drop reason=queue-full = %d, ожидается 1", n)
+	}
+	if _, live := p.wholeFileCancelHeldLive(117); !live {
+		t.Error("отметка снята отклонённой queue-full постановкой (сценарий — снятие поставленной задачей)")
+	}
+
+	// Освободить один слот: успешная постановка снимает отметку.
+	wholeFileDrain(t, p)
+	if !p.scheduleWholeFileHydration(wholeFileJob(117, 1<<20, path)) {
+		t.Fatal("задача не поставлена после освобождения слота очереди")
+	}
+	if _, live := p.wholeFileCancelHeldLive(117); live {
+		t.Error("успешная постановка задачи «весь файл» не сняла отметку")
+	}
+}
+
+// TestFetchWholeFileStopClearsCancelHeldMarks — сценарий «Остановка serve»:
+// Stop очищает отметки «отмена удержана» (по образцу
+// TestFetchWholeFileStopClearsResumeMarks).
+func TestFetchWholeFileStopClearsCancelHeldMarks(t *testing.T) {
+	p, _, _, _, _ := newFetchTestProvider(t)
+	// Провайдер в состоянии «как после Start».
+	p.stopMu.Lock()
+	p.stop = make(chan struct{})
+	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
+	p.stopMu.Unlock()
+	p.conn = &cfapi.Connection{SyncRootPath: p.root, Key: cfapi.ConnectionKey{Internal: 1}}
+	p.running = true
+	p.startWholeFileHydrators(context.Background(), p.stopChan())
+
+	p.noteWholeFileCancelHeld(101)
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	p.wholeFileMu.Lock()
+	marks := p.wholeFileCancelHeld
+	p.wholeFileMu.Unlock()
+	if marks != nil {
+		t.Errorf("после Stop отметки «отмена удержана» = %v, ожидается nil", marks)
+	}
+}
+
+// TestFetchWholeFileCancelHeldRejectIsNotEvent — сквозной путь по сценариям
+// «Отметка ставится удержанием», «Повторный запрос после удержанной отмены»,
+// «Повторный запрос не строит паузу», «Подавление по отметке вне пути
+// ответа» и контроль «Срок отметки» (change
+// fix-cfapi-avstall-reject-after-hold): реальное удержание отмены явной
+// джобы задачи «весь файл» ставит отметку; отвергнутый повторный запрос
+// платформы не фиксирует событие AV-stall и не начинает серию паузы — по
+// одной Debug-записи подавления и нейтрализации; после срока отметки
+// действуют обычные правила.
+func TestFetchWholeFileCancelHeldRejectIsNotEvent(t *testing.T) {
+	requireWholeFileHydration(t)
+
+	t.Run("отвергнутый повторный запрос — не событие и не пауза", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		t.Cleanup(p.avScan.stopLanding)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		const size = int64(24 << 20) // три порции hydrationPortion — cancelHoldJob
+		path := filepath.Join(p.root, "held-reject.bin")
+		p.WithFetchLanes(true, "")
+		lanes := p.newFetchLanesIfEnabled()
+		p.fetchLanesPtr.Store(lanes)
+		p.store = &avRejectStore{fakeStore: store, rejects: map[int64]uint32{65536: hresultCancelResponseRejected}}
+		wholeFileStoreSet(store, path, size) // файл посажен — форма S1
+		hook := wholeFileLogCapture(t)
+
+		// Требование платформы «весь файл»: задача поставлена, монолит отвечен.
+		if !p.scheduleWholeFileHydration(wholeFileJob(115, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		p.noteAVScan(landMono(115, size, path))
+
+		// Отмена явной джобы удержана: джоба доставлена до конца, отметка жива.
+		job := cancelHoldJob(t, p, backend, idx, 115, size, path, "/held-reject.bin", time.Now().Add(-3*time.Second), true)
+		if err := handleFetchData(context.Background(), p, job); err != nil {
+			t.Fatalf("handleFetchData(удержанная джоба): %v", err)
+		}
+		if _, live := p.wholeFileCancelHeldLive(115); !live {
+			t.Fatal("после удержания отмены отметки «отмена удержана» нет")
+		}
+
+		// Повторный запрос платформы: часть диапазона удержанной джобы,
+		// отвергнутая CfExecute 0x8007018e без отмены (разрыв transferKey).
+		store.mu.Lock()
+		statBase := store.statOfCalls
+		store.mu.Unlock()
+		hydrateBase := len(store.hydrateCalls())
+		jobRe := fetchJob(115, 65536, 4096)
+		jobRe.FileSize = size
+		jobRe.Path = path
+		jobRe.QueuedAt = time.Now()
+		if err := handleFetchData(context.Background(), p, jobRe); err != nil {
+			t.Fatalf("handleFetchData(повторный запрос): %v", err)
+		}
+
+		// Терминал отвергнут: одна Warn FETCH_JOB с кодом 0x8007018e.
+		rejWarns := warnLines(hook, "FETCH_JOB fileID=115")
+		if len(rejWarns) != 1 {
+			t.Fatalf("Warn-записей FETCH_JOB fileID=115 = %d, ожидается 1", len(rejWarns))
+		}
+		if !strings.Contains(rejWarns[0], "phase=completed") || !strings.Contains(rejWarns[0], "hresult=0x8007018e") {
+			t.Fatalf("терминал повторного запроса не содержит phase=completed и hresult=0x8007018e: %q", rejWarns[0])
+		}
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после повторного запроса events=%d files=%d, ожидается 0/0 (события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		sup := wholeFileLogRecords(hook, "av-stall: request timeout pair, event suppressed fileID=115")
+		if len(sup) != 1 {
+			t.Fatalf("записей подавления = %d (%v), ожидается 1", len(sup), sup)
+		}
+		want := "av-stall: request timeout pair, event suppressed fileID=115 reason=cancel-held timeout_off=65536 timeout_len=4096 held=0s"
+		if sup[0] != want {
+			t.Errorf("запись подавления:\n got %q\nwant %q", sup[0], want)
+		}
+		// Серия паузы не начата, одна Debug-запись нейтрализации.
+		if _, held := backoffOf(lanes, 115); held {
+			t.Fatal("отвергнутый повторный запрос начал серию паузы")
+		}
+		if n := hook.count("FETCH_BACKOFF fileID=115: rejected outcome neutralized (cancel held 0s ago)"); n != 1 {
+			t.Fatalf("записей нейтрализации = %d, ожидается 1", n)
+		}
+		// seen и land не сняты: подавленная джоба — не вторая половина пары.
+		if seen, inLand := landHold(p, 115); !seen || !inLand {
+			t.Fatalf("ожидания файла сняты: seen=%t land=%t, ожидается оба истинны", seen, inLand)
+		}
+		// Синхронного I/O на пути ответа нет: StatOf и Hydrate не выросли
+		// (как в TestFetchWholeFileResumeTriggeredByRangedAnswer).
+		store.mu.Lock()
+		statNow := store.statOfCalls
+		store.mu.Unlock()
+		if statNow != statBase {
+			t.Errorf("StatOf на пути повторного запроса: %d → %d, ожидается без роста", statBase, statNow)
+		}
+		if n := len(store.hydrateCalls()); n != hydrateBase {
+			t.Errorf("Hydrate на пути повторного запроса: %d → %d, ожидается без роста", hydrateBase, n)
+		}
+		// Дождаться финальных записей FETCH-проб обеих джоб (проба —
+		// fire-and-forget горутина; хук восстанавливается Cleanup'ом позже).
+		waitFor(t, func() bool {
+			return hook.count("fetch-phase=probe-ok")+hook.count("fetch-phase=probe-fail")+hook.count("fetch-phase=probe-skip") >= 2
+		})
+	})
+
+	t.Run("отметка истекла — действующие правила (контроль)", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		t.Cleanup(p.avScan.stopLanding)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		const size = int64(1 << 20)
+		path := filepath.Join(p.root, "held-expired.bin")
+		p.WithFetchLanes(true, "")
+		lanes := p.newFetchLanesIfEnabled()
+		p.fetchLanesPtr.Store(lanes)
+		p.store = &avRejectStore{fakeStore: store, rejects: map[int64]uint32{65536: hresultCancelResponseRejected}}
+		wholeFileStoreSet(store, path, size) // файл посажен — пара подтверждается тиком
+		hook := wholeFileLogCapture(t)
+
+		if !p.scheduleWholeFileHydration(wholeFileJob(115, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		p.noteAVScan(landMono(115, size, path))
+		p.noteWholeFileCancelHeld(115)
+		fc.advance(wholeFileCancelHeldTTL) // 2 минуты и более — отметка мертва
+
+		jobRe := fetchJob(115, 65536, 4096)
+		jobRe.FileSize = size
+		jobRe.Path = path
+		jobRe.QueuedAt = time.Now()
+		if err := handleFetchData(context.Background(), p, jobRe); err != nil {
+			t.Fatalf("handleFetchData(повторный запрос): %v", err)
+		}
+		if !landPairHold(p, 115) {
+			t.Fatal("после истечения отметки пара не в реестре ожидания подтверждения")
+		}
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 1 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 1", n)
+		}
+		if n := hook.count("reason=cancel-held"); n != 0 {
+			t.Errorf("записей reason=cancel-held = %d, ожидается 0 (отметка истекла)", n)
+		}
+		if n := hook.count("cancel held"); n != 0 {
+			t.Errorf("записей cancel held = %d, ожидается 0 (отметка истекла)", n)
+		}
+		b, held := backoffOf(lanes, 115)
+		if !held {
+			t.Fatal("запись паузы не создана после истечения отметки")
+		}
+		if b.attempts != 1 || b.until.Sub(b.lastFailure) != fetchBackoffBase {
+			t.Errorf("серия паузы attempts=%d пауза=%s, ожидается 1/%s", b.attempts, b.until.Sub(b.lastFailure), fetchBackoffBase)
+		}
+		waitFor(t, func() bool {
+			return hook.count("fetch-phase=probe-ok")+hook.count("fetch-phase=probe-fail")+hook.count("fetch-phase=probe-skip") >= 1
+		})
+	})
+}

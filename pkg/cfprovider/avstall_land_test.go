@@ -3535,3 +3535,228 @@ func TestAVScanPairNoSyncIOOnAnswerPath(t *testing.T) {
 		t.Fatalf("после тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
 	}
 }
+
+// TestAVScanPairHeldSuppressedText — золотая строка Debug-записи подавления
+// пары удержанной отменой (change fix-cfapi-avstall-reject-after-hold,
+// сценарий «Диагностика»): дословный текст с возрастом отметки до
+// миллисекунды; подстрок FETCH_AV_STALL, [progress], fetch-watchdog,
+// fetch-first-byte нет — их ищут гейты стенда.
+func TestAVScanPairHeldSuppressedText(t *testing.T) {
+	got := avScanPairHeldSuppressedText(7, 65536, 4096, 1500*time.Millisecond)
+	want := "av-stall: request timeout pair, event suppressed fileID=7 reason=cancel-held timeout_off=65536 timeout_len=4096 held=1.5s"
+	if got != want {
+		t.Fatalf("текст подавления:\n got %q\nwant %q", got, want)
+	}
+	for _, banned := range []string{"FETCH_AV_STALL", "[progress]", "fetch-watchdog", "fetch-first-byte"} {
+		if strings.Contains(got, banned) {
+			t.Errorf("текст подавления содержит запрещённую подстроку %q: %q", banned, got)
+		}
+	}
+}
+
+// TestAVScanPairRejectedAfterHeldCancel — сценарии «Повторный запрос после
+// удержанной отмены», «Отвергнутая удержанная джоба», «Отметка истекла до
+// отвергнутой джобы», «Отмена удержана, но джоба получила CANCEL_FETCH_DATA»,
+// «Подавление по отметке вне пути ответа» (change
+// fix-cfapi-avstall-reject-after-hold): при живой отметке «отмена удержана»
+// отвергнутая джоба того же файла — в том числе явной сеансной гидратации и
+// сама удержанная джоба — пару не ставит и события не фиксирует; одна
+// Debug-запись подавления reason=cancel-held на джобу, seen и land не сняты,
+// STANDARD-запросов на пути подавления нет, файл состояния не писан;
+// истекшая отметка и дошедший CANCEL_FETCH_DATA — действующие правила.
+func TestAVScanPairRejectedAfterHeldCancel(t *testing.T) {
+	// heldState — состояние «монолит отвечен, отметка удержания жива».
+	heldState := func(t *testing.T, onDisk int64) (*Provider, *fakeStore, *fakeClock, string, *logCapture, int) {
+		t.Helper()
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := localJoin(p.root, "held-pair.bin")
+		wholeFileStoreSet(store, path, onDisk)
+		hook := wholeFileLogCapture(t)
+		t.Cleanup(p.avScan.stopLanding)
+		p.noteAVScan(landMono(7, 1<<20, path))
+		p.noteWholeFileCancelHeld(7)
+		return p, store, fc, path, hook, standardOfCallsSnapshot(store)
+	}
+
+	t.Run("повторный запрос подавлен, seen и land не сняты", func(t *testing.T) {
+		p, store, fc, _, hook, base := heldState(t, 0)
+
+		p.noteAVScan(landReject(7))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 0/0 (события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Fatalf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		sup := wholeFileLogRecords(hook, "reason=cancel-held")
+		if len(sup) != 1 {
+			t.Fatalf("записей подавления reason=cancel-held = %d (%v), ожидается 1", len(sup), sup)
+		}
+		want := "av-stall: request timeout pair, event suppressed fileID=7 reason=cancel-held timeout_off=65536 timeout_len=4096 held=0s"
+		if sup[0] != want {
+			t.Errorf("запись подавления:\n got %q\nwant %q", sup[0], want)
+		}
+		if levels := wholeFileLogLevels(hook, "reason=cancel-held"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+			t.Errorf("уровень записи подавления = %v, ожидается [Debug]", levels)
+		}
+		if seen, inLand := landHold(p, 7); !seen || !inLand {
+			t.Fatalf("подавление сняло ожидания: seen=%t land=%t, ожидается оба истинны", seen, inLand)
+		}
+		if landPairHold(p, 7) {
+			t.Fatal("подавленная джоба поставила пару")
+		}
+		if got := standardOfCallsSnapshot(store); got != base {
+			t.Errorf("STANDARD-запросов на пути подавления = %d → %d, ожидается без роста", base, got)
+		}
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Errorf("после тика events=%d files=%d, ожидается 0/0 (пары нет — тик не фиксирует)", w.Events, w.Files)
+		}
+	})
+
+	t.Run("отвергнутая джоба явной сеансной гидратации подавлена", func(t *testing.T) {
+		p, _, _, _, hook, _ := heldState(t, 0)
+
+		p.noteAVScan(landRejectExplicitSession(7))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после отвергнутой джобы events=%d files=%d, ожидается 0/0 (события нет)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("[progress] av-stall:"); n != 0 {
+			t.Errorf("маркеров = %d, ожидается 0", n)
+		}
+		if n := hook.count("reason=cancel-held"); n != 1 {
+			t.Errorf("записей подавления reason=cancel-held = %d, ожидается 1", n)
+		}
+		if seen, inLand := landHold(p, 7); !seen || !inLand {
+			t.Fatalf("подавление сняло ожидания: seen=%t land=%t, ожидается оба истинны", seen, inLand)
+		}
+		if landPairHold(p, 7) {
+			t.Fatal("подавленная джоба поставила пару")
+		}
+	})
+
+	t.Run("ещё две отвергнутые джобы — по строке каждая, событий нет", func(t *testing.T) {
+		p, _, _, _, hook, _ := heldState(t, 0)
+		p.noteAVScan(landReject(7)) // первая строка — сценарий «Повторный запрос после удержанной отмены»
+
+		p.noteAVScan(landRejectOff(7, 131072, 4096))
+		p.noteAVScan(landRejectOff(7, 262144, 4096))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после трёх отвергнутых джоб events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if n := hook.count("reason=cancel-held"); n != 3 {
+			t.Errorf("записей подавления reason=cancel-held = %d, ожидается 3 (по одной на джобу)", n)
+		}
+		if seen, inLand := landHold(p, 7); !seen || !inLand {
+			t.Fatalf("подавления сняли ожидания: seen=%t land=%t, ожидается оба истинны", seen, inLand)
+		}
+	})
+
+	t.Run("отвергнутая удержанная джоба подавлена", func(t *testing.T) {
+		p, _, _, _, hook, _ := heldState(t, 0)
+		// Сама удержанная джоба: кандидат explicit, hrFail 0x8007018e, отмены
+		// до неё не дошло (диагноз D4 — без различия флагов и моментов).
+		held := landReject(7)
+		held.explicit = true
+
+		p.noteAVScan(held)
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("после отвергнутой удержанной джобы events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if n := hook.count("reason=cancel-held"); n != 1 {
+			t.Errorf("записей подавления reason=cancel-held = %d, ожидается 1", n)
+		}
+		if landPairHold(p, 7) {
+			t.Fatal("подавленная удержанная джоба поставила пару")
+		}
+	})
+
+	t.Run("отметка истекла — пара по действующим правилам", func(t *testing.T) {
+		// Файл посажен (OnDiskDataSize = размер): основа «нет посадки» не
+		// участвует — один тик подтверждает пару событием.
+		p, _, fc, _, hook, _ := heldState(t, 1<<20)
+
+		fc.advance(wholeFileCancelHeldTTL) // 2 минуты и более — отметка мертва
+		p.noteAVScan(landReject(7))
+		if !landPairHold(p, 7) {
+			t.Fatal("после истечения отметки пара не в реестре ожидания подтверждения")
+		}
+
+		landTickDone(t, p, fc)
+		if w := p.avScanSnapshotForTest(); w.Events != 1 || w.Files != 1 {
+			t.Fatalf("после тика events=%d files=%d, ожидается 1/1", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 1 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 1", n)
+		}
+		if n := hook.countWarn("basis=whole-file-fetch-answered-then-request-timeout"); n != 1 {
+			t.Errorf("Warn без basis пары = %d, ожидается 1", n)
+		}
+		if n := hook.count("reason=cancel-held"); n != 0 {
+			t.Errorf("записей подавления reason=cancel-held = %d, ожидается 0 (отметка истекла)", n)
+		}
+	})
+
+	t.Run("отмена дошла до джобы — действующее правило отмены", func(t *testing.T) {
+		p, _, _, _, hook, _ := heldState(t, 0)
+		cancelled := landReject(7)
+		cancelled.cancelled = true
+
+		p.noteAVScan(cancelled)
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0 (джоба отменена запросчиком)", w.Events, w.Files)
+		}
+		if n := hook.count("reason=cancel-held"); n != 0 {
+			t.Errorf("записей подавления reason=cancel-held = %d, ожидается 0", n)
+		}
+		if landPairHold(p, 7) {
+			t.Fatal("отменённая запросчиком джоба поставила пару")
+		}
+	})
+
+	t.Run("файл состояния не писан при подавлении", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "av-stall.txt")
+		p, _, _, _, _, _ := heldState(t, 0)
+		p.WithAVScanStateFile(statePath)
+
+		p.noteAVScan(landReject(7))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0", w.Events, w.Files)
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("файл состояния %s существует (err=%v), ожидается не написан", statePath, err)
+		}
+	})
+
+	t.Run("снимок монолита без пути — событие не сразу", func(t *testing.T) {
+		p, _, _, _, hook, _ := heldState(t, 0)
+		// Повторный монолит без пути: снимок пути пуст — действующее правило
+		// зафиксировало бы событие сразу; живая отметка удержания сильнее.
+		p.noteAVScan(landMono(7, 1<<20, ""))
+		p.noteAVScan(landReject(7))
+
+		if w := p.avScanSnapshotForTest(); w.Events != 0 || w.Files != 0 {
+			t.Fatalf("events=%d files=%d, ожидается 0/0 (событие без отметки было бы сразу)", w.Events, w.Files)
+		}
+		if n := hook.countWarn("FETCH_AV_STALL"); n != 0 {
+			t.Errorf("Warn FETCH_AV_STALL = %d, ожидается 0", n)
+		}
+		if n := hook.count("reason=cancel-held"); n != 1 {
+			t.Errorf("записей подавления reason=cancel-held = %d, ожидается 1", n)
+		}
+	})
+}

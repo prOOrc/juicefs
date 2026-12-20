@@ -81,6 +81,12 @@ const (
 	// отметки (design.md D25): не более 16 записей со слиянием пересекающихся
 	// и смежных; список полон — новые диапазоны не записываются.
 	wholeFileResumeRangesMax = 16
+	// wholeFileCancelHeldTTL — срок жизни отметки «отмена удержана» (change
+	// fix-cfapi-avstall-reject-after-hold, design.md D2): два таймаута фильтра —
+	// тот же срок, что у отметки «потребитель ушёл» планировщика полос
+	// (fetchConsumerGoneTTL) и с тем же основанием: за два таймаута фильтра
+	// возвращаются все терминалы заданий, выпущенных вслед удержанным ответам.
+	wholeFileCancelHeldTTL = fetchConsumerGoneTTL
 )
 
 // wholeFileTask — задача явной гидратации файла по требованию «весь файл».
@@ -333,6 +339,14 @@ func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int6
 			p.wholeFileInflight = make(map[uint64]struct{})
 		}
 		p.wholeFileInflight[job.FileID] = struct{}{}
+		// Новое требование платформы «весь файл» (change
+		// fix-cfapi-avstall-reject-after-hold, design.md D2): прежний эпизод
+		// удержания закрыт — его отметка снята, в той же критической секции,
+		// что и регистрация wholeFileInflight. Снятие — только при УСПЕШНОЙ
+		// постановке: отказ (задача файла в работе выше, очередь полна)
+		// эпизод не закрывает, отметка остаётся до срока или следующей
+		// постановки. delete по nil-карте — no-op.
+		delete(p.wholeFileCancelHeld, job.FileID)
 		return true
 	default:
 		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, path, job.FileSize, "queue-full"))
@@ -435,6 +449,55 @@ func (p *Provider) wholeFileInterruptedLive(fileID uint64, size int64) (wholeFil
 		return wholeFileInterrupt{}, false
 	}
 	return m, true
+}
+
+// noteWholeFileCancelHeld — поставить или продлить отметку «отмена удержана»
+// файла (change fix-cfapi-avstall-reject-after-hold, design.md D1): момент —
+// часы провайдера, срок — wholeFileCancelHeldTTL от последнего вызова.
+// Вызывается с пути ответа (граница порций удержанной джобы): одна короткая
+// критическая секция под wholeFileMu, без I/O и записей под замком. Заодно
+// чистит протухшие отметки других файлов. Карта создаётся лениво — как
+// wholeFileInflight. Нулевой FileID — ничего не делает.
+func (p *Provider) noteWholeFileCancelHeld(fileID uint64) {
+	if fileID == 0 {
+		return
+	}
+	now := p.clock.Now()
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	if p.wholeFileCancelHeld == nil {
+		p.wholeFileCancelHeld = make(map[uint64]time.Time)
+	}
+	for id, at := range p.wholeFileCancelHeld {
+		// Срок «2 минуты и более»: отметка мертва ровно в момент at+TTL и позже —
+		// сравнение !Before, как у wholeFileResumeTTL.
+		if !now.Before(at.Add(wholeFileCancelHeldTTL)) {
+			delete(p.wholeFileCancelHeld, id)
+		}
+	}
+	p.wholeFileCancelHeld[fileID] = now
+}
+
+// wholeFileCancelHeldLive — жива ли отметка «отмена удержана» файла и её
+// возраст на часах провайдера (change fix-cfapi-avstall-reject-after-hold,
+// design.md D1/D2). Срок истёк — запись удалена, false. Без I/O — вызывается
+// с пути ответа (noteAVScan, noteFetchOutcome).
+func (p *Provider) wholeFileCancelHeldLive(fileID uint64) (time.Duration, bool) {
+	if fileID == 0 {
+		return 0, false
+	}
+	now := p.clock.Now()
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	at, ok := p.wholeFileCancelHeld[fileID]
+	if !ok {
+		return 0, false
+	}
+	if age := now.Sub(at); age < wholeFileCancelHeldTTL {
+		return age, true
+	}
+	delete(p.wholeFileCancelHeld, fileID)
+	return 0, false
 }
 
 // startWholeFileHydrators — горутины-исполнители вне пула FETCH (изоляция:

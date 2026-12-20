@@ -184,14 +184,17 @@ The exclusion is recommended for two reasons:
   platform (`CfExecute: HRESULT 0x8007018e`, `FETCH_JOB … phase=failed`) —
   the data is already on disk, and later reads, memory-mapped views and
   edits of these ranges are served from disk without a request to the
-  engine; (2) until the AV-stall detector is taught to tell these
-  rejections from an antivirus scan, each of them is also reported as
-  `FETCH_AV_STALL … basis=whole-file-fetch-answered-then-request-timeout`
-  (an informational line) and counted by the `AV stall: events=` line of
-  the engine status — no Defender exclusion is needed in this case. On a
-  build without the whole-file task (tag `nowholefile`) the cancellation is
-  answered at once and the re-open of the file fails with a platform
-  timeout, as on the builds before this behaviour.
+  engine; (2) the engine does not mistake these rejections for an antivirus
+  stall: for 2 minutes after the last held portion of a request of the file, a
+  rejected request of that file is neither reported as `FETCH_AV_STALL` nor
+  counted in the `AV stall: events=` line of the engine status, and it does not
+  start or extend the file pause. The verbose serve log shows one Debug line
+  `av-stall: request timeout pair, event suppressed` with `reason=cancel-held`
+  and one Debug line `FETCH_BACKOFF … rejected outcome neutralized (cancel
+  held … ago)` per rejected request. No Defender exclusion is needed in this
+  case. On a build without the whole-file task (tag `nowholefile`) the
+  cancellation is answered at once and the re-open of the file fails with a
+  platform timeout, as on the builds before this behaviour.
 - A file deleted or moved while the engine still watches its landing is not
   reported: the watch is dropped and the engine writes a Debug line
   `av-stall: landing watch dropped, file gone`. A landing watch whose
@@ -219,8 +222,10 @@ The exclusion is recommended for two reasons:
   within one or two seconds that the placeholder is still at the path from the
   snapshot of the answered monolith. A deleted, moved or replaced file is not
   reported (Debug line `av-stall: request timeout pair, event suppressed` with
-  `reason=path-gone` or `reason=file-replaced`). When the check gives no definite
-  answer, the pair waits for the next check (Debug line
+  `reason=path-gone` or `reason=file-replaced`). A request repeated by the
+  platform after a held cancellation of the same file is not reported either
+  (the same Debug line with `reason=cancel-held`). When the check gives no
+  definite answer, the pair waits for the next check (Debug line
   `av-stall: request timeout pair, event deferred`) for at most the 10 minute pair
   window and is then dropped without an event (Debug line
   `av-stall: request timeout pair, event dropped`).
