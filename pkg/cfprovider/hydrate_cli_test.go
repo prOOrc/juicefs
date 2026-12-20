@@ -48,7 +48,9 @@ type fakeHydrateFile struct {
 }
 
 // fakeHydrateOps — подменный HydrateOps: записи в карте, журнал диапазонов,
-// детектор параллельных диапазонов одного файла, зависающий вызов Range.
+// детектор параллельных диапазонов одного файла, зависающий вызов Range;
+// открытия — счётчик opens (в журнал не пишется), отказ открытия —
+// openErr[path] (change fix-cfapi-cancel-key-aliasing).
 type fakeHydrateOps struct {
 	mu       sync.Mutex
 	files    map[string]*fakeHydrateFile
@@ -58,13 +60,19 @@ type fakeHydrateOps struct {
 	hangPath string // путь, чей Range не возвращается
 	hangCh   chan struct{}
 	onRange  func(path string, off, length int64) // хук вызова (отмена ctx)
+
+	opens   int                    // вызовы Open (счётчик отдельно от журнала)
+	openErr map[string]error       // отказ открытия по пути
+	seq     int64                  // монотонный счётчик событий (порядок open/range/close)
+	opened  []*fakeHydrateOpenFile // открытые файлы в порядке вызовов Open
 }
 
 func newFakeHydrateOps() *fakeHydrateOps {
 	return &fakeHydrateOps{
-		files:  map[string]*fakeHydrateFile{},
-		active: map[string]int{},
-		hangCh: make(chan struct{}),
+		files:   map[string]*fakeHydrateFile{},
+		active:  map[string]int{},
+		hangCh:  make(chan struct{}),
+		openErr: map[string]error{},
 	}
 }
 
@@ -94,34 +102,72 @@ func (f *fakeHydrateOps) OnDisk(path string) (int64, error) {
 	return e.onDisk, nil
 }
 
-func (f *fakeHydrateOps) Range(path string, off, length int64) error {
-	f.mu.Lock()
-	f.ranges = append(f.ranges, sprintfRange(path, off, length))
-	f.active[path]++
-	if f.active[path] > 1 {
-		f.overlap = true // диапазоны одного файла выполняются параллельно
+// fakeHydrateOpenFile — открытый для гидратации файл (HydrateFile): тело
+// прежнего ops.Range без изменений (журнал ranges, хуки hang/onRange);
+// счётчик закрытий — отдельным полем, в журнал ranges не пишется.
+type fakeHydrateOpenFile struct {
+	ops          *fakeHydrateOps
+	path         string
+	closes       int   // вызовы Close (счётчик отдельно от журнала)
+	lastRangeSeq int64 // seq последнего вызова Range
+	closedSeq    int64 // seq вызова Close (0 — не закрывался)
+}
+
+func (f *fakeHydrateOpenFile) Range(off, length int64) error {
+	ops, path := f.ops, f.path
+	ops.mu.Lock()
+	ops.ranges = append(ops.ranges, sprintfRange(path, off, length))
+	ops.active[path]++
+	if ops.active[path] > 1 {
+		ops.overlap = true // диапазоны одного файла выполняются параллельно
 	}
-	hang := f.hangPath == path
-	hook := f.onRange
-	f.mu.Unlock()
+	ops.seq++
+	f.lastRangeSeq = ops.seq
+	hang := ops.hangPath == path
+	hook := ops.onRange
+	ops.mu.Unlock()
 	defer func() {
-		f.mu.Lock()
-		f.active[path]--
-		f.mu.Unlock()
+		ops.mu.Lock()
+		ops.active[path]--
+		ops.mu.Unlock()
 	}()
 	if hook != nil {
 		hook(path, off, length)
 	}
 	if hang {
-		<-f.hangCh // вызов не возвращается (застрявший CfHydratePlaceholder)
+		<-ops.hangCh // вызов не возвращается (застрявший CfHydratePlaceholder)
 	}
-	f.mu.Lock()
-	e := f.files[path]
-	f.mu.Unlock()
+	ops.mu.Lock()
+	e := ops.files[path]
+	ops.mu.Unlock()
 	if e != nil && e.failOff >= 0 && e.failOff == off {
 		return errFake("fake: hydrate range failed")
 	}
 	return nil
+}
+
+func (f *fakeHydrateOpenFile) Close() error {
+	f.ops.mu.Lock()
+	defer f.ops.mu.Unlock()
+	f.closes++
+	f.ops.seq++
+	f.closedSeq = f.ops.seq
+	return nil
+}
+
+// Open — выдача файлового объекта (change fix-cfapi-cancel-key-aliasing):
+// opens инкрементируется и при отказе (счётчик вызовов, не успехов).
+func (f *fakeHydrateOps) Open(path string) (HydrateFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.opens++
+	f.seq++
+	file := &fakeHydrateOpenFile{ops: f, path: path}
+	if err := f.openErr[path]; err != nil {
+		return nil, err
+	}
+	f.opened = append(f.opened, file)
+	return file, nil
 }
 
 // calls — снимок журнала диапазонов.
@@ -135,6 +181,43 @@ func (f *fakeHydrateOps) overlaps() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.overlap
+}
+
+// openCount — число вызовов Open (включая отказавшие).
+func (f *fakeHydrateOps) openCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opens
+}
+
+// openedFiles — снимок успешно открытых файлов (для проверок closes и
+// порядка close после последнего Range).
+func (f *fakeHydrateOps) openedFiles() []*fakeHydrateOpenFile {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*fakeHydrateOpenFile(nil), f.opened...)
+}
+
+// waitHandleClosed — детерминированное ожидание завершения воркером файла:
+// RunHydrate возвращается по ctx.Done() НЕ дожидаясь исполнителей, а Close —
+// последнее действие runHydrateFile (все маркеры напечатаны до него),
+// поэтому буфер вывода можно читать только после закрытия хендла (без гонки
+// с маркером последнего диапазона; требуется для -race).
+func waitHandleClosed(t *testing.T, f *fakeHydrateOpenFile) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f.ops.mu.Lock()
+		closed := f.closedSeq != 0
+		f.ops.mu.Unlock()
+		if closed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("исполнитель не закрыл хендл за 2 с")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func sprintfRange(path string, off, length int64) string {
@@ -466,6 +549,9 @@ func TestRunHydrateContextCancelled(t *testing.T) {
 	if code == 0 {
 		t.Fatal("код выхода = 0, ожидается ненулевой (контекст отменён)")
 	}
+	// RunHydrate вернулся по ctx.Done() — исполнитель мог ещё печатать маркер
+	// последнего диапазона; буфер читается после его завершения (-race).
+	waitHandleClosed(t, soleHydrateFile(t, ops))
 	out := buf.String()
 	if strings.Contains(out, hydrateTreeMarker+"done") {
 		t.Errorf("строка-итог напечатана при отменённом контексте: %q", out)

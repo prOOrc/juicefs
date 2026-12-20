@@ -56,6 +56,16 @@ type fakeLaneClock struct {
 
 func (c *fakeLaneClock) Now() time.Time { return c.now }
 
+// set — запись времени часов под l.mu планировщика: припаркованный acquire
+// читает now на каждом витке выборки (l.now под l.mu), запись без замка —
+// DATA RACE под -race. Вызов — из теста между шагами таймлайна.
+func (c *fakeLaneClock) set(l *fetchLanes, now time.Time) time.Time {
+	l.mu.Lock()
+	c.now = now
+	l.mu.Unlock()
+	return now
+}
+
 // newTestLanes — планировщик с фейковыми часами от эпохи; mutate правит
 // конфиг (дефолты — defaultFetchLanesConfig с Enabled=true).
 func newTestLanes(t *testing.T, workers int, mutate func(*fetchLanesConfig)) (*fetchLanes, *fakeLaneClock) {
@@ -247,7 +257,7 @@ func TestFetchLanesLowSlotsAndReserve(t *testing.T) {
 	assertBlockedAcquire(t, parked[0], 150*time.Millisecond)
 	// Истечение HighGrace: tick с новыми часами — reserve 0; один сигнал +
 	// цепочка после выборки раздаёт l9..l12 всем паркующимся.
-	clock.now = clock.now.Add(61 * time.Second)
+	clock.set(l, clock.now.Add(61*time.Second))
 	l.tick(clock.now)
 	// Порядок пробуждения паркующихся не детерминирован — сверяем НАБОР
 	// выданных джоб (все четыре должны получить ровно l9..l12).

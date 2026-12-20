@@ -93,6 +93,14 @@ type FetchDataJob struct {
 	// таймлайна; на стеке callback'а — только time.Now, I/O нет). Нулевое
 	// значение у заданий вне диспетчера (тесты) — лог ожидания опускается.
 	QueuedAt time.Time
+	// FileSize — КОПИЯ CF_CALLBACK_INFO.FileSize (change
+	// fix-cfapi-write-cold-placeholder): логический размер файла у фильтра на
+	// момент колбэка. Признак требования платформы «весь файл» —
+	// RequiredLength == FileSize (открытие на запись, создание секции после
+	// FILE_FLAG_SEQUENTIAL_SCAN, чтение файла целиком одним запросом).
+	// 0 — колбэк размера не нёс или задание создано вне колбэка (тесты):
+	// требование не распознаётся.
+	FileSize int64
 }
 
 // CancelFetchDataJob — CANCEL_FETCH_DATA.
@@ -300,6 +308,7 @@ func fetchDataCallback(info *CFCallbackInfo, params *CFCallbackParameters) uintp
 		Path:           utf16ToString(info.NormalizedPath), // только копирование памяти
 		FileKey:        info.FileId,                        // ключ сессий явной гидратации
 		FileIdentity:   copyFileIdentity(info.FileIdentity, info.FileIdentityLength),
+		FileSize:       info.FileSize, // требование «весь файл»
 	}
 	if d := dispatch(); d != nil {
 		// Очередь переполнена: диспетчер посчитал drop; возврат из VOID-callback

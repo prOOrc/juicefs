@@ -124,6 +124,11 @@ type fakeStore struct {
 	// add-explicit-self-hydration, widening-тесты): ключи задания, эхо
 	// identity и флаги.
 	restarts []restartCall
+	// restartErr — ответ RestartHydration (change
+	// fix-cfapi-hydration-restart-rejected): nil — рестарт принят (модель
+	// фильтра по умолчанию), ошибка — CfExecute(RESTART_HYDRATION) отвергнут
+	// (инъекция отказа в юнитах).
+	restartErr error
 }
 
 // restartCall — фиксация CfExecute(RESTART_HYDRATION) fakeStore'ом.
@@ -252,7 +257,8 @@ func (f *fakeStore) ReadHydrated(path string) ([]byte, error) {
 
 // RestartHydration — фиксация ответов RESTART_HYDRATION (widening-тесты
 // change add-explicit-self-hydration): ровно один вызов на задание,
-// эхо identity колбэка.
+// эхо identity колбэка; ответ — restartErr (nil — принят, ошибка —
+// CfExecute отверг рестарт).
 func (f *fakeStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi.TransferKey, requestKey cfapi.RequestKey, fileIdentity []byte, flags uint32) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -263,7 +269,7 @@ func (f *fakeStore) RestartHydration(conn cfapi.ConnectionKey, transferKey cfapi
 		identity:    append([]byte(nil), fileIdentity...),
 		flags:       flags,
 	})
-	return nil
+	return f.restartErr
 }
 
 // restartCalls — копия журнала RESTART_HYDRATION (тесты widening'а).

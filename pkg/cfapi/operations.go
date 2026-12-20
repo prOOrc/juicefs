@@ -283,6 +283,23 @@ func CfOpenFileWithOplock(filePath string, flags uint32, protectedHandle *syscal
 	return hresult(r, "CfOpenFileWithOplock")
 }
 
+// CfCloseHandle закрывает защищённый хендл, полученный из
+// CfOpenFileWithOplock (cfapi.h: ProtectedHandle). Контракт платформы — без
+// результата: STDAPI_(VOID) CfCloseHandle(HANDLE) (Windows SDK 10.0.26100.0,
+// cfapi.h:786-789); значение регистра возврата не определено и не читается
+// (change fix-cfapi-cancel-key-aliasing, design.md D12: на стенде после
+// успешного закрытия регистр равен 0x00000001 — чтение его как HRESULT
+// давало ложный отказ на каждом успешном закрытии). Kernel CloseHandle к
+// такому значению неприменим — ERROR_INVALID_HANDLE, и «закрытие» им ничего
+// не освобождало: незакрытый ProtectedHandle живёт до выхода процесса
+// (стенд 19.12.2026, факт F25 proposal fix-cfapi-av-scan-stall — утечка ~3
+// дескрипторов ядра на вызов). Обязателен для ВСЕХ значений
+// CfOpenFileWithOplock; хендлы windows.CreateFile закрываются
+// windows.CloseHandle, как прежде.
+func CfCloseHandle(handle syscall.Handle) {
+	_, _, _ = procCfCloseHandle.Call(uintptr(handle)) // регистр возврата не читается: STDAPI_(VOID)
+}
+
 // CfRevertPlaceholder откатывает запись в обычный (не-плейсхолдер) файл
 // (cfapi.h:854): содержимое становится локальным, связь с sync engine
 // разрывается. Отложенный биндинг этапа 6 (проба U15 — осиротевшие
@@ -358,8 +375,9 @@ func RevertPlaceholderByPath(path string, revertFlags uint32) error {
 // PlaceholderStateByPath — CF_PLACEHOLDER_STATE записи sync root по пути
 // (cfapi.h CfGetPlaceholderStateFromFileInfo): атрибуты FileBasicInfo
 // (GetFileInformationByHandleEx) скармливаются функции напрямую, live-хендл
-// после запроса закрывается. Используется ТОЛЬКО `status <путь>` (5.7) —
-// классификация close-уведомлений/watcher-событий переведена на честный
+// после запроса закрывается. Используется ТОЛЬКО `status <путь>` (5.7) и
+// Repair State (add-clouddrive-repair) — классификация
+// close-уведомлений/watcher-событий переведена на честный
 // CF_PLACEHOLDER_STANDARD_INFO (после convert-DEHYDRATE фильтр чистит
 // basic-атрибуты, и эта эвристика возвращает 0 для реального плейсхолдера —
 // живой ретест 27.11). Семантика результата (живая проба этапа 5,
@@ -368,24 +386,33 @@ func RevertPlaceholderByPath(path string, revertFlags uint32) error {
 // трактуется так же, как NO_STATES (0, nil), не отказ. Ошибкой остаётся
 // только реальный отказ API — открытие или GetFileInformationByHandleEx.
 //
-// Открытие GENERIC_READ и запрос атрибутов данных не читают — FETCH_DATA
-// не вызывается; шаринг read+write+delete не мешает параллельной работе
-// пользователя.
+// Открытие — АТРИБУТНЫМ режимом placeholderQueryOpenMode через
+// openPlaceholderQueryHandle (тот же режим, что STANDARD-запрос; один режим
+// на все state-запросы): допущение «GENERIC_READ и запрос атрибутов данных
+// не читают» опровергнуто живьём на стенде (дефект 18.12 23:41) —
+// data-открытие дефидрированного плейсхолдера включает гидрационную
+// семантику фильтра, `clouddrive status PATH` полностью гидратировал
+// холодный плейсхолдер за секунды (тот же класс, что дефект №3 от 18.12,
+// комментарий placeholderQueryOpenMode). ФАЙЛЫ открываются с
+// FILE_READ_ATTRIBUTES — data-доступа у state-запроса нет; каталоги —
+// GENERIC_READ|FILE_FLAG_BACKUP_SEMANTICS (тип записи определяется os.Lstat
+// — метаданные, без открытия), data-семантики у каталогов нет. Шаринг
+// read+write+delete не мешает параллельной работе пользователя.
 func PlaceholderStateByPath(path string) (uint32, error) {
-	path16, err := windows.UTF16PtrFromString(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
-		return cfapiPlaceholderStateInvalid, err
+		return cfapiPlaceholderStateInvalid, fmt.Errorf("lstat %s: %w", path, err)
 	}
-	h, err := windows.CreateFile(path16, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	h, err := openPlaceholderQueryHandle(path, fi.IsDir())
 	if err != nil {
 		return cfapiPlaceholderStateInvalid, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(h)
+		_ = windows.CloseHandle(windows.Handle(h))
 	}()
 	var bi FileBasicInfo // FILE_BASIC_INFO — тот же layout, что CF_FS_METADATA.BasicInfo (structs.go)
 	buf := (*[unsafe.Sizeof(bi)]byte)(unsafe.Pointer(&bi))[:]
-	if err := windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, &buf[0], uint32(len(buf))); err != nil {
+	if err := windows.GetFileInformationByHandleEx(windows.Handle(h), windows.FileBasicInfo, &buf[0], uint32(len(buf))); err != nil {
 		return cfapiPlaceholderStateInvalid, fmt.Errorf("GetFileInformationByHandleEx(%s): %w", path, err)
 	}
 	state := CfGetPlaceholderStateFromFileInfo(buf, FileInfoBasicInfo)
@@ -408,14 +435,16 @@ const cfapiPlaceholderStateInvalid = uint32(0xffffffff)
 // design.md D8: изменённый плейсхолдер после подтверждённого Flush
 // помечается синхронизированным; inSync=TrackNone при регистрации сам
 // состояние не переключает). inSyncState — CF_IN_SYNC_STATE
-// (InSyncStateInSync/InSyncStateNotInSync).
+// (InSyncStateInSync/InSyncStateNotInSync). Операция → закрытие хендла
+// CfCloseHandle (ProtectedHandle, cfapi.h — kernel CloseHandle его не
+// закрывает, change fix-cfapi-av-scan-stall).
 func SetInSyncStateByPath(path string, inSyncState uint32) error {
 	var h syscall.Handle
 	if err := CfOpenFileWithOplock(path, OpenFileFlagNone, &h); err != nil {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		CfCloseHandle(h)
 	}()
 	if err := CfSetInSyncState(h, inSyncState, SetInSyncFlagNone, nil); err != nil {
 		return fmt.Errorf("CfSetInSyncState(%s, %d): %w", path, inSyncState, err)
@@ -424,7 +453,9 @@ func SetInSyncStateByPath(path string, inSyncState uint32) error {
 }
 
 // SetPinStateByPath — pin/unpin по пути (задача 4.1, cfapi.h:909):
-// CfOpenFileWithOplock → CfSetPinState → закрытие хендла. pinState —
+// CfOpenFileWithOplock → CfSetPinState → закрытие хендла CfCloseHandle
+// (ProtectedHandle — kernel CloseHandle его не закрывает, change
+// fix-cfapi-av-scan-stall). pinState —
 // CF_PIN_STATE (PinStatePinned/PinStateUnpinned/...), pinFlags —
 // CF_SET_PIN_FLAGS (SetPinFlag*; RECURSE — флаг --recursive команды).
 //
@@ -450,7 +481,7 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		CfCloseHandle(h)
 	}()
 	if err := CfSetPinState(h, pinState, pinFlags, 0); err != nil {
 		return fmt.Errorf("CfSetPinState(%s): %w", path, err)
@@ -458,23 +489,56 @@ func SetPinStateByPath(path string, pinState, pinFlags uint32) error {
 	return nil
 }
 
-// HydrateRangeByPath — CfHydratePlaceholder одного диапазона по пути
-// (change add-fetch-worker-release-antihang, design.md D10; задача 6.1):
-// CfOpenFileWithOplock → CfHydratePlaceholder → закрытие хендла. Примитив
-// пакетной гидрации подкоманды `clouddrive hydrate` (диапазоны 8 МиБ = один
-// FETCH явной гидрации HIGH-полосы, профиль «Скачать сейчас» приложения).
-// Вызывается из CLI-процесса — ВНЕ пула воркеров serve (спека «Изоляция
-// пула гидратации»); блокирует до завершения гидрации диапазона.
-func HydrateRangeByPath(path string, off, length int64) error {
+// HydrateHandle — защищённый хендл записи, открытый на время явной
+// гидратации всех её диапазонов (change fix-cfapi-cancel-key-aliasing):
+// одно CfOpenFileWithOplock на файл, все CfHydratePlaceholder на этом
+// хендле, одно CfCloseHandle после последнего диапазона либо при выходе до
+// него. Прежний примитив «гидратация одного диапазона по пути» закрывал
+// хендл на каждом стыке диапазонов — последнее закрытие рвало внутренний
+// запрос передачи, и поздняя отмена платформы попадала в уже выставленные
+// запросы следующего диапазона (факты F30/F33 proposal). Вызывается из
+// CLI-процесса — ВНЕ пула воркеров serve (спека «Изоляция пула
+// гидратации»).
+type HydrateHandle struct {
+	h      syscall.Handle
+	path   string
+	closed bool
+}
+
+// OpenHydrateHandle открывает запись sync root защищённым хендлом
+// (CfOpenFileWithOplock) для гидратации всех её диапазонов. Хендл закрывается
+// Close (ProtectedHandle — kernel CloseHandle его не закрывает, change
+// fix-cfapi-av-scan-stall).
+func OpenHydrateHandle(path string) (*HydrateHandle, error) {
 	var h syscall.Handle
 	if err := CfOpenFileWithOplock(path, OpenFileFlagNone, &h); err != nil {
-		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
+		return nil, fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
-	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
-	}()
-	if err := CfHydratePlaceholder(h, off, length, HydrateFlagNone, 0); err != nil {
-		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): %w", path, off, off+length, err)
+	return &HydrateHandle{h: h, path: path}, nil
+}
+
+// Range — CfHydratePlaceholder диапазона [off, off+length) на открытом
+// хендле (диапазоны 8 МиБ = один FETCH явной гидрации HIGH-полосы, профиль
+// «Скачать сейчас» приложения); блокирует до завершения гидрации диапазона.
+// Тексты ошибок — прежние (примитив «гидратация одного диапазона по пути»).
+func (s *HydrateHandle) Range(off, length int64) error {
+	if s.closed {
+		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): handle closed", s.path, off, off+length)
 	}
+	if err := CfHydratePlaceholder(s.h, off, length, HydrateFlagNone, 0); err != nil {
+		return fmt.Errorf("CfHydratePlaceholder(%s, [%d,%d)): %w", s.path, off, off+length, err)
+	}
+	return nil
+}
+
+// Close — закрыть хендл одним CfCloseHandle; повторный вызов — no-op.
+// Возвращает nil всегда: у CfCloseHandle нет результата (change
+// fix-cfapi-cancel-key-aliasing, design.md D12) — вызывающий его не разбирает.
+func (s *HydrateHandle) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	CfCloseHandle(s.h)
 	return nil
 }

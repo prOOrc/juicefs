@@ -24,11 +24,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -40,6 +43,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithymiddleware "github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/pkg/errors"
 )
@@ -135,6 +139,16 @@ func (s *s3client) Get(ctx context.Context, key string, off, limit int64, getter
 		if errors.As(err, &re) {
 			attrs.SetRequestID(re.ServiceRequestID())
 		}
+		// Actual 404 error code goes to Warn: s3.ResponseError in this SDK
+		// version carries no status, hence the HTTPStatusCode ability.
+		var hs interface{ HTTPStatusCode() int }
+		if errors.As(err, &hs) && hs.HTTPStatusCode() == http.StatusNotFound {
+			_, proven := s3MissingCode(err)
+			logS3NotFound(key, hs.HTTPStatusCode(), err, proven)
+		}
+		if code, ok := s3MissingCode(err); ok {
+			return nil, notFound(key, http.StatusNotFound, code, err)
+		}
 		return nil, err
 	}
 	if reqID, ok := middleware.GetRequestIDMetadata(resp.ResultMetadata); ok {
@@ -148,6 +162,72 @@ func (s *s3client) Get(ctx context.Context, key string, off, limit int64, getter
 	}
 	attrs.SetStorageClass(string(resp.StorageClass))
 	return resp.Body, nil
+}
+
+// s3MissingCodes — S3 API error codes that prove object absence (both
+// carriers — typed *types.NoSuchKey and GenericAPIError — implement
+// smithy.APIError). For an S3-compatible storage answering otherwise (e.g.
+// NotFound), extending the list by one line is the single point of change.
+// NoSuchBucket and 404s with a foreign or empty code are not proof.
+var s3MissingCodes = []string{"NoSuchKey"}
+
+// s3XMLErrorBody — the SDK error carries an HTTP response in S3-XML form
+// (Content-Type application/xml). Proxies and wrong endpoints answer with
+// HTML/empty bodies, from which the SDK derives the code from the HTTP
+// status — the same NotFound as an S3 <Code>NotFound</Code>: without this
+// check, extending the list would make any non-S3 404 a "proven absence".
+func s3XMLErrorBody(err error) bool {
+	var re interface{ HTTPResponse() *smithyhttp.Response }
+	if !errors.As(err, &re) {
+		return false
+	}
+	resp := re.HTTPResponse()
+	if resp == nil || resp.Response == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "xml")
+}
+
+// s3MissingCode — proven S3 answer "object absent": API error code from
+// the s3MissingCodes list with an S3-XML error body.
+func s3MissingCode(err error) (string, bool) {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return "", false
+	}
+	if !s3XMLErrorBody(err) {
+		return "", false
+	}
+	for _, code := range s3MissingCodes {
+		if strings.EqualFold(apiErr.ErrorCode(), code) {
+			return apiErr.ErrorCode(), true
+		}
+	}
+	return "", false
+}
+
+// s3NotFoundLogged — (code, body format) pairs of 404 answers already
+// marked by S3_GET_NOT_FOUND (once per pair per process: the retry ladder
+// produces dozens of 404s). The body format is part of the key: the same
+// code arrives with an S3-XML body and with proxy HTML — distinct cases.
+var s3NotFoundLogged sync.Map // code+"\x00"+xml → struct{}
+
+// logS3NotFound — Warn marker of the actual 404 answer code of the object
+// client: the only place where the SDK code is visible at INFO+ (the
+// app-managed engine logs INFO+; the SDK error text at fetch.go:1182 is
+// Debug). xml — the error body is S3-XML; proven — the code is in the
+// s3MissingCodes list with an xml body.
+func logS3NotFound(key string, status int, err error, proven bool) {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return
+	}
+	xml := s3XMLErrorBody(err)
+	dedup := apiErr.ErrorCode() + "\x00" + strconv.FormatBool(xml)
+	if _, loaded := s3NotFoundLogged.LoadOrStore(dedup, struct{}{}); loaded {
+		return
+	}
+	logger.Warnf("S3_GET_NOT_FOUND key=%s status=%d code=%q xml=%t proven=%t", key, status, apiErr.ErrorCode(), xml, proven)
 }
 
 func (s *s3client) Put(ctx context.Context, key string, in io.Reader, getters ...AttrGetter) error {

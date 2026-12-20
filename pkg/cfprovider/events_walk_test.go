@@ -250,7 +250,7 @@ func TestProviderWithoutEventsStartsWalk(t *testing.T) {
 // hub нет; идемпотентна (повтор без изменений не добавляет операций).
 func TestRunLocalScanQueuesPlainAndOutOfSync(t *testing.T) {
 	root := t.TempDir()
-	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{"/": {}}}
 	store := newFakeStore()
 	p, idx := newTestProvider(t, root, backend, store)
 	j := withJournal(t, p)
@@ -273,8 +273,11 @@ func TestRunLocalScanQueuesPlainAndOutOfSync(t *testing.T) {
 	if err := p.RunLocalScan(context.Background()); err != nil {
 		t.Fatalf("RunLocalScan: %v", err)
 	}
-	if n := backend.listCalls(); n != 0 {
-		t.Errorf("RunLocalScan запросил листинг hub %d раз, ожидается 0", n)
+	// Листинг hub — один, только из-за plain-файла вне индекса (change
+	// fix-cfapi-write-meta-create: имя в hub решает скан; известные записи
+	// листинга не требуют).
+	if n := backend.listCalls(); n != 1 {
+		t.Errorf("RunLocalScan запросил листинг hub %d раз, ожидается 1", n)
 	}
 	for _, path := range []string{"/plain.txt", "/edited.bin"} {
 		if !j.HasPending(OpUpload, path) {
@@ -287,13 +290,18 @@ func TestRunLocalScanQueuesPlainAndOutOfSync(t *testing.T) {
 	if !j.HasPending(OpDelete, "/gone.bin") {
 		t.Error("запись индекса без файла не поставлена в очередь удаления")
 	}
-	// Идемпотентность: повторный скан без изменений не добавляет операций.
+	// Идемпотентность: повторный скан без изменений не добавляет операций;
+	// plain.txt удержан журналом — листинга каталога больше нет.
 	before := j.Len()
+	callsBefore := backend.listCalls()
 	if err := p.RunLocalScan(context.Background()); err != nil {
 		t.Fatalf("повторный RunLocalScan: %v", err)
 	}
 	if after := j.Len(); after != before {
 		t.Errorf("повторный RunLocalScan изменил очередь: %d → %d", before, after)
+	}
+	if callsAfter := backend.listCalls(); callsAfter != callsBefore {
+		t.Errorf("повторный RunLocalScan листил hub: %d → %d", callsBefore, callsAfter)
 	}
 }
 
@@ -304,7 +312,9 @@ func TestRunLocalScanQueuesPlainAndOutOfSync(t *testing.T) {
 // каталогов коалесером не схлопываются.
 func TestLocalScanQueuesUploadKeyedByPath(t *testing.T) {
 	root := t.TempDir()
-	backend := &fakeBackend{dirs: map[string][]BackendEntry{}}
+	// Каталог /a с plain-файлом вне индекса листится сканом (change
+	// fix-cfapi-write-meta-create) — пустой листинг: имени в hub нет.
+	backend := &fakeBackend{dirs: map[string][]BackendEntry{"/a": {}}}
 	store := newFakeStore()
 	p, _ := newTestProvider(t, root, backend, store)
 	// Каталоги a и b — own с записями индекса: BFS локальной сверки

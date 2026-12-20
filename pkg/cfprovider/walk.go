@@ -36,6 +36,7 @@ package cfprovider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -138,16 +139,18 @@ func (s *walkStats) logAdopted() {
 }
 
 // logFresh — строка `walk fresh: revalidated=%d queued-upload=%d readonly=%d
-// pinned=%d ambiguous=%d out-of-sync=%d` (Info, только при ненулевой сумме;
-// fix-cfapi-followups A2, спека «Сверка при старте»). Рестарт без изменений
+// pinned=%d ambiguous=%d out-of-sync=%d upload-pending=%d` (Info, только при
+// ненулевой сумме; fix-cfapi-followups A2, спека «Сверка при старте»).
+// upload-pending — пропуски ревалидации из-за незавершённой выгрузки пути
+// (change fix-cfapi-replay-idempotency, задача 6.2). Рестарт без изменений
 // не выводит строку: equal не увеличивает ни одного счётчика.
 func (s *walkStats) logFresh() {
 	s.mu.Lock()
 	f := s.fresh
 	s.mu.Unlock()
 	if f.total() > 0 {
-		logger.Infof("walk fresh: revalidated=%d queued-upload=%d readonly=%d pinned=%d ambiguous=%d out-of-sync=%d",
-			f.revalidated, f.queuedUpload, f.readonly, f.pinned, f.ambiguous, f.outOfSync)
+		logger.Infof("walk fresh: revalidated=%d queued-upload=%d readonly=%d pinned=%d ambiguous=%d out-of-sync=%d upload-pending=%d",
+			f.revalidated, f.queuedUpload, f.readonly, f.pinned, f.ambiguous, f.outOfSync, f.uploadPending)
 	}
 }
 
@@ -282,6 +285,72 @@ func (p *Provider) walkSkipTouched(rel string) bool {
 	return true
 }
 
+// walkScanWaitTick — шаг ожидания завершения локального скана перед
+// стартом обхода (ревью M5): скан уступает между каталогами по флагу
+// walkPending (голодание невозможно — скан уступает; зависший скан —
+// отказ старта обхода без блокировки).
+const walkScanWaitTick = 20 * time.Millisecond
+
+// DefaultWalkScanWaitBudget — бюджет ожидания уступки скана по умолчанию
+// (единая точка правды для New и ревью финал: поле injectable — тесты).
+const DefaultWalkScanWaitBudget = 30 * time.Second
+
+// beginWalk — захват слота обхода с эксклюзивностью против локального скана
+// (инвариант 3 design: обход и скан НИКОГДА не выполняются одновременно;
+// walkTouchSince не изменяется под живым обходом). false — слот не получен;
+// why — причина (для ErrWalkRunning вызывающего, ревью финал NIT).
+//
+// walkPending — только СИГНАЛ УСТУПКИ и чистится на КАЖДОМ выходе без
+// слота (бюджет/отмена/другой обход) и в зачистке скана (ревью финал M1):
+// залежавшийся флаг рвал бы каждый следующий скан на первой итерации.
+// Пока beginWalk ждёт в цикле, запрос обхода не теряется: скан завершился —
+// следующий тик захватывает слот; истёк бюджет — запрос сброшен вместе с
+// флагом, повтор за вызывающим (планировщик обходов ретраит ErrWalkRunning).
+func (p *Provider) beginWalk(ctx context.Context) (bool, string) {
+	deadline := time.Now().Add(p.walkScanWaitBudget)
+	for {
+		p.mu.Lock()
+		if p.walkRunning {
+			p.mu.Unlock()
+			p.clearWalkPending()
+			return false, "another walk is running"
+		}
+		if !p.localScanRunning {
+			p.walkPending = false
+			p.walkRunning = true
+			p.mu.Unlock()
+			return true, ""
+		}
+		// Живой скан: запрос уступки и ожидание между каталогами.
+		p.walkPending = true
+		p.mu.Unlock()
+		if time.Now().After(deadline) {
+			logger.Warnf("walk start: local scan did not yield in %s; walk deferred to the scheduler retry", p.walkScanWaitBudget)
+			p.clearWalkPending()
+			return false, fmt.Sprintf("local scan did not yield within %s", p.walkScanWaitBudget)
+		}
+		if !sleepCtx(ctx, p.stopChan(), walkScanWaitTick) {
+			p.clearWalkPending()
+			return false, "cancelled or stopped while waiting for the local scan"
+		}
+	}
+}
+
+// clearWalkPending — сигнал уступки снят (любой выход beginWalk без слота
+// и зачистка скана; ревью финал M1: флаг не залипает).
+func (p *Provider) clearWalkPending() {
+	p.mu.Lock()
+	p.walkPending = false
+	p.mu.Unlock()
+}
+
+// walkPendingFlag — запрошен ли обход (скан проверяет между каталогами).
+func (p *Provider) walkPendingFlag() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.walkPending
+}
+
 // StartWalk запускает фоновый walk hub (design.md D6, такт 2) — вызывается
 // из serve после маркера готовности; стартовая очередь — подкаталоги
 // верхнего уровня, найденные populateTopLevel. `walk complete:`/
@@ -307,11 +376,17 @@ func (p *Provider) StartWalk(ctx context.Context) bool {
 	}
 	initial := p.takeRootSubdirs()
 	logger.Debugf("walk queued %d top-level directories", len(initial))
-	// walkRunning — та же эксклюзивность, что у RunWalk (design.md D14):
-	// RunWalk параллельно с BFS StartWalk не начинается.
-	p.mu.Lock()
-	p.walkRunning = true
-	p.mu.Unlock()
+	// Эксклюзивность с обходом (design.md D14) и со сканом (ревью M5):
+	// beginWalk ждёт уступки живого скана, второй параллельный обход не
+	// начинается.
+	acquired, why := p.beginWalk(ctx)
+	if !acquired {
+		p.walkMu.Lock()
+		p.walkStarted = false
+		p.walkMu.Unlock()
+		logger.Debugf("walk %s: not started: %s", p.root, why)
+		return false
+	}
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -336,13 +411,12 @@ func (p *Provider) StartWalk(ctx context.Context) bool {
 // Причина обхода для метрик планировщика — у вызывающего (design.md D16);
 // здесь — нейтральный startup.
 func (p *Provider) RunWalk(ctx context.Context) error {
-	p.mu.Lock()
-	if p.walkRunning {
-		p.mu.Unlock()
-		return ErrWalkRunning
+	acquired, why := p.beginWalk(ctx)
+	if !acquired {
+		// Обёртка с причиной (ревью финал NIT): errors.Is(ErrWalkRunning)
+		// для планировщика сохранён.
+		return fmt.Errorf("%w: %s", ErrWalkRunning, why)
 	}
-	p.walkRunning = true
-	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		p.walkRunning = false
@@ -573,30 +647,56 @@ func (p *Provider) listDirWalk(ctx context.Context, stop chan struct{}, dir stri
 }
 
 // RunLocalScan — локальная часть сверки при старте (design.md D13, задача
-// 6.1): перечисление локальных каталогов sync root БЕЗ запросов листинга
-// hub (спека «Старт с подтверждённым курсором без листинга hub»). Для
-// каждой записи каталога: нет в индексе → classifyIdentityInfo (plain →
-// очередь выгрузки, foreign/unknown → конфликт, own → усыновление как у
-// walk — idx.Put по identity); в индексе и вне in-sync → очередь выгрузки;
-// запись индекса без файла на диске → очередь удаления backend. Те же
+// 6.1; причина прохода — startup): эксклюзивность и телометрия — в
+// runLocalScan (change fix-cfapi-write-meta-create, задача 3.3). Хук
+// walkHook подписчика (NeedLocalScan) вызывает её один раз на старт.
+func (p *Provider) RunLocalScan(ctx context.Context) error {
+	return p.runLocalScan(ctx, "startup")
+}
+
+// runLocalScan — один проход локальной части сверки (change
+// fix-cfapi-write-meta-create, задача 3.3): перечисление локальных
+// каталогов sync root; запросы листинга hub — только классификатором
+// plain-файлов вне индекса (по одному на каталог с таким файлом). Те же
 // хелперы, что walk (localLister, STANDARD-классификация, reconcile-очереди
-// queueUpload/journalAdd); источник — диск, а не листинг. Каталоги свежести
-// не сверяются (как в walk); чужие/plain поддеревья не спускаются (как
-// конфликт-каталоги walk). Идемпотентна: рестарт без изменений не ставит
-// ничего в очереди и не выводит строк. --read-only отключает постановки в
-// очереди (как reconcileDir — спека «Режим без записи»). Поверх скана —
+// queueUpload/journalAdd); источник — диск, а не листинг. Эксклюзивность:
+// второй параллельный вызов/скан цикла — Debug и nil без обхода и без
+// строки итога (спека «Параллельный вызов»); walkRunning — тот же слот
+// (инвариант «журнал касаний не делится»). Итог — ровно одна строка INFO
+// `local scan:` (спека «Строка итога локального скана»); unproven > 0 —
+// повтор с причиной unproven-retry, пока счётчик подряд проходов меньше
+// localRescanUnprovenMax, иначе — только периодический скан. --read-only
+// отключает проход целиком (спека «Режим без записи»). Поверх скана —
 // журнал касаний (fix-cfapi-events-echo-identity D4): тот же wrap, что
 // walkCore — применитель пишет мутированные пути, localScanDir гейтит
 // постановки очередей (walkSkipTouched), иначе очередь удаления читала бы
 // промежуточное состояние мутации применителя («файл снят, индекс ещё нет»).
-func (p *Provider) RunLocalScan(ctx context.Context) error {
+func (p *Provider) runLocalScan(ctx context.Context, reason string) error {
 	if !p.hasDataPath() {
 		return nil // режим этапа 1: сверять нечего
 	}
 	if p.readOnly {
-		logger.Debugf("local scan skipped: read-only mode")
+		logger.Debugf("local scan %s: skipped: read-only mode", reason)
 		return nil
 	}
+	p.mu.Lock()
+	if p.walkRunning || p.localScanRunning {
+		p.mu.Unlock()
+		logger.Debugf("local scan %s: skipped, walk or another local scan is running", reason)
+		return nil
+	}
+	p.localScanRunning = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.localScanRunning = false
+		// Сигнал уступки чистится зачисткой скана (ревью финал M1): флаг,
+		// взведённый beginWalk'ом дождавшегося бюджетом/отмены, не рвёт
+		// следующие сканы. Обход, ещё ждущий в своём цикле, не теряется —
+		// он захватывает слот по факту localScanRunning == false.
+		p.walkPending = false
+		p.mu.Unlock()
+	}()
 	// Журнал касаний (fix-cfapi-events-echo-identity D4): тот же wrap, что
 	// в walkCore — снимок seq в walkTouchSince, включение записи применителя
 	// до возврата. Вне скана снимок остаётся выключенным.
@@ -614,9 +714,21 @@ func (p *Provider) RunLocalScan(ctx context.Context) error {
 		}()
 	}
 	dirs := []string{"/"}
+	// Остановка — снятие канала провайдера так же, как отмена ctx
+	// (change fix-cfapi-write-meta-create, ревью M3): закрытие stop посреди
+	// скана при живом ctx прерывает проход между каталогами.
+	stop := p.stopChan()
+	stats := &localScanStats{startedAt: time.Now()}
 	for len(dirs) > 0 {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if ctx.Err() != nil || stopClosed(stop) {
+			break // спуск прерван между каталогами (остановка провайдера/ctx)
+		}
+		if p.walkPendingFlag() {
+			// Уступка запрошенному обходу (ревью M5): оставшиеся каталоги —
+			// следующий проход; полноту покрывает сам обход (populateDirectory
+			// + reconcileDir) либо очередной периодический скан.
+			logger.Debugf("local scan %s: yielding to a requested walk", reason)
+			break
 		}
 		dir := dirs[0]
 		dirs = dirs[1:]
@@ -627,22 +739,82 @@ func (p *Provider) RunLocalScan(ctx context.Context) error {
 			logger.Warnf("local scan %s: list: %v", dir, err)
 			continue
 		}
-		p.localScanDir(dir, names, &dirs)
+		p.localScanDir(ctx, dir, names, &dirs, stats)
+	}
+	// Итог прохода — ровно одна строка (даже при отмене: пройденное видно).
+	stats.log(reason)
+	p.localRescanCnt.Add(1)
+	p.rescanMu.Lock()
+	p.rescanLastEnd = p.clock.Now()
+	p.rescanMu.Unlock()
+	if stats.unproven > 0 {
+		p.rescanMu.Lock()
+		p.rescanUnprovenPasses++
+		retry := p.rescanUnprovenPasses < localRescanUnprovenMax
+		p.rescanMu.Unlock()
+		if retry {
+			p.requestLocalRescan("unproven-retry")
+		}
+	} else {
+		p.rescanMu.Lock()
+		p.rescanUnprovenPasses = 0
+		p.rescanMu.Unlock()
 	}
 	return ctx.Err()
 }
 
 // localScanDir — классификация одного локально перечисленного каталога
-// (хелпер RunLocalScan): усыновление/очередь выгрузки/конфликт по записям
-// и очередь удаления по записям индекса без файла. Спуск в подкаталоги —
-// через dirs (known и усыновлённые каталоги; конфликтные — нет, как walk).
-// Мутации записей гейтятся журналом касаний (walkSkipTouched —
+// (хелпер RunLocalScan и сквозного спуска scanLocalSubtree): усыновление/
+// очередь выгрузки/конфликт по записям и очередь удаления по записям индекса
+// без файла. Спуск в подкаталоги — через dirs (known, усыновлённые и
+// созданные/усыновлённые scanLocalOnlyDir каталоги; конфликтные — нет, как
+// walk). Мутации записей гейтятся журналом касаний (walkSkipTouched —
 // fix-cfapi-events-echo-identity D4, как в reconcileDir: запись,
 // мутированная применителем во время скана, в очереди не участвует).
-func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
+//
+// Решение по plain-файлу вне индекса — classifyScanPlain (change
+// fix-cfapi-write-meta-create, design.md §1): листинг родительского каталога
+// hub — ленивый (первый identityPlain-файл каталога), один на каталог,
+// кэш — локальные переменные функции; имя ищется без учёта регистра. Гард
+// журнала и read-only — до листинга: путь, который ведёт replayer или
+// воркер, не стоит запроса к hub. stats — счётчики строки итога (nil —
+// сквозной спуск поддерева).
+func (p *Provider) localScanDir(ctx context.Context, dir string, names []string, dirs *[]string, stats *localScanStats) {
+	// Кэш листинга каталога hub (design.md §1): один листинг на каталог,
+	// только при первом plain-файле вне индекса.
+	var (
+		hubNames map[string]struct{} // нижний регистр имени → «имя есть в hub»
+		hubErr   error
+		hubDone  bool
+	)
+	dirHubNames := func() (map[string]struct{}, error) {
+		if !hubDone {
+			hubDone = true
+			if p.backend == nil {
+				hubErr = errors.New("backend lister unavailable")
+			} else {
+				entries, lerr := p.backend.List(ctx, dir)
+				hubErr = lerr
+				hubNames = hubNamesOf(entries)
+			}
+			if hubErr != nil {
+				// Один Warn на каталог за проход (ревью M7): причина отказа
+				// листинга видна в логе, а не только счётчиком unproven
+				// (после потолка unproven-retry повтор — периодический скан).
+				logger.Warnf("local scan %s: hub listing failed: %v; plain files outside the index are not proven this pass", dir, hubErr)
+			}
+		}
+		return hubNames, hubErr
+	}
+	if stats != nil {
+		stats.dirs++
+	}
 	for _, name := range names {
 		rel := fsJoin(dir, name)
 		local := localJoin(p.root, rel)
+		if stats != nil {
+			stats.entries++
+		}
 		if p.walkSkipTouched(rel) {
 			continue // путь мутирован применителем после старта скана
 		}
@@ -674,25 +846,36 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 					p.events.incCounter(cntSuspectDetected)
 				}
 				logger.Debugf("local scan %s: untracked local edit; upload queued", rel)
-				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+				// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
+				if stats != nil {
+					stats.queuedUpload++
+				}
 				continue
 			}
 			if isPh && inSync {
 				continue
 			}
 			logger.Debugf("local scan %s: placeholder out of sync; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
+			if stats != nil {
+				stats.queuedUpload++
+			}
 			continue
 		}
 		// Нет записи индекса: решает идентичность STANDARD-записи (как
 		// classifyOccupied walk). own — 8-байтная FileIdentity (формат
-		// createEntry: identity = inode) — усыновление; plain — очередь
-		// выгрузки; foreign/unknown — конфликт без мутаций.
+		// createEntry: identity = inode) — усыновление; plain — классификатор
+		// скана (имя в hub → задача НИКОГДА, design.md §1); foreign/unknown —
+		// конфликт без мутаций.
 		info, isPh, ierr := p.store.StandardInfoOf(local)
 		kind, ownIno := localScanIdentity(info, isPh, ierr)
 		if kind == identityOwn {
 			if perr := p.idx.Put(ownIno, rel); perr != nil {
 				logger.Warnf("local scan %s: adopt: %v", rel, perr)
+			} else if stats != nil {
+				stats.adopted++
 			}
 		}
 		_, _, isDir, serr := p.store.StatOf(local)
@@ -701,7 +884,16 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 				*dirs = append(*dirs, rel) // свой каталог — спуск
 				continue
 			}
-			// Чужой/plain каталог без записи индекса — поддерево не спускается
+			if kind == identityPlain {
+				// Локальный каталог без записи индекса (change
+				// fix-cfapi-write-meta-create, D2): усыновление или создание
+				// в backend; при успехе — спуск, записи классифицируются.
+				if p.scanLocalOnlyDir(ctx, rel, stats) {
+					*dirs = append(*dirs, rel)
+				}
+				continue
+			}
+			// Чужой каталог без записи индекса — поддерево не спускается
 			// (инвариант «локальный файл пользователя не перезаписывается и
 			// не удаляется», как конфликт-каталог walk).
 			logger.Warnf("local scan %s: %s directory; skipped", rel, kind)
@@ -711,8 +903,26 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 		case identityOwn:
 			// запись исчезла между перечислением и статом — нечего сверять
 		case identityPlain:
-			logger.Debugf("local scan %s: local file without placeholder; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+			// Гард журнала и read-only — до листинга: путь, который ведёт
+			// replayer или воркер, не стоит запроса к hub (design.md §1).
+			decision := p.classifyScanPlain(rel, false, nil)
+			if decision == scanPlainUpload {
+				hub, lerr := dirHubNames() // один листинг на каталог — при первом plain-файле
+				var inHub bool
+				if hub != nil {
+					_, inHub = hub[strings.ToLower(name)]
+				}
+				decision = p.classifyScanPlain(rel, inHub, lerr)
+			}
+			if decision == scanPlainUpload {
+				// originScan задаёт вызывающий (replay 2/2, ревью 1 MINOR 4).
+				p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originScan})
+				if stats != nil {
+					stats.queuedUpload++
+				}
+			} else {
+				stats.noteScanPlain(rel, decision)
+			}
 		default:
 			logger.Warnf("local scan %s: %s record; conflict, skipped", rel, kind)
 		}
@@ -733,7 +943,17 @@ func (p *Provider) localScanDir(dir string, names []string, dirs *[]string) {
 		if p.journal != nil && p.journal.HasPending(OpDelete, ie.Path) {
 			continue // повтор уже ведёт replayer
 		}
+		if p.uploadPendingOrActive(ie.Path) {
+			// Идёт выгрузка пути (ревью M9): в окне remove+recreate
+			// финализации имя на диске временно отсутствует — удаление
+			// только что выгруженной записи не ставится (разберёт её
+			// собственная финализация либо replayer).
+			continue
+		}
 		logger.Infof("local scan %s: index entry missing on disk; delete queued", ie.Path)
 		p.journalAdd(JournalOp{Type: OpDelete, Path: ie.Path, Ino: ie.Ino})
+		if stats != nil {
+			stats.queuedDelete++
+		}
 	}
 }

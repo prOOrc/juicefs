@@ -95,10 +95,12 @@ type placeholderStore interface {
 	// Hydrate — сделать содержимое плейсхолдера доступным локально
 	// (гидрация обновлённой pinned-записи): ЯВНАЯ гидратация платформой
 	// CfHydratePlaceholder на [0, размер плейсхолдера) — поддиапазонами,
-	// параллельно, с сессией widening'а в реестре (change
-	// add-explicit-self-hydration, hydration.go). Прежняя гидрация чтением
-	// (os.ReadFile — FETCH_DATA по 4096 байт, ~12 КиБ/с) заменена; ошибка
-	// гидратации возвращается вызывающему БЕЗ чтения через sync root.
+	// параллельно, с сессией явной гидратации в реестре (change
+	// add-explicit-self-hydration, hydration.go; widening её джобам
+	// неприменим — change fix-cfapi-hydration-restart-rejected). Прежняя
+	// гидрация чтением (os.ReadFile — FETCH_DATA по 4096 байт, ~12 КиБ/с)
+	// заменена; ошибка гидратации возвращается вызывающему БЕЗ чтения через
+	// sync root.
 	Hydrate(path string) error
 	// ReadHydrated — helper readPlaceholderHydrated (дизайн C5): контент
 	// локальной записи с гарантией явной гидратации — дегидрированный
@@ -424,8 +426,8 @@ func (b *BackendFS) List(ctx context.Context, dir string) ([]BackendEntry, error
 // osStore — placeholderStore на локальном диске и cldapi.dll. Явная
 // гидратация (change add-explicit-self-hydration) — с состоянием: fanout —
 // число параллельных поддиапазонов (F = max(1, fetchWorkers/2); синхронно с
-// WithFetchWorkers), sessions — общий с Provider реестр сессий widening'а;
-// хуки placeholderSize/placeholderOnDisk/hydratePlaceholder — точки подмены
+// WithFetchWorkers), sessions — общий с Provider реестр сессий явной
+// гидратации; хуки placeholderSize/placeholderOnDisk/hydratePlaceholder — точки подмены
 // юнитов (nil — реальные вызовы os/cfapi: движок проверяется без cldapi.dll).
 // Историческая заметка: гидрация чтением (os.ReadFile) была отклонением от
 // design.md D3 по спайку 5.2(3) «сырой вызов AV в cldapi»; новая явная
@@ -433,7 +435,7 @@ func (b *BackendFS) List(ctx context.Context, dir string) ([]BackendEntry, error
 // (не FETCH-колбэки) — включение механизма за стенд-гейтом T2.
 type osStore struct {
 	fanout   int64              // F поддиапазонов явной гидратации
-	sessions *hydrationRegistry // реестр сессий widening'а (nil — без расширения)
+	sessions *hydrationRegistry // реестр сессий явной гидратации (nil — без сессий)
 
 	placeholderSize    func(path string) (int64, error)                    // S_p (прод: os.Lstat)
 	placeholderOnDisk  func(path string) (onDisk, fileID int64, err error) // STANDARD (прод: cfapi)
@@ -1035,7 +1037,7 @@ func classifyOccupied(p *Provider, res *dirPopulation, e BackendEntry, rel, loca
 						p.events.incCounter(cntSuspectDetected)
 					}
 					logger.Infof("walk adopt: %s: untracked local edit; upload queued, dehydrate skipped", rel)
-					p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+					p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel), origin: originScan})
 				}
 			}
 		}

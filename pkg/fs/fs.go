@@ -1371,6 +1371,18 @@ func (f *File) Pread(ctx meta.Context, b []byte, offset int64) (n int, err error
 	return
 }
 
+// ReadCause returns the typed cause of the handle's last failed read
+// (utils.ErrObjectNotFound — the data object is missing); nil — no cause.
+func (f *File) ReadCause() error {
+	f.Lock()
+	defer f.Unlock()
+	c, ok := f.rdata.(vfs.ReadErrorCause)
+	if !ok {
+		return nil
+	}
+	return c.ReadCause()
+}
+
 func (f *File) pread(ctx meta.Context, b []byte, offset int64) (n int, err error) {
 	if offset >= f.info.Size() {
 		return 0, io.EOF

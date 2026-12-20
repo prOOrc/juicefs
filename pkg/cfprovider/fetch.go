@@ -23,7 +23,8 @@
 // fs.Open/Pread порциями не больше fetchBlock, 4 MiB) и завершают каждое
 // задание РОВНО ОДНИМ CfExecute(TRANSFER_DATA) — с данными или с кодом
 // отказа (инвариант design.md). CANCEL_FETCH_DATA ставит флаг job.Cancel
-// (реестр активных заданий диспетчера, адресация (TransferKey, RequestKey));
+// (реестр всех заданий передачи в диспетчере; адрес — RequestKey либо
+// равный обязательный диапазон, change fix-cfapi-cancel-key-aliasing);
 // воркер проверяет флаг между порциями и отвечает статусом отмены; буфер
 // возвращается в пул defer'ом. Переполнение очереди (U13): отброшенное
 // задание попадает в канал переполнения диспетчера, отдельная горутина
@@ -149,6 +150,11 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 		// воркером) минуют handleFetchData — здесь повторяются оба его
 		// отменных действия (fetchLanesOnDrop).
 		lanes.onDrop = p.fetchLanesOnDrop(d)
+		// Наблюдатель отмены (change fix-cfapi-backoff-after-interrupted-
+		// hydration): только при полосах — в legacy FIFO пауз и отметок нет.
+		// Диспетчер живёт с момента подключения — поле читается и пишется
+		// под его mu.
+		d.SetOnFetchCancel(p.fetchLanesOnCancel(lanes))
 		// Публикация до старта воркеров: репортер маркеров читает без
 		// блокировок (атомарный указатель).
 		p.fetchLanesPtr.Store(lanes)
@@ -180,6 +186,9 @@ func (p *Provider) startFetchPool(ctx context.Context) {
 			}()
 		}
 	}
+	// Исполнители явной гидратации по требованию «весь файл» (change
+	// fix-cfapi-write-cold-placeholder) — вне пула FETCH, тот же stop.
+	p.startWholeFileHydrators(ctx, stop)
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -229,6 +238,33 @@ func (p *Provider) fetchLanesOnDrop(d *cfapi.Dispatcher) func(*cfapi.FetchDataJo
 			p.fetchAgg.resetFile(j.FileKey, aggResetCancel)
 		}
 		d.Complete(j)
+	}
+}
+
+// fetchLanesOnCancel — наблюдатель отмены для планировщика полос (change
+// fix-cfapi-backoff-after-interrupted-hydration, design.md D1–D3, D6):
+// отмена, отнесённая диспетчером к заданию файла моложе
+// fetchConsumerGoneMaxAge (задание адресовано либо диапазон отмены вложен
+// в его диапазон) и не помеченная флагом IO timeout, ставит файлу отметку
+// «потребитель ушёл» — отвергнутые ответы заданий, поставленных в очередь
+// до отметки, серию паузы не строят. Вызывается на стеке колбэка
+// CANCEL_FETCH_DATA вне mu диспетчера: только арифметика времени и короткая
+// критическая секция планировщика. Планировщик снят (Stop: p.fetchLanesPtr
+// больше не указывает на него) — no-op: наблюдатель переживает остановку
+// пула, снятый планировщик — нет.
+func (p *Provider) fetchLanesOnCancel(lanes *fetchLanes) func(*cfapi.FetchDataJob, *cfapi.CancelFetchDataJob) {
+	return func(hit *cfapi.FetchDataJob, cancel *cfapi.CancelFetchDataJob) {
+		if p.fetchLanesPtr.Load() != lanes {
+			return
+		}
+		if hit.FileID == 0 || hit.QueuedAt.IsZero() {
+			return // без FileID или момента постановки признака нет
+		}
+		age := time.Since(hit.QueuedAt)
+		if !consumerGoneCancel(age, cancel.Flags) {
+			return
+		}
+		lanes.noteConsumerGone(hit.FileID, age, cancel.Flags)
 	}
 }
 
@@ -443,14 +479,27 @@ func fetchOutcomeOf(run *fetchRun, term *fetchTerm) fetchOutcome {
 // noteFetchOutcome — хук терминала джобы в планировщик полос (design.md
 // D8): backoff файла по исходу. nil-планировщик (legacy FIFO — пауз нет,
 // спека «В legacy FIFO удержание SHALL NOT действовать») и джобы без
-// FileID (тестовые) — no-op.
+// FileID (тестовые) — no-op. Исключение (change
+// fix-cfapi-avstall-reject-after-hold, design.md D5): отвергнутый исход
+// файла с живой отметкой «отмена удержана» нейтрален — запись backoff не
+// трогается; решение здесь, а не в noteOutcome: отметка — состояние задачи
+// «весь файл» (wholeFileMu), не планировщика.
 func (p *Provider) noteFetchOutcome(job *cfapi.FetchDataJob, run *fetchRun, term *fetchTerm) {
 	if job.FileID == 0 {
 		return
 	}
-	if l := p.fetchLanesPtr.Load(); l != nil {
-		l.noteOutcome(job.FileID, fetchOutcomeOf(run, term))
+	l := p.fetchLanesPtr.Load()
+	if l == nil {
+		return // legacy FIFO: пауз и отметок нет
 	}
+	out := fetchOutcomeOf(run, term)
+	if out == fetchOutcomeRejected {
+		if since, live := p.wholeFileCancelHeldLive(job.FileID); live {
+			logger.Debugf("%s", fetchBackoffHeldNeutralizedText(job.FileID, since))
+			return
+		}
+	}
+	l.noteOutcome(job.FileID, out, job.QueuedAt)
 }
 
 // serveFetchJob обслуживает одно задание гидрации: разрешение inode →
@@ -481,6 +530,14 @@ func (p *Provider) noteFetchOutcome(job *cfapi.FetchDataJob, run *fetchRun, term
 // порциями readFetchPortioned — джоба возвращается в хвост LOW БЕЗ ответа
 // ядру, без терминальной записи и без учёта done/failed; воркер после
 // yieldBack обслужит её заново.
+//
+// Пост-шаг требования «весь файл» (change fix-cfapi-write-cold-placeholder):
+// после успешного ответа на неявное требование платформы «весь файл»
+// ([0, FileSize), флаг 0 — открытие на запись, создание секции после
+// FILE_FLAG_SEQUENTIAL_SCAN) джоба ставит задачу явной гидратации файла —
+// неблокирующе, вне пути ответа (fetch_wholefile.go). Ответ джобы не
+// меняется; замеры посадки данных и Hydrate выполняет только исполнитель
+// вне пула FETCH.
 func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, run *fetchRun, h fetchHooks) error {
 	// Датчик активной гидрации (change add-progress-markers): инкремент на
 	// срок ответа фильтру; декремент — в finish, вместе с Complete (до
@@ -537,6 +594,12 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	logger.Debugf("FETCH_DATA: transferKey=%d requestKey=%d fileID=%d off=%d len=%d optional=%d+%d flags=%#x initiator=%s conn=%d path=%q",
 		job.TransferKey, job.RequestKey, job.FileID, job.RequiredOffset, job.RequiredLength,
 		job.OptionalOffset, job.OptionalLength, job.Flags, p.initiatorOf(job.ConnectionKey), job.ConnectionKey.Internal, job.Path)
+	// Диапазон продолжения в отметку — на СТАРТЕ задания (change
+	// fix-cfapi-whole-file-resume, итерация 3, design.md D25): явные запросы
+	// платформы над ещё летящими заданиями серии приходят раньше их ответов,
+	// когда задача продолжения уже в работе; запись до ответа — их диапазоны
+	// не теряются. Одна короткая критическая секция, без I/O.
+	p.recordWholeFileResumeRange(job)
 	started := time.Now()
 	// Маркер фазы «чтение backend» (change cfapi-delete-fetch-terminal,
 	// задача 1.1): границы фаз для локализации park-point (design.md) —
@@ -552,15 +615,32 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	p.fetchInflight.Add(1)
 	defer p.fetchInflight.Add(-1)
 	p.logFetchJob(job, "started", diag, nil, time.Now())
+	// Мгновенный отказ по метке «битый» (change fix-cfapi-fetch-fail-fast,
+	// design.md D6): только для живого задания — отменённое отвечает отменой
+	// в readFetch (I11). Сессии, widening/RESTART и агрегатор не участвуют.
+	broken := !job.Cancel.Load() && p.fetchBroken(job, diag)
 	// Сессия явной гидратации (change add-explicit-self-hydration, дизайн
 	// C2): widening-решение ДО чтения backend — RESTART отвечает без данных,
-	// платформа пере-запрашивает гидратацию своими порциями. served считает
-	// каждую обслуженную джобу сессии (HYDRATE_SUMMARY, T7); observe гасит
-	// расширение при неэффективности платформы; guard'ы — в widening.
-	// Отменённая джоба (спека «Отмена гидратации» — SoT
-	// domain-cfapi-provider) widening НЕ получает: проваливается в readFetch
-	// с его cancel-веткой — cancel-ответ, а не рестарт.
-	sess := p.hydration.lookup(job.FileKey, job.RequiredOffset)
+	// платформа пере-запрашивает гидратацию своими порциями; widening —
+	// только сессий-НА-ЛЕТУ (change fix-cfapi-hydration-restart-rejected):
+	// джобы сессии osStore.Hydrate (поддиапазоны выбрал движок) доставляются
+	// общим путём. served считает каждую обслуженную джобу сессии
+	// (HYDRATE_SUMMARY, T7); observe гасит расширение при неэффективности
+	// платформы; guard'ы — в widening. Отменённая джоба (спека «Отмена
+	// гидратации» — SoT domain-cfapi-provider) widening НЕ получает:
+	// проваливается в readFetch с его cancel-веткой — cancel-ответ, а не
+	// рестарт.
+	// Род джобы (итерация 2): явная гидратация в widening не участвует —
+	// сессию-на-лету не создаёт и сессией-на-лету не обслуживается.
+	explicit := fetchExplicitOf(job)
+	sess := p.hydration.lookupFor(job.FileKey, job.RequiredOffset, explicit)
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall, инвариант I1):
+	// факты джобы собираются до обслуживания БЕЗ I/O (флаг explicit, сеанс;
+	// инициатор не участвует — итерация 2); путь и размер файла читаются
+	// после ответа (avScanProbeSize внутри noteAVScan — ревью итерации 2,
+	// п. 5). inSession — принадлежность сеансу явной гидратации (явная
+	// гидратация исключается из первой половины пары).
+	av := p.avScanCandidateOf(job, sess != nil)
 	// Сессия-на-лету (change add-session-on-the-fly, follow-up
 	// add-fetch-diagnostics): платформенная pin-гидрация запиненных файлов
 	// (cldflt U5) идёт МИМО store.Hydrate — self-fetch без сессии дробится
@@ -571,10 +651,10 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// Снятие сессии после unpin — асинхронно после терминала джобы
 	// (watchOnTheFlyPin): следующая джоба файла не находит сессию и уходит
 	// монолитом (новая не создаётся — файл не pinned).
-	if sess == nil && !job.Cancel.Load() && p.initiatorOf(job.ConnectionKey) == "self" {
+	if sess == nil && !job.Cancel.Load() && !broken && p.initiatorOf(job.ConnectionKey) == "self" {
 		sess = p.sessionOnTheFly(job)
 	}
-	if sess != nil && !job.Cancel.Load() {
+	if sess != nil && !job.Cancel.Load() && !broken {
 		sess.served()
 		sess.observe(job.RequiredOffset, job.RequiredLength)
 		if ok, n := sess.widening(job.RequiredOffset, job.RequiredLength); ok {
@@ -588,34 +668,38 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 			restarts, budget := sess.restartStats()
 			logger.Debugf("%s", fetchRestartText(job, n, restarts, budget))
 			rerr := p.store.RestartHydration(job.ConnectionKey, job.TransferKey, job.RequestKey, job.FileIdentity, cfapi.OperationRestartHydrationFlagNone)
-			term := &fetchTerm{status: cfapi.StatusSuccess, respLen: 0}
-			if rerr != nil {
-				// CfExecute отверг рестарт: ответа у фильтра нет — исходный
-				// запрос завершится таймаутом фильтра и пере-запросом; отказ
-				// учитывается как неудачная гидрация (change
-				// add-progress-markers) и логируется.
-				logger.Warnf("FETCH_DATA fileID=%d: restart hydration failed: %v", job.FileID, rerr)
-				p.progress.hydrateFailed.Add(1)
-				if hr, ok := hresultOfErr(rerr); ok {
-					term.hresult = hr
-					term.hrFail = true
+			if rerr == nil {
+				// Терминальная FETCH_JOB phase=restarted (C7): данных джоба не
+				// несла — bytes=0, respLen=0; сессия видна в session=on.
+				term := &fetchTerm{status: cfapi.StatusSuccess, respLen: 0}
+				p.logFetchJob(job, "restarted", diag, term, time.Now())
+				// Хук терминала в планировщик полос (design.md D8): RESTART —
+				// исход OK, пауза файла снимается (не начинается).
+				p.noteFetchOutcome(job, run, term)
+				// Асинхронная проверка pin — и на RESTART-пути (change
+				// add-session-on-the-fly): без неё unpin между рестартами не
+				// снимал бы сессию никогда (ранний return минует post-finish
+				// watcher ниже).
+				if sess.isOnTheFly() {
+					p.watchOnTheFlyPin(job, sess)
 				}
-				term.errText = rerr.Error()
+				return nil
 			}
-			// Терминальная FETCH_JOB phase=restarted (C7): данных джоба не
-			// несла — bytes=0, respLen=0; сессия видна в session=on.
-			p.logFetchJob(job, "restarted", diag, term, time.Now())
-			// Хук терминала в планировщик полос (design.md D8): RESTART —
-			// исход OK, пауза файла снимается (не начинается).
-			p.noteFetchOutcome(job, run, term)
-			// Асинхронная проверка pin — и на RESTART-пути (change
-			// add-session-on-the-fly): без неё unpin между рестартами не
-			// снимал бы сессию никогда (ранний return минует post-finish
-			// watcher ниже).
-			if sess.isOnTheFly() {
-				p.watchOnTheFlyPin(job, sess)
-			}
-			return nil
+			// CfExecute отверг рестарт (change fix-cfapi-hydration-restart-
+			// rejected): ответа у фильтра нет. Джоба НЕ бросается — иначе
+			// фильтр ждёт свой таймаут (~60 с) и пере-запрашивает (стенд
+			// 19.12: 0x8007017c на explicit-джобах, минуты вместо секунд).
+			// Расширение сессии отключается до её конца, часы взводятся
+			// заново, джоба обслуживается данными общим путём — ровно один
+			// TRANSFER_DATA на запрошенный диапазон либо код отказа. Отказ
+			// учитывается записью FETCH_RESTART_REJECTED, не счётчиком
+			// неудачных гидратаций; исход полос — по финальному ответу.
+			sess.wideningOff(fmt.Sprintf("restart rejected off=%d len=%d", job.RequiredOffset, job.RequiredLength))
+			hr, hrKnown := hresultOfErr(rerr)
+			logger.Warnf("%s", fetchRestartRejectedText(job, n, hr, hrKnown))
+			phase.Store("read")
+			logger.Debugf("fetch %s: fetch-phase=restart-rejected off=%d len=%d: serving data", job.Path, job.RequiredOffset, job.RequiredLength)
+			run.arm(run.limitOf())
 		}
 	}
 	// Обслуживание джобы: окно агрегации (change add-fetch-aggregator,
@@ -733,6 +817,11 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	if diag.readErr != nil {
 		term.errText = diag.readErr.Error()
 	}
+	// Деталь доказанного отсутствия объекта (change fix-cfapi-fetch-fail-fast,
+	// design.md D6): текст типизированной причины в err= терминальной записи.
+	if diag.missing != nil {
+		term.errText = truncateRunes(diag.missing.Error(), brokenDetailMax)
+	}
 	// Причина watchdog на терминальной записи оставленной джобы (design.md
 	// D3/D4, инвариант I1): abandon часов — до записи; fetchCauseOf видит
 	// diag.watchdog и даёт cause=watchdog (diag.cancel не тронут).
@@ -783,6 +872,44 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// освобождён, сессия достигла терминала независимо от пробы и от
 	// последующих close-уведомлений.
 	finish()
+	// Требование платформы «весь файл» (change fix-cfapi-write-cold-placeholder):
+	// ответ уже передан, задание снято с учёта; ставим задачу явной гидратации
+	// файла — вне пути ответа, вне воркера (изоляция пула). Только успешный
+	// ответ вне сессии, без метки «битый» и отмены: отказ backend повторять
+	// нечем, сессия уже гидратирует, метка отвечает мгновенным отказом раньше;
+	// отвергнутый CfExecute (term.hrFail) до фильтра не дошёл — повторное
+	// чтение и гидратация были бы впустую (ревью).
+	// Продолжение прерванного требования (change fix-cfapi-whole-file-resume):
+	// после ухода потребителя платформа возобновляет прерванный transferKey
+	// ranged-запросами без нового требования; успешный ответ такого задания
+	// файла с живой отметкой «требование прервано» ставит задачу продолжения —
+	// та же очередь и дедуп, с базовым замером отметки. Гварды общие с веткой
+	// требования; на пути ответа — только чтение карты в памяти.
+	if status == cfapi.StatusSuccess && !term.hrFail && !broken && sess == nil && !job.Cancel.Load() &&
+		job.FileID != 0 {
+		if wholeFileRequirement(job) {
+			p.scheduleWholeFileHydration(job)
+		} else if wholeFileResumeJob(job) {
+			if m, live := p.wholeFileInterruptedLive(job.FileID, job.FileSize); live {
+				p.scheduleWholeFileResume(job, m)
+			}
+		}
+	}
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall): наблюдение после
+	// ответа и снятия Complete (ревью итерации 2, п. 4: файловый I/O и лог
+	// записи состояния не задерживают освобождение воркера) — факты ответа
+	// (status) и исхода CfExecute (term.hrFail/term.hresult), признак
+	// дошедшей отмены; на ответ фильтру и возвращаемое значение не влияет
+	// (инвариант I1 — статус и данные к этому моменту уже отправлены).
+	av.status, av.hrFail, av.hresult = status, term.hrFail, term.hresult
+	av.cancelled = diag.cancel.Load()
+	p.noteAVScan(av)
+	// Постановка метки «битый» (change fix-cfapi-fetch-fail-fast,
+	// design.md D6/D5): после ответа, вне пути ответа — и для терминала
+	// обнаружения, и для abandon с доказательством (поток В).
+	if diag.missing != nil {
+		p.markPlaceholderBroken(job, diag)
+	}
 	// Асинхронная проверка pin сессии-на-лету после терминала джобы (change
 	// add-session-on-the-fly): не-Pinned — сессия снята, следующая джоба
 	// файла уходит монолитом. Рядом с FETCH-пробой — та же модель
@@ -808,23 +935,28 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	// файла и без fetch-probe-failed (проба открывает запись только на
 	// чтение с полным совместным доступом, но конкуренция за фильтр при
 	// параллельной гидратации лишняя). Последняя джоба серии пробует всегда.
-	go func() {
-		if p.probeSkipForLiveHydration(job) {
-			phase.Store("probe-skip")
-			logger.Debugf("fetch %s: fetch-phase=probe-skip fileID=%d: file is being hydrated by another job, probe skipped", job.Path, job.FileID)
-			return
-		}
-		probeCtx, cancel := context.WithTimeout(context.Background(), fetchProbeTimeout)
-		defer cancel()
-		phase.Store("probe")
-		logger.Debugf("fetch %s: fetch-phase=probe", job.Path)
-		probeErr := p.probeFetchMismatch(probeCtx, job)
-		if probeErr != nil {
-			logger.Debugf("fetch %s: fetch-phase=probe-fail err=%v", job.Path, probeErr)
-			return
-		}
-		logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
-	}()
+	// Ещё один скип (change fix-cfapi-fetch-fail-fast, design.md D6): для
+	// файла с меткой «битый» и терминала обнаружения проба бессмысленна —
+	// данных у файла нет.
+	if diag.broken == nil && diag.missing == nil {
+		go func() {
+			if p.probeSkipForLiveHydration(job) {
+				phase.Store("probe-skip")
+				logger.Debugf("fetch %s: fetch-phase=probe-skip fileID=%d: file is being hydrated by another job, probe skipped", job.Path, job.FileID)
+				return
+			}
+			probeCtx, cancel := context.WithTimeout(context.Background(), fetchProbeTimeout)
+			defer cancel()
+			phase.Store("probe")
+			logger.Debugf("fetch %s: fetch-phase=probe", job.Path)
+			probeErr := p.probeFetchMismatch(probeCtx, job)
+			if probeErr != nil {
+				logger.Debugf("fetch %s: fetch-phase=probe-fail err=%v", job.Path, probeErr)
+				return
+			}
+			logger.Debugf("fetch %s: fetch-phase=probe-ok", job.Path)
+		}()
+	}
 	// Исход выполнения (design.md D3): оставленная джоба доведена до ровно
 	// одного ответа — воркер уже получил errFetchAbandoned по каналу abandon;
 	// совместимый вход handleFetchData возвращает его вызывающему.
@@ -847,10 +979,13 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 // путь ответа (раз на файл, до регистрации сессии; перепроверок на джобах
 // нет — pendинг-FETCH блокируется на локе фильтра, инцидент 12.12; снятие —
 // watchOnTheFlyPin). Не pinned/не плейсхолдер/путь не раскрыт/пустой файл —
-// nil: текущее поведение (монолит).
+// nil: текущее поведение (монолит). Явная гидратация (итерация 2 change
+// fix-cfapi-hydration-restart-rejected) сессию-на-лету не создаёт вовсе:
+// guard первой строкой, ДО любого I/O (pin-проверки и Lstat) — у явной джобы
+// вне сессии osStore.Hydrate нет синхронного запроса состояния на пути ответа.
 func (p *Provider) sessionOnTheFly(job *cfapi.FetchDataJob) *hydrationSession {
-	if job.FileKey == 0 || job.RequiredOffset < 0 {
-		return nil
+	if job.FileKey == 0 || job.RequiredOffset < 0 || fetchExplicitOf(job) {
+		return nil // явная гидратация сессию-на-лету не создаёт — до любого I/O
 	}
 	path := p.onTheFlyPathOf(job)
 	if path == "" {
@@ -991,6 +1126,7 @@ func (p *Provider) openFetchFile(ctx context.Context, job *cfapi.FetchDataJob, d
 		return mctx, nil, path, cfapi.StatusFromErrno(errno)
 	}
 	logger.Debugf("FETCH_DATA fileID=%d path=%s: backend open in %s", job.FileID, path, openDur)
+	diag.fsPath = path // change fix-cfapi-fetch-fail-fast: Path метки «битый»
 	return mctx, f, path, cfapi.StatusSuccess
 }
 
@@ -1001,6 +1137,12 @@ func (p *Provider) openFetchFile(ctx context.Context, job *cfapi.FetchDataJob, d
 // полос (nil — вне полос/тесты; добирается до readFetchPortioned). run —
 // часы прогресса выполнения (progress/abandon, design.md D1/D2).
 func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool, run *fetchRun) (cfapi.NTStatus, []byte, int64, int64, func()) {
+	// Мгновенный отказ по метке «битый» (change fix-cfapi-fetch-fail-fast,
+	// design.md D6): без Open, без чтения, без буфера и без агрегатора —
+	// общий путь ответа (I1/I7).
+	if diag.broken != nil {
+		return cfapi.StatusObjectNameNotFound, nil, 0, 0, func() {}
+	}
 	if sess == nil && p.fetchAgg != nil && !job.Cancel.Load() && job.FileKey != 0 &&
 		job.RequiredOffset >= 0 && job.RequiredLength > 0 && job.RequiredLength < p.fetchAgg.windowBytes() {
 		status, buf, length, release, ok := p.fetchAggAnswer(ctx, job)
@@ -1171,8 +1313,13 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 		}
 		// Abandon после Pread — ДО ветки ошибки чтения (design.md):
 		// ошибка отменённого backend-вызова не уходит в терминал
-		// phase=failed cause=other.
+		// phase=failed cause=other. Доказательство отсутствия объекта
+		// (change fix-cfapi-fetch-fail-fast, поток В) переживает abandon:
+		// метка будет поставлена после ответа отмены.
 		if run.isAbandoned() {
+			if cause := fetchMissingCause(f, err); cause != nil {
+				diag.missing = cause
+			}
 			return abandonAnswer(run, diag, 0, release)
 		}
 		if err != nil {
@@ -1180,8 +1327,10 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 			// (задача 3.4), процесс жив. Точка таймлайна «чтение backend»:
 			// длительность до ошибки и класс (задача 1.2).
 			logger.Debugf("FETCH_DATA fileID=%d path=%s: read error after %s of %d bytes: %v (class=%s)", job.FileID, path, time.Since(readStart).Truncate(time.Millisecond), done, err, filterErrorClassOf(err))
+			status, missing := fetchReadFailure(f, err)
 			diag.readErr = err
-			return fetchStatusOf(err), nil, 0, 0, release
+			diag.missing = missing
+			return status, nil, 0, 0, release
 		}
 		if n == 0 {
 			// Нет прогресса без ошибки — конец данных (defensive; Pread
@@ -1233,15 +1382,37 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func(), yld func() bool, run *fetchRun) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	readStart := time.Now()
 	delivered := int64(0)
+	// Удержание отмены (change fix-cfapi-whole-file-resume, итерация 3,
+	// design.md D20): одна Debug-запись event=cancel-held на джобу при
+	// первом удержании.
+	held := false
 	for delivered < job.RequiredLength {
 		// Отмена — между порциями (C4): текущая порция доводится до конца,
 		// следующей доставки нет. Отмена сильнее уступки: ответ статусом
-		// отмены — штатный терминал.
+		// отмены — штатный терминал. Исключение (design.md D20): явная джоба
+		// файла с задачей «весь файл» в работе и моложе предела удержания не
+		// отвечает отменой — разрыв transferKey платформой сделал бы
+		// соседние джобы фантомами; джоба доставляет до полного покрытия,
+		// терминал — обычный completed. Запись FETCH_CANCEL (и diag.cancel)
+		// не делается — детектор AV-stall видит неотменённую джобу (D21).
 		if job.Cancel.Load() {
-			logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
-			diag.cancel.Store(true)
-			logger.Debugf("%s", fetchCancelText(job))
-			return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+			if p.holdWholeFileCancel(job) {
+				// Отметка «отмена удержана» (change
+				// fix-cfapi-avstall-reject-after-hold, design.md D1): каждое
+				// применение удержания продлевает её — повторные запросы
+				// платформы и их отвержение следуют за ответом удержанной
+				// джобы.
+				p.noteWholeFileCancelHeld(job.FileID)
+				if !held {
+					held = true // локальная переменная функции: одна запись на джобу
+					logger.Debugf("%s", fetchWholeResumeHoldText(job.FileID, job.FileSize, job.RequiredOffset, job.RequiredLength, delivered))
+				}
+			} else {
+				logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
+				diag.cancel.Store(true)
+				logger.Debugf("%s", fetchCancelText(job))
+				return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+			}
 		}
 		// Abandon перед передачей порции и перед sub-Pread (design.md
 		// «Changes»): часы истекли — чтение прекращается, ответ отмены
@@ -1277,7 +1448,12 @@ func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob
 				n = 0
 			}
 			// Abandon после sub-Pread — ДО ветки ошибки чтения (design.md).
+			// Доказательство отсутствия объекта переживает abandon
+			// (change fix-cfapi-fetch-fail-fast, поток В).
 			if run.isAbandoned() {
+				if cause := fetchMissingCause(f, err); cause != nil {
+					diag.missing = cause
+				}
 				return abandonAnswer(run, diag, delivered, release)
 			}
 			if err != nil {
@@ -1285,8 +1461,10 @@ func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob
 				// не перекрываются: финальный ответ caller'а покрывает
 				// остаток (I4).
 				logger.Debugf("FETCH_DATA fileID=%d path=%s: read error after %s of %d bytes: %v (class=%s)", job.FileID, path, time.Since(readStart).Truncate(time.Millisecond), delivered+int64(have), err, filterErrorClassOf(err))
+				status, missing := fetchReadFailure(f, err)
 				diag.readErr = err
-				return fetchStatusOf(err), nil, delivered, delivered, release
+				diag.missing = missing
+				return status, nil, delivered, delivered, release
 			}
 			if n == 0 {
 				// Короткое чтение backend (нет прогресса): конец данных
@@ -1445,4 +1623,86 @@ func fetchStatusOf(err error) cfapi.NTStatus {
 		return cfapi.StatusFromErrno(eno)
 	}
 	return cfapi.StatusInternalError
+}
+
+// fetchMissingCause — доказанное отсутствие объекта данных у файла джобы
+// (change fix-cfapi-fetch-fail-fast, design.md D5): либо ошибка Pread несёт
+// сентинел (подменные backend'ы тестов), либо файл раскрыл типизированную
+// причину через ReadCause (*fs.File). nil — доказательства нет.
+func fetchMissingCause(f fetchFile, err error) error {
+	if errors.Is(err, utils.ErrObjectNotFound) {
+		return err
+	}
+	if c, ok := f.(interface{ ReadCause() error }); ok {
+		if cause := c.ReadCause(); errors.Is(cause, utils.ErrObjectNotFound) {
+			return cause
+		}
+	}
+	return nil
+}
+
+// fetchReadFailure — статус ответа и типизированная причина ошибки чтения:
+// доказанное отсутствие объекта — StatusObjectNameNotFound, прочее —
+// прежняя таблица fetchStatusOf.
+func fetchReadFailure(f fetchFile, err error) (cfapi.NTStatus, error) {
+	if cause := fetchMissingCause(f, err); cause != nil {
+		return cfapi.StatusObjectNameNotFound, cause
+	}
+	return fetchStatusOf(err), nil
+}
+
+// fetchBroken — мгновенный отказ по метке «битый» (change
+// fix-cfapi-fetch-fail-fast, design.md D6): заполняет diag.broken, пишет
+// FETCH_BROKEN instant refusal (Warn в окне brokenRefusalLogInterval на
+// inode, прочие — Debug) и глушит Warn терминальной FETCH_JOB в том же
+// окне (diag.quietTerminal). Подхват надгробий CLI --clear — SyncIfDue
+// (не чаще brokenSyncInterval) на пути запроса метки, без фонового опроса.
+// FileID == 0 (джобы тестов) не помечается и не отказывает (I6 — критерий
+// noteFetchOutcome).
+func (p *Provider) fetchBroken(job *cfapi.FetchDataJob, diag *fetchDiag) bool {
+	if job.FileID == 0 || p.broken == nil {
+		return false
+	}
+	_ = p.broken.SyncIfDue() // подхват надгробий CLI --clear
+	mark, ok := p.broken.LookupIno(job.FileID)
+	if !ok {
+		return false
+	}
+	diag.broken = &mark
+	if p.broken.NoteRefusal(job.FileID) {
+		logger.Warnf("%s", fetchBrokenRefusedText(job, mark))
+	} else {
+		logger.Debugf("%s", fetchBrokenRefusedText(job, mark))
+		diag.quietTerminal = true // терминальная FETCH_JOB — на Debug
+	}
+	return true
+}
+
+// markPlaceholderBroken — постановка метки «битый» после ответа фильтру
+// (change fix-cfapi-fetch-fail-fast, design.md D6): Warn FETCH_BROKEN ровно
+// один раз на inode — при первой постановке; отказ журнала не теряет метку
+// (провайдер логирует «mark not persisted»); окна агрегации файла с
+// недостающими данными сбрасываются; сироты чистятся.
+func (p *Provider) markPlaceholderBroken(job *cfapi.FetchDataJob, diag *fetchDiag) {
+	if job.FileID == 0 || p.broken == nil || diag.missing == nil {
+		return
+	}
+	mark := BrokenMark{
+		Ino:    job.FileID,
+		Path:   diag.fsPath,
+		Reason: BrokenReasonObjectMissing,
+		Since:  time.Now(),
+		Detail: truncateRunes(diag.missing.Error(), brokenDetailMax),
+	}
+	added, err := p.broken.Mark(mark)
+	switch {
+	case err != nil:
+		logger.Warnf("%s (mark not persisted: %v)", fetchBrokenMarkedText(job, mark), err)
+	case added:
+		logger.Warnf("%s", fetchBrokenMarkedText(job, mark))
+	}
+	if p.fetchAgg != nil {
+		p.fetchAgg.resetByIno(job.FileID) // окна файла с недостающими данными не нужны
+	}
+	p.pruneBroken()
 }

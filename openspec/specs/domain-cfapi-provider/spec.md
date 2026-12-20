@@ -266,7 +266,12 @@ CANCEL_FETCH_DATA SHALL останавливать задание между п�
 
 #### Scenario: Обрыв выгрузки
 - **WHEN** процесс `serve` завершается во время выгрузки файла
-- **THEN** backend не содержит частичной версии файла, после повторного запуска файл выгружается и `hash` совпадает с локальным
+- **THEN** операция выгрузки ожидает в журнале, локальный файл не изменяется
+- **AND** после повторного запуска операция исполняется: подтверждённая до остановки версия не регистрируется повторно, регистрация backend приводится к полной версии файла, `hash` совпадает с локальным
+
+#### Scenario: Рестарт после завершённой выгрузки
+- **WHEN** `serve` перезапускается после выгрузки, завершённой финализацией
+- **THEN** регистрация слайсов версии в backend не изменяется, новых записей журнала нет
 
 #### Scenario: Таймаут на известном in-sync плейсхолдере
 - **WHEN** запрос состояния таймаутится для пути, чья запись известна провайдеру
@@ -287,6 +292,11 @@ CANCEL_FETCH_DATA SHALL останавливать задание между п�
 #### Scenario: Роутинг не блокируется
 - **WHEN** запрос состояния таймаутится
 - **THEN** роутер возвращается в пределах того же временного ограничения, что и до этого change'а
+
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayUploadOffline
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpFinalizesWithoutUpload [НОВЫЙ ТЕСТ — сценарий «Обрыв выгрузки», остановка после подтверждённого Flush]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayInterruptedKeepsOp [НОВЫЙ ТЕСТ — сценарий «Обрыв выгрузки», остановка во время записи: операция остаётся, ровно одна строка]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySecondPassNoop [НОВЫЙ ТЕСТ — сценарий «Рестарт после завершённой выгрузки»]
 
 ### Requirement: Гвардия in-sync при финализации выгрузки
 
@@ -692,18 +702,24 @@ Verified-by: pkg/cfprovider/ingest_test.go::TestSelfMutationGate_RemovedEchoCons
 
 Сверка при старте serve SHALL состоять из локальной части и части по листингу hub.
 
-Локальная часть SHALL выполняться без запросов листинга к hub: ставить в очередь
-выгрузки локальные файлы без плейсхолдера и плейсхолдеры вне состояния in-sync, а в
-очередь удаления — записи индекса, отсутствующие на диске в перечисленных локально
-каталогах.
+Локальная часть SHALL ставить в очередь выгрузки локальные файлы без плейсхолдера и
+плейсхолдеры вне состояния in-sync, а в очередь удаления — записи индекса, отсутствующие
+на диске в перечисленных локально каталогах. Решение по локальному файлу без плейсхолдера
+и без записи в индексе SHALL приниматься по требованию «Скан не выгружает plain-файл с
+именем в hub»: листинг каталога hub SHALL запрашиваться только для каталога, в котором
+найден такой файл, и не более одного раза на каталог за проход скана; полный листинг hub
+локальная часть SHALL NOT запрашивать. Локальный каталог без плейсхолдера и без записи в
+индексе SHALL обрабатываться по требованию «Стартовый скан локальных каталогов вне
+индекса». Каждый проход локальной части SHALL завершаться строкой требования «Строка итога
+локального скана».
 
 Часть по листингу hub SHALL в полном обходе: walk SHALL сверять каждую свою
 запись-файл (известную индексу или усыновлённую) с записью hub по размеру (строго) и
 временем модификации (с допуском 2 секунды): при совпадении — без мутаций и строк
 журнала; при более новом локальном файле — постановка в очередь выгрузки существующим
 механизмом (при `--read-only` — только предупреждение; при out-of-sync по фильтру —
-ветка остаётся за очередью выгрузки сверки); при более новой записи hub — ревалидация
-плейсхолдера: обновление size/mtime с дегидратацией (`CfUpdatePlaceholder`,
+ветка остаётся за очередью выгрузки сверки); при более новой записи hub и ожидающей в журнале либо исполняемой выгрузке пути — пропуск без мутаций со счётчиком `upload-pending` (в том числе для pinned записи);
+при более новой записи hub — ревалидация плейсхолдера: обновление size/mtime с дегидратацией (`CfUpdatePlaceholder`,
 `UpdateFlagVerifyInSync|UpdateFlagDehydrate`) после супрессии собственного
 watcher-события, а для pinned записи — с сохранением pinned и повторной гидратацией
 (содержимое новой версии доступно офлайн); при разошедшемся размере и времени в
@@ -711,17 +727,17 @@ watcher-события, а для pinned записи — с сохранени�
 невыгруженными правками при более новой записи hub SHALL сначала сохраняться
 конфликтной копией по правилу требования «Конфликтные копии» capability
 `domain-cfapi-events-consumer`, затем ревалидироваться; при невозможности создать копию —
-пропуск с предупреждлением. Каталоги SHALL быть исключены из сверки свежести. Сверка
-SHALL NOT писать в индекс и SHALL быть идемпотентной: рестарт без изменений выводит
-ноль строк свежести. Строка `walk fresh: revalidated=<N> queued-upload=<N>
-readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводиться при ненулевой
-сумме счётчиков; `pinned` SHALL считать обновлённые pinned-записи.
-
+пропуск с предупреждением. Каталоги SHALL быть исключены из сверки свежести. Сверка
+свежести SHALL NOT писать в индекс и SHALL быть идемпотентной: рестарт без изменений
+выводит ноль строк свежести. Строка `walk fresh: revalidated=<N> queued-upload=<N>
+readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N> upload-pending=<N>` SHALL выводиться при ненулевой
+сумме счётчиков; `pinned` SHALL считать обновлённые pinned-записи, `upload-pending` — пропуски из-за незавершённой выгрузки пути.
 Режим при запуске SHALL выбираться так: флаг `--events-subscription` выключен — полный
 обход через `StartWalk`, как до этого изменения; флаг включён, курсор подписки
 подтверждён, полный обход завершался в пределах периода периодического обхода
 (`last_full_walk_at` в `events.cursor` свежая) и незавершённого обхода нет — только
-локальная часть через `RunLocalScan`, листинг hub не запрашивается; флаг включён и
+локальная часть через `RunLocalScan` без полного листинга hub (точечные листинги — по
+правилу локальной части); флаг включён и
 курсора нет, курсор отклонён, канал в `degraded` на старте, отметка полного обхода
 отсутствует или устарела либо прошлый полный обход не завершён — полный обход через
 `RunWalk`.
@@ -766,7 +782,8 @@ readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводитьс�
 #### Scenario: Старт с подтверждённым курсором без листинга hub
 
 - **WHEN** serve запущен с `--events-subscription`, `events.cursor` с принятым курсором и отметкой полного обхода моложе 24 часов
-- **THEN** `StartWalk` и `RunWalk` не вызваны, `RunLocalScan` вызван один раз, запросов листинга hub нет
+- **THEN** `StartWalk` и `RunWalk` не вызваны, `RunLocalScan` вызван один раз
+- **AND** при отсутствии в sync root plain-файлов без записи в индексе запросов листинга hub нет; иначе листинг выполнен только для каталогов с такими файлами, по одному на каталог
 
 #### Scenario: Устаревший листинг не вызывает выгрузку
 
@@ -789,6 +806,16 @@ readonly=<N> pinned=<N> ambiguous=<N> out-of-sync=<N>` SHALL выводитьс�
 - **WHEN** ревалидация встречает own-плейсхолдер вне in-sync с более новой записью hub
 - **THEN** создана конфликтная копия локальной записи, плейсхолдер обновлён до записи hub, счётчик `revalidated` увеличен
 
+#### Scenario: Plain-файл вне индекса с именем в hub не выгружается сканом
+
+- **WHEN** в sync root лежит plain-файл без записи в индексе, имя которого есть в hub — при любом соотношении размера и времени модификации
+- **THEN** ни локальная часть, ни полный обход не ставят задачу выгрузки, запись backend и локальный файл не изменены
+
+#### Scenario: Файл в новом локальном каталоге выгружается при старте
+
+- **WHEN** при выключенном serve в sync root создан новый каталог с файлами и serve запускается в любом режиме
+- **THEN** каталог создан в backend и внесён в индекс, plain-файлы каталога поставлены в очередь выгрузки по требованию «Скан не выгружает plain-файл с именем в hub»
+
 Verified-by: pkg/cfprovider/freshness_test.go::TestCompareVersion
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessEqualNoMutations
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessStatError
@@ -798,7 +825,7 @@ Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessLocalNewerQueue
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessLocalNewerReadOnly
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessLocalNewerOutOfSyncLeftToReconcile
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerRevalidates
-Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerOutOfSyncSkips
+Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerOutOfSyncConflictCopy
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessAmbiguousSkipsNoMutations
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessStateUnavailableSkips
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessAdoptDivergedSkipsNormalization
@@ -812,6 +839,17 @@ Verified-by: TestEventsStartupFreshMarkArmsReconcileFromMark [fix-cfapi-events-r
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerPinnedRevalidates [ЗАМЕНЯЕТ TestCheckFreshnessBackendNewerPinnedSkips, fix-cfapi-events-v02-semantics]
 Verified-by: pkg/cfprovider/freshness_test.go::TestCheckFreshnessBackendNewerOutOfSyncConflictCopy [ЗАМЕНЯЕТ TestCheckFreshnessBackendNewerOutOfSyncSkips, fix-cfapi-events-v02-semantics]
 Verified-by: pkg/cfprovider/events_walk_test.go::TestWalkRemovesPinnedGhost [НОВЫЙ ТЕСТ, fix-cfapi-events-v02-semantics; гейт Q6]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanPlainHubNameKept [НОВЫЙ ТЕСТ, fix-cfapi-write-meta-create: сценарий «Plain-файл вне индекса с именем в hub не выгружается сканом»]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanPlainHubNameNeverQueued [НОВЫЙ ТЕСТ, fix-cfapi-write-meta-create: сценарий «Plain-файл вне индекса с именем в hub не выгружается сканом»]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanOfflineCreatedFileUploadedAfterStart [НОВЫЙ ТЕСТ, fix-cfapi-write-meta-create: сценарий «Файл в новом локальном каталоге выгружается при старте»]
+Verified-by: pkg/cfprovider/reconcile_test.go::TestWalkLocalOnlyDirScanned [НОВЫЙ ТЕСТ, fix-cfapi-write-meta-create: сценарий «Файл в новом локальном каталоге выгружается при старте», режим полного обхода]
+Verified-by: pkg/cfprovider/reconcile_test.go::TestDeleteQueueSkipsUploadPending [НОВЫЙ ТЕСТ, итерация 2: очередь удаления не ставит удаление пути с ожидающей/идущей выгрузкой]
+
+#### Scenario: Незавершённая выгрузка при более новой записи hub
+
+- **WHEN** сверка свежести встречает own-плейсхолдер in-sync с более новой записью hub, а по пути ожидает в журнале или исполняется выгрузка
+- **THEN** `CfUpdatePlaceholder` и дегидратация не вызываются, локальный файл не изменяется
+- **AND** счётчик `upload-pending` увеличен
 
 ### Requirement: Изоляция пула гидратации
 
@@ -1911,47 +1949,73 @@ path.
 
 ### Requirement: Расширение мелких FETCH-джобов сессии явной гидратации
 
-Когда FETCH_DATA приходит для файла с активной сессией явной гидратации, запрошенный
-Length < W и Offset + Length < конец сессии, движок SHALL отвечать `CfExecute` типа
-`CF_OPERATION_TYPE_RESTART_HYDRATION` (Flags = None, FsMetadata/FileIdentity — как в
-ответе, БЕЗ TransferData-данных в этом вызове), сигнализируя платформе перезапуск
-гидрации файла; размер повторных запросов определяет платформа (в SDK 26100 параметры
-RestartHydration не несут MinimumOffset/MinimumLength). Guard'ы — в сценариях.
+Когда FETCH_DATA приходит для файла с активной сессией-на-лету, Length < W и
+Offset + Length < конец сессии, движок SHALL отвечать `CfExecute` типа
+`CF_OPERATION_TYPE_RESTART_HYDRATION` (Flags = None, без TransferData-данных);
+размер повторных запросов определяет платформа. Явная джоба (флаг
+ExplicitHydration колбэка) SHALL NOT получать RESTART_HYDRATION ни в одной
+сессии. Сессия потока `osStore.Hydrate` и перекрытая ею сессия-на-лету SHALL NOT
+выпускать RESTART_HYDRATION.
 
 #### Scenario: Мелкий fetch в сессии
-- **WHEN** сессия покрывает [0, 216 МиБ) и FETCH_DATA пришёл с Offset 0, Length 4096
-- **THEN** RESTART_HYDRATION выпущен (Flags=None, без TransferData-данных); платформа пере-запрашивает гидрацию файла своими порциями
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningDecision [НОВЫЙ ТЕСТ]
+- **WHEN** сессия-на-лету покрывает [0, 216 МиБ) и FETCH_DATA пришёл с Offset 0, Length 4096
+- **THEN** RESTART_HYDRATION выпущен (Flags=None, без TransferData-данных); платформа пере-запрашивает гидратацию файла своими порциями
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningDecision [ИЗМЕНЁН ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyPinnedSelfRestart
+
+#### Scenario: Сессия явной гидратации движка
+- **WHEN** сессия открыта потоком `osStore.Hydrate` на [0, 64 МиБ) и FETCH_DATA пришёл с Offset 11182080, Length 11182080 (Length < W, Offset + Length < конец сессии)
+- **THEN** RESTART_HYDRATION не выпускается, джоба доставлена последовательными TRANSFER_DATA, покрывающими ровно запрошенный диапазон, терминальная запись `FETCH_JOB` — `phase=completed` с `hresult=0x0`
+- **AND WHEN** сессия-на-лету того же файла перекрыта сессией потока `osStore.Hydrate` и НЕявный FETCH_DATA пришёл внутри обеих сессий с Length < W
+- **THEN** RESTART_HYDRATION не выпускается, джоба доставлена данными
+- **AND WHEN** в том же состоянии явный FETCH_DATA пришёл внутри обеих сессий
+- **THEN** джоба обслуживается сессией потока `osStore.Hydrate`: её счётчик джоб растёт, счётчик джоб и guard'ы сессии-на-лету не меняются, pin-наблюдатель сессии-на-лету не запускается
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitSessionSmallJobServedWithoutRestart [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestHydrationSessionWideningOnlyOnTheFly [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitSessionDisablesOnTheFlyWidening [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitJobMixedCountsOnExplicitSession [НОВЫЙ ТЕСТ]
+
+#### Scenario: Явная джоба вне сессии явной гидратации
+- **WHEN** явный FETCH_DATA (флаг ExplicitHydration, инициатор self) приходит без сессии потока `osStore.Hydrate`, плейсхолдер запинен, Offset 0, Length 8 МиБ
+- **THEN** RESTART_HYDRATION не выпускается, сессия-на-лету не создаётся, синхронного запроса состояния на пути ответа нет, джоба доставлена одним TRANSFER_DATA ровно запрошенного диапазона, терминальная запись `FETCH_JOB` — `session=off explicit=1 phase=completed` с `hresult=0x0`
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitJobDoesNotCreateOnTheFlySession [НОВЫЙ ТЕСТ]
+
+#### Scenario: Явная джоба при живой сессии-на-лету
+- **WHEN** сессия-на-лету файла активна, сессии потока `osStore.Hydrate` нет, и явный FETCH_DATA пришёл внутри неё с Length < W
+- **THEN** RESTART_HYDRATION не выпускается, счётчик джоб и guard'ы сессии-на-лету не меняются, джоба доставлена данными, терминальная запись `FETCH_JOB` — `session=off explicit=1 phase=completed` с `hresult=0x0`
+- **AND WHEN** затем НЕявный FETCH_DATA с Length < W пришёл внутри сессии-на-лету
+- **THEN** RESTART_HYDRATION выпущен — widening сессии-на-лету для неявных джоб сохранён
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitJobSkipsOnTheFlySession [НОВЫЙ ТЕСТ]
 
 #### Scenario: Хвост сессии
 - **WHEN** Offset + Length >= конец сессии
 - **THEN** fetch обслуживается без RESTART_HYDRATION
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningTailAndLarge [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningTailAndLarge [ИЗМЕНЁН ТЕСТ]
 
 #### Scenario: Уже крупный fetch
 - **WHEN** Length >= W
 - **THEN** fetch обслуживается без RESTART_HYDRATION
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningTailAndLarge [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningTailAndLarge [ИЗМЕНЁН ТЕСТ]
 
 #### Scenario: Нет сессии
-- **WHEN** у файла нет активной сессии явной гидратации
+- **WHEN** у файла нет активной сессии
 - **THEN** fetch обслуживается неизменным путём
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningDecision [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningDecision [ИЗМЕНЁН ТЕСТ]
 
 #### Scenario: Один restart на offset
 - **WHEN** RESTART_HYDRATION уже выпущен для offset и следующий fetch пришёл на тот же offset
 - **THEN** fetch обслуживается без повторного RESTART_HYDRATION
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningOnePerOffset [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningOnePerOffset [ИЗМЕНЁН ТЕСТ]
 
 #### Scenario: Неэффективный restart
 - **WHEN** fetch повторно пришёл на расширённый offset с Length < W/2
 - **THEN** расширение отключается до конца сессии
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningIneffectiveGuard [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningIneffectiveGuard [ИЗМЕНЁН ТЕСТ]
 
 #### Scenario: Бюджет restart'ов исчерпан
 - **WHEN** сессия выпустила более 2 × ceil(диапазон / W) + 8 RESTART_HYDRATION
 - **THEN** расширение отключается до конца сессии
-- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningBudget [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_widen_test.go::TestFetchWideningBudget [ИЗМЕНЁН ТЕСТ]
 
 ### Requirement: Порционная доставка сессионных джобов крупнее порции
 
@@ -2006,13 +2070,15 @@ false (без флага — текущее поведение).
 ### Requirement: Итоговый лог-поток явной гидратации
 
 Движок SHALL эмитить одну summary-запись на поток явной гидратации: путь, размер,
-число поддиапазонов, длительность, число обслуженных джобов, число RESTART_HYDRATION,
-флаг отключения расширения, результат (успех/ошибка).
+число поддиапазонов, длительность, число обслуженных джобов, число
+RESTART_HYDRATION, состояние расширения, результат (успех/ошибка). Состояние
+расширения потока `osStore.Hydrate` — `na` (расширение неприменимо), число
+RESTART_HYDRATION такого потока — 0.
 
 #### Scenario: Завершённый поток
 - **WHEN** поток явной гидратации завершился успехом или ошибкой
-- **THEN** ровно одна summary-запись с перечисленными полями залогирована
-- **Verified-by**: pkg/cfprovider/hydrate_explicit_test.go::TestHydrationSummaryLog [НОВЫЙ ТЕСТ]
+- **THEN** ровно одна summary-запись с перечисленными полями залогирована, `restarts=0`, `widening=na`
+- **Verified-by**: pkg/cfprovider/hydrate_explicit_test.go::TestHydrationSummaryLog [ИЗМЕНЁН ТЕСТ]
 
 ### Requirement: Явная гидратация безопасна при истории AV cldapi
 
@@ -2030,54 +2096,64 @@ AV-профилики спайка 5.2(3) в design. При воспроизве
 
 ### Requirement: Session-on-the-fly for pinned self-fetch
 
-Self-FETCH файла без активной сессии, чей локальный плейсхолдер запинен, SHALL
-создавать сессию-НА-ЛЕТУ `[offset до границы W, S_p)` block=W=32 МиБ в общем
-реестре и обслуживать джобу по общим правилам сессий. Pin-проверка SHALL
-выполняться только при создании, до регистрации сессии; синхронные запросы
-состояния на пути ответа SHALL NOT выполняться. Условия создания, снятие после
-unpin, отказ проверки и дедупликация — в сценариях.
+Неявный self-FETCH файла без активной сессии, чей локальный плейсхолдер запинен,
+SHALL создавать сессию-НА-ЛЕТУ `[offset до границы W, S_p)` block=W=32 МиБ в общем
+реестре и обслуживать джобу по общим правилам сессий; явная джоба (флаг
+ExplicitHydration колбэка) SHALL NOT создавать сессию-на-лету и SHALL NOT
+обслуживаться ею. Pin-проверка SHALL выполняться только при создании, до
+регистрации сессии; синхронные запросы состояния на пути ответа SHALL NOT
+выполняться.
 
 #### Scenario: Первый self-fetch запиненного файла
 - **WHEN** self-FETCH (initiator=self) приходит для запиненного плейсхолдера без активной сессии, offset 0, Length 4096, S_p = 4 МиБ
 - **THEN** создана сессия-на-лету [0, 4 МиБ) block=W с бюджетом 2×ceil(диапазон/W)+8, помеченная on-the-fly
 - **AND** джоба отвечена RESTART_HYDRATION (Flags=None) без чтения backend и без TRANSFER_DATA
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyPinnedSelfRestart [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyPinnedSelfRestart
+
+#### Scenario: Явная джоба не создаёт сессию-на-лету
+- **WHEN** явный FETCH_DATA (флаг ExplicitHydration, инициатор self) приходит для запиненного плейсхолдера без активной сессии
+- **THEN** сессия-на-лету не создаётся, STANDARD-запроса состояния на пути ответа нет, pin-наблюдатель не заводится, джоба обслуживается монолитом без RESTART_HYDRATION
+- **AND WHEN** сессия-на-лету файла уже активна
+- **THEN** явная джоба обслуживается вне её
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitJobDoesNotCreateOnTheFlySession [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchExplicitJobSkipsOnTheFlySession [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchSessionStateOfExplicitJob [НОВЫЙ ТЕСТ]
 
 #### Scenario: Файл не запинен
 - **WHEN** self-FETCH приходит для плейсхолдера с PinState ≠ PINNED без активной сессии
 - **THEN** сессия не создаётся, джоба обслуживается монолитом (поведение прежнее)
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyNotPinnedAndForeign [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyNotPinnedAndForeign
 
 #### Scenario: Foreign-инициатор
 - **WHEN** FETCH чужого подключения приходит для запиненного файла без активной сессии
 - **THEN** сессия-на-лету не создаётся, джоба обслуживается монолитом
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyNotPinnedAndForeign [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyNotPinnedAndForeign
 
 #### Scenario: Guard'ы widening'а действуют
 - **WHEN** повторный fetch сессии-на-лету приходит на уже расширенный offset с Length < W/2
 - **THEN** второй RESTART_HYDRATION не выпускается (джоба — монолит), расширение отключается до конца сессии — fetch на другом offset не рестартует
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyGuards [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyGuards
 
 #### Scenario: Снятие сессии после unpin
 - **WHEN** файл с сессией-на-лету распинен (PinState ≠ PINNED) и приходит следующая self-джоба файла
 - **THEN** сессия снимается асинхронно после терминала этой джобы (синхронной перепроверки на пути ответа нет)
 - **AND** следующая джоба файла не находит сессию, не создаёт новой и обслуживается монолитом без RESTART_HYDRATION
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyUnpinAsyncRemoval [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyUnpinAsyncRemoval
 
 #### Scenario: Отказ STANDARD-запроса в проверке снятия
 - **WHEN** асинхронный watcher получает отказ STANDARD-запроса состояния (ошибка — не определённый ответ)
 - **THEN** сессия остаётся в реестре и сессионные джобы продолжают рестартовать (снятие — только по определённому не-Pinned или определённому «не плейсхолдер»)
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyWatchErrorKeepsSession [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyWatchErrorKeepsSession
 
 #### Scenario: Гоночное двойное создание
 - **WHEN** два self-FETCH одного файла приходят параллельно и оба не находят сессии на lookup
 - **THEN** в реестре оказывается одна сессия, покрывающая оба offset (второй гонец получает существующую сессию)
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyCreationDedup [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyCreationDedup
 
 #### Scenario: Нет синхронного запроса состояния на пути ответа
 - **WHEN** сессионная джоба обслуживается (любой исход, включая RESTART)
 - **THEN** число STANDARD-запросов состояния (StandardInfoOf) на пути ответа не растёт: на джобу приходится только асинхронная проверка watcher'а после терминала
-- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyPinnedSelfRestart [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_onthefly_test.go::TestFetchOnTheFlyPinnedSelfRestart
 
 ### Requirement: Walk восстанавливает stale-записи движковой эры
 
@@ -2128,3 +2204,974 @@ removeGhost). Гидратированные (полные) файлы, по-н�
 - **WHEN** задание выгрузки неизвестной записи попадает на таймаут, а источник
   атрибут-отрицательный (реальный файл)
 - **THEN** применяется прежний фолбэк «выгрузка как новый файл»
+
+### Requirement: Примитив дегидратации отказывает без мутаций при недоказанной синхронности
+
+Примитив дегидратации SHALL до любой мутации цели доказать наличие полной версии файла в backend. Для плейсхолдера доказательство — аттестация фильтра: InSyncState IN_SYNC, ModifiedDataSize == 0, FileIdentity — 8 байт LE inode записи индекса, отсутствие ожидающей операции в журнале. Для деградировавшей записи — запись индекса, атрибут RECALL_ON_DATA_ACCESS без pin-битов и строгое равенство размера и mtime записи backend. Отсутствие любого условия SHALL давать отказ без мутаций.
+
+#### Scenario: Плейсхолдер с нелокальной правкой
+
+- **WHEN** плейсхолдер находится в состоянии in sync и его ModifiedDataSize больше 0
+- **THEN** примитив вернул отказ с кодом `not_synced`
+- **AND** снятие pin, обновление и конвертация не вызывались
+
+#### Scenario: Плейсхолдер вне in-sync
+
+- **WHEN** InSyncState плейсхолдера отличен от IN_SYNC
+- **THEN** примитив вернул отказ с кодом `not_synced`, мутации не вызывались
+
+#### Scenario: Запись backend отличается или отсутствует
+
+- **WHEN** цель — деградировавшая запись, а размер или mtime записи backend не равны её размеру и mtime строго, либо записи backend нет
+- **THEN** примитив вернул отказ с кодом `backend_mismatch`, мутации не вызывались
+
+#### Scenario: Листинг backend завершился ошибкой
+
+- **WHEN** цель — деградировавшая запись, а листинг родительского каталога backend вернул ошибку
+- **THEN** примитив вернул отказ с кодом `hub_unavailable`, мутации не вызывались
+
+#### Scenario: Ожидающая операция в журнале
+
+- **WHEN** журнал операций содержит неисполненную операцию по пути плейсхолдера
+- **THEN** примитив вернул отказ с кодом `not_synced`, мутации не вызывались
+
+#### Scenario: Идентичность не доказана
+
+- **WHEN** длина FileIdentity плейсхолдера не равна 8 либо она не равна inode записи индекса
+- **THEN** примитив вернул отказ с кодом `unknown`, мутации не вызывались
+
+#### Scenario: Запись неизвестна индексу
+
+- **WHEN** в индексе движка нет записи для пути цели
+- **THEN** примитив вернул отказ с кодом `not_in_index`, мутации не вызывались
+
+#### Scenario: Ошибка чтения состояния
+
+- **WHEN** STANDARD-запрос цели вернул ошибку, отличную от «не плейсхолдер»
+- **THEN** примитив вернул отказ с кодом `unknown`, мутации не вызывались
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateRefusesWithoutMutation [НОВЫЙ ТЕСТ]
+
+### Requirement: Примитив дегидратации перечитывает состояние на эксклюзивном хендле
+
+Примитив SHALL открыть цель-плейсхолдер эксклюзивным oplock-хендлом и под ним перечитать до мутации InSyncState, ModifiedDataSize, PinState и FileIdentity — решающие значения. Чтение — отдельным запросным хендлом, не хендлом гейта; на нём только `CfSetPinState`, `CfUpdatePlaceholder` и kernel `CloseHandle` (не `CfCloseHandle`). Открытие с ERROR_SHARING_VIOLATION или ERROR_CLOUD_FILE_IN_USE SHALL повторяться до 10 раз с паузой 3 с, затем отказ `busy`, иначе `open_failed`.
+
+#### Scenario: Состояние изменилось после классификации
+
+- **WHEN** при классификации по пути ModifiedDataSize был равен 0, а в чтении под oplock гейта он больше 0
+- **THEN** примитив вернул отказ с кодом `not_synced`, мутации не вызывались
+
+#### Scenario: Занятая цель
+
+- **WHEN** все 10 попыток открытия цели `CfOpenFileWithOplock` (EXCLUSIVE|WRITE_ACCESS) вернули ERROR_SHARING_VIOLATION
+- **THEN** примитив вернул отказ с кодом `busy`, мутации не вызывались
+
+#### Scenario: Занятость снялась
+
+- **WHEN** первые 9 попыток открытия вернули ERROR_SHARING_VIOLATION, десятая успешна
+- **THEN** цель обработана, обновление выполнено ровно один раз
+
+#### Scenario: Иная ошибка открытия
+
+- **WHEN** первая попытка открытия вернула ошибку, отличную от ERROR_SHARING_VIOLATION и ERROR_CLOUD_FILE_IN_USE
+- **THEN** примитив вернул отказ с кодом `open_failed`, повторных попыток и мутаций не было
+
+#### Scenario: Состояние читается запросным хендлом
+
+- **WHEN** гейт цели открыт и примитив читает состояние цели для гейтов
+- **THEN** состояние прочитано `CfGetPlaceholderInfo` на запросном хендле (FILE_READ_ATTRIBUTES, полный совместный доступ), открытом по пути цели после открытия гейта и закрытом до первого мутирующего вызова; `CfGetPlaceholderInfo` на хендле гейта не вызывался
+- **AND** для цели, не являющейся плейсхолдером, чтение возвращает ERROR_NOT_A_CLOUD_FILE, а не ошибку хендла гейта
+
+#### Scenario: Закрытие гейта
+
+- **WHEN** примитив завершил работу с открытым гейтом цели (любой исход)
+- **THEN** хендл гейта закрыт вызовом `CloseHandle` ядра; `rg -n 'NewProc\("CfCloseHandle"\)|\bCfCloseHandle\(' pkg cmd` вывода не даёт
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateGateRechecksState
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateBusyBudget
+Verified-by: pkg/cfapi/gate_test.go::TestIsSharingOrInUse
+Verified-by: cmd/clouddrive_dehydrate_test.go::TestClouddriveDehydrateGateSnapshotUsesQueryHandle [НОВЫЙ ТЕСТ]
+
+### Requirement: Примитив дегидратации дегидратирует плейсхолдер обновлением
+
+Для плейсхолдера, прошедшего гейты, примитив SHALL вызвать `CfUpdatePlaceholder` с флагами CF_UPDATE_FLAG_DEHYDRATE|CF_UPDATE_FLAG_MARK_IN_SYNC на хендле цели, без метаданных и диапазонов дегидратации. Примитив SHALL NOT вызывать `CfDehydratePlaceholder`, `CfRevertPlaceholder` и `CfConvertToPlaceholder` над плейсхолдером. Отказ обновления SHALL давать отказ `update_failed` без повторного вызова.
+
+#### Scenario: Синхронизированный плейсхолдер
+
+- **WHEN** плейсхолдер прошёл все гейты
+- **THEN** `CfUpdatePlaceholder` вызван ровно один раз с флагами DEHYDRATE|MARK_IN_SYNC на хендле цели
+- **AND** конвертация, revert и `CfDehydratePlaceholder` не вызывались
+
+#### Scenario: Отказ обновления
+
+- **WHEN** `CfUpdatePlaceholder` вернул ошибку
+- **THEN** примитив вернул отказ с кодом `update_failed`, повторных вызовов обновления не было
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydratePlaceholderUpdate [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateVerifiesEffect [НОВЫЙ ТЕСТ]
+
+### Requirement: Примитив дегидратации снимает pin после гейтов
+
+Примитив SHALL вызывать `CfSetPinState(UNPINNED)` на хендле гейта только для записи с PinState PINNED, доказанной чтением состояния запросным хендлом ПОД oplock гейта (не хендлом гейта), после прохождения всех гейтов; после дегидратации pin SHALL NOT восстанавливаться. Отказ снятия pin SHALL давать отказ `unpin_failed` без вызова обновления.
+
+#### Scenario: Pinned синхронизированный плейсхолдер
+
+- **WHEN** цель — pinned плейсхолдер, прошедший все гейты
+- **THEN** вызовы выполнены в порядке: чтение состояния запросным хендлом под oplock гейта, `CfSetPinState(UNPINNED)`, `CfUpdatePlaceholder`; повторной установки pin не было
+
+#### Scenario: Pinned плейсхолдер с правкой
+
+- **WHEN** цель — pinned плейсхолдер с ModifiedDataSize больше 0
+- **THEN** примитив вернул отказ с кодом `not_synced`, снятие pin и обновление не вызывались
+
+#### Scenario: Отказ снятия pin
+
+- **WHEN** `CfSetPinState(UNPINNED)` вернул ошибку
+- **THEN** примитив вернул отказ с кодом `unpin_failed`, обновление не вызывалось
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateUnpinAfterGates
+
+### Requirement: Примитив дегидратации восстанавливает деградировавшую запись конвертацией
+
+Запись, не являющуюся плейсхолдером (ERROR_NOT_A_CLOUD_FILE), с атрибутом RECALL_ON_DATA_ACCESS без pin-битов, известную индексу и строго равную записи backend, примитив SHALL преобразовать `CfConvertToPlaceholder` с FileIdentity — 8 байт LE inode из индекса и флагами CF_CONVERT_FLAG_DEHYDRATE|CF_CONVERT_FLAG_MARK_IN_SYNC. Перед преобразованием атрибуты, размер и mtime записи SHALL совпадать с классификацией.
+
+#### Scenario: Деградировавшая запись синхронизирована
+
+- **WHEN** цель — деградировавшая запись, равная записи backend строго
+- **THEN** `CfConvertToPlaceholder` вызван ровно один раз с FileIdentity из 8 байт LE, равной inode индекса, и флагами DEHYDRATE|MARK_IN_SYNC
+- **AND** эксклюзивный хендл цели не открывался
+
+#### Scenario: Запись изменилась после классификации
+
+- **WHEN** размер, mtime или атрибуты цели отличаются от классификации
+- **THEN** примитив вернул отказ с кодом `unknown`, конвертация не вызывалась
+
+#### Scenario: Обычный файл
+
+- **WHEN** цель — обычный файл без атрибута RECALL_ON_DATA_ACCESS
+- **THEN** примитив вернул исход «пропуск» с причиной `not_placeholder`, операции мутации не вызывались
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateDegradedConvert [НОВЫЙ ТЕСТ]
+
+### Requirement: Примитив дегидратации верифицирует эффект после мутации
+
+ok SHALL следовать только по STANDARD-запросу по пути: плейсхолдер in sync с OnDiskDataSize == 0. После `CfUpdatePlaceholder` — опрос по пути (DehydrateVerifyAttempts, DehydrateVerifyDelay). Повтор — одно обновление на новом хендле по DehydrateVerifySettle чтениям подряд «in sync, ModifiedDataSize == 0, OnDiskDataSize > 0»; при том же итоге — `no_effect`. Иначе — без повтора: `not_synced` при правке записи, `verify_failed` иначе и при невыполненном постусловии конвертации.
+
+#### Scenario: Обновление дегидратировало
+
+- **WHEN** после `CfUpdatePlaceholder` STANDARD-запрос по пути показал in sync и OnDiskDataSize == 0
+- **THEN** примитив вернул ok
+
+#### Scenario: Успех без эффекта
+
+- **WHEN** оба вызова `CfUpdatePlaceholder` вернули успех, а после каждого опрос показал не менее DehydrateVerifySettle чтений подряд с in sync, ModifiedDataSize == 0 и OnDiskDataSize больше 0
+- **THEN** примитив вернул отказ с кодом `no_effect`
+- **AND** обновление вызвано ровно два раза, на двух разных хендлах; перед повторным обновлением гейты пройдены повторно — состояние перечитано под oplock нового хендла; удаление, переименование и конвертация не вызывались
+
+#### Scenario: Постснимок нечитаем
+
+- **WHEN** после `CfUpdatePlaceholder` все чтения опроса вернули ошибку либо ответ (nil, true, nil)
+- **THEN** примитив вернул отказ с кодом `verify_failed`
+- **AND** обновление вызвано ровно один раз; после закрытия гейта гейт цели не открывался повторно
+
+#### Scenario: Нечитаемое состояние сменилось дегидрированным
+
+- **WHEN** первые N чтений опроса вернули ошибку, а очередное чтение показало in sync и OnDiskDataSize == 0
+- **THEN** примитив вернул ok, обновление вызвано ровно один раз
+
+#### Scenario: Запись дегидрирована, но не in sync
+
+- **WHEN** после `CfUpdatePlaceholder` STANDARD-запрос показал OnDiskDataSize == 0 и InSyncState, отличный от IN_SYNC
+- **THEN** примитив вернул отказ с кодом `verify_failed`
+- **AND** обновление вызвано ровно один раз, гейт цели не открывался повторно
+
+#### Scenario: Запись перестала быть плейсхолдером
+
+- **WHEN** после `CfUpdatePlaceholder` STANDARD-запрос по пути ответил «не плейсхолдер»
+- **THEN** примитив вернул отказ с кодом `verify_failed`
+- **AND** обновление вызвано ровно один раз, гейт цели не открывался повторно
+
+#### Scenario: Правка после обновления
+
+- **WHEN** после `CfUpdatePlaceholder` STANDARD-запрос показал OnDiskDataSize больше 0 и ModifiedDataSize больше 0 либо InSyncState, отличный от IN_SYNC
+- **THEN** примитив вернул отказ с кодом `not_synced`
+- **AND** обновление вызвано ровно один раз, гейт цели не открывался повторно
+
+#### Scenario: Бюджет опроса
+
+- **WHEN** опрос после обновления не показал ни дегидрированного состояния, ни устойчивого гидратированного без правок
+- **THEN** выполнено ровно DehydrateVerifyAttempts чтений по пути после закрытия гейта, итог — `verify_failed`, повторного обновления нет
+
+#### Scenario: Стартовые значения опроса
+
+- **WHEN** примитив собран с константами по умолчанию
+- **THEN** DehydrateVerifyAttempts = 20, DehydrateVerifyDelay = 1 секунда, DehydrateVerifySettle = 3
+
+#### Scenario: Постусловие конвертации не выполнено
+
+- **WHEN** после `CfConvertToPlaceholder` цель не является плейсхолдером in sync либо её OnDiskDataSize больше 0
+- **THEN** примитив вернул отказ с кодом `verify_failed`
+
+#### Scenario: Отказ конвертации
+
+- **WHEN** `CfConvertToPlaceholder` вернул ошибку
+- **THEN** примитив вернул отказ с кодом `convert_failed`, повторных вызовов не было
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateVerifiesEffect
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydratePostVerifyBudget [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateDegradedConvert
+
+### Requirement: Примитив дегидратации не удаляет и не переименовывает записи
+
+Примитив SHALL NOT удалять, переименовывать или создавать записи файловой системы. Над целью SHALL вызываться только чтение состояния, `CfSetPinState`, `CfUpdatePlaceholder` и `CfConvertToPlaceholder`. Записи, кроме цели, примитив SHALL NOT изменять.
+
+#### Scenario: Журнал вызовов цели
+
+- **WHEN** примитив обработал цель с любым исходом
+- **THEN** журнал вызовов операций содержит только чтение атрибутов, STANDARD-запрос, поиск в индексе, листинг backend, открытие и закрытие хендла, снятие pin, обновление и конвертацию
+
+#### Scenario: Соседние записи
+
+- **WHEN** примитив обработал одну цель в каталоге
+- **THEN** операции мутации вызывались только с путём цели
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateNoDeleteRenameCalls [НОВЫЙ ТЕСТ]
+
+### Requirement: Состояние движка читается из CLI-процесса только через чтение
+
+Вне serve примитив SHALL получать inode и путь записи из индекса (`placeholders.journal`) и факт ожидающей операции из журнала операций (`ops.journal`) операциями чтения; команда dehydrate SHALL NOT записывать в каталог состояния. Листинг родительского каталога backend SHALL запрашиваться не более одного раза за прогон на каталог и только для деградировавших записей.
+
+#### Scenario: Журнал операций отсутствует или оборван
+
+- **WHEN** файла `ops.journal` нет, либо его последняя строка не является полной JSON-записью
+- **THEN** набор ожидающих операций пуст, соответственно содержит только операции из целых строк; файл не создан и не изменён
+
+#### Scenario: Каталог состояния не изменён
+
+- **WHEN** команда dehydrate завершила обработку целей
+- **THEN** содержимое `placeholders.journal` и `ops.journal` в каталоге состояния побайтно равно исходному
+
+#### Scenario: Один листинг на каталог
+
+- **WHEN** за прогон обрабатываются несколько деградировавших записей одного каталога
+- **THEN** листинг этого каталога backend запрошен один раз
+
+#### Scenario: Плейсхолдеры не требуют листинга
+
+- **WHEN** за прогон обрабатываются только плейсхолдеры
+- **THEN** листинг backend не запрашивался ни разу
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestLoadPendingOpPaths [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/index_test.go::TestOpenIndexReadOnly [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/dehydrate_cli_test.go::TestRunDehydrateBackendListedOncePerDir [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/dehydrate_cli_test.go::TestRunDehydrateStateDirUntouched [НОВЫЙ ТЕСТ]
+
+### Requirement: Примитив дегидратации ограничивает ожидание одной цели
+
+Паузы внутри обработки цели-плейсхолдера (открытие гейта, опрос состояния) SHALL прерываться по истечении DehydrateTargetTimeout (50 секунд) от её начала: в фазе открытия гейта — отказ `busy`, в фазе опроса — отказ `verify_failed`. DehydrateTargetTimeout SHALL быть меньше DehydrateStallTimeout (60 секунд) и больше (DehydrateGateAttempts − 1) × DehydrateGateDelay + (DehydrateVerifyAttempts − 1) × DehydrateVerifyDelay. Отмена контекста прогона SHALL давать отказ `unknown`.
+
+#### Scenario: Занятость на повторном открытии
+
+- **WHEN** первое обновление выполнено, опрос показал устойчиво гидратированную без правок запись, а повторные открытия гейта возвращают занятость дольше бюджета цели
+- **THEN** примитив вернул отказ с кодом `busy`
+- **AND** обновление вызвано ровно один раз
+
+#### Scenario: Бюджет цели истёк в опросе после повтора
+
+- **WHEN** повторное обновление выполнено, а опрос после него не дал устойчивого результата до истечения бюджета цели
+- **THEN** примитив вернул отказ с кодом `verify_failed`, обновление вызвано ровно два раза, дальнейших обновлений нет
+
+#### Scenario: Отмена прогона в опросе
+
+- **WHEN** контекст прогона отменён во время паузы опроса после обновления
+- **THEN** примитив вернул отказ с кодом `unknown`, повторного обновления нет
+
+#### Scenario: Бюджеты согласованы
+
+- **WHEN** сравниваются константы `DehydrateTargetTimeout`, `DehydrateStallTimeout`, `DehydrateGateAttempts`, `DehydrateGateDelay`, `DehydrateVerifyAttempts`, `DehydrateVerifyDelay`
+- **THEN** DehydrateTargetTimeout меньше DehydrateStallTimeout и больше (DehydrateGateAttempts − 1) × DehydrateGateDelay + (DehydrateVerifyAttempts − 1) × DehydrateVerifyDelay
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateTargetDeadline [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydratePostVerifyBudget [НОВЫЙ ТЕСТ]
+
+### Requirement: Повтор обновления не выпускается без бюджета
+
+К моменту повтора обновления (после устойчиво читаемого состояния «гидратирована, in sync, без правки») примитив SHALL повторно проверить контекст прогона и бюджет цели: отменённый прогон SHALL давать отказ `unknown`, истёкший бюджет цели — отказ `no_effect`; в обоих случаях обновление SHALL быть вызвано ровно один раз, повторного открытия гейта и обновления не выполняется.
+
+#### Scenario: Бюджет цели истёк к моменту повтора
+
+- **WHEN** опрос дал устойчиво читаемое «гидратирована, in sync, без правки», но бюджет цели истёк к моменту повтора
+- **THEN** примитив вернул отказ с кодом `no_effect`, обновление вызвано ровно один раз
+
+#### Scenario: Отмена прогона к моменту повтора
+
+- **WHEN** контекст прогона отменён после опроса, показавшего состояние для повтора
+- **THEN** примитив вернул отказ с кодом `unknown`, повторного обновления нет
+
+Verified-by: pkg/cfprovider/dehydrate_test.go::TestDehydrateTargetDeadline [НОВЫЙ ТЕСТ]
+
+### Requirement: Отвергнутый RESTART_HYDRATION не оставляет джобу без ответа
+
+Когда `CfExecute` типа `CF_OPERATION_TYPE_RESTART_HYDRATION` завершился ошибкой,
+движок SHALL NOT оставлять задание без ответа: расширение сессии отключается до
+её конца, часы прогресса задания взводятся заново, задание обслуживается общим
+путём — ровно один TRANSFER_DATA на запрошенный диапазон либо код отказа. Отказ
+фиксируется Warn-записью `FETCH_RESTART_REJECTED` и SHALL NOT учитываться
+счётчиком неудачных гидратаций.
+
+#### Scenario: Отказ рестарта в сессии-на-лету
+- **WHEN** сессия-на-лету выпустила RESTART_HYDRATION и `CfExecute` вернул HRESULT 0x8007017c
+- **THEN** Warn-запись `FETCH_RESTART_REJECTED` с `hresult=0x8007017c`; ровно один TRANSFER_DATA со статусом успеха на запрошенный диапазон с данными backend; терминальная запись `FETCH_JOB` — `phase=completed` с `hresult=0x0`, записи `phase=restarted` нет; счётчик неудачных гидратаций не вырос
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchRestartRejectedServesData [НОВЫЙ ТЕСТ]
+
+#### Scenario: Расширение отключено после отказа
+- **WHEN** после отвергнутого RESTART_HYDRATION приходит fetch той же сессии на другом offset
+- **THEN** RESTART_HYDRATION не выпускается, джоба доставлена данными
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchRestartRejectedDisablesWideningAndKeepsServing [НОВЫЙ ТЕСТ]
+
+#### Scenario: Часы взведены после отказа
+- **WHEN** после отвергнутого RESTART_HYDRATION backend не отдаёт первый байт дольше предела first-byte
+- **THEN** слот воркера освобождён, задание отвечает статусом отмены на запрошенный диапазон, терминальная запись — `phase=canceled cause=watchdog`
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchRestartRejectedRearmsFirstByteClock [НОВЫЙ ТЕСТ]
+
+#### Scenario: Удержание полос по финальному ответу
+- **WHEN** при включённых полосах отвергнутый RESTART_HYDRATION завершился успешным TRANSFER_DATA
+- **THEN** пауза файла не начинается
+- **AND WHEN** тот же отказ завершился отвергнутым TRANSFER_DATA
+- **THEN** пауза файла начинается, терминальная запись несёт `hresult` отказа
+- **Verified-by**: pkg/cfprovider/fetch_restart_rejected_test.go::TestFetchRestartRejectedLaneOutcomeFollowsFinalAnswer [НОВЫЙ ТЕСТ]
+
+### Requirement: Квитанция полноты источника при коммите выгрузки
+
+Провайдер SHALL подтверждать версию выгрузки (`Truncate` и `Flush` write-API `pkg/fs`)
+только при одновременном выполнении условий: прочитано байтов ровно столько, сколько было
+в источнике на открытии; размер и mtime источника по дескриптору после чтения равны размеру
+и mtime на открытии; пробы открытия источника без совместной записи до и после чтения
+успешны. `Truncate` SHALL передавать число прочитанных байтов.
+
+#### Scenario: Источник вырос во время чтения
+
+- **WHEN** между открытием источника и концом чтения источник вырос — прочитано больше байтов, чем было на открытии
+- **THEN** `Truncate` и `Flush` не вызываются, операция `OpUpload` пути ожидает в журнале
+- **AND** в логе есть маркер `ingest_source_unstable` с reason=grew
+
+#### Scenario: Источник изменил mtime
+
+- **WHEN** размер источника после чтения равен размеру на открытии, а mtime по дескриптору отличается от mtime на открытии
+- **THEN** `Truncate` и `Flush` не вызываются, операция `OpUpload` пути ожидает в журнале
+- **AND** в логе есть маркер `ingest_source_unstable` с reason=mtime
+
+#### Scenario: Источник открыт на запись до чтения
+
+- **WHEN** проба открытия источника без совместной записи до чтения отвечает нарушением совместного доступа
+- **THEN** содержимое источника не читается, `Create` и `OpenWrite` не вызываются
+- **AND** операция `OpUpload` пути ожидает в журнале, кулдаун пути поставлен, в логе есть маркер `ingest_source_unstable` с reason=writer
+
+#### Scenario: Писатель появился во время чтения
+
+- **WHEN** проба до чтения успешна, а проба после чтения отвечает нарушением совместного доступа
+- **THEN** `Truncate` и `Flush` не вызываются, финализация не выполняется, операция `OpUpload` пути ожидает в журнале
+- **AND** в логе есть маркер `ingest_source_unstable` с reason=writer
+
+#### Scenario: Источник полон и неподвижен
+
+- **WHEN** все условия квитанции выполнены
+- **THEN** `Truncate` вызывается с числом прочитанных байтов, выгрузка и финализация выполняются как раньше
+- **AND** маркер `ingest_source_unstable` в логе отсутствует
+
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestUnstableSourceNotCommitted [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestWriterProbeDefersUpload [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestStableSourceCommitsBytesRead [НОВЫЙ ТЕСТ]
+
+### Requirement: Намерение выгрузки в журнале
+
+Провайдер SHALL записывать операцию `OpUpload` пути в журнал операций до первого вызова
+записи в backend по задаче выгрузки и SHALL снимать её по завершении задачи с успехом,
+пропуском гейтом или отказом гварда. При отказе задачи и при остановке `serve` операция
+SHALL оставаться в журнале. Replayer SHALL NOT запускать выгрузку по `OpUpload` пути с
+идущей выгрузкой.
+
+#### Scenario: Успешная выгрузка
+
+- **WHEN** задача выгрузки завершена финализацией
+- **THEN** записи `OpUpload` пути в журнале нет, в файле журнала нет строки этого ключа
+
+#### Scenario: Обрыв выгрузки
+
+- **WHEN** процесс `serve` остановлен после открытия backend-сессии выгрузки и до её завершения
+- **THEN** в файле журнала ровно одна строка `OpUpload` пути
+
+#### Scenario: Replayer и идущая выгрузка
+
+- **WHEN** replayer выбирает `OpUpload` пути, по которому идёт выгрузка
+- **THEN** вторая задача выгрузки пути не запускается, операция остаётся в журнале
+- **AND** предупреждение `moved to tail` и счётчик ротаций не используются
+
+#### Scenario: Удаление источника после начала записи
+
+- **WHEN** источник удалён после `Create` записи backend и до подтверждения версии
+- **THEN** в журнале ожидает `OpDelete` с inode созданной записи, операции `OpUpload` пути нет
+
+#### Scenario: Пропуск гейтом
+
+- **WHEN** задача снята гейтом без выгрузки (in-sync плейсхолдер, известный неизменённый файл)
+- **THEN** намерение `OpUpload` пути снято
+
+#### Scenario: Файл с постоянно открытым дескриптором
+
+- **WHEN** задача выгрузки отложена пробой писателя, а дескриптор источника остаётся открытым на запись
+- **THEN** в журнале ровно одна операция `OpUpload` пути, повторные пробы новых строк не добавляют
+- **AND** поле `queued` прогресс-маркера `[progress] ingest:` учитывает эту операцию
+
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestIntentAckedOnSuccess [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestIntentLeftOnFailure [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestCancelAfterCreateQueuesDelete [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySkipsInFlightUpload [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestWriterProbeDefersUpload [НОВЫЙ ТЕСТ — сценарий «Файл с постоянно открытым дескриптором»]
+
+### Requirement: Квитанция коммита и финализирующий повтор
+
+После подтверждённых `Truncate` и `Flush` операция `OpUpload` пути SHALL нести размер и
+mtime источника подтверждённой версии и признак подтверждения. Replay операции с
+признаком SHALL NOT записывать данные в backend и SHALL выполнять только финализацию,
+когда локальный файл совпадает с квитанцией по размеру и mtime, а запись backend — по
+размеру. Повторный проход по уже финализированной операции SHALL завершаться без
+обращений записи к backend и с маркером `journal_upload_noop`.
+
+#### Scenario: Финализация не завершена до остановки
+
+- **WHEN** `serve` остановлен между подтверждённым `Flush` и финализацией, затем запущен
+- **THEN** replay не вызывает `Create`, `OpenWrite`, `Pwrite`, `Truncate` и `Flush`
+- **AND** финализация выполнена, операция снята с учёта
+
+#### Scenario: Второй проход
+
+- **WHEN** операция с признаком подтверждения реплеится после завершённой финализации
+- **THEN** обращений записи к backend нет, новых строк в журнале нет
+- **AND** в логе есть маркер `journal_upload_noop`
+
+#### Scenario: Файл изменён после подтверждения
+
+- **WHEN** размер или mtime локального файла отличаются от квитанции операции
+- **THEN** выполняется обычный путь выгрузки под гвардами источника
+
+#### Scenario: Запись backend изменилась
+
+- **WHEN** размер записи backend отличен от размера в квитанции операции
+- **THEN** выполняется обычный путь выгрузки под гвардами источника
+
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpFinalizesWithoutUpload [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpBusyAtReplay [НОВЫЙ ТЕСТ — сценарий «Финализация не завершена до остановки»: файл занят при повторе — пауза цикла без перезалива]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySecondPassNoop [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpChangedSourceUploads [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFlushedOpBackendChanged [НОВЫЙ ТЕСТ — сценарий «Запись backend изменилась»: короче — достраивается, длиннее — гвард регресса]
+
+### Requirement: Запрет регресса версии для непричинных задач выгрузки
+
+Задача выгрузки, поставленная replay'ем журнала или сверкой, SHALL сниматься без записи в
+backend, когда по пути есть запись backend размером больше размера источника, а mtime
+источника не новее mtime записи более чем на 2 секунды. Задачи от событий закрытия и
+записи пользователя SHALL обрабатываться как прежде. Отказ SHALL записываться
+предупреждением с путём и причиной (маркер `upload-guard-refused reason=version-regression`).
+
+#### Scenario: Replay с коротким устаревшим источником
+
+- **WHEN** replay исполняет `OpUpload` пути; запись backend имеет размер 1 073 741 824 байта, источник — 67 108 864 байта, mtime источника не новее mtime записи более чем на 2 секунды
+- **THEN** `Create`, `OpenWrite`, `Pwrite`, `Truncate` и `Flush` не вызываются, операция снята с учёта
+- **AND** в логе есть предупреждение с путём и маркером `upload-guard-refused reason=version-regression`
+
+#### Scenario: Replay достраивает частичную регистрацию
+
+- **WHEN** replay исполняет `OpUpload` пути, источник длиннее записи backend
+- **THEN** выгрузка выполняется, запись backend получает размер источника
+
+#### Scenario: Локальная правка новее записи
+
+- **WHEN** непричинная задача встречает источник короче записи backend и mtime источника новее mtime записи более чем на 2 секунды
+- **THEN** выгрузка выполняется, запись backend получает размер источника
+
+#### Scenario: Задача от события пользователя
+
+- **WHEN** задача поставлена классификатором закрытия, источник короче записи backend и не новее её по mtime
+- **THEN** выгрузка выполняется как раньше
+
+#### Scenario: Запись backend недоступна
+
+- **WHEN** листинг backend вернул ошибку или записи по пути нет
+- **THEN** решение принимается по прежним правилам без маркера `version-regression`
+
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayShorterStaleSourceRefused [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayLongerSourceUploads [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestRunIngestOriginRegressionGuardTable [НОВЫЙ ТЕСТ]
+
+### Requirement: Постоянство регистра незакоммиченных гидратаций
+
+Записи регистра незакоммиченных FETCH-гидраций SHALL сохраняться в файле
+`needsresize.journal` каталога состояния: повторная регистрация того же пути с теми же
+размерами SHALL NOT добавлять строку; при коммите и истечении срока файл SHALL
+переписываться без записи (временный файл с заменой). При старте `serve` регистр SHALL
+загружаться из файла с отбрасыванием просроченных записей. Требование «Гвард размера
+перед выгрузкой» SHALL применяться по восстановленной записи.
+
+#### Scenario: Рестарт в окне гидратации
+
+- **WHEN** регистр содержит незакоммиченную запись (путь, S_p, S_b), `serve` перезапущен, затем задача выгрузки встречает локальный файл размером S_p и запись backend размером S_b
+- **THEN** тело не читается и не выгружается, запись backend не меняется
+- **AND** пишется `upload-guard-refused (reason=hydration-echo)`
+
+#### Scenario: Коммит и срок
+
+- **WHEN** запись регистра коммитирована либо старше 1 часа на момент загрузки
+- **THEN** после старта её в регистре нет
+
+#### Scenario: Повторная регистрация
+
+- **WHEN** один и тот же путь регистрируется N раз (N ≥ 2) с теми же S_p и S_b
+- **THEN** в файле `needsresize.journal` одна строка этого пути
+
+#### Scenario: Без каталога состояния
+
+- **WHEN** файл регистра провайдеру не задан
+- **THEN** регистр работает в памяти, как раньше
+
+Verified-by: pkg/cfprovider/needsresize_test.go::TestNeedsResizePersistedAcrossRestart [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/needsresize_test.go::TestNeedsResizeFileRecordIdempotent [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/needsresize_test.go::TestUploadSizeGuardAfterRestart [НОВЫЙ ТЕСТ]
+
+### Requirement: Идемпотентность журнала операций на диске
+
+Повторная запись операции с тем же ключом и тем же содержимым SHALL NOT добавлять строку
+в файл журнала. При загрузке файл, содержащий больше строк, чем различных ключей, SHALL
+компактироваться до одной строки на ключ (содержимое — последняя строка ключа) до начала
+replay. Число дописанных строк между компакциями SHALL NOT превышать 1024; компакция SHALL
+выполняться при снятии последней операции, по порогу в цикле replayer'а и при закрытии
+журнала.
+
+#### Scenario: N отказов — одна строка
+
+- **WHEN** операция `OpUpload` пути добавлена N раз (N ≥ 2) с тем же содержимым
+- **THEN** в файле журнала одна строка этого ключа
+
+#### Scenario: Загрузка файла с дублями
+
+- **WHEN** файл журнала содержит 214 606 строк `upload` на 290 различных ключей
+- **THEN** после загрузки файл содержит 290 строк, в памяти 290 операций
+- **AND** в логе есть маркер `journal_load_compact`
+
+#### Scenario: Порог строк
+
+- **WHEN** с прошлой компакции дописано больше 1024 строк и операции остаются ожидающими
+- **THEN** по завершении прохода replayer'а в файле по одной строке на ожидающую операцию
+
+#### Scenario: Снятие последней операции
+
+- **WHEN** `Ack` снимает последнюю ожидающую операцию
+- **THEN** файл журнала не содержит строк операций
+
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalAddDuplicateKeySingleLine [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalLoadCompactsDuplicates [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplayFailuresDoNotGrowFile [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalCompactThresholdBoundsLines [НОВЫЙ ТЕСТ]
+
+### Requirement: Скан не выгружает plain-файл с именем в hub
+
+Для локального файла без плейсхолдера и без записи в индексе скан (`RunLocalScan`,
+`reconcileDir`, компенсирующий и периодический rescan) SHALL решать только по наличию
+имени в листинге родительского каталога hub: имени нет — задача выгрузки нового файла;
+имя есть — задача выгрузки не ставится ни при каком размере и времени модификации, записи
+не изменяются, конфликтная копия не создаётся. Выгрузка такого файла — только по событию
+при работающем serve.
+
+#### Scenario: Имя отсутствует в hub
+- **WHEN** листинг родительского каталога hub не содержит имени plain-файла без записи в индексе
+- **THEN** поставлена одна задача выгрузки с ключом нижнего регистра полного относительного пути
+
+#### Scenario: Имя в hub, локаль новее
+- **WHEN** время модификации локальной записи позже времени записи hub более чем на допуск правила сверки свежести — при равном размере и при отличающемся размере
+- **THEN** задача выгрузки не поставлена, запись backend и локальный файл не изменены, конфликтная копия не создана
+
+#### Scenario: Имя в hub, версии равны
+- **WHEN** размер локальной записи равен размеру записи hub, а время модификации расходится не более чем на допуск
+- **THEN** задача выгрузки не поставлена
+
+#### Scenario: Имя в hub, локаль старше
+- **WHEN** время модификации локальной записи раньше времени записи hub более чем на допуск
+- **THEN** задача выгрузки не поставлена
+
+#### Scenario: Имя в hub, размер разошёлся в пределах допуска
+- **WHEN** размер локальной записи отличается от записи hub, а время модификации расходится не более чем на допуск
+- **THEN** задача выгрузки не поставлена
+
+#### Scenario: Имя в hub занято каталогом
+- **WHEN** запись hub с именем plain-файла — каталог
+- **THEN** задача выгрузки не поставлена, записи не изменены
+
+#### Scenario: Маркер оставленного файла
+- **WHEN** скан оставил без задачи plain-файл, имя которого есть в hub
+- **THEN** записана строка с путём и маркером `[scan_plain_kept] reason=name_in_hub`
+
+#### Scenario: Листинг hub недоступен
+- **WHEN** листинг родительского каталога hub вернул ошибку
+- **THEN** задача выгрузки не поставлена, запись учтена счётчиком `unproven` строки `local scan:` требования «Строка итога локального скана»
+
+#### Scenario: Журнал ведёт операцию пути
+- **WHEN** в журнале ожидает операция по пути записи либо выгрузка пути идёт
+- **THEN** сверка не ставит задачу выгрузки по этому пути, счётчик `journal-held` строки `local scan:` увеличен
+
+#### Scenario: Файл открыт на запись
+- **WHEN** поставленная сканом задача выгрузки приходит для файла, который другой процесс держит открытым на запись
+- **THEN** в backend не пишется, в журнале остаётся намерение `OpUpload` (гвард полноты источника change `fix-cfapi-replay-idempotency`, маркер `ingest_source_unstable`)
+- **AND** следующий скан задачу по этому пути не ставит
+
+#### Scenario: Полный обход без дополнительных запросов
+- **WHEN** `reconcileDir` получает plain-файл без записи в индексе, чьё имя есть в переданном ему листинге hub
+- **THEN** задача выгрузки не поставлена без дополнительных запросов листинга к hub
+
+#### Scenario: Режим без записи
+- **WHEN** serve запущен с `--read-only`
+- **THEN** скан не ставит задачу выгрузки ни для одного исхода правила
+
+#### Scenario: Повторный проход без изменений
+- **WHEN** проход скана повторён, а локальная запись и запись hub не изменились
+- **THEN** новых задач выгрузки не поставлено
+
+Verified-by: pkg/cfprovider/scanplain_test.go::TestClassifyScanPlain [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanPlainHubNameKept [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanPlainHubNameNeverQueued [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanListingOncePerDirectory [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestScanQueuedUploadHonorsSourceGuard [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/reconcile_test.go::TestReconcilePlainHubNameNeverQueued [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanPlainHubDirNameKept [НОВЫЙ ТЕСТ, итерация 2]
+
+Verified-by: pkg/cfprovider/reconcile_test.go::TestReconcileConflictNotTouched
+Verified-by: pkg/cfprovider/reconcile_test.go::TestReconcileReadOnlyNoOps
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopReadOnlyQueuesNothing [НОВЫЙ ТЕСТ]
+
+### Requirement: Стартовый скан локальных каталогов вне индекса
+
+Сверка при старте SHALL спускаться в локальный каталог без плейсхолдера и без записи в
+индексе: каталог есть в hub — пара (inode hub, путь) вносится в индекс без мутации диска;
+каталога в hub нет — он создаётся в backend примитивом создания каталога по событию и
+вносится в индекс; имя занято в hub файловой записью — без мутаций, с предупреждением.
+Записи каталога затем классифицируются общими правилами. В части создания каталогов
+требование приоритетнее правила «только известных плейсхолдеров».
+
+#### Scenario: Файл создан при остановленном serve
+- **WHEN** serve остановлен, в sync root создан каталог с файлом, затем serve запущен
+- **THEN** после сверки при старте файл выгружен: `juicefs clouddrive hash <путь>` совпадает с SHA-256 локального файла, `juicefs clouddrive status <путь>` сообщает «плейсхолдер, in-sync», `juicefs clouddrive ls` родителя содержит каталог
+
+#### Scenario: Вложенные новые каталоги и имя вне ASCII
+- **WHEN** создано два уровня новых каталогов и в глубине — файл с именем вне ASCII, размер которого больше одной порции выгрузки
+- **THEN** после сверки выгружен каждый файл цепочки, каждый каталог создан в backend и внесён в индекс
+
+#### Scenario: Каталог есть в hub
+- **WHEN** локальный каталог без плейсхолдера и без записи в индексе существует в hub
+- **THEN** пара (inode hub, путь) внесена в индекс, конверсия каталога не выполнялась, записи каталога классифицированы
+
+#### Scenario: Имя занято файлом в hub
+- **WHEN** запись hub с именем локального каталога — файл
+- **THEN** без мутаций диска и backend, одно предупреждение с путём и маркером `[scan_local_dir]`, записи каталога не классифицируются
+
+#### Scenario: Отказ создания каталога в backend
+- **WHEN** создание каталога в backend или его конверсия вернули ошибку
+- **THEN** записано предупреждение с путём и маркером `[scan_local_dir]`, записи каталога в очередь выгрузки не поставлены
+- **AND** при ошибке, не классифицированной как перманентная, в журнале ожидает операция `OpMkdir` по пути каталога
+
+#### Scenario: Повторный проход
+- **WHEN** проход сверки повторён после успешной обработки каталога
+- **THEN** каталог уже в индексе, повторного создания в backend и конверсии нет
+
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanOfflineCreatedFileUploadedAfterStart [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestRunLocalScanDescendsLocalOnlyDir [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/scanplain_test.go::TestScanLocalOnlyDirOutcomes [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/reconcile_test.go::TestWalkLocalOnlyDirScanned [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/reconcile_test.go::TestReconcileDirIdentityGate [НОВЫЙ ТЕСТ, итерация 2]
+
+### Requirement: Компенсирующий локальный rescan
+
+Потеря событий детектирования SHALL восполняться локальным сканом без новых событий
+пользователя: переполнение буфера watcher'а, восстановление watcher'а после отказа и рост
+счётчика отброшенных заданий диспетчера SHALL запрашивать локальный скан; периодический
+страховочный скан SHALL выполняться через каждые `localRescanInterval`. Одновременно SHALL
+выполняться не более одного скана; между окончанием одного скана и началом следующего SHALL
+пройти не менее `localRescanMinInterval`.
+
+#### Scenario: Периодический скан
+- **WHEN** прошло `localRescanInterval` без запросов на скан
+- **THEN** выполнен один локальный скан с причиной `periodic`
+
+#### Scenario: Коалесцирование запросов
+- **WHEN** за одну секунду поступило десять запросов на локальный скан
+- **THEN** выполнен один локальный скан
+
+#### Scenario: Минимальный интервал
+- **WHEN** запрос на скан поступил раньше `localRescanMinInterval` после окончания предыдущего скана
+- **THEN** скан начинается не ранее истечения интервала
+
+#### Scenario: Полный обход идёт
+- **WHEN** запрошен локальный скан, пока выполняется полный обход hub
+- **THEN** скан пропущен без ошибки, следующим выполнением — ближайший периодический скан или следующий запрос
+
+#### Scenario: Недоказанные записи
+- **WHEN** скан завершился с ненулевым счётчиком `unproven`
+- **THEN** повтор скана запрошен, и следующий скан начинается не позже `localRescanMinInterval` после окончания предыдущего
+- **AND** после трёх подряд таких проходов повтор по этой причине не запрашивается до ближайшего периодического скана
+
+#### Scenario: Параллельный вызов
+- **WHEN** `RunLocalScan` вызван во время выполнения другого локального скана
+- **THEN** второй вызов завершается без ошибки, не выполняет обход и не выводит строку итога
+
+#### Scenario: Остановка во время скана
+- **WHEN** канал остановки провайдера закрыт во время локального скана
+- **THEN** скан прерван между каталогами и горутина цикла завершилась
+
+#### Scenario: Режим без записи
+- **WHEN** serve запущен с `--read-only`
+- **THEN** локальные сканы не ставят задач ни в очередь выгрузки, ни в очередь удаления
+
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopPeriodicRescan [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopCoalescesRescanRequests [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopMinInterval [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopSkipsWhileWalkRunning [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopRetriesUnproven [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopStopsWithProvider [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopReadOnlyQueuesNothing [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestRunLocalScanExclusive [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestRunLocalScanStopsBetweenDirs [НОВЫЙ ТЕСТ, итерация 2]
+Verified-by: pkg/cfprovider/rescan_test.go::TestWalkPendingClearedOnFailedStart [НОВЫЙ ТЕСТ, итерация 3]
+Verified-by: pkg/cfprovider/rescan_test.go::TestWalkStartsAfterScanYields [НОВЫЙ ТЕСТ, итерация 2]
+
+### Requirement: Перезапуск watcher'а после отказа
+
+При отказе открытия каталога sync root или при завершении цикла watcher'а по ошибке, не
+связанной с остановкой serve, провайдер SHALL повторять запуск с нарастающей паузой от
+`watcherRetryBase` до `watcherRetryMax` (включительно), записывая предупреждение с маркером
+`[watcher_degraded]`. После успешного запуска восстановленного watcher'а SHALL записываться
+строка с маркером `[watcher_recovered]` и запрашиваться локальный скан.
+
+#### Scenario: Отказ открытия
+- **WHEN** каталог sync root недоступен в момент запуска watcher'а
+- **THEN** записано предупреждение с маркером `[watcher_degraded]`, повтор выполнен через `watcherRetryBase`
+
+#### Scenario: Восстановление
+- **WHEN** после отказов каталог sync root стал доступен
+- **THEN** watcher доставляет события в классификатор, записана строка с маркером `[watcher_recovered]`, запрошен локальный скан с причиной `watcher-recovered`
+
+#### Scenario: Остановка во время паузы
+- **WHEN** канал остановки провайдера закрыт во время паузы между попытками
+- **THEN** новых попыток нет, горутина watcher'а завершилась
+
+#### Scenario: Пауза растёт до потолка
+- **WHEN** шесть запусков подряд завершились отказом
+- **THEN** паузы перед повторами равны 1, 2, 4, 8, 16 и 30 секундам
+
+#### Scenario: Первый запуск без восстановления
+- **WHEN** первый запуск watcher'а за запуск serve успешен
+- **THEN** маркер `[watcher_recovered]` не записан и скан по причине восстановления не запрошен
+
+Verified-by: pkg/cfprovider/watcher_test.go::TestWatcherRetriesOpenAndRecovers [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/watcher_test.go::TestWatcherStopDuringRetryBackoff [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/watcher_test.go::TestWatcherBackoffCapsAtMax [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/watcher_test.go::TestWatcherPauseResetsAfterStableEpisode [НОВЫЙ ТЕСТ, итерация 3]
+
+### Requirement: Потеря событий детектирования компенсируется сканом
+
+Переполнение буфера `ReadDirectoryChangesW` SHALL сопровождаться предупреждением с маркером
+`[watcher_overflow]` и запросом локального скана; цикл watcher'а SHALL продолжаться. Рост
+счётчика отброшенных заданий диспетчера SHALL сопровождаться одним предупреждением с
+маркером `[notify_dropped]`, числом отброшенных заданий и запросом локального скана.
+
+#### Scenario: Переполнение буфера watcher'а
+- **WHEN** результат незавершённого запроса `ReadDirectoryChangesW` — `ERROR_NOTIFY_ENUM_DIR` или `ERROR_MORE_DATA`
+- **THEN** записано предупреждение с маркером `[watcher_overflow]`, запрошен локальный скан с причиной `watcher-overflow`, события после переполнения доставляются в классификатор
+
+#### Scenario: Отброшенные задания диспетчера
+- **WHEN** `Dispatcher.Dropped()` увеличился с прошлой проверки маршрутизатора
+- **THEN** записано одно предупреждение с маркером `[notify_dropped]` и приращением счётчика, запрошен локальный скан с причиной `queue-overflow`
+
+#### Scenario: Потерь нет
+- **WHEN** переполнений буфера нет и `Dispatcher.Dropped()` не растёт
+- **THEN** предупреждений с маркерами `[watcher_overflow]` и `[notify_dropped]` нет и скан по этим причинам не запрошен
+
+Verified-by: pkg/cfprovider/watcher_test.go::TestWatcherOverflowRequestsLocalRescan [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestIngestRouterRequestsRescanOnDispatcherDrop [НОВЫЙ ТЕСТ]
+
+### Requirement: Строка итога локального скана
+
+Каждый проход локального скана SHALL выводить ровно одну строку уровня INFO фиксированного
+формата: `local scan: reason=<строка> dirs=<int> entries=<int> queued-upload=<int>
+queued-delete=<int> adopted=<int> created-dirs=<int> plain-kept=<int> journal-held=<int>
+unproven=<int> elapsed=<длительность>`. `reason` — одно из `startup`, `periodic`,
+`watcher-overflow`, `watcher-recovered`, `queue-overflow`, `unproven-retry`, `manual`.
+
+#### Scenario: Формат строки
+- **WHEN** скан обработал два каталога и шесть записей: один plain-файл вне индекса с именем вне hub поставлен в выгрузку, два с именем в hub оставлены без задачи, один пропущен из-за операции журнала
+- **THEN** строка содержит `dirs=2 entries=6 queued-upload=1 plain-kept=2 journal-held=1 unproven=0`, ключи следуют в указанном порядке
+
+#### Scenario: Один проход — одна строка
+- **WHEN** выполнен один проход скана
+- **THEN** строка с префиксом `local scan:` выведена ровно один раз
+
+#### Scenario: Причина прохода
+- **WHEN** скан выполнен по запросу после переполнения буфера watcher'а
+- **THEN** строка содержит `reason=watcher-overflow`
+- **AND** скан, вызванный точкой входа `RunLocalScan` при старте serve, выводит `reason=startup`
+
+Verified-by: pkg/cfprovider/rescan_test.go::TestLocalScanSummaryLine [НОВЫЙ ТЕСТ]
+
+### Requirement: Терминальные состояния выгрузки нового локального файла
+
+Задача выгрузки локального файла без плейсхолдера SHALL завершаться одним из исходов,
+каждый со строкой лога, содержащей путь: выгружен — `uploaded <N> bytes, in sync`
+и запись в индексе; ожидает — операция `OpUpload` в журнале; отказ — предупреждение с
+путём и причиной, после которого выгрузка по пути не остаётся в ожидании. Возврат задачи
+без строки лога с путём SHALL допускаться только при остановке serve.
+
+#### Scenario: Выгружен
+- **WHEN** задача выгрузки нового файла завершена успешно
+- **THEN** в логе строка `ingest <путь>: uploaded <N> bytes, in sync`, пара (inode, путь) в индексе, `juicefs clouddrive status <путь>` сообщает «плейсхолдер, in-sync»
+
+#### Scenario: Отказ записи в backend
+- **WHEN** запись порции, усечение или `Flush` вернули ошибку
+- **THEN** записано предупреждение с путём, в журнале ожидает операция `OpUpload` по пути
+
+#### Scenario: Источник исчез
+- **WHEN** локальный файл удалён до открытия источника
+- **THEN** записано предупреждение с путём, нового содержимого в backend не записано
+- **AND** после прохода replayer'а выгрузка по пути снята либо заменена удалением по требованию «Очистка записи неподтверждённой выгрузки при исчезновении источника»
+
+#### Scenario: Источник занят, завис или открыт на запись
+- **WHEN** задача завершилась исходом «источник занят», «вызов не вернулся за бюджет» или «файл открыт на запись»
+- **THEN** в журнале ожидает `OpUpload` и записано предупреждение с маркером `[ingest_source_blocked]`, `[ingest_source_stuck]` или `ingest_source_unstable`
+
+#### Scenario: Финализация не завершена
+- **WHEN** после подтверждённого `Flush` удаление локального файла занято либо пересоздание плейсхолдера не завершилось
+- **THEN** записано предупреждение с путём, в журнале остаётся операция `OpUpload` с квитанцией
+
+#### Scenario: Остановка serve
+- **WHEN** serve остановлен во время задачи выгрузки
+- **THEN** в журнале остаётся намерение `OpUpload`, а после повторного запуска файл выгружается
+
+Verified-by: pkg/cfprovider/ingest_test.go::TestIngestNewFileTerminalOutcomes [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestIngestNewFileRecreatedAsPlaceholder
+Verified-by: pkg/cfprovider/ingest_test.go::TestIngestRecreateFailureKeepsBackend
+Verified-by: pkg/cfprovider/ingest_test.go::TestIngestRemoveBusyRetriesAfterUpload
+Verified-by: pkg/cfprovider/ingest_test.go::TestIngestStopDuringUploadKeepsIntent [НОВЫЙ ТЕСТ, итерация 2]
+
+### Requirement: Очистка записи неподтверждённой выгрузки при исчезновении источника
+
+Повтор `OpUpload` без квитанции при отсутствующем источнике SHALL NOT сниматься молча:
+SHALL выполняться листинг родительского каталога hub. Путь, известный индексу, заменяется
+удалением по ИНДЕКСНОМУ inode — запись hub с иным inode сохраняется гардом живого пути;
+путь вне индекса — удаление по имени. Записи нет — снятие со строкой INFO; листинг
+недоступен временно — операция остаётся; с квитанцией — без удаления, а точечная сверка
+каталога восстанавливает плейсхолдер.
+
+#### Scenario: Запись с именем операции есть в hub
+- **WHEN** источник операции без квитанции отсутствует, а листинг родительского каталога hub содержит файл с этим именем
+- **THEN** операция `OpUpload` заменена на удаление записи по inode индекса (вне индекса — по имени), записано предупреждение с путём и причиной `source_gone`
+- **AND** на следующем проходе replayer'а запись с совпавшим inode удалена из backend
+
+#### Scenario: Записи в backend нет
+- **WHEN** источник операции без квитанции отсутствует, и листинг родительского каталога hub не содержит имени
+- **THEN** операция снята, записана строка INFO с путём, удалений в backend нет
+
+#### Scenario: Листинг недоступен временно
+- **WHEN** листинг родительского каталога hub вернул транзиентную ошибку
+- **THEN** операция остаётся в журнале до успешного листинга, удалений в backend нет
+
+#### Scenario: Листинг недоступен постоянно
+- **WHEN** листинг родительского каталога hub вернул перманентную ошибку
+- **THEN** операция снята с предупреждением, содержащим путь, удалений в backend нет
+
+#### Scenario: Имя занято каталогом
+- **WHEN** запись hub с именем операции — каталог
+- **THEN** операция снята со строкой INFO, каталог не тронут
+
+#### Scenario: Чужая запись с именем операции
+- **WHEN** источник операции без квитанции отсутствует, запись индекса по пути известна, а запись hub с этим именем несёт другой inode
+- **THEN** исполнение замены гардом идентичности живого пути: чужая запись сохранена, предупреждение содержит путь и «another identity», удалений в backend нет
+
+#### Scenario: Квитанция стоит
+- **WHEN** операция с квитанцией подтверждения версии исполняется при отсутствующем источнике
+- **THEN** удаления не ставится, операция снимается
+- **AND** точечная сверка каталога запрошена: плейсхолдер подтверждённой версии восстанавливается без рестарта
+
+#### Scenario: Выгрузка пути идёт
+- **WHEN** источник отсутствует, но по пути идёт живая выгрузка
+- **THEN** операция остаётся в журнале до завершения выгрузки, без удаления
+
+#### Scenario: Локальная запись появилась снова
+- **WHEN** файл по пути создан заново до исполнения удаления
+- **THEN** удаление снимается, запись backend не трогается
+
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySourceGoneQueuesDelete [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySourceGoneCleansCreatedEntry [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalReplaySourceGoneStaleSnapshotSeesReceipt [НОВЫЙ ТЕСТ, итерация 2]
+Verified-by: pkg/cfprovider/journal_test.go::TestJournalMarkFlushedAppendFailureRestoresMemory [НОВЫЙ ТЕСТ, итерация 2]
+
+### Requirement: Восстановление плейсхолдера после отказа пересоздания
+
+Когда после подтверждённого `Flush` локальный файл удалён, а пересоздание плейсхолдера не
+завершено (отказ или зависание цепочки), провайдер SHALL запросить точечную сверку
+родительского каталога по листингу hub: плейсхолдер записи создаётся из записи backend и
+вносится в индекс без перезапуска serve. Отказ сверки SHALL записываться предупреждением с
+маркером `[dir_reconcile]`.
+
+#### Scenario: Плейсхолдер восстановлен без рестарта
+- **WHEN** пересоздание вернуло ошибку после удаления локального файла
+- **THEN** выполнена точечная сверка родительского каталога, плейсхолдер записи создан, пара (inode, путь) в индексе
+
+#### Scenario: Зависание финализации
+- **WHEN** цепочка пересоздания превысила бюджет финализации
+- **THEN** операция `OpUpload` остаётся в журнале и точечная сверка каталога запрошена
+- **Verified-by**: pkg/cfprovider/ingest_test.go::TestIngestFinalizeStuckRequestsDirReconcile [НОВЫЙ ТЕСТ, итерация 2]
+
+#### Scenario: hub недоступен
+- **WHEN** листинг родительского каталога hub вернул ошибку
+- **THEN** записано предупреждение с маркером `[dir_reconcile]`, горутина цикла продолжает работу
+
+#### Scenario: Имя занято пользователем
+- **WHEN** пользователь пересоздал файл между удалением и пересозданием плейсхолдера
+- **THEN** точечная сверка не запрашивается, выполняется переклассификация занятого имени
+
+Verified-by: pkg/cfprovider/rescan_test.go::TestReconcileLoopDirReconcileRestoresPlaceholder [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/ingest_test.go::TestFinalizeRecreateFailureRequestsDirReconcile [НОВЫЙ ТЕСТ]
+Verified-by: pkg/cfprovider/rescan_test.go::TestDirReconcileRetriesTransientListError [НОВЫЙ ТЕСТ, итерация 2]
+Verified-by: pkg/cfprovider/rescan_test.go::TestDirReconcileRetriesCeiling [НОВЫЙ ТЕСТ, итерация 2]
+Verified-by: pkg/cfprovider/rescan_test.go::TestDirReconcileSkipsWhileWalkRunning [НОВЫЙ ТЕСТ, итерация 3]
+Verified-by: pkg/cfprovider/rescan_test.go::TestDirReconcileRetryCounterResetsOnSuccess [НОВЫЙ ТЕСТ, итерация 3]
+
+### Requirement: Диагностика plain-файла в статусе записи
+
+`juicefs clouddrive status <путь>` для локального файла без плейсхолдера SHALL выводить в
+`State:` слово `plain` и строку `Hub:` с решением скана по правилу требования «Скан не
+выгружает plain-файл с именем в hub». Без второго аргумента META-URL строка `Hub:`
+SHALL сообщать, что сравнение с hub не выполнялось. Вывод для плейсхолдеров и для `status`
+без пути SHALL оставаться прежним.
+
+#### Scenario: Имя в hub, локаль новее
+- **WHEN** команда вызвана с META-URL для plain-файла, чьё имя есть в hub, а время модификации локальной записи новее записи hub
+- **THEN** `State:` содержит `plain`, строка `Hub:` содержит `name in hub; local newer` и `not uploaded by the scan`
+
+#### Scenario: Имя в hub, локаль равна или старше
+- **WHEN** команда вызвана с META-URL для plain-файла, чьё имя есть в hub, а время модификации локальной записи расходится с записью hub не более чем на допуск либо раньше неё
+- **THEN** строка `Hub:` содержит `name in hub; local equal` либо `name in hub; local older` и `not uploaded by the scan`
+
+#### Scenario: Имя отсутствует в hub
+- **WHEN** команда вызвана с META-URL для plain-файла, чьего имени нет в hub
+- **THEN** строка `Hub:` содержит `name not in hub`
+
+#### Scenario: META-URL не задан
+- **WHEN** команда вызвана без второго аргумента
+- **THEN** строка `Hub:` содержит `not checked`
+
+#### Scenario: Листинг hub недоступен
+- **WHEN** листинг родительского каталога hub вернул ошибку
+- **THEN** строка `Hub:` содержит `not checked (hub listing failed`
+
+#### Scenario: Плейсхолдер
+- **WHEN** команда вызвана для файла-плейсхолдера
+- **THEN** строка `Hub:` не выводится, `State:` сообщает прежние состояния плейсхолдера
+
+Verified-by: pkg/cfprovider/scanplain_test.go::TestPlainHubStatus [НОВЫЙ ТЕСТ]

@@ -733,6 +733,10 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 	if e.p.fetchAgg != nil {
 		e.p.fetchAgg.resetByIno(ev.GetInode())
 	}
+	// Отметка «требование прервано» (change fix-cfapi-whole-file-resume,
+	// design.md D4): содержание записи заменено — продолжение не имеет
+	// предмета.
+	e.p.clearWholeFileInterrupted(ev.GetInode())
 	if !st.inSync {
 		// правленная запись: конфликтная копия (pinned уходит с ней —
 		// решение № 6), затем создание записи версии события
@@ -759,7 +763,9 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 	if isUntrackedLocalEdit(st.inSync, st.modified) {
 		e.incCounter(cntSuspectDetected)
 		logger.Warnf("events apply FILE_WRITTEN: %s: untracked local edit; upload queued, update skipped (inode %d)", rel, ev.GetInode())
-		e.p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel)})
+		// Задача от события пользователя — originEvent (гвард регресса не
+		// действует, ревью 1 MINOR 4/D5).
+		e.p.queueUpload(ingestTask{fsPath: rel, local: local, key: strings.ToLower(rel), origin: originEvent})
 		return verdictSkipped
 	}
 	// Обновление до версии события (pinned — с сохранением pin и гидрацией,
@@ -803,8 +809,10 @@ func (e *Events) applyFileWritten(ctx context.Context, ev *pb.WatchEvent) applyV
 // ЯВНАЯ, платформой (change add-explicit-self-hydration, спека «Явная
 // гидратация pinned-плейсхолдеров движком»): store.Hydrate выпускает
 // CfHydratePlaceholder на [0, размер плейсхолдера) поддиапазонами с сессией
-// widening'а (hydration.go); историческая гидрация чтением (os.ReadFile —
-// FETCH_DATA по 4096 байт, ~12 КиБ/с; отклонение по спайку 5.2(3)) заменена.
+// явной гидратации (hydration.go; widening её джобам неприменим — change
+// fix-cfapi-hydration-restart-rejected); историческая гидрация чтением
+// (os.ReadFile — FETCH_DATA по 4096 байт, ~12 КиБ/с; отклонение по спайку
+// 5.2(3)) заменена.
 // Сбой unpin — отказ без мутаций (ошибка возвратом); сбой Update —
 // восстановление pin и отказ; сбои re-pin/гидрации — обновление остаётся
 // (Warn), требование сформулировано по результату (pinned + данные новой
@@ -840,6 +848,10 @@ func (p *Provider) revalidatePlaceholder(entry BackendEntry, rel, local string, 
 		return fmt.Errorf("update: %w", uerr)
 	}
 	logRevalidateStep(entry.Inode, "update", entry.Size, nil)
+	// Снятие метки «битый» свидетельством смены данных (change
+	// fix-cfapi-fetch-fail-fast, design.md D9): плейсхолдер обновлён до
+	// новой серверной версии — данные объекта заменены.
+	p.clearBrokenMark(entry.Inode, "revalidate")
 	p.settleSelfMutation(rel, false, entry.Inode, true)
 	if pinned {
 		if rerr := p.store.SetPinState(local, cfapi.PinStatePinned, cfapi.SetPinFlagNone); rerr != nil {
@@ -1031,6 +1043,9 @@ func (e *Events) applyFileDeleted(ctx context.Context, ev *pb.WatchEvent) applyV
 	if e.p.fetchAgg != nil {
 		e.p.fetchAgg.resetByIno(ev.GetInode())
 	}
+	// Отметка «требование прервано» (change fix-cfapi-whole-file-resume,
+	// design.md D4): файл удалён или заменён — продолжение не имеет предмета.
+	e.p.clearWholeFileInterrupted(ev.GetInode())
 	local := localJoin(e.p.root, rel)
 	parentRel, name := splitEventPath(rel)
 	parentIno := e.parentInoOf(ctx, parentRel) // до мутации (design.md D6)

@@ -61,6 +61,19 @@ type fetchDiag struct {
 	cancel    atomic.Bool // CANCEL_FETCH_DATA дошёл до джобы (filter-cancel)
 	watchdog  atomic.Bool // fetch-watchdog сработал до терминала
 	readErr   error       // ошибка чтения/открытия/резолва (failed/deadline/shutdown)
+	// missing — доказанное отсутствие объекта (change
+	// fix-cfapi-fetch-fail-fast, design.md D5): ошибка Pread или ReadCause
+	// файла, удовлетворяющая utils.ErrObjectNotFound; пишется только
+	// горутиной воркера.
+	missing error
+	// broken — метка «битый» файла задания (design.md D6): мгновенный отказ
+	// по реестру; заполняется fetchBroken до read-фазы.
+	broken *BrokenMark
+	// fsPath — fs-путь файла (openFetchFile при успехе): Path метки.
+	fsPath string
+	// quietTerminal — терминальная FETCH_JOB мгновенного отказа без чтения
+	// (design.md D10): на Debug, если окно Warn этого inode ещё не истекло.
+	quietTerminal bool
 	// yielded — уступка полосы (change add-fetch-priority-lanes, задача
 	// 2.2): readFetchPortioned остановился до ответа ядру по решению
 	// планировщика; пишет только горутина воркера.
@@ -91,6 +104,14 @@ func fetchInitiatorOf(conn, own cfapi.ConnectionKey) string {
 	return "foreign"
 }
 
+// fetchExplicitOf — чистый предикат явной гидратации задания: флаг
+// CallbackFetchDataFlagExplicitHydration колбэка (change
+// fix-cfapi-hydration-restart-rejected, итерация 2): такие джобы не создают
+// сессию-на-лету и не обслуживаются ею (fetch.go, hydration.go).
+func fetchExplicitOf(job *cfapi.FetchDataJob) bool {
+	return job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0
+}
+
 // fetchCauseOf — причина отмены для терминальной записи (design.md D3):
 // filter-cancel — CANCEL-колбэк дошёл до джобы; deadline/shutdown — из
 // ошибки контекста джобы на терминальной записи (истёк дедлайн / отменён
@@ -112,6 +133,12 @@ func fetchCauseOf(diag *fetchDiag) string {
 	}
 	if diag.watchdog.Load() {
 		return "watchdog"
+	}
+	// change fix-cfapi-fetch-fail-fast (design.md D10): отказ по метке и
+	// терминал обнаружения получают cause=broken; причина watchdog
+	// оставленной джобы сохраняется (проверка выше).
+	if diag.broken != nil || diag.missing != nil {
+		return "broken"
 	}
 	return "other"
 }
@@ -186,16 +213,21 @@ func fetchJobText(job *cfapi.FetchDataJob, initiator, session, phase string, dia
 
 // logFetchJob — эмит FETCH_JOB-записи (design.md D5): started/piece/
 // completed/restarted — Debug (с проверкой уровня до форматирования);
-// canceled/failed и неудачный HRESULT CfExecute — Warn.
+// canceled/failed и неудачный HRESULT CfExecute — Warn. Исключение (change
+// fix-cfapi-fetch-fail-fast, design.md D10): терминальная запись мгновенного
+// отказа по метке (diag.quietTerminal) — на Debug, если окно Warn этого
+// inode ещё не истекло.
 func (p *Provider) logFetchJob(job *cfapi.FetchDataJob, phase string, diag *fetchDiag, term *fetchTerm, now time.Time) {
-	warn := phase == "canceled" || phase == "failed" || (term != nil && term.hrFail)
+	warn := (phase == "canceled" || phase == "failed" || (term != nil && term.hrFail)) && !diag.quietTerminal
 	if !warn && !logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
-	// session= — принадлежность джобы активной сессии явной гидратации
-	// (change add-explicit-self-hydration, C7): реестр опрашивается на
-	// каждой FETCH_JOB-записи — стенд-гейт T8.3 отличает сессионные джобы.
-	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset), phase, diag, p.fetchInflight.Load(), now, term)
+	// session= — сессия, обслуживающая джобу (change add-explicit-self-
+	// hydration, C7; итерация 2 fix-cfapi-hydration-restart-rejected — по
+	// роду джобы: явная джоба считается только на сессии osStore.Hydrate):
+	// реестр опрашивается на каждой FETCH_JOB-записи — стенд-гейт T8.3
+	// отличает сессионные джобы.
+	text := fetchJobText(job, fetchInitiatorOf(job.ConnectionKey, p.ownConnKey), fetchSessionStateOf(p.hydration, job.FileKey, job.RequiredOffset, fetchExplicitOf(job)), phase, diag, p.fetchInflight.Load(), now, term)
 	if warn {
 		logger.Warnf("%s", text)
 	} else {
@@ -210,6 +242,20 @@ func (p *Provider) logFetchJob(job *cfapi.FetchDataJob, phase string, diag *fetc
 func fetchRestartText(job *cfapi.FetchDataJob, block int64, restarts, budget int) string {
 	return fmt.Sprintf("FETCH_RESTART fileID=%d xfer=%s off=%d len=%d block=%d restarts=%d budget=%d",
 		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength, block, restarts, budget)
+}
+
+// fetchRestartRejectedText — чистая сборка Warn-записи FETCH_RESTART_REJECTED
+// (change fix-cfapi-hydration-restart-rejected): RESTART_HYDRATION отвергнут
+// платформой, джоба обслуживается данными. block — запрошенный платформе
+// блок; hresult — код HRESULT отказа (hrKnown=false — ошибка без HRESULT:
+// na). Запись дополнительная: форматы FETCH_JOB и FETCH_RESTART не меняются.
+func fetchRestartRejectedText(job *cfapi.FetchDataJob, block int64, hresult uint32, hrKnown bool) string {
+	hr := "na"
+	if hrKnown {
+		hr = fmt.Sprintf("%#x", hresult)
+	}
+	return fmt.Sprintf("FETCH_RESTART_REJECTED fileID=%d xfer=%s off=%d len=%d block=%d hresult=%s",
+		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength, block, hr)
 }
 
 // fetchCancelText — чистая сборка текста FETCH_CANCEL (spec, задача 2.2):
@@ -228,6 +274,31 @@ func fetchCancelRejectedText(job *cfapi.FetchDataJob, cause string, term *fetchT
 	return fmt.Sprintf("FETCH_CANCEL_REJECTED fileID=%d xfer=%s off=%d len=%d cause=%s class=cancel-response-rejected status=%#x respLen=%d hresult=%#x",
 		job.FileID, fetchXferOf(job.TransferKey), job.RequiredOffset, job.RequiredLength,
 		cause, uint32(term.status), term.respLen, term.hresult)
+}
+
+// --- FETCH_BROKEN (change fix-cfapi-fetch-fail-fast, design.md D10) ---
+
+// fetchBrokenMarkedText — Warn-запись постановки метки «битый» (ровно один
+// раз на inode — при первой постановке).
+func fetchBrokenMarkedText(job *cfapi.FetchDataJob, m BrokenMark) string {
+	return fmt.Sprintf("FETCH_BROKEN fileID=%d path=%s: data object missing (reason=%s detail=%q): placeholder marked broken",
+		job.FileID, m.Path, m.Reason, m.Detail)
+}
+
+// fetchBrokenRefusedText — запись мгновенного отказа по метке: Warn в окне
+// brokenRefusalLogInterval на inode, прочие — Debug.
+func fetchBrokenRefusedText(job *cfapi.FetchDataJob, m BrokenMark) string {
+	return fmt.Sprintf("FETCH_BROKEN fileID=%d path=%s: instant refusal (since=%s reason=%s)",
+		job.FileID, m.Path, m.Since.UTC().Format(time.RFC3339), m.Reason)
+}
+
+// truncateRunes — усечение по рунам до limit с «…» на конце.
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit]) + "…"
 }
 
 // revalidateText — чистая сборка текста REVALIDATE (design.md D7): шаги
@@ -323,15 +394,23 @@ func fetchAggFillErrorText(fileID uint64, off int64, errText string) string {
 }
 
 // fetchAggResetText — чистая сборка записи сброса состояния файла: причина
-// (session/cancel/file-change/ttl/shutdown) и число освобождённых окон.
+// (session/cancel/file-change/dehydrate/ttl/shutdown) и число освобождённых
+// окон.
 func fetchAggResetText(fileID uint64, reason string, windows int) string {
 	return fmt.Sprintf("FETCH_AGG fileID=%d event=reset reason=%s windows=%d", fileID, reason, windows)
 }
 
+// fetchAggStreamRewindText — чистая сборка записи переноса потока файла (change
+// fix-cfapi-readahead-stale-stream, design.md D7): файл, причина, прежний и
+// новый курсор, число выведенных из оборота окон впереди.
+func fetchAggStreamRewindText(fileID uint64, reason string, from, to int64, windows int) string {
+	return fmt.Sprintf("FETCH_AGG fileID=%d event=stream-rewind reason=%s from=%d to=%d windows=%d", fileID, reason, from, to, windows)
+}
+
 // fetchAggSummaryText — чистая сборка FETCH_AGG_SUMMARY (из sweep, ≤ 1/5 c,
-// design.md D9): счётчики попаданий/продлений/промахов/фона/вытеснений и
-// живые окна/файлы.
+// design.md D9): счётчики попаданий/продлений/промахов/фона/вытеснений,
+// first-touch и переносов потока, живые окна/файлы.
 func fetchAggSummaryText(st aggStats, windows, files int) string {
-	return fmt.Sprintf("FETCH_AGG_SUMMARY hits=%d hitBytes=%d opens=%d extends=%d misses=%d syncBytes=%d fillBytes=%d fillErrs=%d evictions=%d windows=%d files=%d",
-		st.Hits, st.HitBytes, st.Opens, st.Extends, st.Misses, st.SyncReadBytes, st.FillBytes, st.FillErrors, st.Evictions, windows, files)
+	return fmt.Sprintf("FETCH_AGG_SUMMARY hits=%d hitBytes=%d opens=%d extends=%d misses=%d syncBytes=%d fillBytes=%d fillErrs=%d evictions=%d windows=%d files=%d firstTouch=%d rewinds=%d",
+		st.Hits, st.HitBytes, st.Opens, st.Extends, st.Misses, st.SyncReadBytes, st.FillBytes, st.FillErrors, st.Evictions, windows, files, st.FirstTouches, st.Rewinds)
 }

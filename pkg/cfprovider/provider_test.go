@@ -38,13 +38,28 @@ import (
 type logCapture struct {
 	mu       sync.Mutex
 	messages []string
+	levels   []logrus.Level
 }
 
 func (h *logCapture) Fire(e *logrus.Entry) error {
 	h.mu.Lock()
 	h.messages = append(h.messages, e.Message)
+	h.levels = append(h.levels, e.Level)
 	h.mu.Unlock()
 	return nil
+}
+
+// countWarn — число Warn-строк с подстрокой (проверки Warn-once, ревью 2).
+func (h *logCapture) countWarn(substr string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for i, m := range h.messages {
+		if h.levels[i] == logrus.WarnLevel && strings.Contains(m, substr) {
+			n++
+		}
+	}
+	return n
 }
 
 func (h *logCapture) Levels() []logrus.Level { return logrus.AllLevels }

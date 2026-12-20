@@ -402,11 +402,13 @@ func TestIngestFinalizeBudgetStuckSetInSync(t *testing.T) {
 	waitFor(t, func() bool { return !p.ingestStuckGate(task.key) })
 	// Задача пути после снятия записи выполняется: состояние уже in-sync
 	// (поздний SetInSync завершился) — skip без единого нового вызова.
+	// Намерение журнала при этом СНИМАЕТСЯ (change fix-cfapi-replay-idempotency,
+	// спека «Намерение выгрузки в журнале», сценарий «Пропуск гейтом»).
 	if err := p.runIngest(context.Background(), task); err != nil {
 		t.Fatalf("runIngest после release = %v, ожидается nil", err)
 	}
-	if n := len(j.Ops()); n != 1 {
-		t.Errorf("журнал после восстановления = %d записей, ожидается 1", n)
+	if n := len(j.Ops()); n != 0 {
+		t.Errorf("журнал после восстановления = %d записей, ожидается 0 (гейт снял намерение)", n)
 	}
 }
 

@@ -24,13 +24,14 @@
 // дробит само-чтение на 4 КиБ FETCH_DATA (~12 КиБ/с). Диапазон [0, S_p)
 // режется splitRanges на ≤ F смежных поддиапазонов (F = max(1, workers/2) —
 // резерв пула под интерактивные чтения владельца) и выполняется параллельно;
-// на время гидратации в реестре открыта СЕССИЯ файла: мелкие FETCH_DATA
-// сессии расширяются ответом RESTART_HYDRATION до блока W с guard'ами
-// (один RESTART на offset; отключение при неэффективности; бюджет), а джобы
-// крупнее порции P доставляются частями без пропусков и перекрытий
-// (fetch.go). Реестр, widening, splitRanges и порции — платформенно-
-// независимая логика; CfHydratePlaceholder — живой стенд-гейт (T2/T8):
-// юниты выполняются на подменных хуках без cldapi.dll.
+// на время гидратации в реестре открыта СЕССИЯ файла: её джобы доставляются
+// порциями без пропусков и перекрытий (fetch.go), widening RESTART'ом
+// неприменим (поддиапазоны выбрал сам движок; расширение — ТОЛЬКО сессии-на-
+// лету, change fix-cfapi-hydration-restart-rejected, с guard'ами: один
+// RESTART на offset; отключение при неэффективности; бюджет). Реестр,
+// widening, splitRanges и порции — платформенно-независимая логика;
+// CfHydratePlaceholder — живой стенд-гейт (T2/T8): юниты выполняются на
+// подменных хуках без cldapi.dll.
 package cfprovider
 
 import (
@@ -43,7 +44,6 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sys/windows"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
 )
@@ -75,8 +75,10 @@ func hydrationFanoutOf(workers int) int64 {
 }
 
 // hydrationSession — активная сессия явной гидратации одного файла (дизайн
-// C2): диапазон одного потока гидратации [start, end) и состояние
-// widening'а мелких FETCH_DATA. Все поля под mu — writers: горутины явной
+// C2): диапазон одного потока гидратации [start, end); widening мелких
+// FETCH_DATA — только у сессий-на-лету (change
+// fix-cfapi-hydration-restart-rejected), сессия потока osStore.Hydrate
+// обслуживает свои джобы порциями. Все поля под mu — writers: горутины явной
 // гидратации (add/remove) и воркеры пула (observe/widening/served).
 type hydrationSession struct {
 	start int64 // начало диапазона сессии
@@ -128,14 +130,18 @@ func (s *hydrationSession) observe(off, length int64) {
 	}
 }
 
-// widening — widening-решение джобы сессии (дизайн C2): len < W, джоба не
-// доходит до конца сессии, offset ещё не расширялся, бюджет не исчерпан →
-// RESTART (true, размер запрошенного платформе блока — не более остатка
-// сессии); иначе обычная доставка. Вызывается после observe.
+// widening — widening-решение джобы сессии (дизайн C2): ТОЛЬКО сессия-на-лету
+// (change fix-cfapi-hydration-restart-rejected): len < W, джоба не доходит до
+// конца сессии, offset ещё не расширялся, бюджет не исчерпан → RESTART (true,
+// размер запрошенного платформе блока — не более остатка сессии); иначе
+// обычная доставка. Сессия потока osStore.Hydrate не расширяет никогда:
+// поддиапазоны CfHydratePlaceholder выбрал сам движок, расширять нечего, а
+// такой RESTART платформа отвергает (0x8007017c, стенд 19.12). Вызывается
+// после observe.
 func (s *hydrationSession) widening(off, length int64) (bool, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.effective || length >= s.block || off+length >= s.end {
+	if !s.onTheFly || !s.effective || length >= s.block || off+length >= s.end {
 		return false, 0
 	}
 	if s.restarted[off] || s.restartCount >= s.restartCap {
@@ -150,6 +156,20 @@ func (s *hydrationSession) widening(off, length int64) (bool, int64) {
 	return true, n
 }
 
+// wideningOff — отключить расширение до конца сессии (change
+// fix-cfapi-hydration-restart-rejected): платформа отвергла RESTART_HYDRATION
+// либо диапазон сессии-на-лету перекрыт сессией явной гидратации того же
+// файла. Повторный вызов — no-op. reason — текст Debug-записи.
+func (s *hydrationSession) wideningOff(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.effective {
+		return
+	}
+	s.effective = false
+	logger.Debugf("hydration session [%d,%d): widening disabled: %s", s.start, s.end, reason)
+}
+
 // served — джоба сессии обслужена (любой исход: RESTART, порции, монолит) —
 // счётчик summary (T7).
 func (s *hydrationSession) served() {
@@ -159,11 +179,15 @@ func (s *hydrationSession) served() {
 }
 
 // summaryState — снимок счётчиков сессии для HYDRATE_SUMMARY: обслуженные
-// джобы, выпущенные RESTART'ы и флаг расширения (on — активно; off —
-// отключено guard'ом).
+// джобы, выпущенные RESTART'ы и состояние расширения (on — активно; off —
+// отключено guard'ом; na — сессия потока osStore.Hydrate, расширение
+// неприменимо).
 func (s *hydrationSession) summaryState() (jobs, restarts int, widening string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.onTheFly {
+		return s.jobs, s.restartCount, "na"
+	}
 	return s.jobs, s.restartCount, wideningStateOf(s.effective)
 }
 
@@ -215,10 +239,24 @@ func newHydrationRegistry() *hydrationRegistry {
 }
 
 // add — открыть сессию файла (ДО вызовов CfHydratePlaceholder потока).
+// Расширение сессий-на-лету того же файла, перекрытых диапазоном [start, end),
+// отключается до их конца — правило для НЕявных мелких джоб файла на время
+// явной гидратации (чужое чтение запиненного файла, платформенная pin-
+// гидрация): без D2 такая джоба нашла бы сессию-на-лету первой и выпустила
+// бы RESTART на поддиапазонах движка (приём RESTART для неявных джоб
+// неизвестен — design.md «Итерация 2», O5); явные джобы после итерации 2
+// сессий-на-лету не обслуживают (change fix-cfapi-hydration-restart-rejected).
+// Порядок блокировок
+// mu реестра → mu сессии; обратного нет.
 func (r *hydrationRegistry) add(fileKey int64, start, end, block int64) *hydrationSession {
 	s := newHydrationSession(start, end, block)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, cur := range r.sessions[fileKey] {
+		if cur.isOnTheFly() && cur.start < end && start < cur.end {
+			cur.wideningOff(fmt.Sprintf("overlapped by explicit hydration session [%d,%d)", start, end))
+		}
+	}
 	r.sessions[fileKey] = append(r.sessions[fileKey], s)
 	return s
 }
@@ -272,16 +310,28 @@ func (r *hydrationRegistry) remove(fileKey int64, s *hydrationSession) {
 	}
 }
 
-// lookup — сессия файла, покрывающая offset (nil — реестра нет, ключ 0 или
-// сессии с покрытием нет): fetch обслуживается обычным путём.
+// lookup — сессия файла, покрывающая offset, для НЕявной джобы (nil —
+// реестра нет, ключ 0 или сессии с покрытием нет): fetch обслуживается
+// обычным путём.
 func (r *hydrationRegistry) lookup(fileKey, offset int64) *hydrationSession {
+	return r.lookupFor(fileKey, offset, false)
+}
+
+// lookupFor — сессия файла, покрывающая offset, с учётом рода джобы (change
+// fix-cfapi-hydration-restart-rejected, итерация 2): явная джоба
+// (CallbackFetchDataFlagExplicitHydration) обслуживается только сессией
+// потока osStore.Hydrate — сессии-на-лету её не обслуживают (их widening
+// платформа на явных джобах отвергает — 0x8007017c, стенд 19.12). Неявная
+// джоба — первая покрывающая сессия списка, как прежде. Порядок блокировок
+// mu реестра → mu сессии (isOnTheFly), как в add.
+func (r *hydrationRegistry) lookupFor(fileKey, offset int64, explicit bool) *hydrationSession {
 	if r == nil || fileKey == 0 {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, s := range r.sessions[fileKey] {
-		if offset >= s.start && offset < s.end {
+		if offset >= s.start && offset < s.end && !(explicit && s.isOnTheFly()) {
 			return s
 		}
 	}
@@ -322,13 +372,14 @@ func splitRanges(size, fanout, block int64) [][2]int64 {
 }
 
 // fetchSessionStateOf — значение session= в FETCH_JOB (дизайн C7): on —
-// джоба внутри активной сессии; off — реестр опрошен, сессии нет; na —
+// джоба внутри активной сессии, обслуживающей её (явная джоба — только
+// сессия osStore.Hydrate); off — реестр опрошен, сессии нет; na —
 // определять не по чему (реестра нет или у задания нет FileKey).
-func fetchSessionStateOf(reg *hydrationRegistry, fileKey, offset int64) string {
+func fetchSessionStateOf(reg *hydrationRegistry, fileKey, offset int64, explicit bool) string {
 	if reg == nil || fileKey == 0 {
 		return "na"
 	}
-	if reg.lookup(fileKey, offset) != nil {
+	if reg.lookupFor(fileKey, offset, explicit) != nil {
 		return "on"
 	}
 	return "off"
@@ -357,45 +408,91 @@ func hydrationSummaryText(path string, size int64, ranges int, dur time.Duration
 // fetchWorkers/2)) и гидратируется параллельно CfHydratePlaceholder — handle
 // от CfOpenFileWithOplock, поток горутин apply'ера (НЕ FETCH-колбэков;
 // история AV спайка 5.2(3) — гейт T2 до включения на стенде). Сессия
-// widening'а регистрируется ДО вызовов и снимается после (fetch'и сессии
-// расширяются RESTART_HYDRATION, см. fetch.go). Короткое замыкание: первая
+// регистрируется ДО вызовов и снимается после: порционная доставка её джоб,
+// session=on в FETCH_JOB, счётчик jobs= и сброс окон агрегатора; widening её
+// джобам неприменим (change fix-cfapi-hydration-restart-rejected).
+// Короткое замыкание: первая
 // ошибка отменяет соседние поддиапазоны; ошибка возвращается вызывающему
 // БЕЗ какого-либо чтения через sync root (чтение гидратации выполняет
 // revalidate — данные уже валидны, fetch'ей нет). Ровно одна
-// HYDRATE_SUMMARY-запись на поток (T7).
+// HYDRATE_SUMMARY-запись на поток (T7). Общее тело потока (сессия, веер,
+// сводка) — hydrateExplicit (change fix-cfapi-whole-file-resume, итерация 3,
+// design.md D27).
 func (s *osStore) Hydrate(path string) error {
-	start := time.Now()
 	fanout := s.fanout
 	if fanout < 1 {
 		fanout = hydrationFanoutOf(DefaultFetchWorkers)
 	}
 	size, serr := s.sizeOf(path)
+	switch {
+	case serr != nil:
+		return s.hydrateExplicit(path, 0, fmt.Errorf("placeholder size %s: %w", path, serr), 0, nil, [2]int64{})
+	case size <= 0:
+		// Пустой диапазон [0, 0): гидратировать нечего (покрытие тривиально).
+		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{})
+	}
+	onDisk, fileKey, ferr := s.onDiskOf(path)
+	if ferr == nil && onDisk >= size {
+		// Полностью гидратирован — FETCH_DATA-джобов не будет (спека
+		// «Уже полностью гидратированный плейсхолдер»).
+		logger.Debugf("hydrate %s: already hydrated (on-disk %d >= %d)", path, onDisk, size)
+		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{})
+	}
+	if ferr != nil {
+		// STANDARD-запрос недоступен (не плейсхолдер/отказ): гидратация
+		// продолжается БЕЗ сессии — fetch'и пойдут монолитом.
+		logger.Debugf("hydrate %s: placeholder info unavailable: %v; hydrating without session", path, ferr)
+		fileKey = 0
+	}
+	return s.hydrateExplicit(path, size, nil, fileKey, splitRanges(size, fanout, hydrationBlock), [2]int64{0, size})
+}
+
+// HydrateRanges — явная гидратация заданных поддиапазонов плейсхолдера
+// (change fix-cfapi-whole-file-resume, итерация 3, design.md D27): задача
+// продолжения гидрирует записанные диапазоны вместо веера на весь файл.
+// Сессия явной гидратации на [первый.начало, последний.конец), веер по
+// переданным диапазонам (без splitRanges), та же HYDRATE_SUMMARY
+// (ranges=len(rngs), size — логический размер). Пустой список — без
+// сессии, без веера и без записей.
+func (s *osStore) HydrateRanges(path string, rngs [][2]int64) error {
+	if len(rngs) == 0 {
+		return nil
+	}
+	size, serr := s.sizeOf(path)
+	if serr != nil {
+		// Та же обёртка отказа замера размера, что у Hydrate: ошибка потока
+		// с причиной и путём (сводка result=err собирается в hydrateExplicit).
+		serr = fmt.Errorf("placeholder size %s: %w", path, serr)
+	}
+	var fileKey int64
+	if serr == nil {
+		if _, fk, ferr := s.onDiskOf(path); ferr == nil {
+			fileKey = fk
+		}
+	}
+	return s.hydrateExplicit(path, size, serr, fileKey, rngs, [2]int64{rngs[0][0], rngs[len(rngs)-1][1]})
+}
+
+// hydrateExplicit — общий поток явной гидратации (design.md итерации 3,
+// D27): сессия fileKey на sessRange (fileKey 0 — без сессии), веер
+// hydrateRanges по rngs, снятие сессии, ровно одна HYDRATE_SUMMARY (T7).
+// sizeErr — отказ предшествующих запросов потока (замер размера у Hydrate и
+// HydrateRanges); пустой rngs — веера нет (покрытие тривиально либо веер
+// уже выполнен вызывающим решением «уже гидратирован»).
+func (s *osStore) hydrateExplicit(path string, size int64, sizeErr error, fileKey int64, rngs [][2]int64, sessRange [2]int64) error {
+	start := time.Now()
 	var sess *hydrationSession
 	ranges := 0
 	var herr error
-	var fileKey int64
 	switch {
-	case serr != nil:
-		herr = fmt.Errorf("placeholder size %s: %w", path, serr)
-	case size <= 0:
-		// Пустой диапазон [0, 0): гидратировать нечего (покрытие тривиально).
+	case sizeErr != nil:
+		herr = sizeErr
+	case len(rngs) == 0:
+		// Гидратировать нечего (покрытие тривиально).
 	default:
-		onDisk, fk, ferr := s.onDiskOf(path)
-		fileKey = fk
-		if ferr == nil && onDisk >= size {
-			// Полностью гидратирован — FETCH_DATA-джобов не будет (спека
-			// «Уже полностью гидратированный плейсхолдер»).
-			logger.Debugf("hydrate %s: already hydrated (on-disk %d >= %d)", path, onDisk, size)
-			break
-		}
-		rngs := splitRanges(size, fanout, hydrationBlock)
 		ranges = len(rngs)
-		if ferr != nil {
-			// STANDARD-запрос недоступен (не плейсхолдер/отказ): гидратация
-			// продолжается БЕЗ сессии — fetch'и пойдут монолитом.
-			logger.Debugf("hydrate %s: placeholder info unavailable: %v; hydrating without session", path, ferr)
-		} else if fileKey != 0 && s.sessions != nil {
-			sess = s.sessions.add(fileKey, 0, size, hydrationBlock)
+		if fileKey != 0 && s.sessions != nil {
+			sess = s.sessions.add(fileKey, sessRange[0], sessRange[1], hydrationBlock)
 		}
 		herr = s.hydrateRanges(path, rngs)
 	}
@@ -424,7 +521,8 @@ func (s *osStore) Hydrate(path string) error {
 // hydrateRanges — параллельная явная гидратация поддиапазонов (дизайн C3):
 // errgroup с коротким замыканием — первая ошибка отменяет соседей (горутины,
 // не начавшие вызов платформы, пропускают его), Wait возвращает первую
-// ошибку; вызывающий (Hydrate) возвращает её БЕЗ чтения через sync root.
+// ошибку; вызывающий (hydrateExplicit — потоки Hydrate и HydrateRanges)
+// возвращает её БЕЗ чтения через sync root.
 func (s *osStore) hydrateRanges(path string, rngs [][2]int64) error {
 	if len(rngs) == 0 {
 		return nil
@@ -491,9 +589,10 @@ func (s *osStore) onDiskOf(path string) (onDisk, fileID int64, err error) {
 
 // rangeHydrator — явная гидратация одного поддиапазона [off, off+len):
 // по умолчанию CfOpenFileWithOplock → CfHydratePlaceholder(HydrateFlagNone,
-// синхронно) → CloseHandle — handle от CfOpenFileWithOplock (не от
-// произвольного CreateFile), вызов из горутин apply'ера, не из FETCH-колбэк-
-// потоков (дизайн C1, гейт T2). Хук — точка подмены в юнитах.
+// синхронно) → CfCloseHandle — handle от CfOpenFileWithOplock (не от
+// произвольного CreateFile; ProtectedHandle закрывается только CfCloseHandle
+// — change fix-cfapi-av-scan-stall), вызов из горутин apply'ера, не из
+// FETCH-колбэк-потоков (дизайн C1, гейт T2). Хук — точка подмены в юнитах.
 func (s *osStore) rangeHydrator() func(path string, off, length int64) error {
 	if s.hydratePlaceholder != nil {
 		return s.hydratePlaceholder
@@ -507,7 +606,7 @@ func defaultHydrateRange(path string, off, length int64) error {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
 	}
 	defer func() {
-		_ = windows.CloseHandle(windows.Handle(h))
+		cfapi.CfCloseHandle(h)
 	}()
 	if err := cfapi.CfHydratePlaceholder(h, off, length, cfapi.HydrateFlagNone, 0); err != nil {
 		return fmt.Errorf("CfHydratePlaceholder(%s, %d, %d): %w", path, off, length, err)

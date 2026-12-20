@@ -110,12 +110,13 @@ func compareVersion(size int64, mtime time.Time, e BackendEntry) freshVerdict {
 // pinned-записи (fix-cfapi-events-v02-semantics 6.1, решение № 2; прежде —
 // skip).
 type freshCounters struct {
-	revalidated  int // ревалидаций backend-новее: markSelfEvent + Update(VerifyInSync|Dehydrate)
-	queuedUpload int // локальнее — в очередь выгрузки (reconcile-механизм)
-	readonly     int // локальнее при --read-only — только Warn, без очереди
-	pinned       int // обновлённые pinned-записи: unpin → Update → re-pin → гидрация
-	ambiguous    int // размер разошёлся при |Δmtime| ≤ допуск — skip + Warn
-	outOfSync    int // skip: конфликтная копия не создана / применителя нет
+	revalidated   int // ревалидаций backend-новее: markSelfEvent + Update(VerifyInSync|Dehydrate)
+	queuedUpload  int // локальнее — в очередь выгрузки (reconcile-механизм)
+	readonly      int // локальнее при --read-only — только Warn, без очереди
+	pinned        int // обновлённые pinned-записи: unpin → Update → re-pin → гидрация
+	ambiguous     int // размер разошёлся при |Δmtime| ≤ допуск — skip + Warn
+	outOfSync     int // skip: конфликтная копия не создана / применителя нет
+	uploadPending int // skip: backend новее при незавершённой выгрузке пути (change fix-cfapi-replay-idempotency, задача 6.2)
 }
 
 func (c *freshCounters) add(d freshCounters) {
@@ -125,10 +126,11 @@ func (c *freshCounters) add(d freshCounters) {
 	c.pinned += d.pinned
 	c.ambiguous += d.ambiguous
 	c.outOfSync += d.outOfSync
+	c.uploadPending += d.uploadPending
 }
 
 func (c freshCounters) total() int {
-	return c.revalidated + c.queuedUpload + c.readonly + c.pinned + c.ambiguous + c.outOfSync
+	return c.revalidated + c.queuedUpload + c.readonly + c.pinned + c.ambiguous + c.outOfSync + c.uploadPending
 }
 
 // freshCheck — исход сверки одной записи: вердикт, флаги и дельта счётчиков.
@@ -205,7 +207,7 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 		}
 		logger.Debugf("walk fresh: %s: local newer; upload queued", rel)
 		fc.counts.queuedUpload++
-		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+		p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel), origin: originScan})
 	case freshBackendNewer:
 		// Backend новее (fix-cfapi-events-v02-semantics 6.1, design.md D6).
 		// Правленная запись (вне in-sync) — конфликтная копия правленной
@@ -265,7 +267,17 @@ func (p *Provider) checkFreshness(e BackendEntry, rel, localPath string) freshCh
 			}
 			fc.counts.queuedUpload++
 			logger.Debugf("walk fresh: %s: untracked local edit; upload queued", rel)
-			p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel)})
+			p.queueUpload(ingestTask{fsPath: rel, local: localPath, key: strings.ToLower(rel), origin: originScan})
+			return fc
+		}
+		// Незавершённая выгрузка пути (change fix-cfapi-replay-idempotency,
+		// задача 6.1/D7, инвариант I-5): ревалидация с дегидратацией (в т.ч.
+		// pinned-цепочка с гидрацией) затёрла бы локальные данные, которых
+		// ещё нет в backend. Доказательство — журнал (OpUpload ожидает) или
+		// живая выгрузка; пропуск без мутаций до её завершения.
+		if p.uploadPendingOrActive(rel) {
+			fc.counts.uploadPending++
+			logger.Warnf("walk fresh: %s: backend newer; upload pending or in flight; revalidation skipped [walk_upload_pending]", rel)
 			return fc
 		}
 		if assess.pinned {

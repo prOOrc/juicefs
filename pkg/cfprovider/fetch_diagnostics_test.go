@@ -44,15 +44,18 @@ import (
 
 // diagHook — logCapture с уровнем Debug на время теста: Debug-записи
 // (started/piece/completed/FETCH_CANCEL/REVALIDATE) доходят до хука, уровень
-// восстанавливается cleanup'ом (остальные тесты пакета — при Info).
+// восстанавливается cleanup'ом (остальные тесты пакета — при Info). Уровень
+// меняется/читается АТОМАРНО (SetLevel/GetLevel, финальное интеграционное
+// ревью NIT): прямая запись logger.Level гоняла с вытекшей goroutine
+// FETCH-пробы, читающей уровень логгера (под -race падало).
 func diagHook(t *testing.T) *logCapture {
 	t.Helper()
 	hook := &logCapture{}
 	logger.AddHook(hook)
-	old := logger.Level
-	logger.Level = logrus.DebugLevel
+	old := logger.GetLevel()
+	logger.SetLevel(logrus.DebugLevel)
 	t.Cleanup(func() {
-		logger.Level = old
+		logger.SetLevel(old)
 	})
 	return hook
 }
@@ -722,4 +725,40 @@ func TestSessionDeliveryShortRead(t *testing.T) {
 		}
 	}
 	p.hydration.remove(fileKey, sess)
+}
+
+// TestFetchRestartRejectedText — чистая сборка Warn-записи
+// FETCH_RESTART_REJECTED (change fix-cfapi-hydration-restart-rejected):
+// HRESULT отказа с ключом hresult= (известный код — %#x, ошибка без
+// HRESULT — na); параметры джобы и запрошенный блок — всегда.
+func TestFetchRestartRejectedText(t *testing.T) {
+	job := fetchJob(31, 4096, 4096)
+	for _, tc := range []struct {
+		name    string
+		block   int64
+		hresult uint32
+		hrKnown bool
+		want    string
+	}{
+		{
+			name:    "hresult известен",
+			block:   hydrationBlock,
+			hresult: 0x8007017c,
+			hrKnown: true,
+			want:    "FETCH_RESTART_REJECTED fileID=31 xfer=0x83 off=4096 len=4096 block=33554432 hresult=0x8007017c",
+		},
+		{
+			name:    "ошибка без HRESULT — na",
+			block:   4096,
+			hresult: 0,
+			hrKnown: false,
+			want:    "FETCH_RESTART_REJECTED fileID=31 xfer=0x83 off=4096 len=4096 block=4096 hresult=na",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fetchRestartRejectedText(job, tc.block, tc.hresult, tc.hrKnown); got != tc.want {
+				t.Errorf("fetchRestartRejectedText =\n%s\nожидается\n%s", got, tc.want)
+			}
+		})
+	}
 }

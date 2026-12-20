@@ -99,6 +99,10 @@ var errFetchYielded = errors.New("fetch job yielded back to the low lane")
 // кап удваивается за каждый новый abandon — 60 с, 120 с, 240 с, … до
 // fetchBackoffLongCap 10 минут. Запись файла без исходов 10 минут
 // удаляется (TTL-чистка не трогает запись с живым until).
+// ИСКЛЮЧЕНИЕ (change fix-cfapi-backoff-after-interrupted-hydration):
+// отвергнутый ответ после ухода потребителя (отметка «потребитель ушёл»,
+// константы ниже) серию паузы не строит, не удлиняет и не снимает —
+// ветка нейтрализации в noteOutcome.
 const (
 	fetchBackoffBase        = 2 * time.Second
 	fetchBackoffMax         = 30 * time.Second
@@ -106,6 +110,93 @@ const (
 	fetchBackoffCapAttempts = 3                // первые исходы серии — быстрый ритм (транзиентные зависания)
 	fetchBackoffLongCap     = 10 * time.Minute // потолок эскалации капа
 )
+
+// Отметка «потребитель ушёл» (change fix-cfapi-backoff-after-interrupted-
+// hydration): уход потребителя (хендл закрыт) платформа оформляет отменой
+// его запросов и отвержением ответов на них (0x8007018e). Для планировщика
+// полос такой отвергнутый ответ — не признак зависания: серия паузы файла
+// после него не строится (ветка нейтрализации в noteOutcome — исключение
+// из таблицы пауз выше).
+const (
+	// fetchFilterIOTimeout — наблюдённый на стенде IO-таймаут фильтра: отмена
+	// запроса приходит ровно через 60 с после FETCH_DATA (serve-int2e.log.err
+	// 19.12: постановка 18:57:31.8 → CANCEL_FETCH_DATA 18:58:31.799894), с
+	// флагом IO timeout или без него. Опорное значение для порога ниже.
+	fetchFilterIOTimeout = 60 * time.Second
+	// fetchConsumerGoneMaxAge — порог возраста задания-владельца отмены: 3/4
+	// таймаута фильтра. Отмена молодого задания — потребитель закрыл хендл
+	// (W5ka: 3,4 с; W5k: ≈11,4 с); отмена по таймауту приходит не раньше
+	// таймаута фильтра (запас 15 с). Джоба 44,7 МиБ на стенде обслуживается
+	// 35-38 с — порог выше: «закрыл, не дождавшись конца джобы» попадает в
+	// отметку.
+	fetchConsumerGoneMaxAge = fetchFilterIOTimeout * 3 / 4
+	// fetchConsumerGoneTTL — срок жизни отметки: терминалы заданий, застрявших
+	// в CfExecute на момент отмены, возвращаются через секунды (W5ka: 8,9 с);
+	// двух таймаутов фильтра достаточно. Дольше отметка мешала бы учёту
+	// подлинных отказов заданий, поставленных до неё.
+	fetchConsumerGoneTTL = 2 * fetchFilterIOTimeout
+)
+
+// consumerGoneCancel — чистый предикат отметки «потребитель ушёл»: отмена
+// относится к заданию моложе fetchConsumerGoneMaxAge и не несёт флага IO
+// timeout (CallbackCancelFlagIOTimeout — фильтр прервал запрос по своему
+// таймауту; тот же класс, что ClassifyCancelFlags даёт «timeout»).
+// Отрицательный возраст отметки не даёт.
+func consumerGoneCancel(age time.Duration, flags uint32) bool {
+	return age >= 0 && age < fetchConsumerGoneMaxAge && flags&cfapi.CallbackCancelFlagIOTimeout == 0
+}
+
+// noteConsumerGone — поставить или обновить отметку «потребитель ушёл»
+// файла: момент — по часам планировщика. Debug-запись — по одной на вызов,
+// вне mu. Вызывается наблюдателем отмены на стеке колбэка.
+func (l *fetchLanes) noteConsumerGone(fileID uint64, age time.Duration, flags uint32) {
+	if fileID == 0 {
+		return
+	}
+	now := l.now()
+	l.mu.Lock()
+	l.consumerGone[fileID] = now
+	l.mu.Unlock()
+	logger.Debugf("%s", fetchBackoffMarkText(fileID, age, flags))
+}
+
+// consumerGoneLocked — нейтрален ли исход Rejected джобы файла (вызывается
+// под l.mu): у файла жива отметка (не старше fetchConsumerGoneTTL) и джоба
+// поставлена в очередь не позже отметки. Нулевой queuedAt (задание вне
+// диспетчера) — не нейтрален: отметка действует только на задания с
+// известным моментом постановки.
+func (l *fetchLanes) consumerGoneLocked(now time.Time, fileID uint64, queuedAt time.Time) bool {
+	if queuedAt.IsZero() {
+		return false
+	}
+	at, ok := l.consumerGone[fileID]
+	if !ok || now.After(at.Add(fetchConsumerGoneTTL)) {
+		return false
+	}
+	return !queuedAt.After(at)
+}
+
+// fetchBackoffMarkText — чистая сборка Debug-записи отметки.
+func fetchBackoffMarkText(fileID uint64, age time.Duration, flags uint32) string {
+	return fmt.Sprintf("FETCH_BACKOFF fileID=%d: consumer gone mark set (cancel age=%dms flags=%#x)",
+		fileID, age.Milliseconds(), flags)
+}
+
+// fetchBackoffNeutralizedText — чистая сборка Debug-записи нейтрализованного
+// исхода; since — возраст отметки на момент исхода.
+func fetchBackoffNeutralizedText(fileID uint64, since time.Duration) string {
+	return fmt.Sprintf("FETCH_BACKOFF fileID=%d: rejected outcome neutralized (consumer gone mark set %s ago)",
+		fileID, since.Truncate(time.Millisecond))
+}
+
+// fetchBackoffHeldNeutralizedText — чистая сборка Debug-записи исхода,
+// нейтрализованного отметкой «отмена удержана» (change
+// fix-cfapi-avstall-reject-after-hold, design.md D6); since — возраст отметки
+// на момент исхода.
+func fetchBackoffHeldNeutralizedText(fileID uint64, since time.Duration) string {
+	return fmt.Sprintf("FETCH_BACKOFF fileID=%d: rejected outcome neutralized (cancel held %s ago)",
+		fileID, since.Truncate(time.Millisecond))
+}
 
 // fetchBackoff — пауза файла после неудачных исходов (design.md D8,
 // амендимент D8 17.12): число исходов в серии (удвоение с эскалацией капа
@@ -315,20 +406,21 @@ type fetchLanes struct {
 	onDrop  func(*cfapi.FetchDataJob) // выброшенные при выборке отменённые: сброс окон агрегатора + снятие с учёта (fetchLanesOnDrop)
 	now     func() time.Time          // часы (time.Now; тесты подставляют фейковые)
 
-	mu          sync.Mutex
-	high, low   list.List               // очереди полос (FIFO, хвост — PushBack)
-	running     []*laneJob              // выполняемые джобы (дедупликация, design.md D7; ≤ workers записей, проверка O(workers))
-	runHigh     int                     // выполняемые джобы из HIGH
-	runLow      int                     // выполняемые джобы из LOW
-	idle        int                     // воркеры, паркующиеся в acquire (свободные)
-	yielding    int                     // джобы между решением shouldYield и повторным acquire
-	paused      bool                    // пауза LOW-полосы (sentinel-файл)
-	pauseStart  time.Time               // момент постановки на паузу (заморозка aging)
-	lastHighAt  time.Time               // последнее поступление HIGH (окно HighGrace)
-	lastPromoAt time.Time               // последний aging-перенос (не чаще раза в AgeAfter)
-	yieldTotal  int                     // накопленные уступки из-за HIGH (yielded маркера)
-	highWaitMax time.Duration           // max ожидание незащищённых HIGH до вывода маркера
-	backoff     map[uint64]fetchBackoff // паузы файлов по FileID (design.md D8)
+	mu           sync.Mutex
+	high, low    list.List               // очереди полос (FIFO, хвост — PushBack)
+	running      []*laneJob              // выполняемые джобы (дедупликация, design.md D7; ≤ workers записей, проверка O(workers))
+	runHigh      int                     // выполняемые джобы из HIGH
+	runLow       int                     // выполняемые джобы из LOW
+	idle         int                     // воркеры, паркующиеся в acquire (свободные)
+	yielding     int                     // джобы между решением shouldYield и повторным acquire
+	paused       bool                    // пауза LOW-полосы (sentinel-файл)
+	pauseStart   time.Time               // момент постановки на паузу (заморозка aging)
+	lastHighAt   time.Time               // последнее поступление HIGH (окно HighGrace)
+	lastPromoAt  time.Time               // последний aging-перенос (не чаще раза в AgeAfter)
+	yieldTotal   int                     // накопленные уступки из-за HIGH (yielded маркера)
+	highWaitMax  time.Duration           // max ожидание незащищённых HIGH до вывода маркера
+	backoff      map[uint64]fetchBackoff // паузы файлов по FileID (design.md D8)
+	consumerGone map[uint64]time.Time    // отметки «потребитель ушёл» по FileID (design.md D2)
 
 	wake     chan struct{} // сигнал воркерам «состояние могло измениться» (cap 1)
 	stopC    chan struct{} // закрытие — stop()
@@ -351,13 +443,14 @@ func newFetchLanes(cfg fetchLanesConfig, workers int) *fetchLanes {
 	}
 	now := time.Now
 	return &fetchLanes{
-		cfg:        cfg,
-		workers:    workers,
-		now:        now,
-		lastHighAt: now(),
-		backoff:    make(map[uint64]fetchBackoff),
-		wake:       make(chan struct{}, 1),
-		stopC:      make(chan struct{}),
+		cfg:          cfg,
+		workers:      workers,
+		now:          now,
+		lastHighAt:   now(),
+		backoff:      make(map[uint64]fetchBackoff),
+		consumerGone: make(map[uint64]time.Time),
+		wake:         make(chan struct{}, 1),
+		stopC:        make(chan struct{}),
 	}
 }
 
@@ -672,25 +765,42 @@ func (l *fetchLanes) removeRunningLocked(lj *laneJob) {
 }
 
 // noteOutcome — исход терминала джобы (design.md D8, амендимент D8 17.12,
-// итерация 2 ревью): OK снимает паузу файла; Abandoned/Rejected — удвоение
-// от базы до потолка 30 с в первых трёх исходах серии, далее кап удваивается
-// за каждый исход до 10 минут и ДЕРЖИТСЯ стабильно — серия продолжается,
-// пока исходы приходят не позже IdleTTL от конца паузы (серия не сбрасывается
-// собственным потолком); после until + IdleTTL тишины запись вычищается и
-// следующий abandon начинает новую серию с базы. Постоянный висяк ретраится
-// ~10.5-минутным циклом (~5.7 ретрая/час) вместо ~16/час с бёрстами.
-// Сигнал на выходе — разблокировка запаздывает не больше тика планировщика
+// итерация 2 ревью; change fix-cfapi-backoff-after-interrupted-hydration):
+// OK снимает паузу файла; Abandoned — удвоение от базы до потолка 30 с в
+// первых трёх исходах серии, далее кап удваивается за каждый исход до
+// 10 минут и держится стабильно; Rejected — то же, КРОМЕ исхода после ухода
+// потребителя (нейтрален: у файла жива отметка «потребитель ушёл» и джоба
+// поставлена в очередь не позже неё — запись backoff не трогается).
+// queuedAt — вариадический момент постановки джобы в очередь (существующие
+// вызовы тестов без аргумента сохраняются — прецедент classifyFetch/admit;
+// нулевой момент — «не нейтрален»). Серия продолжается, пока исходы приходят
+// не позже IdleTTL от конца паузы; после until + IdleTTL тишины запись
+// вычищается и следующий abandon начинает новую серию с базы. Сигнал на
+// выходе — разблокировка запаздывает не больше тика планировщика
 // (design.md D8: база паузы взята равной PausePoll).
-func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome) {
+func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome, queuedAt ...time.Time) {
 	if fileID == 0 {
 		return
 	}
+	var queued time.Time
+	if len(queuedAt) > 0 {
+		queued = queuedAt[0]
+	}
 	now := l.now()
+	var neutralFor time.Duration
+	neutral := false
 	l.mu.Lock()
 	switch out {
 	case fetchOutcomeOK:
 		delete(l.backoff, fileID)
 	case fetchOutcomeAbandoned, fetchOutcomeRejected:
+		if out == fetchOutcomeRejected && l.consumerGoneLocked(now, fileID, queued) {
+			// Нейтральный исход (design.md D4/D5): ответ отвергнут, потому что
+			// потребитель ушёл. Запись backoff не трогается — серия не
+			// начинается, не удлиняется и не снимается.
+			neutral, neutralFor = true, now.Sub(l.consumerGone[fileID])
+			break
+		}
 		b, ok := l.backoff[fileID]
 		// Серия продолжается, пока исходы приходят не позже IdleTTL от КОНЦА
 		// паузы (ревью MAJOR-1 амендимента: серия 8-го исхода с паузой 10 мин
@@ -727,13 +837,22 @@ func (l *fetchLanes) noteOutcome(fileID uint64, out fetchOutcome) {
 	}
 	// TTL: тишина дольше IdleTTL от КОНЦА паузы вычищает запись (рост
 	// ограничен числом файлов с неудачами). Запись с ЖИВЫМ until не
-	// вычищается раньше срока паузы.
+	// вычищается раньше срока паузы. Отметка «потребитель ушёл» вычищается
+	// по своему сроку (fetchConsumerGoneTTL).
 	for id, e := range l.backoff {
 		if now.After(e.until.Add(fetchBackoffIdleTTL)) {
 			delete(l.backoff, id)
 		}
 	}
+	for id, at := range l.consumerGone {
+		if now.After(at.Add(fetchConsumerGoneTTL)) {
+			delete(l.consumerGone, id)
+		}
+	}
 	l.mu.Unlock()
+	if neutral {
+		logger.Debugf("%s", fetchBackoffNeutralizedText(fileID, neutralFor))
+	}
 	l.signal()
 }
 

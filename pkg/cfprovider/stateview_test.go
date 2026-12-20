@@ -144,3 +144,79 @@ func TestResetStateView_LegacyStateWithoutMarker(t *testing.T) {
 		t.Errorf("marker = %q, want %q", got, "companies/acme")
 	}
 }
+
+// Смена видения: broken.journal удаляется вместе с журналами индекса и ops;
+// то же видение — метки сохраняются.
+func TestResetStateView_WipesBrokenJournal(t *testing.T) {
+	dir := t.TempDir()
+	writeStateFile(t, dir, viewMarkerName, "")
+	writeStateFile(t, dir, indexJournalName, "idx-bytes")
+	writeStateFile(t, dir, opsJournalName, "ops-bytes")
+	writeStateFile(t, dir, BrokenJournalName, "broken-bytes")
+	reset, err := ResetStateIfViewChanged(dir, "companies/acme")
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if !reset {
+		t.Error("view change must report a reset")
+	}
+	if stateFileExists(t, dir, indexJournalName) || stateFileExists(t, dir, opsJournalName) || stateFileExists(t, dir, BrokenJournalName) {
+		t.Error("journals of the previous view (including broken.journal) must be removed")
+	}
+	if got := readMarker(t, dir); got != "companies/acme" {
+		t.Errorf("marker = %q, want %q", got, "companies/acme")
+	}
+
+	// то же видение: broken.journal сохраняется
+	writeStateFile(t, dir, BrokenJournalName, "broken-bytes")
+	reset, err = ResetStateIfViewChanged(dir, "companies/acme")
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if reset {
+		t.Error("same view must not report a reset")
+	}
+	if !stateFileExists(t, dir, BrokenJournalName) {
+		t.Error("broken.journal must survive an unchanged view")
+	}
+}
+
+// Смена видения: needsresize.journal удаляется вместе с журналами индекса,
+// ops и broken (design.md fix-cfapi-replay-idempotency, стык с
+// ResetStateIfViewChanged: пути в реестре размеров видозависимы);
+// то же видение — файл сохраняется.
+func TestResetStateView_WipesNeedsResizeJournal(t *testing.T) {
+	dir := t.TempDir()
+	writeStateFile(t, dir, viewMarkerName, "")
+	writeStateFile(t, dir, indexJournalName, "idx-bytes")
+	writeStateFile(t, dir, opsJournalName, "ops-bytes")
+	writeStateFile(t, dir, BrokenJournalName, "broken-bytes")
+	writeStateFile(t, dir, needsResizeJournalName, "needsresize-bytes")
+	reset, err := ResetStateIfViewChanged(dir, "companies/acme")
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if !reset {
+		t.Error("view change must report a reset")
+	}
+	if stateFileExists(t, dir, indexJournalName) || stateFileExists(t, dir, opsJournalName) ||
+		stateFileExists(t, dir, BrokenJournalName) || stateFileExists(t, dir, needsResizeJournalName) {
+		t.Error("journals of the previous view (including needsresize.journal) must be removed")
+	}
+	if got := readMarker(t, dir); got != "companies/acme" {
+		t.Errorf("marker = %q, want %q", got, "companies/acme")
+	}
+
+	// то же видение: needsresize.journal сохраняется
+	writeStateFile(t, dir, needsResizeJournalName, "needsresize-bytes")
+	reset, err = ResetStateIfViewChanged(dir, "companies/acme")
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if reset {
+		t.Error("same view must not report a reset")
+	}
+	if !stateFileExists(t, dir, needsResizeJournalName) {
+		t.Error("needsresize.journal must survive an unchanged view")
+	}
+}

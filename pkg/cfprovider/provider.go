@@ -109,6 +109,20 @@ type Provider struct {
 	// воркеры пула опрашивают её для widening-решения FETCH_DATA. Создаётся
 	// в New — ненулевой всегда.
 	hydration *hydrationRegistry
+	// Исполнители явной гидратации по требованию «весь файл» (change
+	// fix-cfapi-write-cold-placeholder): очередь задач, реестр задач в работе
+	// (дедуп по FileID), мьютекс реестра. Канал создаётся в New.
+	wholeFileMu       sync.Mutex
+	wholeFileInflight map[uint64]struct{}
+	wholeFileCh       chan wholeFileTask
+	// Отметки «требование прервано» по FileID (change
+	// fix-cfapi-whole-file-resume): под wholeFileMu; nil — отметок нет (до
+	// первой постановки и после Stop).
+	wholeFileInterrupted map[uint64]wholeFileInterrupt
+	// Отметки «отмена удержана» по FileID (change
+	// fix-cfapi-avstall-reject-after-hold): под wholeFileMu; nil — отметок
+	// нет (до первого удержания и после Stop); создаётся лениво.
+	wholeFileCancelHeld map[uint64]time.Time
 	// blockSelfImplicit — флаг подключения BlockSelfImplicitHydration
 	// (consts.go 0x8; change add-explicit-self-hydration, дизайн C5): с
 	// флагом serve --block-self-implicit-hydration фильтр блокирует
@@ -214,18 +228,31 @@ type Provider struct {
 	// activeUploads — активные выгрузки для отмены при REMOVED (задача 6.5);
 	// syncRootWarnOnce — однократный Warn удаления sync root (задача 6.2);
 	// dirRenameOld — сопоставление OLD/NEW_NAME dir-событий watcher'а.
-	journal           *Journal
-	journalRetryBase  time.Duration
-	journalRetryMax   time.Duration
-	ingestDbMu        sync.Mutex
-	ingestDb          *ingestDebouncer
-	uploadLocks       sync.Map // lower(fsPath) → *sync.Mutex (сериализация выгрузок пути)
-	activeMu          sync.Mutex
-	activeUploads     map[string]*uploadHandle
-	syncRootWarnOnce  sync.Once
+	journal          *Journal
+	journalRetryBase time.Duration
+	journalRetryMax  time.Duration
+	ingestDbMu       sync.Mutex
+	ingestDb         *ingestDebouncer
+	uploadLocks      sync.Map // lower(fsPath) → *sync.Mutex (сериализация выгрузок пути)
+	activeMu         sync.Mutex
+	activeUploads    map[string]*uploadHandle
+	syncRootWarnOnce sync.Once
+
+	// Warn-once исхода «финализация повтором не доведена» (change
+	// fix-cfapi-replay-idempotency, ревью 2 MINOR 1b; journal.go
+	// warnFinalizePendingOnce): ключ — lower fsPath; состояние снимается,
+	// когда финализация доведена либо квитанция перестала совпадать.
+	finalizeWarnMu    sync.Mutex
+	finalizeWarned    map[string]bool
 	dirRenameMu       sync.Mutex
 	dirRenamePending  []string // FIFO OLD_NAME-событий (пары по смежности с NEW)
 	dirRenameOldLimit int
+
+	// Реестр битых плейсхолдеров (change fix-cfapi-fetch-fail-fast,
+	// design.md D8/D12): broken — метки «битый»; в New — реестр в памяти
+	// без файла (тесты не проверяют nil), serve заменяет его опцией
+	// WithBrokenRegistry до Start на реестр с журналом broken.journal.
+	broken *BrokenRegistry
 
 	// Кулдаун заблокированных источников выгрузки (change
 	// cfapi-ingest-open-budget): после исхода «источник занят» повторные
@@ -257,6 +284,14 @@ type Provider struct {
 	// (кулдаун продлевается удвоением до потолка).
 	stuckMu sync.Mutex
 	stuck   map[string]*ingestStuckEntry
+
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall, avstall.go):
+	// наблюдение fetch-пар «монолит отвечен → поздняя джоба отвергнута
+	// 0x8007018e» и счётчики событий; файл состояния —
+	// WithAVScanStateFile (serve: filepath.Join(stateDir, AVScanStateName)).
+	// Создаётся в New — ненулевой всегда; Start сбрасывает счётчики и пишет
+	// нулевое состояние (файл состояния — если подключён).
+	avScan *avScanWatch
 
 	// Супрессия собственных событий watcher'а (U18-α replace-after-upload):
 	// финализация удаляет и пересоздаёт локальную запись — remove/create
@@ -346,6 +381,46 @@ type Provider struct {
 	walkRunning          bool
 	walkTouchSince       uint64
 
+	// Цикл reconciler'а (change fix-cfapi-write-meta-create, design.md §3):
+	// компенсирующий локальный rescan (потеря событий watcher'а,
+	// переполнение очереди диспетчера, недоказанные записи) и точечные
+	// сверки каталогов. Запросы — неблокирующие: флаг rescanPending +
+	// последняя причина, множество rescanDirs (каталог → причина), сигнал —
+	// буферизованный канал rescanWake ёмкости 1. rescanLastEnd — момент
+	// окончания последнего скана (часы провайдера) для анти-шторма
+	// localRescanMinInterval; rescanUnprovenPasses — подряд проходы с
+	// unproven > 0 (потолок localRescanUnprovenMax, дальше — только
+	// периодический скан). Интервалы и период опроса отброшенных заданий —
+	// настраиваемые поля (injectable — тесты), значения по умолчанию —
+	// константы rescan.go. Счётчики — наблюдаемость (строки маркеров не
+	// зависят от них). localScanRunning — эксклюзивность скана (под p.mu,
+	// рядом с walkRunning); walkPending — «запрошен обход»: скан уступает
+	// между каталогами, обход стартует после завершения скана (инвариант
+	// «обход и локальный скан не выполняются одновременно», ревью M5).
+	// rescanDirRetries — попытки точечной сверки каталога при транзиентном
+	// отказе листинга (потолок dirReconcileRetriesMax, пауза
+	// dirReconcileRetryDelay — восстановление плейсхолдера подтверждённой
+	// выгрузки не теряется при кратком отказе hub, ревью M4).
+	rescanMu               sync.Mutex
+	rescanWake             chan struct{}
+	rescanPending          bool
+	rescanReason           string
+	rescanDirs             map[string]string
+	rescanDirRetries       map[string]int
+	rescanDirNotBefore     map[string]time.Time // каталог → срок повтора точечной сверки (ретрай без блокировки цикла)
+	rescanLastEnd          time.Time
+	rescanUnprovenPasses   int
+	localScanRunning       bool
+	walkPending            bool
+	localRescanInterval    time.Duration
+	localRescanMinInterval time.Duration
+	walkScanWaitBudget     time.Duration // бюджет ожидания уступки скана обходом (ревью финал: injectable)
+	dirReconcileRetryDelay time.Duration
+	dropPollInterval       time.Duration
+	watchOverflowCnt       atomic.Int64
+	localRescanCnt         atomic.Int64
+	dirReconcileCnt        atomic.Int64
+
 	mu         sync.Mutex
 	running    bool
 	conn       *cfapi.Connection   // удерживает таблицу callback'ов и контекст всё соединение (design.md D7)
@@ -369,49 +444,62 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 	// Hydrate открывает сессии, fetch-воркеры опрашивают (C2).
 	hydration := newHydrationRegistry()
 	return &Provider{
-		root:                  root,
-		volume:                volume,
-		api:                   api,
-		dispatch:              dispatch,
-		backend:               nil,
-		store:                 &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
-		local:                 osLocalLister{},
-		fetchWorkers:          DefaultFetchWorkers,
-		bufs:                  cfapi.NewBufferPool(DefaultFetchWorkers),
-		hydration:             hydration,
-		istore:                &osStore{},
-		remover:               osRemover{},
-		ingestWorkers:         DefaultIngestWorkers,
-		ingestDelay:           ingestDebounceDelay,
-		ingestRetryDelay:      500 * time.Millisecond,
-		ingestMaxRetryDelay:   30 * time.Second,
-		stateQueryTimeout:     stateQueryTimeout,
-		ingestOpenBudget:      ingestOpenBudget,
-		ingestReadBudget:      ingestReadBudget,
-		ingestFinalizeBudget:  ingestFinalizeBudget,
-		stopWait:              ingestStopWait,
-		fetchWatchdogTimeout:  DefaultFetchWatchdogTimeout,
-		fetchFirstByteTimeout: DefaultFetchFirstByteTimeout,
-		fetchLive:             make(map[uint64]int),
-		fetchAggWindows:       DefaultFetchAggWindows,
-		fetchLanesCfg:         defaultFetchLanesConfig(),
-		selfEventUntil:        make(map[string]time.Time),
-		selfMutations:         make(map[string]*selfMutationRecord),
-		selfRenameUntil:       make(map[string]time.Time),
-		blockedUntil:          make(map[string]ingestBlockedEntry),
-		needsResize:           newNeedsResizeRegistry(needsResizeTTL),
-		stuck:                 make(map[string]*ingestStuckEntry),
-		clock:                 wallClock{},
-		journalRetryBase:      journalRetryBase,
-		journalRetryMax:       journalRetryMax,
-		activeUploads:         make(map[string]*uploadHandle),
-		dirRenameOldLimit:     256,
-		retryDelay:            2 * time.Second,
-		readyCh:               make(chan struct{}),
-		walkRetryDelay:        time.Second,
-		walkRetryMax:          30 * time.Second,
-		walkProgressInterval:  5 * time.Second,
-		walkTouchSince:        walkTouchDisabled,
+		root:                   root,
+		volume:                 volume,
+		api:                    api,
+		dispatch:               dispatch,
+		backend:                nil,
+		store:                  &osStore{fanout: hydrationFanoutOf(DefaultFetchWorkers), sessions: hydration},
+		local:                  osLocalLister{},
+		fetchWorkers:           DefaultFetchWorkers,
+		bufs:                   cfapi.NewBufferPool(DefaultFetchWorkers),
+		hydration:              hydration,
+		wholeFileCh:            make(chan wholeFileTask, wholeFileQueueCap),
+		istore:                 &osStore{},
+		remover:                osRemover{},
+		ingestWorkers:          DefaultIngestWorkers,
+		ingestDelay:            ingestDebounceDelay,
+		ingestRetryDelay:       500 * time.Millisecond,
+		ingestMaxRetryDelay:    30 * time.Second,
+		stateQueryTimeout:      stateQueryTimeout,
+		ingestOpenBudget:       ingestOpenBudget,
+		ingestReadBudget:       ingestReadBudget,
+		ingestFinalizeBudget:   ingestFinalizeBudget,
+		stopWait:               ingestStopWait,
+		fetchWatchdogTimeout:   DefaultFetchWatchdogTimeout,
+		fetchFirstByteTimeout:  DefaultFetchFirstByteTimeout,
+		fetchLive:              make(map[uint64]int),
+		fetchAggWindows:        DefaultFetchAggWindows,
+		fetchLanesCfg:          defaultFetchLanesConfig(),
+		selfEventUntil:         make(map[string]time.Time),
+		selfMutations:          make(map[string]*selfMutationRecord),
+		selfRenameUntil:        make(map[string]time.Time),
+		blockedUntil:           make(map[string]ingestBlockedEntry),
+		needsResize:            newNeedsResizeRegistry(needsResizeTTL),
+		stuck:                  make(map[string]*ingestStuckEntry),
+		avScan:                 newAVScanWatch(),
+		clock:                  wallClock{},
+		journalRetryBase:       journalRetryBase,
+		journalRetryMax:        journalRetryMax,
+		activeUploads:          make(map[string]*uploadHandle),
+		finalizeWarned:         make(map[string]bool),
+		dirRenameOldLimit:      256,
+		broken:                 newBrokenRegistryMemory(),
+		retryDelay:             2 * time.Second,
+		readyCh:                make(chan struct{}),
+		walkRetryDelay:         time.Second,
+		walkRetryMax:           30 * time.Second,
+		walkProgressInterval:   5 * time.Second,
+		walkTouchSince:         walkTouchDisabled,
+		rescanWake:             make(chan struct{}, 1),
+		rescanDirs:             make(map[string]string),
+		rescanDirRetries:       make(map[string]int),
+		rescanDirNotBefore:     make(map[string]time.Time),
+		dirReconcileRetryDelay: 2 * time.Second,
+		localRescanInterval:    localRescanInterval,
+		localRescanMinInterval: localRescanMinInterval,
+		walkScanWaitBudget:     DefaultWalkScanWaitBudget,
+		dropPollInterval:       defaultDropPollInterval,
 	}
 }
 
@@ -421,6 +509,34 @@ func New(root, volume string, api cfapi.SyncRootAPI, dispatch cfapi.CallbackDisp
 // (режим диагностики/тестов этапа 5).
 func (p *Provider) WithJournal(j *Journal) *Provider {
 	p.journal = j
+	return p
+}
+
+// WithBrokenRegistry подключает реестр битых плейсхолдеров с журналом
+// broken.journal (change fix-cfapi-fetch-fail-fast, design.md D12; serve
+// создаёт его в каталоге состояния рядом с индексом). Без реестра с файлом
+// метки живут в памяти процесса и теряются при рестарте (режим тестов).
+func (p *Provider) WithBrokenRegistry(r *BrokenRegistry) *Provider {
+	p.broken = r
+	return p
+}
+
+// WithNeedsResizeFile подключает файл регистра незакоммиченных FETCH-гидраций
+// (change fix-cfapi-replay-idempotency, задача 5.2/D6; serve вызывает после
+// WithJournal с путём NeedsResizeJournalPath(stateDir)): гвард «эхо откатанной
+// гидрации» восстанавливается при старте и действует после жёсткого
+// рестарта. Отказ подключения — Warn, регистр продолжает работать в памяти
+// (как до change'а). Пустой путь — no-op (режим без каталога состояния).
+func (p *Provider) WithNeedsResizeFile(path string) *Provider {
+	if path == "" {
+		return p
+	}
+	if p.needsResize == nil {
+		p.needsResize = newNeedsResizeRegistry(needsResizeTTL)
+	}
+	if err := p.needsResize.attachFile(path); err != nil {
+		logger.Warnf("needsresize journal %s unavailable; registry stays in memory: %v", path, err)
+	}
 	return p
 }
 
@@ -713,6 +829,14 @@ func (p *Provider) Start(ctx context.Context) error {
 	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
 	p.stopMu.Unlock()
 	p.running = true
+	// Детектор AV-stall (change fix-cfapi-av-scan-stall): счётчики — с
+	// момента запуска serve; нулевой снимок пишется в файл состояния (если
+	// подключён WithAVScanStateFile) до старта пулов — отказ записи не
+	// мешает serve, детектор продолжает вести счётчики в памяти.
+	p.avScan.reset()
+	if err := p.avScan.writeStateFile(); err != nil {
+		logger.Warnf("av-stall state file: %v", err)
+	}
 	// Пул буферов закрывается в Stop (задача 3.3: гарантированный возврат);
 	// на повторный Start он создаётся заново под текущий размер пула
 	// гидратации — замена безопасна, пока нет ни занятых, ни свободных
@@ -724,6 +848,13 @@ func (p *Provider) Start(ctx context.Context) error {
 		p.bufs = cfapi.NewBufferPool(p.fetchWorkers)
 	}
 	if p.hasDataPath() {
+		// Реестр битых плейсхолдеров (change fix-cfapi-fetch-fail-fast,
+		// design.md D6): сироты (inode исчез из индекса) снимаются при
+		// старте ДО строки загрузки — число в ней живое.
+		p.pruneBroken()
+		if n := p.broken.Len(); n > 0 {
+			logger.Infof("broken placeholders loaded: %d", n)
+		}
 		p.wg.Add(2)
 		go func() {
 			defer p.wg.Done()
@@ -772,7 +903,36 @@ func (p *Provider) Stop() error {
 		p.stop = nil
 	}
 	p.stopMu.Unlock()
+	// Цикл наблюдения посадки детектора AV-stall (change
+	// fix-cfapi-av-scan-stall, итерация 3) остановлен до awaitWorkers: он
+	// числится в p.wg и на тиках выполняет StandardInfoOf — Stop не должен
+	// ждать его под потолком дольше необходимого; события на остановке не
+	// фиксируются (design.md «Состояние»).
+	p.avScan.stopLanding()
 	p.awaitWorkers()
+	// Слив очереди задач «весь файл» и очистка реестра (change
+	// fix-cfapi-write-cold-placeholder, ревью): исполнители остановлены —
+	// задачи, оставшиеся в wholeFileCh (до wholeFileQueueCap), исполнялись бы
+	// после повторного Start гидратациями прошлого запуска. Воркеров нет —
+	// канал и реестр никто не читает; дедуп снимается, следующее требование
+	// ставится заново. Отметки «требование прервано» (change
+	// fix-cfapi-whole-file-resume) очищаются здесь же: не переживают Stop.
+	// Отметки «отмена удержана» (change
+	// fix-cfapi-avstall-reject-after-hold) не переживают Stop по той же
+	// причине — повторный Start начинает без подавлений.
+	p.wholeFileMu.Lock()
+	for {
+		select {
+		case <-p.wholeFileCh:
+			continue
+		default:
+		}
+		break
+	}
+	p.wholeFileInflight = nil
+	p.wholeFileInterrupted = nil
+	p.wholeFileCancelHeld = nil
+	p.wholeFileMu.Unlock()
 	// Сброс окон агрегации ПОСЛЕ остановки воркеров (change
 	// add-fetch-aggregator, T3: shutdown → resetAll): джобы не отвечаются,
 	// фон-заполнения остановлены и дожидается, хэндлы закрыты, буферы

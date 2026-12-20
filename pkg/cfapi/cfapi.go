@@ -60,6 +60,7 @@ var (
 	procCfGetPlaceholderInfo              = modcldapi.NewProc("CfGetPlaceholderInfo")
 	procCfGetPlaceholderStateFromFileInfo = modcldapi.NewProc("CfGetPlaceholderStateFromFileInfo")
 	procCfGetSyncRootInfoByPath           = modcldapi.NewProc("CfGetSyncRootInfoByPath")
+	procCfCloseHandle                     = modcldapi.NewProc("CfCloseHandle")
 )
 
 // HRESULTError — ошибка HRESULT, возвращённая процедурой cldapi.dll.
@@ -416,6 +417,13 @@ func placeholderQueryOpenMode(isDir bool) (access, shareMode, createFlags uint32
 		windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, flags
 }
 
+// placeholderQueryCreateFile — CreateFile-обёртка query-хендлов state-запросов
+// (минимальный тест-хук: тесты фиксируют фактический режим открытия
+// PlaceholderStandardInfoByPath/PlaceholderStateByPath — атрибутный доступ
+// для файла; в проде переменная не переопределяется, поведение совпадает с
+// прямым windows.CreateFile).
+var placeholderQueryCreateFile = windows.CreateFile
+
 // openPlaceholderQueryHandle открывает запись для STANDARD-запроса
 // (CfGetPlaceholderInfo) в режиме placeholderQueryOpenMode. Для
 // convert/update/revert используется openPlaceholderHandle — у тех операций
@@ -426,7 +434,7 @@ func openPlaceholderQueryHandle(path string, isDir bool) (syscall.Handle, error)
 		return 0, err
 	}
 	access, shareMode, flags := placeholderQueryOpenMode(isDir)
-	h, err := windows.CreateFile(path16, access, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
+	h, err := placeholderQueryCreateFile(path16, access, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
 	if err != nil {
 		return 0, fmt.Errorf("open %s: %w", path, err)
 	}
@@ -471,7 +479,9 @@ func UpdatePlaceholderByPath(path string, fsMetadata *CFFileMetadata, updateFlag
 // Хендл — только на чтение с полным совместным доступом
 // (openPlaceholderQueryHandle, change add-fetch-worker-release-antihang,
 // design.md D9): запрос состояния не конкурирует за доступ с параллельной
-// гидратацией и читателями пользователя.
+// гидратацией и читателями пользователя. Тело чтения буфера — в
+// PlaceholderStandardInfoByHandle (одно на by-path/by-handle, design.md
+// add-cfapi-dehydrate-primitive).
 func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStandardInfo, error) {
 	h, err := openPlaceholderQueryHandle(path, isDir)
 	if err != nil {
@@ -480,19 +490,40 @@ func PlaceholderStandardInfoByPath(path string, isDir bool) (*CFPlaceholderStand
 	defer func() {
 		_ = windows.CloseHandle(windows.Handle(h))
 	}()
-	// Запас после хвостового FileIdentity[1] (cfapi.h:1013-1014): у записей
-	// с непустой identity API пишет её целиком и при буфере ровно sizeof
-	// структуры возвращает ERROR_MORE_DATA 0x800700EA (живой кейс 27.11 —
-	// `clouddrive status` после выгрузки). Буфер и структура — ОДНА память:
-	// результат — указатель на голову буфера (срез `make` не бэкит структуру —
-	// регресс 27.11: классификатор видел нулевой InSyncState на всех записях
-	// и ставил каждую в перевыгрузку).
-	buf := make([]byte, unsafe.Sizeof(CFPlaceholderStandardInfo{})+4<<10)
-	var returned uint32
-	if err := CfGetPlaceholderInfo(h, PlaceholderInfoStandard, buf, &returned); err != nil {
-		return nil, err
+	return PlaceholderStandardInfoByHandle(h)
+}
+
+// fileStandardInformation — FILE_STANDARD_INFO (winbase.h) в layout'е
+// Windows: размер выделения, конец файла, число линков, флаги удаления и
+// каталога. Нужен только FileAllocationSize.
+type fileStandardInformation struct {
+	AllocationSize int64
+	EndOfFile      int64
+	NumberOfLinks  uint32
+	DeletePending  bool
+	Directory      bool
+}
+
+// FileAllocationSize — размер выделения записи (FILE_STANDARD_INFO по
+// query-хендлу openPlaceholderQueryHandle): у здорового дегидратированного
+// плейсхолдера он 0, у «рассогласованного» (остаток прерванной гидрации,
+// change fix-cfapi-av-scan-stall) — равен размеру файла или кратен единицам
+// выделения. Ошибка — путь не существует/не открывается; классификация
+// callers не меняет запись.
+func FileAllocationSize(path string) (int64, error) {
+	h, err := openPlaceholderQueryHandle(path, false)
+	if err != nil {
+		return 0, err
 	}
-	return (*CFPlaceholderStandardInfo)(unsafe.Pointer(&buf[0])), nil
+	defer func() {
+		_ = windows.CloseHandle(windows.Handle(h))
+	}()
+	var info fileStandardInformation
+	if err := windows.GetFileInformationByHandleEx(windows.Handle(h), windows.FileStandardInfo,
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return 0, fmt.Errorf("file standard info %s: %w", path, err)
+	}
+	return info.AllocationSize, nil
 }
 
 // StandardStateDescriptions — словесное состояние STANDARD-записи для отчёта

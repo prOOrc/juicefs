@@ -876,6 +876,11 @@ func (store *cachedStore) loadRange(ctx context.Context, key string, page *Page,
 	if errors.Is(err, utils.ErrFuncTimeout) {
 		return 0, err
 	}
+	// Proven missing object: a full GET is pointless — keep the type for
+	// the reader (fail-fast without the fallback read).
+	if errors.Is(err, utils.ErrObjectNotFound) {
+		return 0, fmt.Errorf("get %s: %w", key, err)
+	}
 	// fall back to full read
 	return 0, errTryFullRead
 }
@@ -937,7 +942,7 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	store.objectReqsHistogram.WithLabelValues("GET", res.sc).Observe(used.Seconds())
 	if err != nil {
 		store.objectReqErrors.Add(1)
-		return fmt.Errorf("get %s: %s", key, err)
+		return fmt.Errorf("get %s: %w", key, err)
 	}
 	if compressed {
 		res.n, err = store.compressor.Decompress(page.Data, p.Data[:res.n])
@@ -993,7 +998,7 @@ func (store *cachedStore) loadCiphertext(ctx context.Context, key string, ct *Pa
 	store.objectReqsHistogram.WithLabelValues("GET", sc).Observe(used.Seconds())
 	if err != nil {
 		store.objectReqErrors.Add(1)
-		return fmt.Errorf("get %s: %s", key, err)
+		return fmt.Errorf("get %s: %w", key, err)
 	}
 	ct.Data = ct.Data[:n]
 	if cache {
