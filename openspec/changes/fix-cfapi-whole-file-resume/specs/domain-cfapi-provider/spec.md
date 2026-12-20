@@ -51,6 +51,11 @@
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileInterruptedMarkArmed [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeSpecConstants [НОВЫЙ ТЕСТ]
 
+#### Scenario: Успех задачи снимает отметку
+- **WHEN** задача «весь файл» файла F без продолжения (новое требование платформы при живой отметке) завершила `Hydrate` успешно
+- **THEN** отметка F снята без замера посадки, записи `event=partial` нет — при полной посадке и при частичной
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileV2SuccessClearsInterruptedMark [НОВЫЙ ТЕСТ]
+
 #### Scenario: Отметка не ставится
 - **WHEN** `Hydrate` задачи вернул ошибку без кода отмены, либо вернул код отмены, но замер `OnDiskDataSize` после отказа не удался
 - **THEN** отметки нет, в том числе поставленной раньше; во втором случае в логе одна Debug-запись `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=0 event=unarmed reason=measure-failed`, в первом — записей `FETCH_WHOLE_RESUME` нет
@@ -270,4 +275,7 @@
 - **THEN** отметка F сохранена с базой, равной замеру, и прежним моментом; в логе одна Debug-запись `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=<замер> event=partial`, затем `FETCH_WHOLE_FILE` с `result=ok`
 - **AND WHEN** замер не меньше размера файла
 - **THEN** отметка F снята, записи `event=partial` нет
+- **AND WHEN** замер `OnDiskDataSize` после успеха не удался
+- **THEN** отметка F снята, записи `event=partial` нет
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumePartialKeepsMark [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeSuccessMeasureFailedClearsMark [НОВЫЙ ТЕСТ]
