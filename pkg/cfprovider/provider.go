@@ -119,6 +119,10 @@ type Provider struct {
 	// fix-cfapi-whole-file-resume): под wholeFileMu; nil — отметок нет (до
 	// первой постановки и после Stop).
 	wholeFileInterrupted map[uint64]wholeFileInterrupt
+	// Отметки «отмена удержана» по FileID (change
+	// fix-cfapi-avstall-reject-after-hold): под wholeFileMu; nil — отметок
+	// нет (до первого удержания и после Stop); создаётся лениво.
+	wholeFileCancelHeld map[uint64]time.Time
 	// blockSelfImplicit — флаг подключения BlockSelfImplicitHydration
 	// (consts.go 0x8; change add-explicit-self-hydration, дизайн C5): с
 	// флагом serve --block-self-implicit-hydration фильтр блокирует
@@ -913,6 +917,9 @@ func (p *Provider) Stop() error {
 	// канал и реестр никто не читает; дедуп снимается, следующее требование
 	// ставится заново. Отметки «требование прервано» (change
 	// fix-cfapi-whole-file-resume) очищаются здесь же: не переживают Stop.
+	// Отметки «отмена удержана» (change
+	// fix-cfapi-avstall-reject-after-hold) не переживают Stop по той же
+	// причине — повторный Start начинает без подавлений.
 	p.wholeFileMu.Lock()
 	for {
 		select {
@@ -924,6 +931,7 @@ func (p *Provider) Stop() error {
 	}
 	p.wholeFileInflight = nil
 	p.wholeFileInterrupted = nil
+	p.wholeFileCancelHeld = nil
 	p.wholeFileMu.Unlock()
 	// Сброс окон агрегации ПОСЛЕ остановки воркеров (change
 	// add-fetch-aggregator, T3: shutdown → resetAll): джобы не отвечаются,

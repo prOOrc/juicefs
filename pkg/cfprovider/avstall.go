@@ -481,6 +481,14 @@ func (p *Provider) noteAVScan(av avScanCandidate) {
 	// Снимок файла — после ответа фильтру (avScanProbeSize; ревью итерации
 	// 2, п. 5), до захвата мьютекса детектора: I/O вне critical section.
 	p.avScanProbeSize(&av)
+	// Отметка «отмена удержана» (change fix-cfapi-avstall-reject-after-hold,
+	// design.md D3): чтение вне мьютекса детектора — вложения mu → wholeFileMu
+	// нет (инвариант J5). Только для джоб формы второй половины пары.
+	var heldFor time.Duration
+	cancelHeld := false
+	if av.hrFail && av.hresult == hresultCancelResponseRejected && !av.cancelled {
+		heldFor, cancelHeld = p.wholeFileCancelHeldLive(av.fileID)
+	}
 	w.mu.Lock()
 	// Ранний выход по останову (ревью итерации 3): landHalt держится до
 	// reset() при следующем Start — детектор не фиксирует ничего ни по
@@ -526,6 +534,19 @@ func (p *Provider) noteAVScan(av avScanCandidate) {
 		// файл удалён, а явные джобы задачи «весь файл» платформа отвергла
 		// тем же кодом — без CANCEL_FETCH_DATA). Проверка —
 		// STANDARD-запрос, поэтому только в тике, не здесь (инвариант I1).
+		// Исключение (change fix-cfapi-avstall-reject-after-hold): при живой
+		// отметке «отмена удержана» отвергнутая джоба — повторный запрос
+		// платформы, а не вторая половина пары, — подавляется до учёта.
+		if cancelHeld {
+			// Повторный запрос после удержанной отмены (design.md D3): ответ
+			// отвергнут платформой из-за разрыва transferKey после ответа
+			// удержанной джобе, а не таймаутом запроса. Пара снята без события —
+			// до учёта, до снятия seen/land и до постановки в реестр
+			// подтверждения: ожидания требования прежние.
+			w.mu.Unlock()
+			logger.Debugf("%s", avScanPairHeldSuppressedText(av.fileID, av.off, av.leng, heldFor))
+			return
+		}
 		elapsed := now.Sub(seenAt)
 		delete(w.seen, av.fileID)
 		delete(w.land, av.fileID)
@@ -1125,6 +1146,16 @@ func avScanStallText(r avScanStallRecord) string {
 	return fmt.Sprintf("FETCH_AV_STALL fileID=%d path=%s size=%d monolith_off=0 monolith_len=%d timeout_off=%d timeout_len=%d elapsed=%ds on_disk=%d events=%d files=%d basis=%s note=\"%s\" remedy=\""+avScanRemedy+"\"",
 		r.fileID, r.fsPath, r.size, r.monolithLen, r.timeoutOff, r.timeoutLen,
 		int(r.elapsed.Seconds()), r.onDisk, r.events, r.files, r.basis, r.note, r.root)
+}
+
+// avScanPairHeldSuppressedText — Debug-запись подавления пары удержанной
+// отменой (change fix-cfapi-avstall-reject-after-hold, design.md D6): тот же
+// порядок ключей, что у подавлений path-gone / file-replaced в
+// avScanLandTick; held= — возраст отметки на момент джобы. Без имени
+// FETCH_AV_STALL и префикса маркера [progress] — их ищут гейты.
+func avScanPairHeldSuppressedText(fileID uint64, off, leng int64, heldFor time.Duration) string {
+	return fmt.Sprintf("av-stall: request timeout pair, event suppressed fileID=%d reason=cancel-held timeout_off=%d timeout_len=%d held=%s",
+		fileID, off, leng, heldFor.Truncate(time.Millisecond))
 }
 
 // formatAVScanMarker — маркер приложения (контракт [progress]: фиксированный

@@ -159,3 +159,55 @@ func TestFetchWholeFileCancelNotHeldByBuildTag(t *testing.T) {
 		t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 0", n)
 	}
 }
+
+// TestFetchWholeFileCancelHeldMarkNotSetByBuildTag — сценарий «Сборка без
+// гидратации требования» (change fix-cfapi-avstall-reject-after-hold): задач
+// «весь файл» в этой сборке нет — удержание отмены невозможно, отметка «отмена
+// удержана» не ставится; отмена явной джобы без задачи отвечается немедленно
+// по действующему правилу, записей event=cancel-held, reason=cancel-held и
+// cancel held нет (по образцу TestFetchWholeFileCancelNotHeldByBuildTag).
+func TestFetchWholeFileCancelHeldMarkNotSetByBuildTag(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const size = int64(24 << 20) // три порции hydrationPortion
+	backend.files["/held-off2.bin"] = patternBytes(int(size))
+	if err := idx.Put(111, "/held-off2.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "held-off2.bin")
+	hook := wholeFileLogCapture(t)
+	job := fetchJob(111, 0, size)
+	job.FileSize = size
+	job.Path = path
+	job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+	job.QueuedAt = time.Now().Add(-3 * time.Second)
+	backend.mu.Lock()
+	backend.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if call == 1 {
+				job.Cancel.Store(true)
+			}
+		}
+	}
+	backend.mu.Unlock()
+
+	handleFetchData(context.Background(), p, job)
+
+	// Ответ отменой немедленно (порция 1 + остаток покрыт ответом отмены).
+	calls := store.transferCalls()
+	if len(calls) != 2 || calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Fatalf("ответы %+v, ожидается порция 1 + немедленный ответ отмены", calls)
+	}
+	// Отметки нет и записей подавления/нейтрализации нет.
+	if _, live := p.wholeFileCancelHeldLive(111); live {
+		t.Fatal("в сборке с отключающим тегом поставлена отметка «отмена удержана»")
+	}
+	if n := hook.count("event=cancel-held"); n != 0 {
+		t.Errorf("записей event=cancel-held = %d, ожидается 0", n)
+	}
+	if n := hook.count("reason=cancel-held"); n != 0 {
+		t.Errorf("записей reason=cancel-held = %d, ожидается 0", n)
+	}
+	if n := hook.count("cancel held"); n != 0 {
+		t.Errorf("записей cancel held = %d, ожидается 0", n)
+	}
+}

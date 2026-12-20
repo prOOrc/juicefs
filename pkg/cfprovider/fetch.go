@@ -479,14 +479,27 @@ func fetchOutcomeOf(run *fetchRun, term *fetchTerm) fetchOutcome {
 // noteFetchOutcome — хук терминала джобы в планировщик полос (design.md
 // D8): backoff файла по исходу. nil-планировщик (legacy FIFO — пауз нет,
 // спека «В legacy FIFO удержание SHALL NOT действовать») и джобы без
-// FileID (тестовые) — no-op.
+// FileID (тестовые) — no-op. Исключение (change
+// fix-cfapi-avstall-reject-after-hold, design.md D5): отвергнутый исход
+// файла с живой отметкой «отмена удержана» нейтрален — запись backoff не
+// трогается; решение здесь, а не в noteOutcome: отметка — состояние задачи
+// «весь файл» (wholeFileMu), не планировщика.
 func (p *Provider) noteFetchOutcome(job *cfapi.FetchDataJob, run *fetchRun, term *fetchTerm) {
 	if job.FileID == 0 {
 		return
 	}
-	if l := p.fetchLanesPtr.Load(); l != nil {
-		l.noteOutcome(job.FileID, fetchOutcomeOf(run, term), job.QueuedAt)
+	l := p.fetchLanesPtr.Load()
+	if l == nil {
+		return // legacy FIFO: пауз и отметок нет
 	}
+	out := fetchOutcomeOf(run, term)
+	if out == fetchOutcomeRejected {
+		if since, live := p.wholeFileCancelHeldLive(job.FileID); live {
+			logger.Debugf("%s", fetchBackoffHeldNeutralizedText(job.FileID, since))
+			return
+		}
+	}
+	l.noteOutcome(job.FileID, out, job.QueuedAt)
 }
 
 // serveFetchJob обслуживает одно задание гидрации: разрешение inode →
@@ -1384,8 +1397,14 @@ func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob
 		// не делается — детектор AV-stall видит неотменённую джобу (D21).
 		if job.Cancel.Load() {
 			if p.holdWholeFileCancel(job) {
+				// Отметка «отмена удержана» (change
+				// fix-cfapi-avstall-reject-after-hold, design.md D1): каждое
+				// применение удержания продлевает её — повторные запросы
+				// платформы и их отвержение следуют за ответом удержанной
+				// джобы.
+				p.noteWholeFileCancelHeld(job.FileID)
 				if !held {
-					held = true
+					held = true // локальная переменная функции: одна запись на джобу
 					logger.Debugf("%s", fetchWholeResumeHoldText(job.FileID, job.FileSize, job.RequiredOffset, job.RequiredLength, delivered))
 				}
 			} else {
