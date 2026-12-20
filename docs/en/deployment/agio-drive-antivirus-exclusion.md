@@ -167,6 +167,31 @@ The exclusion is recommended for two reasons:
   The mark lives 10 minutes from the interruption and is not kept across an
   engine restart: a re-open after the mark has expired or after a restart
   fails with a platform timeout as before.
+- When the whole-file request has already been answered and the application
+  that requested it is closed or killed while the platform's explicit
+  requests for the same file are still in flight, the platform cancels these
+  requests. The engine does not answer such a cancellation: an explicit
+  request of a file with a whole-file task in flight that was issued less
+  than 50 seconds ago keeps delivering its portions until it completes, so
+  the data of the whole file lands and the next open of the file waits for
+  these requests to finish (tens of seconds for a 256 MiB file) instead of
+  failing with a platform timeout after 60 seconds. The verbose serve log
+  shows one `FETCH_WHOLE_RESUME … event=cancel-held` line per held request
+  and `FETCH_WHOLE_FILE … result=ok` when all of them are done. Two side
+  effects are expected and need no action: (1) after each completed request
+  the platform asks again for a part of its range, and the requests still
+  in flight when the last cancelled request is answered are rejected by the
+  platform (`CfExecute: HRESULT 0x8007018e`, `FETCH_JOB … phase=failed`) —
+  the data is already on disk, and later reads, memory-mapped views and
+  edits of these ranges are served from disk without a request to the
+  engine; (2) until the AV-stall detector is taught to tell these
+  rejections from an antivirus scan, each of them is also reported as
+  `FETCH_AV_STALL … basis=whole-file-fetch-answered-then-request-timeout`
+  (an informational line) and counted by the `AV stall: events=` line of
+  the engine status — no Defender exclusion is needed in this case. On a
+  build without the whole-file task (tag `nowholefile`) the cancellation is
+  answered at once and the re-open of the file fails with a platform
+  timeout, as on the builds before this behaviour.
 - A file deleted or moved while the engine still watches its landing is not
   reported: the watch is dropped and the engine writes a Debug line
   `av-stall: landing watch dropped, file gone`. A landing watch whose
