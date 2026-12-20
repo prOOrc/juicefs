@@ -653,14 +653,16 @@ SHALL быть вызван один раз, запись `FETCH_WHOLE_FILE` —
 `FETCH_WHOLE_EARLY fileID=<..> path=<..> size=<..> event=<issued|timeout|done|stopped|dedup|declined|withdrawn> waited=<ms>`
 на событие рукопожатия: `timeout` — уровнем Info, прочие — Debug; для
 `declined` запись SHALL нести `reason=<queue-full|inflight|size-mismatch>`; для
-`declined`, `withdrawn` и `dedup` ключ `waited` SHALL отсутствовать. Отказ
+`declined` и `dedup` ключ `waited` SHALL отсутствовать; `withdrawn` исполнителя
+(задача отозвана до вызова платформы) — без ключа, `withdrawn` ожидающего
+требования (канал закрыт отзывом другого ждущего) — с `waited=<ms>`. Отказ
 ранней постановки по тегу сборки `nowholefile`, при выключенном сроке ожидания
 и при нераскрытом пути SHALL NOT записываться.
 
 #### Scenario: Тексты записей
 
-- **WHEN** выполнены выдача, истечение срока, завершение без выдачи, остановка во время ожидания, дедупликация, отказ постановки и отзыв исполнителем
-- **THEN** записи дословно: `FETCH_WHOLE_EARLY fileID=7 path=<путь> size=1048576 event=issued waited=3ms`, `… event=timeout waited=2000ms` (Info), `… event=done waited=12ms`, `… event=stopped waited=5ms`, `… event=dedup`, `… event=declined reason=queue-full`, `… event=withdrawn`; все, кроме `timeout`, уровня Debug
+- **WHEN** выполнены выдача, истечение срока, завершение без выдачи, остановка во время ожидания, дедупликация, отказ постановки, отзыв исполнителем и отзыв, увиденный ожидающим требованием
+- **THEN** записи дословно: `FETCH_WHOLE_EARLY fileID=7 path=<путь> size=1048576 event=issued waited=3ms`, `… event=timeout waited=2000ms` (Info), `… event=done waited=12ms`, `… event=stopped waited=5ms`, `… event=dedup`, `… event=declined reason=queue-full`, `… event=withdrawn`, `… event=withdrawn waited=7ms`; все, кроме `timeout`, уровня Debug
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_early_test.go::TestWholeFileEarlyText [НОВЫЙ ТЕСТ]
 
 ## REMOVED Requirements

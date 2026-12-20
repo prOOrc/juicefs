@@ -592,7 +592,15 @@ const (
 	wholeFileIssueGrace = 50 * time.Millisecond
 )
 
-// События записи FETCH_WHOLE_EARLY.
+// События записи FETCH_WHOLE_EARLY (change fix-cfapi-whole-file-single-read):
+// issued — запрос выдан до первого TransferData; timeout — срок ожидания
+// истёк; done — задача завершилась без выдачи (файл уже гидратирован, отказ
+// до вызова платформы); stopped — отменён контекст задания (Stop, abandon);
+// dedup — повторное требование разделило живую раннюю задачу; declined —
+// постановка отклонена (reason=inflight|size-mismatch|queue-full);
+// withdrawn — два смысла: у исполнителя — задача отозвана до вызова
+// платформы (ключа waited нет); у ожидающего требования — ожидание
+// прервано отзывом задачи другим ждущим (с фактическим waited=<мс>).
 const (
 	wholeFileEarlyIssued    = "issued"
 	wholeFileEarlyTimeout   = "timeout"
@@ -615,19 +623,27 @@ const (
 // других замков нет; единственное вложение линии — wholeFileMu → mu
 // (startWholeFileEarlyHydration читает состояние записи под реестром).
 type wholeFileHandshake struct {
-	fileID    uint64
-	size      int64 // FileSize постановки: чужой размер — не тот файл
-	early     bool  // задача раннего порядка (запрос до ответа)
-	mu        sync.Mutex
-	issuedFlag bool          // вход в CfHydratePlaceholder состоялся (поле — issuedFlag:
-	                       // имя issued занято методом интерфейса hydrateGate)
-	done      bool          // задача завершилась
-	err       error         // исход Hydrate (имеет смысл при done)
-	withdrawn bool          // путь ответа перестал ждать до выдачи
-	resolved  chan struct{} // закрывается при первом переходе из ожидания
+	fileID     uint64
+	size       int64 // FileSize постановки: чужой размер — не тот файл
+	early      bool  // задача раннего порядка (запрос до ответа)
+	mu         sync.Mutex
+	issuedFlag bool          // вход в CfHydratePlaceholder состоялся (метод issued() — имя интерфейса hydrateGate)
+	done       bool          // задача завершилась
+	err        error         // исход Hydrate (имеет смысл при done)
+	withdrawn  bool          // путь ответа перестал ждать до выдачи
+	resolved   chan struct{} // закрывается при первом переходе из ожидания
+	// closeEvent — какое событие закрыло resolved (issued|done|withdrawn),
+	// присваивается в той же критической секции, что и close: различение
+	// по факту закрытия, а не по текущему состоянию — снимок состояния
+	// после закрытия мог бы увидеть отзыв, случившийся позже (claim
+	// завершённой задачи ставит withdrawn, канал не закрывая). Пусто —
+	// канал ещё не закрыт.
+	closeEvent string
 }
 
-func newWholeFileHandshake(fileID uint64, size int64, early bool) *wholeFileHandshake
+func newWholeFileHandshake(fileID uint64, size int64, early bool) *wholeFileHandshake {
+	return &wholeFileHandshake{fileID: fileID, size: size, early: early, resolved: make(chan struct{})}
+}
 
 func (h *wholeFileHandshake) resolvedCh() <-chan struct{} { return h.resolved }
 
@@ -635,7 +651,8 @@ func (h *wholeFileHandshake) resolvedCh() <-chan struct{} { return h.resolved }
 // (последняя инструкция перед вызовом; hydrateGate). Ошибка
 // errWholeFileWithdrawn — задача отозвана до выдачи, вызов не делать.
 // Проверка отзыва и отметка выдачи атомарны: после отметки отзыв невозможен,
-// отозванная задача платформу не вызывает.
+// отозванная задача платформу не вызывает. Канал ожидания закрывается с
+// пометкой события issued — тот же замок, атомарно с close.
 func (h *wholeFileHandshake) tryIssue() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -645,16 +662,42 @@ func (h *wholeFileHandshake) tryIssue() error {
 	if !h.issuedFlag {
 		h.issuedFlag = true
 		if !h.done {
+			h.closeEvent = wholeFileEarlyIssued
 			close(h.resolved) // единственный переход из ожидания
 		}
 	}
 	return nil
 }
 
+// wholeFileHandshakeState — снимок рукопожатия для решений пути ответа.
+type wholeFileHandshakeState struct {
+	issued, done, withdrawn bool
+	err                     error
+}
+
 // issued — вход в вызов состоялся (hydrateGate).
 func (h *wholeFileHandshake) issued() bool { return h.outcome().issued }
 
-// finish — задача завершилась (исход Hydrate). Первый вызов выигрывает.
+// outcome — снимок состояния под замком (без изменения).
+func (h *wholeFileHandshake) outcome() wholeFileHandshakeState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return wholeFileHandshakeState{issued: h.issuedFlag, done: h.done, withdrawn: h.withdrawn, err: h.err}
+}
+
+// closedEvent — событие, закрывшее канал resolved (issued|done|withdrawn);
+// пусто — канал ещё не закрыт. Это факт закрытия, а не текущее состояние:
+// после закрытия finish состояние может дополниться отзывом (claim
+// завершённой задачи ставит withdrawn, канал не закрывая).
+func (h *wholeFileHandshake) closedEvent() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closeEvent
+}
+
+// finish — задача завершилась (исход Hydrate). Первый вызов выигрывает;
+// канал ожидания он закрывает (без выдачи и отзыва) с пометкой события
+// done — тот же замок, атомарно с close.
 func (h *wholeFileHandshake) finish(err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -663,6 +706,7 @@ func (h *wholeFileHandshake) finish(err error) {
 	}
 	h.done, h.err = true, err
 	if !h.issuedFlag && !h.withdrawn {
+		h.closeEvent = wholeFileEarlyDone
 		close(h.resolved)
 	}
 }
@@ -670,7 +714,9 @@ func (h *wholeFileHandshake) finish(err error) {
 // claim — решение пути ответа: true — запрос выдан (в любой момент до сих
 // пор), задача владеет файлом; false — задача отозвана (признак, разблокировка
 // ждущих, снятие с реестра по identity) либо уже завершена без выдачи.
-// Идемпотентен.
+// Идемпотентен. Отзыв первого ждущего закрывает канал ожидания с пометкой
+// события withdrawn — тот же замок, атомарно с close; отзыв завершённой
+// задачи (после finish) канал уже не закрывает.
 func (h *wholeFileHandshake) claim(p *Provider) bool {
 	h.mu.Lock()
 	if h.issuedFlag {
@@ -680,6 +726,7 @@ func (h *wholeFileHandshake) claim(p *Provider) bool {
 	first := !h.done && !h.withdrawn
 	h.withdrawn = true
 	if first {
+		h.closeEvent = wholeFileEarlyWithdrawn
 		close(h.resolved)
 	}
 	h.mu.Unlock()
@@ -688,14 +735,6 @@ func (h *wholeFileHandshake) claim(p *Provider) bool {
 	}
 	return false
 }
-
-// wholeFileHandshakeState — снимок рукопожатия для решений пути ответа.
-type wholeFileHandshakeState struct {
-	issued, done, withdrawn bool
-	err                     error
-}
-
-func (h *wholeFileHandshake) outcome() wholeFileHandshakeState
 ```
 
 ```go
@@ -778,8 +817,11 @@ func (p *Provider) enqueueWholeFileEarlyTask(job *cfapi.FetchDataJob, path strin
 
 // awaitWholeFileIssued — ожидание уведомления: select по каналу рукопожатия,
 // таймеру p.clock (wholeFileIssueWait) и ctx.Done(). Возвращает (waited,
-// event): сигнал и issued → issued; сигнал без выдачи → done; таймер →
-// timeout; контекст → stopped. waited — по часам провайдера.
+// event): сигнал и issued → issued; сигнал без выдачи — по событию,
+// закрывшему канал (closedEvent, зафиксирован при close): withdrawn — канал
+// закрыл отзыв (требование с дедуп-рукопожатием, отозванное первым ждущим),
+// done — закрыло завершение задачи без вызова платформы; пусто — защитно
+// done; таймер → timeout; контекст → stopped. waited — по часам провайдера.
 func (p *Provider) awaitWholeFileIssued(ctx context.Context, hs *wholeFileHandshake) (time.Duration, string) {
 	start := p.clock.Now()
 	timer := p.clock.NewTimer(p.wholeFileIssueWait)
@@ -788,7 +830,10 @@ func (p *Provider) awaitWholeFileIssued(ctx context.Context, hs *wholeFileHandsh
 	select {
 	case <-hs.resolvedCh():
 		if !hs.issued() {
-			event = wholeFileEarlyDone // завершилась без вызова платформы
+			event = hs.closedEvent()
+			if event == "" {
+				event = wholeFileEarlyDone // защитно: канал закрыт без пометки события
+			}
 		}
 	case <-timer.Fired():
 		event = wholeFileEarlyTimeout
@@ -1147,6 +1192,10 @@ func defaultHydrateRangeIssued(path string, off, length int64, hook func() error
 		gate.await()
 		if run.isAbandoned() {
 			return abandonAnswer(run, diag, 0, release)
+		}
+		if job.Cancel.Load() {
+			// … тот же блок отмены, что в монолите (ответ агрегатора ещё не
+			// передан фильтру — данных доставлено 0)
 		}
 
 	// readFetch, монолит (после цикла чтения, до возврата успеха):
@@ -1531,9 +1580,28 @@ Defender исключён. Info-лог — обычные прогоны; счё
 - **O13 — выборка W5k одним сценарием (редактор, 256 МиБ).** Другие
   потребители (архиваторы, установщики) не измерялись; норма O8 принимается
   без различия по потребителю.
+- **O14 — нижняя граница `fetch-first-byte-timeout` против срока ожидания
+  выдачи (2,05 с).** Срок ожидания сопоставлен только с дефолтом
+  (`DefaultFetchFirstByteTimeout`, 30 с); `WithFetchFirstByteTimeout` нижней
+  границы не имеет: при значении меньше ~2 с ожидание выдачи может вызвать
+  ложный abandon уже прочитанного задания. Для поставки с дефолтом
+  неактуально; кандидат на отдельный change (нижняя граница флага). Найдено
+  ревью реализации 20.12 13:20 (nit).
 
 Решение оркестратора (20.12, приёмка дизайна): O9–O13 — инженерные вопросы, к
 владельцу не выносятся. O11 — замена ожиданий W5ka-голов и S12a/S12b принята
 (гейты G12–G13). O10 — закрыт 11:50 офлайн (см. выше). O12 — на приёмке один
 добавочный шаг (файл 2 ГиБ: правка и mmap с `FILE_FLAG_SEQUENTIAL_SCAN`), исход —
 в этот раздел. O13 — принято: норма O8 действует для всех потребителей.
+O14 — наблюдение вне change (дефолт 30 с; нижняя граница флага — отдельный
+change). Ревью реализации 20.12 13:20 — APPROVED; правки по двум minor внесены
+13:36: точка агрегатора после ожидания перепроверяет и отмену (как §2 и задача
+1.6(в); KCB выше синхронизирован) и закрыта тестами (`…AggregatorIssuedBefore…`,
+`…AggregatorCancelDuringWait`, `…AggregatorAbandonDuringWait`,
+`…AggregatorWaitTimeoutFallsBack`); `awaitWholeFileIssued` при закрытии канала
+отзывом пишет `withdrawn`, а не `done`. Повторное ревью 13:46 — APPROVED; виток правок
+14:01 (контрольное ревью — итерация 3): причина закрытия канала рукопожатия
+запоминается в той же критической секции (`closeEvent`, `closedEvent()`),
+`withdrawn` ожидающего требования несёт `waited`, исполнителя — без ключа
+(дельта-спека «Диагностика FETCH_WHOLE_EARLY» уточнена); тест на реальном
+времени abandonment в агрегаторе — запас 500 мс и Skip с пояснением.

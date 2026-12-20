@@ -259,7 +259,7 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
 
 ## Group 1. Реализация — порядок «запрос гидратации до первого TransferData»
 
-- [ ] 1.1 pkg/cfprovider/fetch_wholefile.go — константы и события (тексты —
+- [x] 1.1 pkg/cfprovider/fetch_wholefile.go — константы и события (тексты —
   design.md «Key Code Blocks», «константы рукопожатия»):
   `DefaultWholeFileIssueWait = 2 * time.Second`, `wholeFileIssueGrace =
   50 * time.Millisecond` с док-комментариями (числа — по X-A: выдача перекрыта
@@ -267,7 +267,10 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
   `DefaultFetchFirstByteTimeout`); события `wholeFileEarlyIssued` …
   `wholeFileEarlyWithdrawn`. Файлы: pkg/cfprovider/fetch_wholefile.go.
   Проверка: BUILD, VET.
-- [ ] 1.2 pkg/cfprovider/hydration.go — рукопожатие веера: интерфейс
+      Результат (20.12, ревью APPROVED): константы и семь событий в
+      pkg/cfprovider/fetch_wholefile.go; BUILD, VET зелёные (13:59); тексты
+      событий — золотник TestWholeFileEarlyText (2.3).
+- [x] 1.2 pkg/cfprovider/hydration.go — рукопожатие веера: интерфейс
   `hydrateGate` (`tryIssue`, `resolvedCh`, `issued`) и сентинелл
   `errWholeFileWithdrawn`; общее тело `hydrate(path, gate)` (из `Hydrate`,
   :421-448), `HydrateIssued(path, gate)`; `hydrateExplicit` (:482-519) —
@@ -283,7 +286,12 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
   `defaultHydrateRange` — вызов с `nil`. `Hydrate`, `HydrateRanges`,
   `ReadHydrated`, `HydrateHandle.Range` передают `nil` — поведение и записи без
   изменений. Файлы: pkg/cfprovider/hydration.go. Проверка: BUILD, VET, TEST.
-- [ ] 1.3 pkg/cfprovider/fetch_wholefile.go — рукопожатие и постановка
+      Результат (20.12): hydration.go — hydrateGate, errWholeFileWithdrawn,
+      hydrate/HydrateIssued/hydrateExplicit/hydrateRanges, rangeHydrator,
+      defaultHydrateRangeIssued; hook только у rngs[0], остальные
+      поддиапазоны ждут resolvedCh() либо ectx.Done(). Тесты 2.24–2.26
+      зелёные; BUILD, VET, TEST зелёные.
+- [x] 1.3 pkg/cfprovider/fetch_wholefile.go — рукопожатие и постановка
   (design.md «Key Code Blocks», «рукопожатие»): тип `wholeFileHandshake`
   (`fileID`, `size`, `early`, `mu`, `issued`, `done`, `err`, `withdrawn`,
   `resolved`; `newWholeFileHandshake`, `tryIssue`, `issued`, `finish`,
@@ -299,7 +307,14 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
   замков: `wholeFileMu → wholeFileHandshake.mu` — только чтение `outcome` под
   реестром в `enqueueWholeFileEarlyTask`; `h.mu` — листовой. Проверка: BUILD,
   VET, RACE.
-- [ ] 1.4 pkg/cfprovider/fetch_wholefile.go — задача (design.md «Key Code
+      Результат (20.12): реализовано; отклонения от KCB внесены в design.md —
+      поле выдачи называется issuedFlag (имя issued занято методом интерфейса
+      hydrateGate); по ревью добавлено: ветка «задача завершилась без выдачи»
+      функции finishWholeFileEarly снимает запись реестра по identity (тест
+      2.8), awaitWholeFileIssued различает withdrawn и done
+      (TestFetchWholeFileEarlyDedupWaitWithdrawnEvent). RACE ×3 — 0
+      DATA_RACE.
+- [x] 1.4 pkg/cfprovider/fetch_wholefile.go — задача (design.md «Key Code
   Blocks», «ранняя задача»): поле `wholeFileTask.handshake`;
   `enqueueWholeFileTask` (:318-355) — запись
   `newWholeFileHandshake(job.FileID, job.FileSize, false)` в задаче и в реестре,
@@ -314,12 +329,17 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
   `HydrateIssued` — оно; иначе — `tryIssue` перед `p.store.Hydrate`). Литералы
   задач в существующих тестах (`handshake == nil`) — путь прежний. Файлы:
   pkg/cfprovider/fetch_wholefile.go. Проверка: BUILD, VET, TEST.
-- [ ] 1.5 pkg/cfprovider/provider.go: поле `wholeFileIssueWait time.Duration`
+      Результат (20.12): wholeFileTask.handshake, wholeFileDone по identity,
+      concludeWholeFileHydrate, runWholeFileEarlyHydrate,
+      hydrateWholeFileIssued; тесты 2.7–2.10, 2.19, 2.20, 2.22 зелёные.
+- [x] 1.5 pkg/cfprovider/provider.go: поле `wholeFileIssueWait time.Duration`
   (рядом с `fetchFirstByteTimeout`, :199; тип значения `wholeFileInflight` —
   `*wholeFileHandshake`, :116); в `New` (:470) — `wholeFileIssueWait:
   DefaultWholeFileIssueWait`. `Stop` (:883-935) без изменений. Файлы:
   pkg/cfprovider/provider.go. Проверка: BUILD, VET, TEST.
-- [ ] 1.6 pkg/cfprovider/fetch.go (design.md «Key Code Blocks», «fetch.go —
+      Результат (20.12): provider.go — поле wholeFileIssueWait, тип
+      wholeFileInflight, значение по умолчанию в New; тест 2.1 зелёный.
+- [x] 1.6 pkg/cfprovider/fetch.go (design.md «Key Code Blocks», «fetch.go —
   встраивание»): (а) `serveFetchJob`, после блока widening (:704) и до
   `fetchOrRead` (:707): `gate := p.startWholeFileEarlyHydration(job, sess,
   jctx, broken)`; сразу после возврата `fetchOrRead` — `gate.release()`;
@@ -333,11 +353,19 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
   !p.finishWholeFileEarly(job, gate) { p.scheduleWholeFileHydration(job) }`;
   док-комментарий `serveFetchJob` (:534-540) дополнить абзацем о ранней задаче.
   Файлы: pkg/cfprovider/fetch.go. Проверка: BUILD, VET, TEST, DET.
-- [ ] 1.7 pkg/cfprovider/fetch_test.go, `newFetchTestProvider` (:137-152): одна
+      Результат (20.12, проверка 3.9): fetch.go — старт ранней задачи :722,
+      gate.release() :726, три точки gate.await() — :1186 (агрегатор), :1410
+      (монолит), :1557 (порции), каждая с перепроверкой abandon и отмены,
+      finishWholeFileEarly :913. Перепроверка отмены в точке агрегатора
+      добавлена по ревью (тесты …AggregatorCancelDuringWait и др.). BUILD,
+      VET, TEST, DET зелёные.
+- [x] 1.7 pkg/cfprovider/fetch_test.go, `newFetchTestProvider` (:137-152): одна
   строка `p.wholeFileIssueWait = 0` с комментарием «порядок линии: тесты
   постановки после ответа проверяют откат (change
   fix-cfapi-whole-file-single-read)». Файлы: pkg/cfprovider/fetch_test.go.
   Проверка: TEST.
+      Результат (20.12): fetch_test.go — одна строка p.wholeFileIssueWait = 0
+      с комментарием; TEST зелёный.
 
 ## Group 2. Тесты — порядок «до ответа»
 
@@ -359,10 +387,11 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
 выполняется только в сборке `nowholefile`. Имена тестов = `Verified-by`
 дельта-спеки:
 
-- [ ] 2.1 `TestWholeFileEarlySpecConstants` — литералы:
+- [x] 2.1 `TestWholeFileEarlySpecConstants` — литералы:
   `DefaultWholeFileIssueWait == 2*time.Second`, `wholeFileIssueGrace ==
   50*time.Millisecond`; `New` даёт `wholeFileIssueWait == DefaultWholeFileIssueWait`.
-- [ ] 2.2 `TestWholeFileEarlyHandshakeTransitions` — таблица переходов:
+      Результат: TestWholeFileEarlySpecConstants — зелёный.
+- [x] 2.2 `TestWholeFileEarlyHandshakeTransitions` — таблица переходов:
   выдача → успех; `finish` с ошибкой без выдачи; `claim` → `tryIssue` возвращает
   `errWholeFileWithdrawn`; `tryIssue` при состоявшейся выдаче, затем таймаут —
   `claim` возвращает истину без отзыва; повторные `finish`/`tryIssue`/`claim`
@@ -371,9 +400,11 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
   снимок ожидания при состоявшейся выдаче не даёт задачу отката.
   `releaseWholeFileHandshake` и `wholeFileDone` снимают только свою запись;
   nil-карта — no-op.
-- [ ] 2.3 `TestWholeFileEarlyText` — дословные тексты семи событий, ключи
+      Результат: TestWholeFileEarlyHandshakeTransitions — зелёный.
+- [x] 2.3 `TestWholeFileEarlyText` — дословные тексты семи событий, ключи
   `reason=` и `waited=` по событию, уровни (Info для `timeout`, прочие Debug).
-- [ ] 2.4 `TestFetchWholeFileEarlyIssuedBeforeFirstTransfer` — 24 МиБ (три
+      Результат: TestWholeFileEarlyText — зелёный.
+- [x] 2.4 `TestFetchWholeFileEarlyIssuedBeforeFirstTransfer` — 24 МиБ (три
   порции) и 1 МиБ (монолит): уведомление записано раньше первого
   `TransferData`; до `advance(wholeFileIssueGrace)` `TransferData` с данными
   нет; порций три, данные байт-в-байт равны backend; вторая и третья порции
@@ -381,107 +412,149 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
   `StandardInfoOf` хранилища равен нулю, замеров посадки не было; одна запись
   `FETCH_WHOLE_FILE … result=ok waited=0ms`, одна `HYDRATE_SUMMARY` с
   `jobs=0`.
-- [ ] 2.5 `TestFetchWholeFileEarlyNoSyncIOInWorker` — при незавершённом
+      Результат: TestFetchWholeFileEarlyIssuedBeforeFirstTransfer (порции 24
+      МиБ и монолит 1 МиБ) — зелёный; -race -count=5 зелёный. Точка
+      агрегатора закрыта по ревью:
+      TestFetchWholeFileEarlyAggregatorIssuedBeforeFirstTransfer.
+- [x] 2.5 `TestFetchWholeFileEarlyNoSyncIOInWorker` — при незавершённом
   `Hydrate` исполнителя счётчики `StandardInfoOf` и `StatOf` хранилища не
   выросли до возврата `serveFetchJob`; `Hydrate` вызван не горутиной ответа:
   ответ возвращён, пока хранилище держит вызов заблокированным.
-- [ ] 2.6 `TestFetchWholeFileEarlyWaitTimeoutFallsBack` — исполнители не
+      Результат: TestFetchWholeFileEarlyNoSyncIOInWorker — зелёный.
+- [x] 2.6 `TestFetchWholeFileEarlyWaitTimeoutFallsBack` — исполнители не
   запущены: первая порция прочитана из backend до истечения срока (счётчик
   `Pread` до `advance`), после `advance(DefaultWholeFileIssueWait)` — Info-запись
   `FETCH_WHOLE_EARLY fileID=<F> path=<путь> size=<размер> event=timeout
   waited=2000ms`, ответ без ошибки, ранняя задача снята с реестра, после
   ответа в `wholeFileCh` одна задача порядка линии.
-- [ ] 2.7 `TestFetchWholeFileEarlyFallbackAfterAnswer` — откат доведён: задача
+      Результат: TestFetchWholeFileEarlyWaitTimeoutFallsBack — зелёный; по
+      ревью ожидание взведённого таймера сделано детерминированным
+      (earlyIssueClock), real-Sleep из утверждений убран. Агрегатор:
+      TestFetchWholeFileEarlyAggregatorWaitTimeoutFallsBack.
+- [x] 2.7 `TestFetchWholeFileEarlyFallbackAfterAnswer` — откат доведён: задача
   отката выполняет пять замеров (`advance(wholeFileSettlePoll)` ×5) и вызывает
   `Hydrate`, `result=ok`; исполнитель, запущенный позже с отозванной ранней
   задачей, `Hydrate` не вызывает (`event=withdrawn`); позднее завершение
   отозванной задачи не снимает запись задачи отката.
-- [ ] 2.8 `TestFetchWholeFileEarlyDoneWithoutIssue` — хранилище завершило
+      Результат: TestFetchWholeFileEarlyFallbackAfterAnswer — зелёный.
+- [x] 2.8 `TestFetchWholeFileEarlyDoneWithoutIssue` — хранилище завершило
   `HydrateIssued` успехом без уведомления (файл уже гидратирован): путь ответа
   продолжен сразу, Debug-запись `event=done`, после ответа поставлена задача
   порядка линии.
-- [ ] 2.9 `TestFetchWholeFileEarlySingleLinePerFile` — два подслучая: ранняя
+      Результат: TestFetchWholeFileEarlyDoneWithoutIssue — зелёный; тест
+      вскрыл окно реестра (постановка отката пропускала файл) — правка
+      finishWholeFileEarly (1.3).
+- [x] 2.9 `TestFetchWholeFileEarlySingleLinePerFile` — два подслучая: ранняя
   задача завершила `Hydrate` до конца ответа и после него; в обоих задача после
   ответа не ставится, в логе одна запись `result=ok` и один `Hydrate`.
-- [ ] 2.10 `TestFetchWholeFileEarlyTaskOutlivesAnswer` — ответ завершён,
+      Результат: TestFetchWholeFileEarlySingleLinePerFile (до и после ответа)
+      — зелёный.
+- [x] 2.10 `TestFetchWholeFileEarlyTaskOutlivesAnswer` — ответ завершён,
   `Hydrate` не вернулся: задача числится в работе, записей `event=timeout` и
   `event=withdrawn` нет; после возврата `Hydrate` — одна запись `result=ok`,
   реестр пуст.
-- [ ] 2.11 `TestFetchWholeFileEarlyDedup` — десять требований файла при живой
+      Результат: TestFetchWholeFileEarlyTaskOutlivesAnswer — зелёный.
+- [x] 2.11 `TestFetchWholeFileEarlyDedup` — десять требований файла при живой
   ранней задаче: одна задача, один `Hydrate`, девять Debug-записей `event=dedup`,
   одна запись `FETCH_WHOLE_FILE`.
-- [ ] 2.12 `TestFetchWholeFileEarlyInflightOtherTaskNoWait` — у файла задача
+      Результат: TestFetchWholeFileEarlyDedup — зелёный.
+- [x] 2.12 `TestFetchWholeFileEarlyInflightOtherTaskNoWait` — у файла задача
   отката либо продолжения, либо запись с иным `FileSize`: требование отвечено
   без ожидания (без `advance`), новая задача не ставится, Debug-запись
   `event=declined reason=inflight` либо `reason=size-mismatch`; запись
   отозванной ранней задачи заменяется новой.
-- [ ] 2.13 `TestFetchWholeFileEarlyConcurrentRequirements` — шесть требований
+      Результат: TestFetchWholeFileEarlyInflightOtherTaskNoWait (inflight,
+      size-mismatch, замена отозванной записи) — зелёный.
+- [x] 2.13 `TestFetchWholeFileEarlyConcurrentRequirements` — шесть требований
   одного файла одновременно (`-race`): все ответы байт-в-байт равны backend,
   задача одна, `Hydrate` один, после задач реестр пуст.
-- [ ] 2.14 `TestFetchWholeFileEarlyQueueFullFallsBack` — канал `wholeFileCh`
+      Результат: TestFetchWholeFileEarlyConcurrentRequirements (шесть
+      требований) — зелёный, -race -count=3 зелёный.
+- [x] 2.14 `TestFetchWholeFileEarlyQueueFullFallsBack` — канал `wholeFileCh`
   полон: ранняя задача не ставится, ответ без ожидания, Debug-запись
   `event=declined reason=queue-full`, запись `FETCH_WHOLE_FILE result=drop` не
   пишется; после ответа порядок линии даёт `result=drop reason=queue-full`.
-- [ ] 2.15 `TestFetchWholeFileEarlyNotStartedOutsideScope` — требование в
+      Результат: TestFetchWholeFileEarlyQueueFullFallsBack — зелёный.
+- [x] 2.15 `TestFetchWholeFileEarlyNotStartedOutsideScope` — требование в
   активной сессии, с флагом explicit, с меткой «битый», отменённое до начала
   обслуживания, ranged-джоба: ранняя задача не ставится, ожидания нет, записей
   `FETCH_WHOLE_EARLY` нет.
-- [ ] 2.16 `TestFetchWholeFileEarlyCancelBeforeIssue` — флаг отмены выставлен,
+      Результат: TestFetchWholeFileEarlyNotStartedOutsideScope (пять
+      подслучаев) — зелёный.
+- [x] 2.16 `TestFetchWholeFileEarlyCancelBeforeIssue` — флаг отмены выставлен,
   пока путь ответа ждёт уведомление: ответ — `StatusCloudFileRequestCanceled` на
   всё задание без `TransferData` с данными; ранняя задача отозвана, `Hydrate` не
   вызван.
-- [ ] 2.17 `TestFetchWholeFileEarlyCancelAfterIssue` — запрос выдан, отмена
+      Результат: TestFetchWholeFileEarlyCancelBeforeIssue — зелёный.
+      Агрегатор: TestFetchWholeFileEarlyAggregatorCancelDuringWait.
+- [x] 2.17 `TestFetchWholeFileEarlyCancelAfterIssue` — запрос выдан, отмена
   выставлена до доставки первой порции: ответ отменой на всё задание; `Hydrate`
   вернул код отмены: Warn-запись `result=err`, Debug-запись `av-stall:
   whole-file hydration canceled, event suppressed`, `event=armed`, событий
   `FETCH_AV_STALL` нет.
-- [ ] 2.18 `TestFetchWholeFileEarlyBackendFailureMidAnswer` — первая порция
+      Результат: TestFetchWholeFileEarlyCancelAfterIssue — зелёный.
+- [x] 2.18 `TestFetchWholeFileEarlyBackendFailureMidAnswer` — первая порция
   доставлена, чтение второй вернуло ошибку, `Hydrate` ранней задачи вернул
   ошибку без кода отмены: ответ — код отказа на остаток `[off+delivered,
   off+len)`; ровно одна Warn-запись `result=err` с `waited=0ms`; отметки нет;
   событий `FETCH_AV_STALL` нет; задача снята с учёта.
-- [ ] 2.19 `TestFetchWholeFileEarlyHydrateRejectAfterIssue` —
+      Результат: TestFetchWholeFileEarlyBackendFailureMidAnswer — зелёный.
+- [x] 2.19 `TestFetchWholeFileEarlyHydrateRejectAfterIssue` —
   `CfHydratePlaceholder` ранней задачи вернул `0x8007017C` до конца успешного
   ответа: Warn-запись `result=err`, после ответа одна задача отката, доведённая
   до `result=ok` и (второй подслучай) `result=skip`; две записи
   `FETCH_WHOLE_FILE`; событий `FETCH_AV_STALL` нет.
-- [ ] 2.20 `TestFetchWholeFileEarlyFileGoneDuringAnswer` — `Hydrate` ранней
+      Результат: TestFetchWholeFileEarlyHydrateRejectAfterIssue (откат до ok
+      и до skip) — зелёный.
+- [x] 2.20 `TestFetchWholeFileEarlyFileGoneDuringAnswer` — `Hydrate` ранней
   задачи вернул ошибку без кода отмены (файл удалён): Warn-запись
   `result=err`, отметка снята, событий `FETCH_AV_STALL` нет, задача снята с
   учёта.
-- [ ] 2.21 `TestFetchWholeFileEarlyStopDuringWait` — контекст задания отменён,
+      Результат: TestFetchWholeFileEarlyFileGoneDuringAnswer — зелёный.
+- [x] 2.21 `TestFetchWholeFileEarlyStopDuringWait` — контекст задания отменён,
   пока путь ответа ждёт уведомление: Debug-запись `event=stopped`, ранняя
   задача отозвана, `Stop` завершился в пределах `stopWait`, `Hydrate` после
   остановки не вызван.
-- [ ] 2.22 `TestFetchWholeFileEarlyFailedAfterAnswerEvent` — ранняя задача
+      Результат: TestFetchWholeFileEarlyStopDuringWait — зелёный. Агрегатор:
+      TestFetchWholeFileEarlyAggregatorAbandonDuringWait.
+- [x] 2.22 `TestFetchWholeFileEarlyFailedAfterAnswerEvent` — ранняя задача
   отказалась без кода отмены после успешного ответа при живом наблюдении
   детектора: событие `FETCH_AV_STALL` с `basis=whole-file-hydration-failed`,
   как у задачи линии; до конца успешного ответа тот же отказ события не даёт.
-- [ ] 2.23 `TestFetchWholeFileEarlyDisabledByBuildTag` — в
+      Результат: TestFetchWholeFileEarlyFailedAfterAnswerEvent (до и после
+      ответа) — зелёный.
+- [x] 2.23 `TestFetchWholeFileEarlyDisabledByBuildTag` — в
   fetch_wholefile_off_test.go, только сборка `nowholefile`: при любом сроке
   ожидания ранняя задача не ставится, ожидания и записей `FETCH_WHOLE_EARLY`
   нет, после ответа — `result=drop reason=disabled-by-build-tag`.
-- [ ] 2.24 `TestHydrateIssuedSignalsBeforePlaceholderCall` — в
+      Результат: TestFetchWholeFileEarlyDisabledByBuildTag (сборка
+      nowholefile, два срока ожидания) — зелёный (OFF).
+- [x] 2.24 `TestHydrateIssuedSignalsBeforePlaceholderCall` — в
   hydrate_explicit_test.go: `newExplicitStore` с хуком `hydratePlaceholder`,
   пишущим порядок событий: уведомление (`tryIssue`) вызвано один раз и до
   вызова хука поддиапазона с нулевым смещением; поддиапазоны с иным смещением
   уведомление не вызывают; файл уже гидратирован либо размер не измерен —
   уведомления и вызова нет, `HYDRATE_SUMMARY` с `jobs=0`.
-- [ ] 2.25 `TestHydrateIssuedWithdrawnSkipsPlatformCall` — gate отозван до
+      Результат: TestHydrateIssuedSignalsBeforePlaceholderCall — зелёный.
+- [x] 2.25 `TestHydrateIssuedWithdrawnSkipsPlatformCall` — gate отозван до
   вызова: `CfHydratePlaceholder` (хук) не вызван, `HYDRATE_SUMMARY` не
   записана, `HydrateIssued` вернул `errWholeFileWithdrawn`; `Hydrate` с
   `nil`-gate — без изменений (сводка есть).
-- [ ] 2.26 `TestHydrateIssuedSiblingRangesWaitForFirst` — хук задерживает
+      Результат: TestHydrateIssuedWithdrawnSkipsPlatformCall — зелёный.
+- [x] 2.26 `TestHydrateIssuedSiblingRangesWaitForFirst` — хук задерживает
   первый поддиапазон: до его входа ни один другой в вызов не входит, после —
   входят все; отказ первого до входа — остальные вызова не делают,
   `HydrateIssued` вернул ошибку первого.
-- [ ] 2.27 Комментарии в pkg/cfprovider/fetch_wholefile_test.go (ожидания не
+      Результат: TestHydrateIssuedSiblingRangesWaitForFirst — зелёный.
+- [x] 2.27 Комментарии в pkg/cfprovider/fetch_wholefile_test.go (ожидания не
   меняются): у `newFetchTestProvider`-зависимых тестов порядка линии
   (`TestFetchWholeFileSchedulesExplicitHydration`, `TestFetchWholeFileSingleFlight`,
   `TestFetchWholeFileNotScheduledOutsideScope`, `TestFetchWholeFileQueueFullDrops`,
   `TestFetchWholeFileSettleReaderLanded`, `TestFetchWholeFileSettleNoLanding`,
   `TestFetchWholeFileNoSyncIOOnAnswerPath`) — по одной строке «срок ожидания 0:
   проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read)».
+      Результат: по одной строке-комментарию у семи тестов порядка линии;
+      проверка 3.4 (diff только комментарии) — пусто.
 
 Проверка: DET, TEST, OFF, RACE.
 
@@ -521,22 +594,39 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
 
 ## Group 3. Верификация и документация
 
-- [ ] 3.1 FMT — пусто (по LF-копиям всех изменённых и новых `.go`-файлов).
-- [ ] 3.2 BUILD — успех.
-- [ ] 3.3 VET — без замечаний.
-- [ ] 3.4 TEST — зелёные; правки существующих тестовых файлов ограничены:
+- [x] 3.1 FMT — пусто (по LF-копиям всех изменённых и новых `.go`-файлов).
+      Результат (20.12 13:59): gofmt по LF-копиям 9 изменённых и новых
+      .go-файлов — пусто.
+- [x] 3.2 BUILD — успех.
+      Результат (20.12 13:59): BUILD ok (сборка с -o вне worktree).
+- [x] 3.3 VET — без замечаний.
+      Результат (20.12 13:59): VET ok.
+- [x] 3.4 TEST — зелёные; правки существующих тестовых файлов ограничены:
   `fetch_test.go` — одна строка харнесса (задача 1.7) и комментарий;
   `fetch_wholefile_test.go` — только комментарии (задача 2.27):
   `git diff -U0 -- pkg/cfprovider/fetch_wholefile_test.go | grep '^[+-]' | grep -v '^[+-][+-]' | grep -v '^[+-][[:space:]]*//'`
   — пусто; `fetch_wholefile_off_test.go` и `hydrate_explicit_test.go` — только
   добавленные тесты; новый тестовый файл один (`fetch_wholefile_early_test.go`).
-- [ ] 3.5 DET — зелёные (включая `AVScan*`, `Broken*`, `Hydrat*`, `Widen*`,
+      Результат (20.12 14:00): TEST ok (cfapi 0,4 с; cfprovider 34,1 с); grep
+      по fetch_wholefile_test.go (не-комментарии в diff) — пусто;
+      fetch_test.go — одна строка харнесса и комментарий; новый тестовый файл
+      один — fetch_wholefile_early_test.go (27 тестов).
+- [x] 3.5 DET — зелёные (включая `AVScan*`, `Broken*`, `Hydrat*`, `Widen*`,
   `CancelHeld*`, `ConsumerGone*` — детектор, fail-fast, widening и удержание
   итерации 3 не задеты).
-- [ ] 3.6 EVT — зелёные.
-- [ ] 3.7 OFF — зелёные (сборка `nowholefile`: задач и раннего порядка нет).
-- [ ] 3.8 RACE — зелёные, 0 DATA_RACE.
-- [ ] 3.9 Точки встраивания (grep):
+      Результат (20.12 14:00): DET ok (cfapi 0,4 с; cfprovider 7,5 с).
+- [x] 3.6 EVT — зелёные.
+      Результат (20.12 14:00): EVT ok. Известный пре-существующий флейк
+      TestEventsRunDegradedRunsFullWalk (events_stream_test.go не трогался;
+      воспроизводится на чистой линии) — вне change.
+- [x] 3.7 OFF — зелёные (сборка `nowholefile`: задач и раннего порядка нет).
+      Результат (20.12 14:00): OFF ok.
+- [x] 3.8 RACE — зелёные, 0 DATA_RACE.
+      Результат (20.12 14:01): RACE ×3 ok, 0 DATA_RACE (gcc TDM-GCC); -run
+      'WholeFileEarly|HydrateIssued' -count=5 ok. Без -skip падает только
+      пре-существующая гонка фикстуры TestFetchProbeSkippedWhileFileHydrating
+      (ingest_test.go:558, файлы не трогались).
+- [x] 3.9 Точки встраивания (grep):
   `grep -n "startWholeFileEarlyHydration\|finishWholeFileEarly\|gate.await()\|gate.release()" pkg/cfprovider/fetch.go`
   — вызовы: `startWholeFileEarlyHydration` 1 (в `serveFetchJob`, до
   `fetchOrRead`), `gate.release()` 1 (сразу после `fetchOrRead`), `gate.await()`
@@ -551,7 +641,12 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
   хука первого поддиапазона, вызов перед `CfHydratePlaceholder`);
   `grep -n "resolvedCh()" pkg/cfprovider/hydration.go` — 1 (ожидание остальных
   поддиапазонов).
-- [ ] 3.10 Запреты и границы записей:
+      Результат (20.12 14:07): grep — startWholeFileEarlyHydration 1 (:722),
+      gate.release() 1 (:726), gate.await() 3 (:1186, :1410, :1557),
+      finishWholeFileEarly 1 (:913); вызовов гидратации и опроса состояния в
+      diff fetch.go — 0; tryIssue в hydration.go — интерфейс, выбор хука,
+      вызов; resolvedCh() — объявление (:411) и одно ожидание (:583).
+- [x] 3.10 Запреты и границы записей:
   `grep -rn "wholeFileLane\|FETCH_WHOLE_LANE\|fetch_lane" pkg/` — пусто
   (накопителя нет); `grep -rn "SPIKE\|AGIO_SPIKE" pkg/cfprovider/ cmd/` —
   пусто; `git diff -- pkg/cfprovider | grep '^+' | grep -c "Getenv"` — 0;
@@ -561,7 +656,14 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
   `git diff --stat -- pkg/cfprovider/avstall.go pkg/cfprovider/avstall_land_test.go pkg/cfprovider/fetch_lanes.go pkg/cfprovider/fetch_aggregator.go pkg/cfprovider/fetch_run.go pkg/cfprovider/events_apply.go`
   — пусто; golden-тесты текстов `FETCH_WHOLE_FILE`, `FETCH_WHOLE_RESUME`,
   `HYDRATE_SUMMARY`, `FETCH_AV_STALL` зелёные без правок.
-- [ ] 3.11 **Документация**: `docs/en/deployment/agio-drive-antivirus-exclusion.md`
+      Результат (20.12 14:07): wholeFileLane/FETCH_WHOLE_LANE — 0; SPIKE — 0;
+      Getenv в diff — 0; новых cli.*Flag нет; FETCH_WHOLE_EARLY в .go: сборка
+      текста только в fetchWholeFileEarlyText, прочие упоминания —
+      комментарии и тесты; diff
+      avstall/fetch_lanes/fetch_aggregator/fetch_run/events_apply — пусто.
+      Замечание ревью: шаблон fetch_lane задаёт два упоминания имени
+      fetch_lanes_test.go в комментариях — накопителя нет.
+- [x] 3.11 **Документация**: `docs/en/deployment/agio-drive-antivirus-exclusion.md`
   (файл один, `docs/zh_cn`-версии нет) — по таблице design.md «Документация
   (черновик правки)»: (а) :14-15 — итог «Fix»: запрос гидратации выдаётся до
   первой порции ответа, одно чтение backend; (б) :46-55 — «Mechanism»: ранняя
@@ -576,11 +678,21 @@ standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
   утверждения о платформе — только по измерениям X-A/D, W5k, E1b. Проверка:
   `grep -c "FETCH_WHOLE_EARLY\|before the first portion" docs/en/deployment/agio-drive-antivirus-exclusion.md`
   — не меньше 2; `git diff <база> --stat -- docs/` — только этот файл.
-- [ ] 3.12 `git diff --stat -- cmd pkg/chunk pkg/fs pkg/vfs pkg/meta pkg/cfapi`
+      Результат (20.12 13:32): документация дополнена по таблице design.md;
+      правки по ревью — веер поддиапазонов вместо одного вызова, уровень Info
+      для event=timeout, снят продублированный префикс. grep
+      FETCH_WHOLE_EARLY|before the first portion — не меньше 2; diff docs/ —
+      только этот файл.
+- [x] 3.12 `git diff --stat -- cmd pkg/chunk pkg/fs pkg/vfs pkg/meta pkg/cfapi`
   — пусто; `go.mod` без `replace` и новых `require`.
-- [ ] 3.13 `openspec validate fix-cfapi-whole-file-single-read --strict` — без
+      Результат (20.12 14:07): diff cmd pkg/chunk pkg/fs pkg/vfs pkg/meta
+      pkg/cfapi — пусто; go.mod, go.sum без изменений.
+- [x] 3.13 `openspec validate fix-cfapi-whole-file-single-read --strict` — без
   ошибок; INFO о порядке архивации невлитых дельт (write-cold-placeholder →
   resume → … → этот change) допустим.
+      Результат (20.12 14:07): openspec validate --strict — 0 ошибок; 4
+      WARNING «Requirement text is very long (>500 characters)» — норма репо;
+      INFO о порядке архивации невлитых дельт.
 
 ## Group 4. Стенд-гейты приёмки (Windows 26300, Defender исключён)
 
