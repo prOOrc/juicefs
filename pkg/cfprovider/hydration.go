@@ -36,6 +36,7 @@ package cfprovider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -399,6 +400,22 @@ func hydrationSummaryText(path string, size int64, ranges int, dur time.Duration
 	return b.String()
 }
 
+// hydrateGate — рукопожатие раннего порядка на уровне веера гидратации
+// (change fix-cfapi-whole-file-single-read); реализация — wholeFileHandshake
+// провайдера, nil — обычная гидратация (без ожиданий, как в линии).
+type hydrateGate interface {
+	// tryIssue — вход в вызов платформы; ошибка — вызов не делать.
+	tryIssue() error
+	// resolvedCh — закрывается, когда первый поддиапазон вошёл в вызов либо
+	// задача отозвана.
+	resolvedCh() <-chan struct{}
+	// issued — вход в вызов состоялся.
+	issued() bool
+}
+
+// errWholeFileWithdrawn — ранняя задача отозвана до вызова платформы.
+var errWholeFileWithdrawn = errors.New("whole-file hydration withdrawn before call")
+
 // Hydrate — явная гидратация плейсхолдера (change add-explicit-self-hydration,
 // дизайн C1/C3/C6; замена прежней гидрации чтением — os.ReadFile давал
 // FETCH_DATA по 4096 байт со скоростью ~12 КиБ/с): S_p — логический размер
@@ -417,8 +434,21 @@ func hydrationSummaryText(path string, size int64, ranges int, dur time.Duration
 // revalidate — данные уже валидны, fetch'ей нет). Ровно одна
 // HYDRATE_SUMMARY-запись на поток (T7). Общее тело потока (сессия, веер,
 // сводка) — hydrateExplicit (change fix-cfapi-whole-file-resume, итерация 3,
-// design.md D27).
-func (s *osStore) Hydrate(path string) error {
+// design.md D27); без рукопожатия (change
+// fix-cfapi-whole-file-single-read) — обычные вызовы Hydrate и HydrateRanges
+// передают nil.
+func (s *osStore) Hydrate(path string) error { return s.hydrate(path, nil) }
+
+// HydrateIssued — Hydrate с рукопожатием gate: поддиапазон с началом
+// диапазона входит в CfHydratePlaceholder первым, остальные ждут его входа.
+// Тело потока то же; вызова платформы нет, когда покрывать нечего (пустой
+// диапазон, уже гидратирован, отказ замеров) либо gate отозван.
+func (s *osStore) HydrateIssued(path string, gate hydrateGate) error { return s.hydrate(path, gate) }
+
+// hydrate — общее тело Hydrate и HydrateIssued (change
+// fix-cfapi-whole-file-single-read): все ветки передают gate (nil — без
+// рукопожатия) в hydrateExplicit.
+func (s *osStore) hydrate(path string, gate hydrateGate) error {
 	fanout := s.fanout
 	if fanout < 1 {
 		fanout = hydrationFanoutOf(DefaultFetchWorkers)
@@ -426,17 +456,17 @@ func (s *osStore) Hydrate(path string) error {
 	size, serr := s.sizeOf(path)
 	switch {
 	case serr != nil:
-		return s.hydrateExplicit(path, 0, fmt.Errorf("placeholder size %s: %w", path, serr), 0, nil, [2]int64{})
+		return s.hydrateExplicit(path, 0, fmt.Errorf("placeholder size %s: %w", path, serr), 0, nil, [2]int64{}, gate)
 	case size <= 0:
 		// Пустой диапазон [0, 0): гидратировать нечего (покрытие тривиально).
-		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{})
+		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{}, gate)
 	}
 	onDisk, fileKey, ferr := s.onDiskOf(path)
 	if ferr == nil && onDisk >= size {
 		// Полностью гидратирован — FETCH_DATA-джобов не будет (спека
 		// «Уже полностью гидратированный плейсхолдер»).
 		logger.Debugf("hydrate %s: already hydrated (on-disk %d >= %d)", path, onDisk, size)
-		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{})
+		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{}, gate)
 	}
 	if ferr != nil {
 		// STANDARD-запрос недоступен (не плейсхолдер/отказ): гидратация
@@ -444,7 +474,7 @@ func (s *osStore) Hydrate(path string) error {
 		logger.Debugf("hydrate %s: placeholder info unavailable: %v; hydrating without session", path, ferr)
 		fileKey = 0
 	}
-	return s.hydrateExplicit(path, size, nil, fileKey, splitRanges(size, fanout, hydrationBlock), [2]int64{0, size})
+	return s.hydrateExplicit(path, size, nil, fileKey, splitRanges(size, fanout, hydrationBlock), [2]int64{0, size}, gate)
 }
 
 // HydrateRanges — явная гидратация заданных поддиапазонов плейсхолдера
@@ -470,7 +500,7 @@ func (s *osStore) HydrateRanges(path string, rngs [][2]int64) error {
 			fileKey = fk
 		}
 	}
-	return s.hydrateExplicit(path, size, serr, fileKey, rngs, [2]int64{rngs[0][0], rngs[len(rngs)-1][1]})
+	return s.hydrateExplicit(path, size, serr, fileKey, rngs, [2]int64{rngs[0][0], rngs[len(rngs)-1][1]}, nil)
 }
 
 // hydrateExplicit — общий поток явной гидратации (design.md итерации 3,
@@ -478,8 +508,9 @@ func (s *osStore) HydrateRanges(path string, rngs [][2]int64) error {
 // hydrateRanges по rngs, снятие сессии, ровно одна HYDRATE_SUMMARY (T7).
 // sizeErr — отказ предшествующих запросов потока (замер размера у Hydrate и
 // HydrateRanges); пустой rngs — веера нет (покрытие тривиально либо веер
-// уже выполнен вызывающим решением «уже гидратирован»).
-func (s *osStore) hydrateExplicit(path string, size int64, sizeErr error, fileKey int64, rngs [][2]int64, sessRange [2]int64) error {
+// уже выполнен вызывающим решением «уже гидратирован»). gate != nil —
+// только у HydrateIssued (change fix-cfapi-whole-file-single-read).
+func (s *osStore) hydrateExplicit(path string, size int64, sizeErr error, fileKey int64, rngs [][2]int64, sessRange [2]int64, gate hydrateGate) error {
 	start := time.Now()
 	var sess *hydrationSession
 	ranges := 0
@@ -494,10 +525,18 @@ func (s *osStore) hydrateExplicit(path string, size int64, sizeErr error, fileKe
 		if fileKey != 0 && s.sessions != nil {
 			sess = s.sessions.add(fileKey, sessRange[0], sessRange[1], hydrationBlock)
 		}
-		herr = s.hydrateRanges(path, rngs)
+		herr = s.hydrateRanges(path, rngs, gate)
 	}
 	if sess != nil {
 		s.sessions.remove(fileKey, sess)
+	}
+	if errors.Is(herr, errWholeFileWithdrawn) {
+		// Ранняя задача отозвана до вызова платформы (change
+		// fix-cfapi-whole-file-single-read): потока гидратации не было —
+		// сводка HYDRATE_SUMMARY не пишется, исполнитель завершает задачу
+		// записью FETCH_WHOLE_EARLY event=withdrawn.
+		logger.Debugf("hydrate %s: whole-file request withdrawn before call", path)
+		return herr
 	}
 	// HYDRATE_SUMMARY (T7): ровно одна запись на поток явной гидратации;
 	// ошибка — Warn с result=err.
@@ -522,19 +561,41 @@ func (s *osStore) hydrateExplicit(path string, size int64, sizeErr error, fileKe
 // errgroup с коротким замыканием — первая ошибка отменяет соседей (горутины,
 // не начавшие вызов платформы, пропускают его), Wait возвращает первую
 // ошибку; вызывающий (hydrateExplicit — потоки Hydrate и HydrateRanges)
-// возвращает её БЕЗ чтения через sync root.
-func (s *osStore) hydrateRanges(path string, rngs [][2]int64) error {
+// возвращает её БЕЗ чтения через sync root. gate != nil — ранний порядок
+// (change fix-cfapi-whole-file-single-read): поддиапазон с началом диапазона
+// входит в вызов первым — hook gate.tryIssue последней инструкцией перед
+// вызовом платформы; остальные поддиапазоны ждут закрытия канала рукопожатия
+// (вход первого либо отзыв) и при отзыве вызова не делают.
+func (s *osStore) hydrateRanges(path string, rngs [][2]int64, gate hydrateGate) error {
 	if len(rngs) == 0 {
 		return nil
 	}
 	eg, ectx := errgroup.WithContext(context.Background())
-	for _, r := range rngs {
+	for i, r := range rngs {
 		off, ln := r[0], r[1]-r[0]
+		first, sibling := gate != nil && i == 0, gate != nil && i > 0
 		eg.Go(func() error {
+			if sibling {
+				// Ранний порядок: поддиапазон с началом диапазона входит в
+				// вызов первым; отозван либо отказал до вызова — остальные
+				// вызова не делают.
+				select {
+				case <-gate.resolvedCh():
+					if !gate.issued() {
+						return nil
+					}
+				case <-ectx.Done():
+					return nil
+				}
+			}
 			if ectx.Err() != nil {
 				return nil // короткое замыкание: ошибка соседа уже в группе
 			}
-			if err := s.rangeHydrator()(path, off, ln); err != nil {
+			var hook func() error
+			if first {
+				hook = gate.tryIssue
+			}
+			if err := s.rangeHydrator(hook)(path, off, ln); err != nil {
 				return fmt.Errorf("hydrate %s [%d,%d): %w", path, off, off+ln, err)
 			}
 			logger.Debugf("hydrate %s: range [%d,%d) hydrated", path, off, off+ln)
@@ -593,14 +654,37 @@ func (s *osStore) onDiskOf(path string) (onDisk, fileID int64, err error) {
 // произвольного CreateFile; ProtectedHandle закрывается только CfCloseHandle
 // — change fix-cfapi-av-scan-stall), вызов из горутин apply'ера, не из
 // FETCH-колбэк-потоков (дизайн C1, гейт T2). Хук — точка подмены в юнитах.
-func (s *osStore) rangeHydrator() func(path string, off, length int64) error {
+// hook != nil — вызывается последней инструкцией перед вызовом платформы
+// (для точки подмены — перед вызовом хука теста); ошибка hook — вызова нет
+// (change fix-cfapi-whole-file-single-read).
+func (s *osStore) rangeHydrator(hook func() error) func(path string, off, length int64) error {
 	if s.hydratePlaceholder != nil {
-		return s.hydratePlaceholder
+		return func(path string, off, length int64) error {
+			if hook != nil {
+				if err := hook(); err != nil {
+					return err
+				}
+			}
+			return s.hydratePlaceholder(path, off, length)
+		}
+	}
+	if hook != nil {
+		return func(path string, off, length int64) error {
+			return defaultHydrateRangeIssued(path, off, length, hook)
+		}
 	}
 	return defaultHydrateRange
 }
 
 func defaultHydrateRange(path string, off, length int64) error {
+	return defaultHydrateRangeIssued(path, off, length, nil)
+}
+
+// defaultHydrateRangeIssued — поддиапазон без точки подмены: hook != nil —
+// уведомление о выдаче запроса гидратации последней инструкцией перед
+// CfHydratePlaceholder (change fix-cfapi-whole-file-single-read); ошибка
+// hook (задача отозвана) — вызов платформы не делается.
+func defaultHydrateRangeIssued(path string, off, length int64, hook func() error) error {
 	var h syscall.Handle
 	if err := cfapi.CfOpenFileWithOplock(path, cfapi.OpenFileFlagNone, &h); err != nil {
 		return fmt.Errorf("CfOpenFileWithOplock(%s): %w", path, err)
@@ -608,6 +692,11 @@ func defaultHydrateRange(path string, off, length int64) error {
 	defer func() {
 		cfapi.CfCloseHandle(h)
 	}()
+	if hook != nil {
+		if err := hook(); err != nil { // последняя инструкция перед вызовом платформы
+			return err
+		}
+	}
 	if err := cfapi.CfHydratePlaceholder(h, off, length, cfapi.HydrateFlagNone, 0); err != nil {
 		return fmt.Errorf("CfHydratePlaceholder(%s, %d, %d): %w", path, off, length, err)
 	}

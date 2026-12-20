@@ -538,6 +538,18 @@ func (p *Provider) noteFetchOutcome(job *cfapi.FetchDataJob, run *fetchRun, term
 // неблокирующе, вне пути ответа (fetch_wholefile.go). Ответ джобы не
 // меняется; замеры посадки данных и Hydrate выполняет только исполнитель
 // вне пула FETCH.
+//
+// Ранняя задача и рукопожатие (change fix-cfapi-whole-file-single-read):
+// ДО чтения backend (после блока widening) джоба-требование ставит раннюю
+// задачу файла (startWholeFileEarlyHydration) — исполнитель вне пула FETCH
+// выдаёт запрос гидратации; перед первым TransferData с данными путь ответа
+// ждёт уведомления «запрос выдан» не дольше wholeFileIssueWait (gate.await —
+// в fetchOrRead/readFetch/readFetchPortioned, до stopClockIfActive). Запрос
+// выдан — платформа сажает данные самого ответа (одно чтение backend),
+// повторная постановка после ответа не выполняется (finishWholeFileEarly);
+// не выдан (timeout/stopped/done/declined/отмена) — ранняя задача отзывается
+// (gate.release), а после успешного ответа ставится задача порядка линии —
+// полный откат.
 func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, run *fetchRun, h fetchHooks) error {
 	// Датчик активной гидрации (change add-progress-markers): инкремент на
 	// срок ответа фильтру; декремент — в finish, вместе с Complete (до
@@ -702,9 +714,16 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 			run.arm(run.limitOf())
 		}
 	}
+	// Ранняя задача требования «весь файл» (change
+	// fix-cfapi-whole-file-single-read): запрос гидратации должен быть выдан
+	// до первого TransferData с данными — платформа сажает данные самого
+	// ответа, файл читается из backend один раз. Постановка неблокирующая, без
+	// I/O; выдаёт запрос исполнитель вне пула FETCH.
+	gate := p.startWholeFileEarlyHydration(job, sess, jctx, broken)
 	// Обслуживание джобы: окно агрегации (change add-fetch-aggregator,
 	// guard «session == nil && len < B» в fetchOrRead) или прежний монолит.
-	status, buf, length, delivered, release := p.fetchOrRead(jctx, job, diag, sess, h.yield, run)
+	status, buf, length, delivered, release := p.fetchOrRead(jctx, job, diag, sess, h.yield, run, gate)
+	gate.release() // выход до первого TransferData с данными — отзыв ранней задачи
 	// Часы остановлены АТОМАРНО с проверкой abandon по возврате обслуживания
 	// (design.md D3/D4, ревью MAJOR 2/MINOR 4): false — часы сработали в фазе
 	// чтения, воркер уже получил errFetchAbandoned и освободил слот —
@@ -888,7 +907,12 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	if status == cfapi.StatusSuccess && !term.hrFail && !broken && sess == nil && !job.Cancel.Load() &&
 		job.FileID != 0 {
 		if wholeFileRequirement(job) {
-			p.scheduleWholeFileHydration(job)
+			// Ранняя задача владеет файлом (запрос выдан и не отказал до конца
+			// ответа) — повторная постановка не нужна; иначе — порядок линии
+			// (change fix-cfapi-whole-file-single-read).
+			if !p.finishWholeFileEarly(job, gate) {
+				p.scheduleWholeFileHydration(job)
+			}
 		} else if wholeFileResumeJob(job) {
 			if m, live := p.wholeFileInterruptedLive(job.FileID, job.FileSize); live {
 				p.scheduleWholeFileResume(job, m)
@@ -1135,8 +1159,11 @@ func (p *Provider) openFetchFile(ctx context.Context, job *cfapi.FetchDataJob, d
 // сессии нет, отмены нет, ключ файла раскрыт, границы корректны и
 // len < B — иначе прежний монолит без изменений (I6). yld — хук уступки
 // полос (nil — вне полос/тесты; добирается до readFetchPortioned). run —
-// часы прогресса выполнения (progress/abandon, design.md D1/D2).
-func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool, run *fetchRun) (cfapi.NTStatus, []byte, int64, int64, func()) {
+// часы прогресса выполнения (progress/abandon, design.md D1/D2). gate —
+// ожидание выдачи запроса гидратации требования «весь файл» (change
+// fix-cfapi-whole-file-single-read): nil — ранней задачи нет, ожидания нет;
+// ожидание стоит до возврата ответа агрегатора.
+func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool, run *fetchRun, gate *wholeFileGate) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	// Мгновенный отказ по метке «битый» (change fix-cfapi-fetch-fail-fast,
 	// design.md D6): без Open, без чтения, без буфера и без агрегатора —
 	// общий путь ответа (I1/I7).
@@ -1150,10 +1177,27 @@ func (p *Provider) fetchOrRead(ctx context.Context, job *cfapi.FetchDataJob, dia
 			// diag.bytes — для терминальной FETCH_JOB (change
 			// add-fetch-diagnostics): байты джобы известны здесь.
 			diag.bytes = length
+			if gate != nil {
+				// Ожидание выдачи до возврата ответа агрегатора (change
+				// fix-cfapi-whole-file-single-read): после ожидания —
+				// перепроверка abandon и отмены, как в монолите (ответ
+				// агрегатора ещё не передан фильтру — отмена покрывает всё
+				// задание, данных доставлено 0).
+				gate.await()
+				if run.isAbandoned() {
+					return abandonAnswer(run, diag, 0, release)
+				}
+				if job.Cancel.Load() {
+					logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, 0, job.RequiredLength)
+					diag.cancel.Store(true)
+					logger.Debugf("%s", fetchCancelText(job))
+					return cfapi.StatusCloudFileRequestCanceled, nil, 0, 0, release
+				}
+			}
 			return status, buf, length, 0, release
 		}
 	}
-	return p.readFetch(ctx, job, diag, sess, yld, run)
+	return p.readFetch(ctx, job, diag, sess, yld, run, gate)
 }
 
 // fetchAggAnswer — ответ джобы из окна агрегации: буфер — из пула
@@ -1206,8 +1250,11 @@ func (p *Provider) fetchAggAnswer(ctx context.Context, job *cfapi.FetchDataJob) 
 // прогресса (change add-fetch-worker-release-antihang, design.md D1/D2):
 // Pread с n > 0 перезаряжает их (progress), abandon проверяется до Open,
 // после Open, перед каждым Pread и после него (порядок после Pread:
-// СНАЧАЛА abandon, ЗАТЕМ ветка ошибки чтения).
-func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool, run *fetchRun) (cfapi.NTStatus, []byte, int64, int64, func()) {
+// СНАЧАЛА abandon, ЗАТЕМ ветка ошибки чтения). gate — ожидание выдачи
+// запроса гидратации требования «весь файл» (change
+// fix-cfapi-whole-file-single-read): nil-safe, ожидание — до возврата
+// успеха монолита.
+func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag *fetchDiag, sess *hydrationSession, yld func() bool, run *fetchRun, gate *wholeFileGate) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	noRelease := func() {}
 	// Отмена до начала работы (задание могло быть отменено в очереди).
 	if job.Cancel.Load() {
@@ -1275,7 +1322,7 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	// буфер уже размера P (см. portionCap), каждая порция доставляется
 	// немедленно; отказ/отмена покрывает только остаток.
 	if portionCap < job.RequiredLength {
-		return p.readFetchPortioned(mctx, job, diag, f, path, buf, release, yld, run)
+		return p.readFetchPortioned(mctx, job, diag, f, path, buf, release, yld, run, gate)
 	}
 	done := int64(0)
 	readStart := time.Now()
@@ -1355,6 +1402,22 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 	// длительность чтения — медленный backend (H4) виден отдельно от
 	// ожидания очереди и ответа TRANSFER.
 	logger.Debugf("FETCH_DATA fileID=%d path=%s: read %d of %d bytes in %s", job.FileID, path, done, job.RequiredLength, time.Since(readStart).Truncate(time.Millisecond))
+	if gate != nil {
+		// Ожидание выдачи запроса гидратации до первого ответа с данными
+		// (change fix-cfapi-whole-file-single-read): чтение шло параллельно,
+		// воркер задержан один раз. После ожидания — перепроверка abandon и
+		// отмены, как в итерациях монолита.
+		gate.await()
+		if run.isAbandoned() {
+			return abandonAnswer(run, diag, 0, release)
+		}
+		if job.Cancel.Load() {
+			logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, done, job.RequiredLength)
+			diag.cancel.Store(true)
+			logger.Debugf("%s", fetchCancelText(job))
+			return cfapi.StatusCloudFileRequestCanceled, nil, 0, 0, release
+		}
+	}
 	return cfapi.StatusSuccess, buf, done, 0, release
 }
 
@@ -1379,7 +1442,10 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 // Pread с n > 0 и успешная передача порции перезаряжают их; abandon
 // проверяется перед каждым sub-Pread и после него, перед передачей порции
 // и после неё (порядок после Pread: СНАЧАЛА abandon, ЗАТЕМ ветка ошибки).
-func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func(), yld func() bool, run *fetchRun) (cfapi.NTStatus, []byte, int64, int64, func()) {
+// gate — ожидание выдачи запроса гидратации требования «весь файл» (change
+// fix-cfapi-whole-file-single-read): nil-safe, ожидание — перед передачей
+// ПЕРВОЙ порции.
+func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func(), yld func() bool, run *fetchRun, gate *wholeFileGate) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	readStart := time.Now()
 	delivered := int64(0)
 	// Удержание отмены (change fix-cfapi-whole-file-resume, итерация 3,
@@ -1481,6 +1547,30 @@ func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob
 			// add-fetch-diagnostics): по фрагменту fetchBlock.
 			if job.RequiredLength > fetchBlock {
 				p.logFetchJob(job, "piece", diag, nil, time.Now())
+			}
+		}
+		// Ожидание выдачи запроса гидратации до ПЕРВОЙ порции с данными
+		// (change fix-cfapi-whole-file-single-read): чтение первой порции
+		// шло параллельно выдаче; после ожидания — перепроверка abandon и
+		// отмены теми же ветками, что в начале итерации.
+		if gate != nil && delivered == 0 {
+			gate.await()
+			if run.isAbandoned() {
+				return abandonAnswer(run, diag, delivered, release)
+			}
+			if job.Cancel.Load() {
+				if p.holdWholeFileCancel(job) {
+					p.noteWholeFileCancelHeld(job.FileID)
+					if !held {
+						held = true
+						logger.Debugf("%s", fetchWholeResumeHoldText(job.FileID, job.FileSize, job.RequiredOffset, job.RequiredLength, delivered))
+					}
+				} else {
+					logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
+					diag.cancel.Store(true)
+					logger.Debugf("%s", fetchCancelText(job))
+					return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+				}
 			}
 		}
 		// Немедленная доставка порции (C4): фильтр получает данные регулярно

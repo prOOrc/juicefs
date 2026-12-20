@@ -148,6 +148,9 @@ func newFetchTestProvider(t *testing.T) (*Provider, *fakeFetchBackend, *fakeStor
 	p.idx = idx
 	p.store = store
 	p.fbackend = backend
+	// Порядок линии: тесты постановки после ответа проверяют откат (change
+	// fix-cfapi-whole-file-single-read).
+	p.wholeFileIssueWait = 0
 	return p, backend, store, idx, d
 }
 
