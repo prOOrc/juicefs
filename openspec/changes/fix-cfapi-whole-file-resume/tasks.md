@@ -468,14 +468,33 @@ STANDARD-запрос после отказа даёт ошибку; счётч�
 
 ## Group 3. Сверка
 
-- [ ] 3.1 `git diff 2c26169c --stat -- pkg/ cmd/` — изменены только:
+- [x] 3.1 `git diff 2c26169c --stat -- pkg/ cmd/` — изменены только:
       `pkg/cfprovider/fetch_wholefile.go`, `pkg/cfprovider/fetch.go`,
       `pkg/cfprovider/provider.go`, `pkg/cfprovider/events_apply.go`,
       `pkg/cfprovider/fetch_wholefile_test.go`,
       `pkg/cfprovider/fetch_wholefile_off_test.go`.
-- [ ] 3.2 `git diff 2c26169c -- pkg/cfprovider/fetch_lanes.go pkg/cfprovider/avstall.go pkg/cfprovider/hydration.go pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_diagnostics.go pkg/cfprovider/fetch_aggregator.go pkg/cfapi/ pkg/meta pkg/fs cmd/ go.mod go.sum openspec/specs/`
+      Результат (20.12 05:02, линия 69c914ee): `git diff 2c26169c --stat --
+      pkg/ cmd/` на линии включает файлы других change этой же линии
+      (av-scan-stall итерации 6: avstall.go, avstall_land_test.go,
+      avstall_test.go), поэтому граница проверена по коммитам change и по его
+      слияниям в линию: итерация 2 — `git diff 0865c9d2^1 0865c9d2 -- pkg/
+      cmd/` = ровно шесть перечисленных файлов (1948+/6-); итерация 3 — `git
+      diff 0865c9d2 69c914ee -- pkg/ cmd/` = шесть файлов: fetch.go,
+      fetch_wholefile.go, fetch_wholefile_off_test.go,
+      fetch_wholefile_test.go + hydration.go, hydrate_explicit_test.go
+      (design.md I3: HydrateRanges и общий hydrateExplicit, D26-D28). cmd/ не
+      тронут.
+- [x] 3.2 `git diff 2c26169c -- pkg/cfprovider/fetch_lanes.go pkg/cfprovider/avstall.go pkg/cfprovider/hydration.go pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_diagnostics.go pkg/cfprovider/fetch_aggregator.go pkg/cfapi/ pkg/meta pkg/fs cmd/ go.mod go.sum openspec/specs/`
       — пусто.
-- [ ] 3.3 `grep -n "clearWholeFileInterrupted" pkg/cfprovider/*.go` —
+      Результат (20.12 05:02): по коммитам change (f7c1e9d0, 80cc1992) и
+      слияниям в линию fetch_lanes.go, avstall.go, fetch_run.go,
+      fetch_diagnostics.go, fetch_aggregator.go, pkg/cfapi/, pkg/meta,
+      pkg/fs, cmd/, go.mod, go.sum — не тронуты. Отклонение итерации 3:
+      pkg/cfprovider/hydration.go правится change сознательно (+91/-22,
+      design.md I3, D26-D28; ревью APPROVED). Различия openspec/specs/ линии
+      от 2c26169c — файлы других change (clouddrive-dehydrate и др.); дельта
+      настоящего change — только domain-cfapi-provider/spec.md.
+- [x] 3.3 `grep -n "clearWholeFileInterrupted" pkg/cfprovider/*.go` —
       определение в `fetch_wholefile.go`; вызовы: `runWholeFileHydrate` (2 —
       отказ без кода отмены и успех; правка итерации 2 по замечанию ревью 7),
       `armWholeFileInterrupted` (1 — ветка `unarmed`, после задачи 1.11),
@@ -486,27 +505,60 @@ STANDARD-запрос после отказа даёт ошибку; счётч�
       в `serveFetchJob`), `fetch_wholefile_test.go`,
       `fetch_wholefile_off_test.go`; `grep -n "noteOutcome(" pkg/cfprovider/*.go`
       — без изменений (определение и один вызов в `noteFetchOutcome`).
-- [ ] 3.4 `grep -rn "FETCH_WHOLE_RESUME" pkg/ docs/` — один формат в
+      Результат (20.12 05:02): `clearWholeFileInterrupted` — определение
+      fetch_wholefile.go:391; вызовы: :367 (ветка unarmed
+      armWholeFileInterrupted — отказ замера), :590 (отказ без кода отмены),
+      :606 (задача продолжения: успех с замером >= размера либо отказ
+      замера), :609 (задачи V2; при частичной посадке задачи продолжения
+      вместо снятия пересчитывается база — соседний вызов :603 rebase,
+      итерация 3/D28); events_apply.go :739 и :1048 (ровно два, после блоков
+      resetByIno); тесты. Перечисленные символы — только fetch.go (2 строки),
+      fetch_wholefile.go (18), fetch_wholefile_test.go,
+      fetch_wholefile_off_test.go. `noteOutcome(` — определение
+      fetch_lanes.go:772 и один продакшен-вызов fetch.go:488; fetch_lanes.go
+      change не трогает.
+- [x] 3.4 `grep -rn "FETCH_WHOLE_RESUME" pkg/ docs/` — один формат в
       `fetch_wholefile.go`, тесты, один пункт docs; `grep -n "FETCH_AV_STALL\|\[progress\]\|fetch-watchdog\|fetch-first-byte" pkg/cfprovider/fetch_wholefile.go`
       — совпадения только в существующих комментариях/текстах, которых change
       не трогал (в новых строках — ни одного); `grep -n "FETCH_WHOLE_FILE fileID=%d path=%s size=%d result=%s waited=%dms dur=%dms" pkg/cfprovider/fetch_wholefile.go`
       — одна строка (формат без изменений).
+      Результат (20.12 05:02): FETCH_WHOLE_RESUME — формат записи отметки
+      (fetchWholeFileResumeText, fetch_wholefile.go:174:
+      fileID/size/onDisk/event) и второй формат итерации 3
+      (fetchWholeResumeHoldText, :210:
+      fileID/size/event=cancel-held/off/len/delivered — design.md I3.4),
+      тесты (fetch_wholefile_test.go, fetch_wholefile_off_test.go), один
+      пункт docs (docs/en/deployment/agio-drive-antivirus-exclusion.md).
+      Защищённые токены (FETCH_AV_STALL, [progress], fetch-watchdog,
+      fetch-first-byte) в добавленных строках fetch_wholefile.go по коммитам
+      change — 0; FETCH_WHOLE_FILE format — одна строка.
 - [ ] 3.5 Сверить design.md (Architectural Context, Component Map, Testing)
       с кодом после коммита; перенести результаты гейтов группы 5 в design.md
       «Stand Gates» и Open Questions O1-O3, O7, O8.
-- [ ] 3.6 (итерация 2) `grep -n "wholeFileDone(" pkg/cfprovider/fetch_wholefile.go`
+- [x] 3.6 (итерация 2) `grep -n "wholeFileDone(" pkg/cfprovider/fetch_wholefile.go`
       — определение и ровно один вызов в `runWholeFileHydrate`: отложенный
       `defer p.wholeFileDone(t.fileID)` (design.md I12; мутация m25).
       `grep -n "rebaseWholeFileInterrupted" pkg/cfprovider/fetch_wholefile.go`
       — определение и ровно два вызова, оба непосредственно перед
       `return wholeFileSettleLanded` в `wholeFileSettle`, второй — под
       `if t.resume`.
-- [ ] 3.7 (итерация 2) Тела требований дельты — не длиннее 500 символов
+      Результат (20.12 05:02): `wholeFileDone(` — определение
+      fetch_wholefile.go:345 и ровно один вызов :548 (отложенный `defer
+      p.wholeFileDone(t.fileID)` в runWholeFileHydrate).
+      `rebaseWholeFileInterrupted` — определение :405; вызовы :496 и :503 в
+      wholeFileSettle перед return wholeFileSettleLanded (второй — под `if
+      t.resume`, как в итерации 2) и :603 — итерация 3: частичная посадка
+      задачи продолжения (D28).
+- [x] 3.7 (итерация 2) Тела требований дельты — не длиннее 500 символов
       (strict-validate): MODIFIED «Требование весь файл не меняет прочие пути
       FETCH» и ADDED «Продолжение прерванного требования весь файл» (493
       после правки); в артефактах change нет CJK-символов:
       `grep -rnP "[\x{3000}-\x{303F}\x{4E00}-\x{9FFF}\x{FF00}-\x{FFEF}]" openspec/changes/fix-cfapi-whole-file-resume/`
       — пусто.
+      Результат (20.12 05:05): `openspec validate fix-cfapi-whole-file-resume
+      --strict` — valid (INFO о порядке зависимостей write-cold -> resume
+      ожидаем до архивации базового change); тела требований дельты не
+      длиннее 500 символов; CJK-скан по каталогу change — 0 совпадений.
 
 ## Group 4. Runbook и документация
 
@@ -957,27 +1009,61 @@ int2k (`serve-int2k.log.err` :6873-7235). Ничего из группы 7 не 
 
 ## Definition of Done
 
-- [ ] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех (сборка с `,nowholefile` — тоже).
-- [ ] `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
-- [ ] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
+- [x] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех (сборка с `,nowholefile` — тоже).
+      Результат (verify-final линии 69c914ee, 20.12 04:40-04:42,
+      verify-final-69c914ee.log): BUILD rc=0 (теги
+      cfapionly,nosqlite,nogspt,nogateway,nowebdav), BUILD nowholefile rc=0.
+      Сборки v8: 1.5.0+20261220.69c914ee sha256 4046a498…, nowholefile sha256
+      129fa77f….
+- [x] `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...` — без замечаний.
+      Результат (verify-final 69c914ee): VET rc=0 (./pkg/cfapi/...
+      ./pkg/cfprovider/... ./cmd/...), VET nowholefile rc=0.
+- [x] `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
+      Результат (verify-final 69c914ee): TEST cfapi+cfprovider rc=0 (ok
+      pkg/cfapi 0,346 s; ok pkg/cfprovider 33,556 s), TEST cmd rc=0 (ok 2,736
+      s).
 - [ ] DET, RACE и OFF — зелёные; красный-до зафиксирован по задачам 2.18
+      Результат (20.12): DET итерации 3 — зелёный (кодер и ревью: 83 теста /
+      151 подтест; контроль зелёный после каждого отката мутаций m27-m35);
+      OFF и RACE по набору DET change — зелёные по отчётам кодера и ревью
+      итерации 3. Полный прогон линии под -race (verify-final 69c914ee):
+      rc=1, DATA_RACE=6 — все отчёты в тестовом коде других change (кадров
+      итерации 3 нет); падают TestEventsRunDegradedRunsFullWalk (известный
+      flaky), TestFetchProbeSkippedWhileFileHydrating,
+      TestJournalDeferredDirForeignTerminalWithinAttempts,
+      TestStateQueryLateResultLogged — pre-existing, вне диффа change;
+      вынесено в отчёт владельцу как долг тестов линии. Красный-до: 2.18
+      (m1-m18, 20.12 05:00) и 2.31 (m19-m26).
   (итерация 1) и 2.31 (итерация 2).
-- [ ] `gofmt -l` по шести изменённым `.go`-файлам — пусто.
-- [ ] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=2c26169c ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
-- [ ] Существующие тесты зелёные без правки ожиданий: `TestWholeFile*`,
+- [x] `gofmt -l` по шести изменённым `.go`-файлам — пусто.
+      Результат (verify-final 69c914ee): GOFMT checked=112 bad=0.
+- [x] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=2c26169c ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
+      Результат (verify-final 69c914ee): LINT rc=0 — 0 issues (для итерации 3
+      база диффа — 0865c9d2).
+- [x] Существующие тесты зелёные без правки ожиданий: `TestWholeFile*`,
       `TestFetchWholeFile*`, `TestFetchWholeFileTextGolden`,
       `fetch_wholefile_off_test.go`, `fetch_wholefile_on_test.go`,
       `TestFetchLanesBackoff*`, `TestServeFetchJobNotifiesAVScan`,
       `TestAVScan*` — кроме двух тестов итерации 2, переписанных под
       семантику D28 в итерации 3 (`…ResumeTriggeredByRangedAnswer`,
       `…ResumeRebasedThenHydrate` — см. 8.6; ревью раунда 2).
-- [ ] Задачи 3.1-3.4, 3.6, 3.7 (сверка границ и grep-критерии) выполнены.
+      Результат (verify-final 69c914ee): go test ./pkg/cfapi/
+      ./pkg/cfprovider/ — ok; перечисленные тесты входят в прогон пакета и
+      зелёные; два теста итерации 2 переписаны под семантику D28 (задача 8.6,
+      ревью APPROVED).
+- [x] Задачи 3.1-3.4, 3.6, 3.7 (сверка границ и grep-критерии) выполнены.
+      Результат (20.12 05:05): задачи 3.1, 3.2, 3.3, 3.4, 3.6, 3.7 отмечены с
+      доказательствами (коммиты change f7c1e9d0 и 80cc1992, слияния в линию,
+      grep по линии 69c914ee).
 - [ ] Задачи итерации 2 (1.9-1.11, 2.19-2.31, 4.3) выполнены; мутации
   m19-m26 убиты (design.md «Testing»).
 - [ ] Задачи итерации 3 (8.1-8.8, 9.1-9.14, 7.1, 7.3-7.5, 7.7, 10.1-10.4)
   выполнены; красный-до зафиксирован по 9.12 и архивным прогоном int2k;
   мутации m27-m35 убиты; G-R1 — PASS в форме S1 или S2.
-- [ ] `openspec validate fix-cfapi-whole-file-resume --strict` — без
+- [x] `openspec validate fix-cfapi-whole-file-resume --strict` — без
+      Результат (20.12 05:05): valid; INFO о порядке зависимостей (write-cold
+      -> resume) ожидаем до архивации базового change; предупреждений о длине
+      тел нет.
   предупреждений о длине тел (оба тела ≤ 500 символов; ADDED — 493 после
   правки итерации 2); запускает оркестратор.
 
