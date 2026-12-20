@@ -1282,6 +1282,27 @@ func resumeRangedJob(fileID uint64, size int64, path string) *cfapi.FetchDataJob
 	return job
 }
 
+// vanishAfterHydrateStore — обёртка resumeStore: после вызова Hydrate
+// STANDARD-запрос пути даёт отказ — файл исчез либо перестал быть
+// плейсхолдером между последним замером наблюдения и отказом/успехом
+// гидратации (сами замеры наблюдения успешны). Отказ замера после отказа
+// гидратации — отметки нет (спека «Отметка не ставится»); отказ замера после
+// успеха — отметка снята (design.md D28).
+type vanishAfterHydrateStore struct {
+	*resumeStore
+}
+
+func (s *vanishAfterHydrateStore) Hydrate(path string) error {
+	err := s.resumeStore.Hydrate(path)
+	s.fakeStore.mu.Lock()
+	if s.fakeStore.standardOfErr == nil {
+		s.fakeStore.standardOfErr = map[string]error{}
+	}
+	s.fakeStore.standardOfErr[path] = errFake("fake: query failed after hydrate")
+	s.fakeStore.mu.Unlock()
+	return err
+}
+
 // resumeTickUntilHydrate — тики наблюдения до факта Hydrate с избытком: в
 // тестах, где с задачей соседствует цикл наблюдения детектора AV-stall,
 // срабатывания фейковых часов делятся с ним (общий канал) и точный
@@ -1607,6 +1628,49 @@ func TestFetchWholeFileInterruptedNotArmed(t *testing.T) {
 		}
 		if n := hook.count("FETCH_WHOLE_RESUME"); n != 0 {
 			t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 0", n)
+		}
+	})
+
+	// (д) Замеры наблюдения успешны, замер ПОСЛЕ отказа гидратации не
+	// удался (файл исчез/перестал быть плейсхолдером): состояние файла
+	// неизвестно — отметки нет, никакого отката базы на последний замер
+	// наблюдения (design.md D2; мутация m8-гибрид).
+	t.Run("отказ замера после гидратации", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "unarm-vanish.bin")
+		wholeFileStoreSet(store, path, 0)
+		p.store = &vanishAfterHydrateStore{resumeStore: &resumeStore{fakeStore: store, onDisk: 262144, err: wholeFileResumeAbortErr()}}
+		hook := wholeFileLogCapture(t)
+
+		if !p.scheduleWholeFileHydration(wholeFileJob(130, size, path)) {
+			t.Fatal("задача V2 не поставлена")
+		}
+		task := wholeFileDrain(t, p)
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+		waitFor(t, func() bool { return p.store.(*vanishAfterHydrateStore).hydrateCount() == 1 })
+		wholeFileWaitDone(t, done)
+
+		// Замеров ровно наблюдение + один попытка замера после отказа.
+		if n := standardOfCallsSnapshot(store); n != wholeFileSettleTicks+1 {
+			t.Errorf("STANDARD-запросов = %d, ожидается %d (наблюдение + замер после отказа)", n, wholeFileSettleTicks+1)
+		}
+		p.wholeFileMu.Lock()
+		_, marked := p.wholeFileInterrupted[130]
+		p.wholeFileMu.Unlock()
+		if marked {
+			t.Error("отметка поставлена с откатом базы на последний замер наблюдения при отказавшем замере, ожидается отметки нет")
+		}
+		if _, ok := p.wholeFileInterruptedLive(130, size); ok {
+			t.Error("отметка жива при отказавшем замере после отказа гидратации")
+		}
+		if n := hook.count("event=unarmed reason=measure-failed"); n != 1 {
+			t.Errorf("записей event=unarmed reason=measure-failed = %d, ожидается 1", n)
+		}
+		if n := hook.count("event=armed"); n != 0 {
+			t.Errorf("записей event=armed = %d, ожидается 0", n)
 		}
 	})
 }
@@ -2492,6 +2556,88 @@ func TestFetchWholeFileResumeOutcomeRearmed(t *testing.T) {
 	}
 	if levels := wholeFileLogLevels(hook, "result=err"); len(levels) != 2 || levels[0] != logrus.WarnLevel || levels[1] != logrus.WarnLevel {
 		t.Errorf("уровни записей err = %v, ожидается [Warn Warn]", levels)
+	}
+}
+
+// TestFetchWholeFileV2SuccessClearsInterruptedMark — спека «Исход
+// продолжения» и требование «Отметку SHALL снимать успех задачи без
+// event=partial» для задач V2: живая отметка + успешная задача V2
+// (требование «весь файл», не продолжение) → отметка снята. Гидратация
+// всего файла сажает данные целиком — продолжение не нужно (design.md D4,
+// D28; мутация m11).
+func TestFetchWholeFileV2SuccessClearsInterruptedMark(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	path := filepath.Join(p.root, "v2ok.bin")
+	resumeArmMark(t, p, store, 131, size, path, 65536)
+	p.store = &resumeStore{fakeStore: store, onDisk: size}
+	hook := wholeFileLogCapture(t)
+
+	if !p.scheduleWholeFileHydration(wholeFileJob(131, size, path)) {
+		t.Fatal("задача V2 не поставлена")
+	}
+	task := wholeFileDrain(t, p)
+	if task.resume {
+		t.Fatal("требование поставлено как продолжение")
+	}
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	wholeFileTickPerMeasure(t, fc, store, standardOfCallsSnapshot(store), wholeFileSettleTicks)
+	waitFor(t, func() bool { return p.store.(*resumeStore).hydrateCount() == 1 })
+	wholeFileWaitDone(t, done)
+
+	if n := hook.count("result=ok"); n != 1 {
+		t.Fatalf("записей result=ok = %d, ожидается 1", n)
+	}
+	if _, live := p.wholeFileInterruptedLive(131, size); live {
+		t.Error("отметка пережила успех задачи V2 (гидратация всего файла), ожидается снята")
+	}
+	p.wholeFileMu.Lock()
+	left := len(p.wholeFileInterrupted)
+	p.wholeFileMu.Unlock()
+	if left != 0 {
+		t.Errorf("записей отметок после успеха задачи V2 = %d, ожидается 0", left)
+	}
+}
+
+// TestFetchWholeFileResumeSuccessMeasureFailedClearsMark — спека «Гидратация
+// только диапазонов продолжения» (сценарий «Частичная посадка», design.md
+// D28): задача продолжения завершилась успешно, но замер OnDiskDataSize
+// после успеха не удался — состояние файла неизвестно, отметка снята,
+// event=partial нет (мутация m11).
+func TestFetchWholeFileResumeSuccessMeasureFailedClearsMark(t *testing.T) {
+	requireWholeFileHydration(t)
+	p, _, store, _, _ := newFetchTestProvider(t)
+	fc := newFakeClock(time.Now())
+	p.clock = fc
+	const size = int64(1 << 20)
+	path := filepath.Join(p.root, "resumeok-vanish.bin")
+	wholeFileStoreSet(store, path, 0)
+	task := resumeTaskWithRanges(t, p, store, 132, size, path, 65536)
+	p.store = &vanishAfterHydrateStore{resumeStore: &resumeStore{fakeStore: store, onDisk: size}}
+	hook := wholeFileLogCapture(t)
+
+	done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+	wholeFileTickPerMeasure(t, fc, store, standardOfCallsSnapshot(store), wholeFileSettleTicks)
+	waitFor(t, func() bool { return p.store.(*vanishAfterHydrateStore).hydrateCount() == 1 })
+	wholeFileWaitDone(t, done)
+
+	if n := hook.count("result=ok"); n != 1 {
+		t.Fatalf("записей result=ok = %d, ожидается 1", n)
+	}
+	if n := hook.count("event=partial"); n != 0 {
+		t.Errorf("записей event=partial = %d, ожидается 0 (замер после успеха не удался)", n)
+	}
+	if _, live := p.wholeFileInterruptedLive(132, size); live {
+		t.Error("отметка пережила успех продолжения с отказавшим замером, ожидается снята")
+	}
+	p.wholeFileMu.Lock()
+	left := len(p.wholeFileInterrupted)
+	p.wholeFileMu.Unlock()
+	if left != 0 {
+		t.Errorf("записей отметок после успеха с отказавшим замером = %d, ожидается 0", left)
 	}
 }
 
@@ -3513,6 +3659,53 @@ func TestFetchWholeFileResumeRangeRecordedAtJobStart(t *testing.T) {
 		}
 		if len(m.ranges) != 0 {
 			t.Errorf("диапазоны отметки = %v, ожидается пусто (чужой размер, диапазон не записан)", m.ranges)
+		}
+	})
+
+	// Задания-не-продолжения диапазон не записывают (спека «Диапазон
+	// записывается на старте задания»: только неявное ranged-задание файла
+	// с отметкой; сосед мутации m18 «требование — не продолжение»).
+	t.Run("требование не записывается", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rrreq.bin"] = patternBytes(int(size))
+		if err := idx.Put(134, "/rrreq.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rrreq.bin")
+		resumeArmMark(t, p, store, 134, size, path, 65536)
+
+		handleFetchData(context.Background(), p, wholeFileJob(134, size, path))
+
+		p.wholeFileMu.Lock()
+		m := p.wholeFileInterrupted[134]
+		p.wholeFileMu.Unlock()
+		if len(m.ranges) != 0 {
+			t.Errorf("в отметку записан диапазон требования «весь файл»: %v, ожидается пусто", m.ranges)
+		}
+	})
+
+	t.Run("explicit не записывается", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rrexp.bin"] = patternBytes(int(size))
+		if err := idx.Put(134, "/rrexp.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rrexp.bin")
+		resumeArmMark(t, p, store, 134, size, path, 65536)
+		job := resumeRangedJob(134, size, path)
+		job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+
+		handleFetchData(context.Background(), p, job)
+
+		p.wholeFileMu.Lock()
+		m := p.wholeFileInterrupted[134]
+		p.wholeFileMu.Unlock()
+		if len(m.ranges) != 0 {
+			t.Errorf("в отметку записан диапазон explicit-джобы: %v, ожидается пусто", m.ranges)
 		}
 	})
 }
