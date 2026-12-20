@@ -1,35 +1,40 @@
 # Tasks: fix-cfapi-whole-file-single-read
 
 Обозначения: `[НОВЫЙ]` — файл, тип или функция, которых в репозитории нет.
-Строки кода — по линии @b77402ad (worktree `feature/fix-cfapi-followups`; база
-ветки change — 136190d6 = та же линия + propose-коммит). Change применяется
-поверх линии с follow-up F1 (`fix-cfapi-avstall-reject-after-hold`): перед
-реализацией ветка change перебазируется на линию с F1, и исполнитель сверяет
-якоря по именам функций — после F1 строки fetch.go ниже `noteFetchOutcome`
-смещаются на +13 (`serveFetchJob` :541, `openFetchFile` :1110,
-`fetchAggAnswer` :1163, `readFetch` :1210, `readFetchPortioned` :1382,
-`markPlaceholderBroken` :1686), fetch_wholefile.go ниже `runWholeFileHydrate`
-(:606) — на +59.
+Строки кода — по линии @1fc0a186 (worktree `feature/fix-cfapi-followups`); код
+change не начат — только артефакты. Перед применением исполнитель сверяет
+якоря по именам функций (`serveFetchJob` :541, `fetchOrRead` :1139,
+`readFetch` :1210, `readFetchPortioned` :1382, `scheduleWholeFileHydration`
+:281, `enqueueWholeFileTask` :318, `wholeFileDone` :359,
+`runWholeFileHydrate` :610, `Hydrate` hydration.go:421, `hydrateExplicit`
+:482, `hydrateRanges` :526, `rangeHydrator` :596, `defaultHydrateRange`
+:603, `New` provider.go:435, `Stop` :883). Спайк-патч режима `schedule` в
+линию не вливается: его единственный вызов (`scheduleWholeFileHydration` до
+`fetchOrRead`) заменяется механизмом задач 1.1–1.6.
 
 Невлитые дельты, которых эта дельта не касается: `add-fetch-aggregator`,
 `add-fetch-priority-lanes`, `add-explicit-hydration-high`,
 `add-fetch-worker-release-antihang`, `fix-cfapi-fetch-fail-fast`,
 `fix-cfapi-av-scan-stall`, `fix-cfapi-dehydrate-lazy-open`,
-`fix-cfapi-cancel-key-aliasing`, `fix-cfapi-write-cold-placeholder` (V2),
-`fix-cfapi-whole-file-resume`, `fix-cfapi-backoff-after-interrupted-hydration`,
-`fix-cfapi-avstall-reject-after-hold` (F1): дельта этого change содержит только
-ADDED-требования и на чужие заголовки не посягает. Новый `.go`-файл начинается
-лицензионным заголовком Apache 2.0 (как pkg/cfprovider/fetch_wholefile.go:1-18)
-и строками `//go:build windows` / `// +build windows`; в новом тестовом файле
-пакета cfprovider — комментарий `// mutate_test_job_number: N`. Занятые
-значения по grep `mutate_test_job_number:` по pkg на момент проектирования:
-1, 2, 4–12, 14, 16, 23–25, 27–30, 32, 40, 41, 50, 60–65; change использует 70 —
-перед применением исполнитель повторяет grep. Комментарии — на русском,
-фигурные скобки всегда, без env-переключателей и новых флагов.
+`fix-cfapi-cancel-key-aliasing`,
+`fix-cfapi-backoff-after-interrupted-hydration`,
+`fix-cfapi-avstall-reject-after-hold` (F1). Дельта change содержит ADDED-,
+MODIFIED- и REMOVED-требования только к заголовкам дельт
+`fix-cfapi-write-cold-placeholder` (V2) и `fix-cfapi-whole-file-resume`.
+Новый `.go`-файл начинается лицензионным заголовком Apache 2.0 (как
+pkg/cfprovider/fetch_wholefile.go:1-18) и строками `//go:build windows` /
+`// +build windows`; в новом тестовом файле пакета cfprovider — комментарий
+`// mutate_test_job_number: N`. Занятые значения по grep
+`mutate_test_job_number:` по pkg на линии 1fc0a186: 1, 2, 4–12, 14, 16, 23–25,
+27–30, 32, 40, 41, 50, 60–65; change использует 70 — перед применением
+исполнитель повторяет grep. Комментарии — на русском, фигурные скобки всегда,
+без env-переключателей и новых флагов.
 
 Один коммит кода с тестами (группы 1–3); артефакты change и правка docs —
-отдельные коммиты. Группа 0 (стенд) выполняется до группы 1: её исходы задают
-значение `wholeFileLaneFileCap` и текст гейта 4.8.
+отдельные коммиты. Группа 0 (стенд) выполнена до группы 1 (0.1–0.8 отмечены):
+её исходы поменяли решение change — реализуется порядок «запрос гидратации
+предшествует первому `TransferData`», накопитель и конвейер не реализуются
+(design.md «Стенд-эксперименты», «Решение»; «Rejected Contours»).
 
 Команды проверки (общие):
 
@@ -38,12 +43,12 @@ TAGS  = cfapionly,nosqlite,nogspt,nogateway,nowebdav
 BUILD : GOWORK=off CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .
 VET   : GOWORK=off CGO_ENABLED=0 go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfapi/... ./pkg/cfprovider/... ./cmd/...
 TEST  : GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
-DET   : GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'WholeFile|Lane|FetchDataCallback|Hydrat|Widen|OnTheFly|FetchDiag|Broken|AVScan|CancelHeld|CancelNotHeld|ConsumerGone|FetchRejectedTerminal' -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
+DET   : GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'WholeFile|Early|FetchDataCallback|Hydrat|Issued|Widen|OnTheFly|FetchDiag|Broken|AVScan|CancelHeld|CancelNotHeld|ConsumerGone|FetchRejectedTerminal' -count=1 ./pkg/cfapi/ ./pkg/cfprovider/
 EVT   : GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'Events|Apply' -count=1 ./pkg/cfprovider/
-OFF   : GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile -run 'WholeFile|Lane|CancelHeld' -count=1 ./pkg/cfprovider/
-RACE  : GOWORK=off CGO_ENABLED=1 go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -gcflags=all=-d=checkptr=0 -run 'WholeFile|Lane|Hydrat|Widen|CancelHeld' -count=3 ./pkg/cfprovider/   (при доступном CGO; иначе DET)
+OFF   : GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile -run 'WholeFile|CancelHeld' -count=1 ./pkg/cfprovider/
+RACE  : GOWORK=off CGO_ENABLED=1 go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -gcflags=all=-d=checkptr=0 -run 'WholeFile|Early|Hydrat|Widen|CancelHeld' -count=3 ./pkg/cfprovider/   (при доступном CGO; иначе DET)
 FMT   : gofmt по LF-копиям изменённых .go-файлов — пусто (дерево CRLF: gofmt считает CR отличием). Рецепт: для каждого файла из `git status --porcelain -- '*.go'` выполнить `tr -d '\r' < FILE | gofmt -l` — вывод пуст.
-LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база> ./pkg/cfapi/... ./pkg/cfprovider/...   (база — коммит линии с F1, на который перебазирована ветка change)
+LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база> ./pkg/cfapi/... ./pkg/cfprovider/...   (база — коммит линии 1fc0a186)
 ```
 
 `RACE` требует CGO (mingw-w64 gcc); `checkptr=0` — по прецеденту линии
@@ -252,333 +257,430 @@ LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,noweb
     конвейера в этот change не возвращается.
   Затем `stop-manual.ps1`; приложение и движок возвращаются в штатный режим.
 
-## Group 1. Реализация — накопитель
+## Group 1. Реализация — порядок «запрос гидратации до первого TransferData»
 
-- [ ] 1.1 pkg/cfprovider/fetch_lane.go `[НОВЫЙ]`, тексты — design.md «Key Code
-  Blocks»: константы `wholeFileLaneFileCap` (значение — задача 0.8; по
-  умолчанию 256 МиБ), `wholeFileLaneBudget` (256 МиБ), `wholeFileLaneGrace`
-  (= `fetchFilterIOTimeout`, 60 с); типы `wholeFileLane`, `wholeFileLanes`
-  (поля `fileCap`, `budget`, `grace` — значения констант в `newWholeFileLanes`,
-  точки подмены в тестах), `laneFile`; функции `newWholeFileLanes`,
-  `(*wholeFileLanes).open`, `.retain`, `.drop`, `.publish`, `.closeAll`,
-  `(*wholeFileLane).finishLane` (метод на `wholeFileTask`, nil-safe, первый
-  вызов выигрывает), `.expectFollowUp`, `.served`; `wholeFileBlockRanges`
-  (чистая), `fetchWholeFileLaneText` (чистая), `(*laneFile).Pread`, `.Close`,
-  `.ReadCause`; `Provider.openWholeFileLane`, `Provider.wrapLaneFile`,
-  `Provider.noteWholeFileLaneHeld`, `Provider.dropWholeFileLane`,
-  `Provider.closeWholeFileLanes`. Строка `FETCH_WHOLE_LANE` собирается только
-  в `fetchWholeFileLaneText` и пишется один раз на накопитель при разрушении
-  (Info при `end=ok`, иначе Debug). Порядок блокировок `wholeFileLanes.mu` →
-  `wholeFileLane.mu`; ни под `wholeFileMu`, ни под другими замками линии код
-  накопителя замков не берёт. Файлы: pkg/cfprovider/fetch_lane.go.
+- [ ] 1.1 pkg/cfprovider/fetch_wholefile.go — константы и события (тексты —
+  design.md «Key Code Blocks», «константы рукопожатия»):
+  `DefaultWholeFileIssueWait = 2 * time.Second`, `wholeFileIssueGrace =
+  50 * time.Millisecond` с док-комментариями (числа — по X-A: выдача перекрыта
+  чтением первой порции 0,74–1,13 с; предел ниже дедлайна первого байта
+  `DefaultFetchFirstByteTimeout`); события `wholeFileEarlyIssued` …
+  `wholeFileEarlyWithdrawn`. Файлы: pkg/cfprovider/fetch_wholefile.go.
   Проверка: BUILD, VET.
-- [ ] 1.2 pkg/cfprovider/fetch_wholefile.go: поле `wholeFileTask.lane`
-  (`nil` — задачи продолжения и тесты); `scheduleWholeFileHydration` (:275-284)
-  удерживает накопитель (`p.lanes.retain`) до постановки и освобождает при
-  отказе; `enqueueWholeFileTask` (:312-341) — четвёртый аргумент `lane`
-  (`scheduleWholeFileResume` передаёт `nil`; строка F1 `delete(p.wholeFileCancelHeld,
-  job.FileID)` сохраняется); `runWholeFileHydrate` (:547-612) — `defer
-  t.finishLane("stopped")` после `defer p.wholeFileDone`, `t.finishLane("skip")`
-  на Landed, `t.finishLane("err")` перед возвратом в ветке отказа (после
-  `armWholeFileInterrupted`/`clearWholeFileInterrupted`), `t.finishLane("ok")`
-  после записи `result=ok`. Существующие тесты (fetch_wholefile_test.go)
-  собираются без правок: задачи-литералы без накопителя — nil-safe путь.
-  Файлы: pkg/cfprovider/fetch_wholefile.go. Проверка: BUILD, VET, TEST.
-- [ ] 1.3 pkg/cfprovider/fetch.go, четыре точки (тексты — design.md «Key Code
-  Blocks», «pkg/cfprovider/fetch.go — встраивание»):
-  - `serveFetchJob`, после блока widening (:691) и до `fetchOrRead` (:694):
-    `lane = p.openWholeFileLane(job)` при `sess == nil && !broken &&
-    !job.Cancel.Load() && job.FileID != 0 && wholeFileRequirement(job)`,
-    `defer lane.release()`;
-  - `serveFetchJob`, после ветви постановки задачи (:875-884): при `lane != nil
-    && job.Cancel.Load()` — `lane.expectFollowUp()`;
-  - `openFetchFile` (:1108-1117): `f = p.wrapLaneFile(job, f)`;
-    `fetchAggAnswer`, `open`-замыкание (:1163-1167): `return p.wrapLaneFile(job, f), nil`;
-  - `markPlaceholderBroken` (:1685-1687): `p.dropWholeFileLane(job.FileID)`.
-  Док-комментарий `serveFetchJob` дополнить абзацем о накопителе. Файлы:
-  pkg/cfprovider/fetch.go. Проверка: BUILD, VET, TEST.
-- [ ] 1.4 pkg/cfprovider/fetch.go, `readFetchPortioned`, ветвь удержания
-  (:1385-1390): `p.noteWholeFileLaneHeld(job.FileID, job.FileSize)` рядом с
-  вызовом F1 `p.noteWholeFileCancelHeld(job.FileID)` — одна строка, остальная
-  ветвь без изменений. Проверка: BUILD, VET, DET.
-- [ ] 1.5 pkg/cfprovider/provider.go: поле `lanes *wholeFileLanes` (рядом с
-  полями задачи «весь файл», :115-121); в `New` (:431, рядом с `wholeFileCh`
-  :453) — `lanes: newWholeFileLanes()`; в `Stop` — `p.closeWholeFileLanes()`
-  после секции `wholeFileMu` (:916-927), до `fetchAgg.resetAll` (:932).
-  Файлы: pkg/cfprovider/provider.go. Проверка: BUILD, VET, TEST.
-- [ ] 1.6 pkg/cfprovider/events_apply.go: `e.p.dropWholeFileLane(ev.GetInode())`
-  сразу после каждого `e.p.clearWholeFileInterrupted(ev.GetInode())` (:739,
-  :1048). Файлы: pkg/cfprovider/events_apply.go. Проверка: BUILD, VET, EVT.
+- [ ] 1.2 pkg/cfprovider/hydration.go — рукопожатие веера: интерфейс
+  `hydrateGate` (`tryIssue`, `resolvedCh`, `issued`) и сентинелл
+  `errWholeFileWithdrawn`; общее тело `hydrate(path, gate)` (из `Hydrate`,
+  :421-448), `HydrateIssued(path, gate)`; `hydrateExplicit` (:482-519) —
+  параметр `gate`, после веера и снятия сессии
+  `errors.Is(herr, errWholeFileWithdrawn)` → Debug-запись и возврат без
+  `HYDRATE_SUMMARY`; `hydrateRanges` (:526-545) — параметр `gate`: поддиапазоны,
+  кроме первого, ждут `gate.resolvedCh()` либо `ectx.Done()` и при
+  `!gate.issued()` вызова не делают; хук `gate.tryIssue` — только у поддиапазона
+  `rngs[0]`; `rangeHydrator(hook func() error)` (:596-601) и
+  `defaultHydrateRangeIssued(path, off, length, hook)` (:603-615) — hook
+  последней инструкцией перед `CfHydratePlaceholder` (для точки подмены — перед
+  вызовом `s.hydratePlaceholder`), ошибка hook — возврат без вызова;
+  `defaultHydrateRange` — вызов с `nil`. `Hydrate`, `HydrateRanges`,
+  `ReadHydrated`, `HydrateHandle.Range` передают `nil` — поведение и записи без
+  изменений. Файлы: pkg/cfprovider/hydration.go. Проверка: BUILD, VET, TEST.
+- [ ] 1.3 pkg/cfprovider/fetch_wholefile.go — рукопожатие и постановка
+  (design.md «Key Code Blocks», «рукопожатие»): тип `wholeFileHandshake`
+  (`fileID`, `size`, `early`, `mu`, `issued`, `done`, `err`, `withdrawn`,
+  `resolved`; `newWholeFileHandshake`, `tryIssue`, `issued`, `finish`,
+  `claim`, `outcome`, `resolvedCh` — реализует `hydrateGate`), тип
+  `wholeFileGate` (`await`, `release`), `awaitWholeFileIssued` (часы
+  `p.clock`), `awaitWholeFileIssueGrace`, `startWholeFileEarlyHydration`
+  (гварды, `onTheFlyPathOf`, `logWholeFileEarly`), `enqueueWholeFileEarlyTask`
+  (дедуп по размеру, замена отозванной записи, `declined
+  reason=inflight|size-mismatch|queue-full`, строка F1
+  `delete(p.wholeFileCancelHeld, …)`), `finishWholeFileEarly`,
+  `releaseWholeFileHandshake` (по identity), `logWholeFileEarly`,
+  `fetchWholeFileEarlyText` (ключи `reason`, `waited` — по событию). Порядок
+  замков: `wholeFileMu → wholeFileHandshake.mu` — только чтение `outcome` под
+  реестром в `enqueueWholeFileEarlyTask`; `h.mu` — листовой. Проверка: BUILD,
+  VET, RACE.
+- [ ] 1.4 pkg/cfprovider/fetch_wholefile.go — задача (design.md «Key Code
+  Blocks», «ранняя задача»): поле `wholeFileTask.handshake`;
+  `enqueueWholeFileTask` (:318-355) — запись
+  `newWholeFileHandshake(job.FileID, job.FileSize, false)` в задаче и в реестре,
+  сигнатура, возврат и записи не меняются; `wholeFileDone(fileID, hs)`
+  (:359-363) — снятие по identity, `nil` — по ключу, как прежде;
+  `runWholeFileHydrate` (:610-675) — `defer p.wholeFileDone(t.fileID,
+  t.handshake)`, dispatch ранней задачи, хвост результата (:631-674) вынесен в
+  `concludeWholeFileHydrate(t, waited, dur, err)` чистым переносом;
+  `runWholeFileEarlyHydrate` (Stop до взятия, отозванная задача,
+  `hydrateWholeFileIssued`, `errWholeFileWithdrawn` — без строки
+  `FETCH_WHOLE_FILE`); `hydrateWholeFileIssued(path, gate)` (хранилище с
+  `HydrateIssued` — оно; иначе — `tryIssue` перед `p.store.Hydrate`). Литералы
+  задач в существующих тестах (`handshake == nil`) — путь прежний. Файлы:
+  pkg/cfprovider/fetch_wholefile.go. Проверка: BUILD, VET, TEST.
+- [ ] 1.5 pkg/cfprovider/provider.go: поле `wholeFileIssueWait time.Duration`
+  (рядом с `fetchFirstByteTimeout`, :199; тип значения `wholeFileInflight` —
+  `*wholeFileHandshake`, :116); в `New` (:470) — `wholeFileIssueWait:
+  DefaultWholeFileIssueWait`. `Stop` (:883-935) без изменений. Файлы:
+  pkg/cfprovider/provider.go. Проверка: BUILD, VET, TEST.
+- [ ] 1.6 pkg/cfprovider/fetch.go (design.md «Key Code Blocks», «fetch.go —
+  встраивание»): (а) `serveFetchJob`, после блока widening (:704) и до
+  `fetchOrRead` (:707): `gate := p.startWholeFileEarlyHydration(job, sess,
+  jctx, broken)`; сразу после возврата `fetchOrRead` — `gate.release()`;
+  (б) параметр `gate *wholeFileGate` в `fetchOrRead` (:1139), `readFetch`
+  (:1210), `readFetchPortioned` (:1382); (в) три точки `gate.await()` — до
+  возврата ответа агрегатора (:1153), до возврата успеха монолита (:1358), до
+  первого `store.TransferData` (:1488, `delivered == 0`); после ожидания —
+  перепроверка `run.isAbandoned()` и `job.Cancel.Load()` теми же ветками, что в
+  соседних точках; все три — внутри `fetchOrRead`, до `stopClockIfActive`
+  (:718); (г) пост-ответная ветка (:888-897): `if
+  !p.finishWholeFileEarly(job, gate) { p.scheduleWholeFileHydration(job) }`;
+  док-комментарий `serveFetchJob` (:534-540) дополнить абзацем о ранней задаче.
+  Файлы: pkg/cfprovider/fetch.go. Проверка: BUILD, VET, TEST, DET.
+- [ ] 1.7 pkg/cfprovider/fetch_test.go, `newFetchTestProvider` (:137-152): одна
+  строка `p.wholeFileIssueWait = 0` с комментарием «порядок линии: тесты
+  постановки после ответа проверяют откат (change
+  fix-cfapi-whole-file-single-read)». Файлы: pkg/cfprovider/fetch_test.go.
+  Проверка: TEST.
 
-## Group 2. Тесты — накопитель
+## Group 2. Тесты — порядок «до ответа»
 
-pkg/cfprovider/fetch_lane_test.go `[НОВЫЙ]` (`// mutate_test_job_number: 70`).
+pkg/cfprovider/fetch_wholefile_early_test.go `[НОВЫЙ]` (`// mutate_test_job_number: 70`).
 Харнесс — newFetchTestProvider/fetchJob/fakeFetchBackend (fileHook, onRead)/
 waitFor (fetch_test.go), wholeFileJob/wholeFileStoreSet/wholeFileLogCapture/
 wholeFileLogRecords/wholeFileLogLevels/requireWholeFileHydration/
-cancelHoldJob/resumeStore (fetch_wholefile_test.go), widenJob
-(fetch_widen_test.go), fakeStore (placeholders_test.go), standardOfCallsSnapshot
-(fetch_onthefly_test.go), newFakeClock (ingest_test.go), avRejectStore
-(avstall_test.go); `[НОВЫЙ]` подменный backend со счётчиком байт
-`countingBackend` (обёртка `*fakeFetchBackend`: `Open` возвращает файл,
-считывающий байты и смещения `Pread`). Потолок и отсрочка в тестах уменьшены
-через поля `wholeFileLanes`. Тесты, которым нужна задача «весь файл», начинаются
-с `requireWholeFileHydration(t)`; тест 2.22 выполняется только в сборке
-`nowholefile`. Имена тестов = `Verified-by` дельта-спеки:
+wholeFileRunAsync/wholeFileDrain/cancelHoldJob (fetch_wholefile_test.go),
+fakeStore (placeholders_test.go), newExplicitStore (hydrate_explicit_test.go),
+standardOfCallsSnapshot (fetch_onthefly_test.go), newFakeClock (ingest_test.go:
+общий канал таймеров — один `advance` одно срабатывание; часы abandon
+`fetchRun` — реальное время), avRejectStore (avstall_test.go), харнесс
+наблюдения посадки (avstall_land_test.go) — только для 2.22. `[НОВЫЙ]` помощник
+`newWholeFileEarlyProvider(t, size)`: провайдер `newFetchTestProvider` с
+`p.wholeFileIssueWait = DefaultWholeFileIssueWait`, `p.clock = newFakeClock` и
+хранилищем, удерживающим `Hydrate` до команды теста; исполнитель ранней задачи
+запускается тестом явно — момент выдачи задаёт тест. Тесты, которым нужна
+задача «весь файл», начинаются с `requireWholeFileHydration(t)`; 2.23
+выполняется только в сборке `nowholefile`. Имена тестов = `Verified-by`
+дельта-спеки:
 
-- [ ] 2.1 `TestWholeFileBlockRanges` — таблица: запрос в одном блоке;
-  невыровненное начало; невыровненный конец; несколько блоков; хвостовой
-  короткий блок; `off >= size` → пусто; `length <= 0` → пусто.
-- [ ] 2.2 `TestWholeFileLaneSpecConstants` — литералы: потолок = значению
-  задачи 0.8, бюджет 256 МиБ, отсрочка = `fetchFilterIOTimeout`;
-  `newWholeFileLanes` берёт их в `fileCap`/`budget`/`grace`.
-- [ ] 2.3 `TestWholeFileLanePutGetEvict` — публикация и попадание; над
-  потолком (`fileCap` теста) вытесняется старейший, `evicted` и `peak` растут,
-  счётчик `used` реестра сходится.
-- [ ] 2.4 `TestWholeFileLaneBudgetShared` — второй накопитель не публикует
-  сверх общего бюджета, первый продолжает.
-- [ ] 2.5 `TestWholeFileLaneLookupSizeMismatch` — `retain` с другим размером
-  файла → nil; с нулевым `FileID` → nil.
-- [ ] 2.6 `TestWholeFileLaneRefsAndText` — разрушение при уходе последней
-  ссылки; `finishLane` срабатывает один раз (первый вызов выигрывает);
-  дословный текст `FETCH_WHOLE_LANE fileID=7 path=<путь> size=1048576
-  store=1048576 lane=1048576 evicted=0 peak=1048576 post=0 end=ok`; уровень
-  Info при `end=ok`, Debug при `end=skip`; одна строка на накопитель.
-- [ ] 2.7 `TestWholeFileLaneGrace` — без `expectFollowUp` разрушение при уходе
-  последней ссылки; после `expectFollowUp` накопитель жив `grace` на часах
-  провайдера и разрушен с одной строкой (`end=canceled` для отменённого
-  требования); новое требование того же файла в отсрочке переиспользует
-  накопитель; `open` нового требования снимает повод отсрочки; `drop` в
-  отсрочке → `end=reset`.
-- [ ] 2.8 `TestWholeFileLaneDrop` — `drop`: блоки освобождены, `retain` → nil,
-  строка `end=reset` одна, после drop публикации не принимаются; `closeAll` —
-  все накопители сброшены, по одной строке `end=stopped`, `used` реестра равен 0.
-- [ ] 2.9 `TestLaneFileServesCopyWithoutStore` — два последовательных задания
-  файла (требование, затем явное): второй ответ байт-в-байт равен первому,
-  байты backend равны размеру файла, `lane=` равен размеру файла.
-- [ ] 2.10 `TestLaneFileUnalignedSplitsByBlock` — невыровненный запрос явного
-  задания: `inner.Pread` ровно по числу отсутствующих блоков, каждый — ровно
-  запрошенный кусок, публикаций нет; тот же запрос неявного задания: каждый
-  `inner.Pread` — ровно блок, блоки опубликованы; данные ответа байт-в-байт.
-- [ ] 2.11 `TestLaneFileReadCauseForwarded` — внутренний хендл с причиной
-  `utils.ErrObjectNotFound`: ответ `StatusObjectNameNotFound`, `diag.missing`
-  доходит до `markPlaceholderBroken`, накопитель сброшен (`end=reset`).
-- [ ] 2.12 `TestLaneFileTailAndEOF` — хвостовой блок короче B читается целиком
-  один раз; `off >= size` → `(0, io.EOF)`.
-- [ ] 2.13 `TestFetchWholeFileAfterAnswerSingleRead` — через `handleFetchData`:
-  требование ≤ потолка отвечено прежним правилом (одна задача после ответа,
-  `RestartHydration` не вызывался); явная джоба того же файла с флагом 0x2
-  отвечена данными, байты backend не выросли; `FETCH_WHOLE_LANE … store=<size>
-  lane=<size> evicted=0 end=ok`.
-- [ ] 2.14 `TestFetchWholeFileOversizeTailSingleRead` — файл в 6 блоков при
-  потолке 4 блока: сумма байт backend = `2 × size − fileCap`, `evicted =
-  size − fileCap`, последние `fileCap` байт прочитаны один раз.
-- [ ] 2.15 `TestFetchWholeFileRepeatRequestsFromLane` — задача `result=ok` с
-  удержанной явной джобой (cancelHoldJob): после записи `result=ok` —
-  ranged-джоба `flags=0x0` длиной 12 МиБ со смещением 1 МиБ и явная джоба
-  4096 байт `flags=0x2` отвечены байт-в-байт без чтения backend, `post > 0`;
-  после `grace` — одна строка `end=ok`.
-- [ ] 2.16 `TestFetchWholeFileReeditAfterCancelFromLane` — требование отменено
-  после первой порции (задачи нет, `FETCH_WHOLE_RESUME` нет); второе
-  требование того же файла в отсрочке: удержанные блоки прочитаны без backend,
-  сумма байт backend за оба требования равна размеру, одна строка `store=<size>
-  end=ok`.
-- [ ] 2.17 `TestFetchWholeFileCancelHeldReadsFromLane` — явная порционная
-  джоба с флагом отмены после первой порции, возраст < предела: доставлена до
-  конца, `event=cancel-held` одна, байты backend равны размеру файла.
-- [ ] 2.18 `TestFetchWholeFileResumeContinuationFromLane` — первый эпизод
-  `result=err` по коду отмены после удержания (отметка `event=armed`); в
-  отсрочке ranged-задание и явные задания продолжения отвечены из накопителя;
-  задача продолжения поставлена с `lane == nil`.
-- [ ] 2.19 `TestFetchWholeFileResumeContinuationNoLane` — то же после
-  истечения отсрочки: задания продолжения читают backend, ответ прежний.
-- [ ] 2.20 `TestFetchWholeFileLaneNoSyncIOOnAnswerPath` — при открытом
-  накопителе счётчики `StandardInfoOf`, `StatOf`, `Hydrate` не растут до
-  возврата `serveFetchJob`.
-- [ ] 2.21 `TestFetchWholeFileRangedNoLane` — ranged-джоба и джоба без
-  `FileSize` файла без накопителя: накопителя нет, обёртки нет (счётчик
-  `inner.Pread` прежний), ни одной `FETCH_WHOLE_LANE`.
-- [ ] 2.22 `TestWholeFileLaneOffByBuildTag` — только в сборке `nowholefile`:
-  требование обслужено, накопителя нет, записей `FETCH_WHOLE_LANE` нет.
-- [ ] 2.23 `TestWholeFileLaneConcurrentReaders` — требование и шесть явных
-  читателей одновременно (`-race`): данные всех ответов байт-в-байт, байты
-  backend равны размеру файла, `used` реестра после задач равен 0.
+- [ ] 2.1 `TestWholeFileEarlySpecConstants` — литералы:
+  `DefaultWholeFileIssueWait == 2*time.Second`, `wholeFileIssueGrace ==
+  50*time.Millisecond`; `New` даёт `wholeFileIssueWait == DefaultWholeFileIssueWait`.
+- [ ] 2.2 `TestWholeFileEarlyHandshakeTransitions` — таблица переходов:
+  выдача → успех; `finish` с ошибкой без выдачи; `claim` → `tryIssue` возвращает
+  `errWholeFileWithdrawn`; `tryIssue` при состоявшейся выдаче, затем таймаут —
+  `claim` возвращает истину без отзыва; повторные `finish`/`tryIssue`/`claim`
+  идемпотентны; канал `resolved` закрывается один раз (первый переход из
+  ожидания). `finishWholeFileEarly` решает по состоянию рукопожатия: снятый
+  снимок ожидания при состоявшейся выдаче не даёт задачу отката.
+  `releaseWholeFileHandshake` и `wholeFileDone` снимают только свою запись;
+  nil-карта — no-op.
+- [ ] 2.3 `TestWholeFileEarlyText` — дословные тексты семи событий, ключи
+  `reason=` и `waited=` по событию, уровни (Info для `timeout`, прочие Debug).
+- [ ] 2.4 `TestFetchWholeFileEarlyIssuedBeforeFirstTransfer` — 24 МиБ (три
+  порции) и 1 МиБ (монолит): уведомление записано раньше первого
+  `TransferData`; до `advance(wholeFileIssueGrace)` `TransferData` с данными
+  нет; порций три, данные байт-в-байт равны backend; вторая и третья порции
+  без продвижения часов; `RestartHydration` не вызывался; счётчик
+  `StandardInfoOf` хранилища равен нулю, замеров посадки не было; одна запись
+  `FETCH_WHOLE_FILE … result=ok waited=0ms`, одна `HYDRATE_SUMMARY` с
+  `jobs=0`.
+- [ ] 2.5 `TestFetchWholeFileEarlyNoSyncIOInWorker` — при незавершённом
+  `Hydrate` исполнителя счётчики `StandardInfoOf` и `StatOf` хранилища не
+  выросли до возврата `serveFetchJob`; `Hydrate` вызван не горутиной ответа:
+  ответ возвращён, пока хранилище держит вызов заблокированным.
+- [ ] 2.6 `TestFetchWholeFileEarlyWaitTimeoutFallsBack` — исполнители не
+  запущены: первая порция прочитана из backend до истечения срока (счётчик
+  `Pread` до `advance`), после `advance(DefaultWholeFileIssueWait)` — Info-запись
+  `FETCH_WHOLE_EARLY fileID=<F> path=<путь> size=<размер> event=timeout
+  waited=2000ms`, ответ без ошибки, ранняя задача снята с реестра, после
+  ответа в `wholeFileCh` одна задача порядка линии.
+- [ ] 2.7 `TestFetchWholeFileEarlyFallbackAfterAnswer` — откат доведён: задача
+  отката выполняет пять замеров (`advance(wholeFileSettlePoll)` ×5) и вызывает
+  `Hydrate`, `result=ok`; исполнитель, запущенный позже с отозванной ранней
+  задачей, `Hydrate` не вызывает (`event=withdrawn`); позднее завершение
+  отозванной задачи не снимает запись задачи отката.
+- [ ] 2.8 `TestFetchWholeFileEarlyDoneWithoutIssue` — хранилище завершило
+  `HydrateIssued` успехом без уведомления (файл уже гидратирован): путь ответа
+  продолжен сразу, Debug-запись `event=done`, после ответа поставлена задача
+  порядка линии.
+- [ ] 2.9 `TestFetchWholeFileEarlySingleLinePerFile` — два подслучая: ранняя
+  задача завершила `Hydrate` до конца ответа и после него; в обоих задача после
+  ответа не ставится, в логе одна запись `result=ok` и один `Hydrate`.
+- [ ] 2.10 `TestFetchWholeFileEarlyTaskOutlivesAnswer` — ответ завершён,
+  `Hydrate` не вернулся: задача числится в работе, записей `event=timeout` и
+  `event=withdrawn` нет; после возврата `Hydrate` — одна запись `result=ok`,
+  реестр пуст.
+- [ ] 2.11 `TestFetchWholeFileEarlyDedup` — десять требований файла при живой
+  ранней задаче: одна задача, один `Hydrate`, девять Debug-записей `event=dedup`,
+  одна запись `FETCH_WHOLE_FILE`.
+- [ ] 2.12 `TestFetchWholeFileEarlyInflightOtherTaskNoWait` — у файла задача
+  отката либо продолжения, либо запись с иным `FileSize`: требование отвечено
+  без ожидания (без `advance`), новая задача не ставится, Debug-запись
+  `event=declined reason=inflight` либо `reason=size-mismatch`; запись
+  отозванной ранней задачи заменяется новой.
+- [ ] 2.13 `TestFetchWholeFileEarlyConcurrentRequirements` — шесть требований
+  одного файла одновременно (`-race`): все ответы байт-в-байт равны backend,
+  задача одна, `Hydrate` один, после задач реестр пуст.
+- [ ] 2.14 `TestFetchWholeFileEarlyQueueFullFallsBack` — канал `wholeFileCh`
+  полон: ранняя задача не ставится, ответ без ожидания, Debug-запись
+  `event=declined reason=queue-full`, запись `FETCH_WHOLE_FILE result=drop` не
+  пишется; после ответа порядок линии даёт `result=drop reason=queue-full`.
+- [ ] 2.15 `TestFetchWholeFileEarlyNotStartedOutsideScope` — требование в
+  активной сессии, с флагом explicit, с меткой «битый», отменённое до начала
+  обслуживания, ranged-джоба: ранняя задача не ставится, ожидания нет, записей
+  `FETCH_WHOLE_EARLY` нет.
+- [ ] 2.16 `TestFetchWholeFileEarlyCancelBeforeIssue` — флаг отмены выставлен,
+  пока путь ответа ждёт уведомление: ответ — `StatusCloudFileRequestCanceled` на
+  всё задание без `TransferData` с данными; ранняя задача отозвана, `Hydrate` не
+  вызван.
+- [ ] 2.17 `TestFetchWholeFileEarlyCancelAfterIssue` — запрос выдан, отмена
+  выставлена до доставки первой порции: ответ отменой на всё задание; `Hydrate`
+  вернул код отмены: Warn-запись `result=err`, Debug-запись `av-stall:
+  whole-file hydration canceled, event suppressed`, `event=armed`, событий
+  `FETCH_AV_STALL` нет.
+- [ ] 2.18 `TestFetchWholeFileEarlyBackendFailureMidAnswer` — первая порция
+  доставлена, чтение второй вернуло ошибку, `Hydrate` ранней задачи вернул
+  ошибку без кода отмены: ответ — код отказа на остаток `[off+delivered,
+  off+len)`; ровно одна Warn-запись `result=err` с `waited=0ms`; отметки нет;
+  событий `FETCH_AV_STALL` нет; задача снята с учёта.
+- [ ] 2.19 `TestFetchWholeFileEarlyHydrateRejectAfterIssue` —
+  `CfHydratePlaceholder` ранней задачи вернул `0x8007017C` до конца успешного
+  ответа: Warn-запись `result=err`, после ответа одна задача отката, доведённая
+  до `result=ok` и (второй подслучай) `result=skip`; две записи
+  `FETCH_WHOLE_FILE`; событий `FETCH_AV_STALL` нет.
+- [ ] 2.20 `TestFetchWholeFileEarlyFileGoneDuringAnswer` — `Hydrate` ранней
+  задачи вернул ошибку без кода отмены (файл удалён): Warn-запись
+  `result=err`, отметка снята, событий `FETCH_AV_STALL` нет, задача снята с
+  учёта.
+- [ ] 2.21 `TestFetchWholeFileEarlyStopDuringWait` — контекст задания отменён,
+  пока путь ответа ждёт уведомление: Debug-запись `event=stopped`, ранняя
+  задача отозвана, `Stop` завершился в пределах `stopWait`, `Hydrate` после
+  остановки не вызван.
+- [ ] 2.22 `TestFetchWholeFileEarlyFailedAfterAnswerEvent` — ранняя задача
+  отказалась без кода отмены после успешного ответа при живом наблюдении
+  детектора: событие `FETCH_AV_STALL` с `basis=whole-file-hydration-failed`,
+  как у задачи линии; до конца успешного ответа тот же отказ события не даёт.
+- [ ] 2.23 `TestFetchWholeFileEarlyDisabledByBuildTag` — в
+  fetch_wholefile_off_test.go, только сборка `nowholefile`: при любом сроке
+  ожидания ранняя задача не ставится, ожидания и записей `FETCH_WHOLE_EARLY`
+  нет, после ответа — `result=drop reason=disabled-by-build-tag`.
+- [ ] 2.24 `TestHydrateIssuedSignalsBeforePlaceholderCall` — в
+  hydrate_explicit_test.go: `newExplicitStore` с хуком `hydratePlaceholder`,
+  пишущим порядок событий: уведомление (`tryIssue`) вызвано один раз и до
+  вызова хука поддиапазона с нулевым смещением; поддиапазоны с иным смещением
+  уведомление не вызывают; файл уже гидратирован либо размер не измерен —
+  уведомления и вызова нет, `HYDRATE_SUMMARY` с `jobs=0`.
+- [ ] 2.25 `TestHydrateIssuedWithdrawnSkipsPlatformCall` — gate отозван до
+  вызова: `CfHydratePlaceholder` (хук) не вызван, `HYDRATE_SUMMARY` не
+  записана, `HydrateIssued` вернул `errWholeFileWithdrawn`; `Hydrate` с
+  `nil`-gate — без изменений (сводка есть).
+- [ ] 2.26 `TestHydrateIssuedSiblingRangesWaitForFirst` — хук задерживает
+  первый поддиапазон: до его входа ни один другой в вызов не входит, после —
+  входят все; отказ первого до входа — остальные вызова не делают,
+  `HydrateIssued` вернул ошибку первого.
+- [ ] 2.27 Комментарии в pkg/cfprovider/fetch_wholefile_test.go (ожидания не
+  меняются): у `newFetchTestProvider`-зависимых тестов порядка линии
+  (`TestFetchWholeFileSchedulesExplicitHydration`, `TestFetchWholeFileSingleFlight`,
+  `TestFetchWholeFileNotScheduledOutsideScope`, `TestFetchWholeFileQueueFullDrops`,
+  `TestFetchWholeFileSettleReaderLanded`, `TestFetchWholeFileSettleNoLanding`,
+  `TestFetchWholeFileNoSyncIOOnAnswerPath`) — по одной строке «срок ожидания 0:
+  проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read)».
 
 Проверка: DET, TEST, OFF, RACE.
 
 Мутации (каждая применяется и откатывается; ожидаемо красные тесты):
 
-- m1 — `laneFile.Pread` всегда читает `inner` (накопитель игнорируется):
-  2.9, 2.13, 2.16;
-- m2 — явные задания публикуют блоки (флаг «публикует» для всех): 2.10, 2.14;
-- m3 — вытеснение не выполняется: 2.3, 2.14;
-- m4 — вытесняется новейший блок вместо старейшего: 2.3, 2.14;
-- m5 — бюджет не проверяется: 2.4;
-- m6 — `retain` не сверяет размер файла: 2.5;
-- m7 — строка `FETCH_WHOLE_LANE` пишется при каждом `release`: 2.6, 2.8;
-- m8 — `finishLane`: последний вызов выигрывает: 2.6;
-- m9 — уровень Info для любого `end`: 2.6;
-- m10 — `expectFollowUp` не вызывается из ветви удержания (задача 1.4):
-  2.15, 2.17;
-- m11 — `expectFollowUp` не вызывается для отменённого требования (задача
-  1.3): 2.16;
-- m12 — отсрочка без повода (вооружается при каждом уходе ссылки): 2.7, 2.13;
-- m13 — `open` нового требования всегда создаёт новый накопитель: 2.16;
-- m14 — таймер отсрочки не разрушает накопитель: 2.7;
-- m15 — `drop` не освобождает блоки: 2.8, 2.11;
-- m16 — `closeAll` не вызывается в `Stop` (задача 1.5): 2.8;
-- m17 — `laneFile` без `ReadCause`: 2.11;
-- m18 — в `openWholeFileLane` добавлен `wholeFileOnDisk`: 2.20;
-- m19 — задаче передаётся `lane == nil`: 2.13;
-- m20 — `wrapLaneFile` открывает накопитель для файла без требования: 2.21;
-- m21 — накопитель открывается в сборке `nowholefile`: 2.22 (OFF);
-- m22 — `store` не считает чтения явных заданий: 2.14;
-- m23 — `post` считается и до завершения задачи: 2.15;
-- m24 — `off >= size` отвечает данными вместо `(0, io.EOF)`: 2.12;
-- m25 — `wholeFileBlockRanges` не ограничен размером файла: 2.1.
+- m1 — `startWholeFileEarlyHydration` всегда возвращает nil (ранняя задача не
+  ставится): 2.4, 2.6, 2.9, 2.11;
+- m2 — отметка выдачи ставится горутиной ответа (`tryIssue` вызывается в
+  `startWholeFileEarlyHydration`): 2.4, 2.5;
+- m3 — `tryIssue` вызывается после вызова платформы: 2.24, 2.4;
+- m4 — `tryIssue` не проверяет отзыв: 2.2, 2.7, 2.25;
+- m5 — `claim` не снимает запись реестра: 2.6, 2.7, 2.12;
+- m6 — `wholeFileDone` снимает по ключу без сверки identity: 2.2, 2.7;
+- m7 — пост-ответная ветка ставит задачу безусловно: 2.9, 2.4;
+- m8 — `finishWholeFileEarly` возвращает истину при `done && err`: 2.19;
+- m9 — `finishWholeFileEarly` решает по снимку ожидания, а не по
+  `outcome()`: 2.2;
+- m10 — запас `wholeFileIssueGrace` убран: 2.4;
+- m11 — ожидание стоит до чтения backend (последовательный старт): 2.6;
+- m12 — отмена не перепроверяется после ожидания: 2.16, 2.17;
+- m13 — дедуп отключён (каждому требованию — новая задача): 2.11, 2.13;
+- m14 — запись задачи иного рода считается дедупликацией: 2.12;
+- m15 — хук передаётся каждому поддиапазону веера: 2.24, 2.26;
+- m16 — остальные поддиапазоны не ждут входа первого: 2.26;
+- m17 — отзыв до вызова пишет `HYDRATE_SUMMARY` либо ранняя задача вызывает
+  `Hydrate` после отзыва: 2.25, 2.7;
+- m18 — ранняя задача ставится в сборке `nowholefile`: 2.23 (OFF);
+- m19 — `New` даёт `wholeFileIssueWait` 0: 2.1;
+- m20 — ранняя задача ставится вне требования (сессия, explicit, ranged,
+  метка «битый»): 2.15;
+- m21 — ранняя задача выполняет `wholeFileSettle`: 2.4, 2.9;
+- m22 — ранняя задача не проходит общий хвост (нет
+  `noteAVScanHydrateFailed`): 2.22;
+- m23 — отказ ранней постановки пишет `FETCH_WHOLE_FILE result=drop`: 2.14;
+- m24 — `ctx.Done()` не прерывает ожидание: 2.21;
+- m25 — `timeout` пишется уровнем Debug: 2.3, 2.6.
 
 ## Group 3. Верификация и документация
 
 - [ ] 3.1 FMT — пусто (по LF-копиям всех изменённых и новых `.go`-файлов).
 - [ ] 3.2 BUILD — успех.
 - [ ] 3.3 VET — без замечаний.
-- [ ] 3.4 TEST — зелёные; `git diff --stat -- '*_test.go'` пуст, новый
-  тестовый файл один (`fetch_lane_test.go`).
+- [ ] 3.4 TEST — зелёные; правки существующих тестовых файлов ограничены:
+  `fetch_test.go` — одна строка харнесса (задача 1.7) и комментарий;
+  `fetch_wholefile_test.go` — только комментарии (задача 2.27):
+  `git diff -U0 -- pkg/cfprovider/fetch_wholefile_test.go | grep '^[+-]' | grep -v '^[+-][+-]' | grep -v '^[+-][[:space:]]*//'`
+  — пусто; `fetch_wholefile_off_test.go` и `hydrate_explicit_test.go` — только
+  добавленные тесты; новый тестовый файл один (`fetch_wholefile_early_test.go`).
 - [ ] 3.5 DET — зелёные (включая `AVScan*`, `Broken*`, `Hydrat*`, `Widen*`,
   `CancelHeld*`, `ConsumerGone*` — детектор, fail-fast, widening и удержание
   итерации 3 не задеты).
-- [ ] 3.6 EVT — зелёные (применение событий с новыми сбросами).
-- [ ] 3.7 OFF — зелёные (сборка `nowholefile`: задач нет, накопителя нет).
+- [ ] 3.6 EVT — зелёные.
+- [ ] 3.7 OFF — зелёные (сборка `nowholefile`: задач и раннего порядка нет).
 - [ ] 3.8 RACE — зелёные, 0 DATA_RACE.
-- [ ] 3.9 `grep -n "openWholeFileLane\|expectFollowUp\|wrapLaneFile\|noteWholeFileLaneHeld\|dropWholeFileLane" pkg/cfprovider/fetch.go`
-  — вызовы: `openWholeFileLane` 1, `expectFollowUp` 1, `wrapLaneFile` 2
-  (`openFetchFile`, `fetchAggAnswer`), `noteWholeFileLaneHeld` 1
-  (`readFetchPortioned`), `dropWholeFileLane` 1 (`markPlaceholderBroken`);
-  `grep -n "dropWholeFileLane" pkg/cfprovider/events_apply.go` — 2;
-  `grep -n "closeWholeFileLanes" pkg/cfprovider/provider.go` — 1 (в `Stop`);
-  `grep -n "finishLane" pkg/cfprovider/fetch_wholefile.go` — 4 (`stopped`
-  в defer, `skip`, `err`, `ok`);
-  `grep -n "ReadCause() error" pkg/cfprovider/fetch_lane.go` — есть.
-- [ ] 3.10 `grep -n "CfHydratePlaceholder\|\.Hydrate(\|StandardInfoOf\|StatOf\|wholeFileMu" pkg/cfprovider/fetch_lane.go`
-  — пусто (накопитель не гидратирует, не опрашивает состояние и не берёт
-  `wholeFileMu`); `grep -n "Getenv\|SPIKE\|RestartHydration(" pkg/cfprovider/fetch_lane.go`
-  — пусто; `grep -rn "SPIKE\|AGIO_SPIKE" pkg/cfprovider/ cmd/` — пусто.
-- [ ] 3.11 `grep -c "FETCH_WHOLE_LANE" pkg/cfprovider/*.go` — сборка записи
-  только в `fetch_lane.go`; `git diff -- pkg/cfprovider/fetch_wholefile_test.go pkg/cfprovider/avstall.go pkg/cfprovider/avstall_test.go`
-  — пусто; новых `cli.*Flag` в cmd/clouddrive.go нет.
+- [ ] 3.9 Точки встраивания (grep):
+  `grep -n "startWholeFileEarlyHydration\|finishWholeFileEarly\|gate.await()\|gate.release()" pkg/cfprovider/fetch.go`
+  — вызовы: `startWholeFileEarlyHydration` 1 (в `serveFetchJob`, до
+  `fetchOrRead`), `gate.release()` 1 (сразу после `fetchOrRead`), `gate.await()`
+  3 (`fetchOrRead`, `readFetch`, `readFetchPortioned`), `finishWholeFileEarly`
+  1 (пост-ответная ветка); каждый `gate.await()` стоит внутри `fetchOrRead` либо
+  вызываемых им `readFetch`/`readFetchPortioned` — выше `stopClockIfActive`;
+  точка агрегатора — до возврата ответа `fetchAggAnswer` (спека «Ответ
+  агрегатора»);
+  `git diff -U0 -- pkg/cfprovider/fetch.go | grep '^+' | grep -c "CfHydratePlaceholder\|\.Hydrate(\|StandardInfoOf\|StatOf"`
+  — 0 (воркер не гидратирует и не опрашивает состояние);
+  `grep -n "tryIssue" pkg/cfprovider/hydration.go` — есть (интерфейс, выбор
+  хука первого поддиапазона, вызов перед `CfHydratePlaceholder`);
+  `grep -n "resolvedCh()" pkg/cfprovider/hydration.go` — 1 (ожидание остальных
+  поддиапазонов).
+- [ ] 3.10 Запреты и границы записей:
+  `grep -rn "wholeFileLane\|FETCH_WHOLE_LANE\|fetch_lane" pkg/` — пусто
+  (накопителя нет); `grep -rn "SPIKE\|AGIO_SPIKE" pkg/cfprovider/ cmd/` —
+  пусто; `git diff -- pkg/cfprovider | grep '^+' | grep -c "Getenv"` — 0;
+  новых `cli.*Flag` в cmd/clouddrive.go нет;
+  `grep -c "FETCH_WHOLE_EARLY" pkg/cfprovider/*.go` — сборка записи только в
+  `fetchWholeFileEarlyText` (fetch_wholefile.go);
+  `git diff --stat -- pkg/cfprovider/avstall.go pkg/cfprovider/avstall_land_test.go pkg/cfprovider/fetch_lanes.go pkg/cfprovider/fetch_aggregator.go pkg/cfprovider/fetch_run.go pkg/cfprovider/events_apply.go`
+  — пусто; golden-тесты текстов `FETCH_WHOLE_FILE`, `FETCH_WHOLE_RESUME`,
+  `HYDRATE_SUMMARY`, `FETCH_AV_STALL` зелёные без правок.
+- [ ] 3.11 **Документация**: `docs/en/deployment/agio-drive-antivirus-exclusion.md`
+  (файл один, `docs/zh_cn`-версии нет) — по таблице design.md «Документация
+  (черновик правки)»: (а) :14-15 — итог «Fix»: запрос гидратации выдаётся до
+  первой порции ответа, одно чтение backend; (б) :46-55 — «Mechanism»: ранняя
+  задача, сессия, `CfHydratePlaceholder`, ожидание до первого `TransferData`
+  (не дольше 2 с), откат к задаче после ответа; (в) новый пункт перед :152 —
+  порядок «до ответа» и уход потребителя (решение владельца 2026-12-20;
+  записи `FETCH_WHOLE_FILE … result=ok waited=0ms`, `HYDRATE_SUMMARY … jobs=0`,
+  `FETCH_WHOLE_EARLY`); (г) префиксы к абзацам :152-169 (продолжение) и
+  :170-197 (удержание отмены): «применимо, когда задача выполняется после
+  ответа (откат) либо к сессиям явной гидратации»; сценарии S12a/S12b отмечены
+  как невоспроизводимые в порядке «до ответа». Язык документа — английский;
+  утверждения о платформе — только по измерениям X-A/D, W5k, E1b. Проверка:
+  `grep -c "FETCH_WHOLE_EARLY\|before the first portion" docs/en/deployment/agio-drive-antivirus-exclusion.md`
+  — не меньше 2; `git diff <база> --stat -- docs/` — только этот файл.
 - [ ] 3.12 `git diff --stat -- cmd pkg/chunk pkg/fs pkg/vfs pkg/meta pkg/cfapi`
   — пусто; `go.mod` без `replace` и новых `require`.
 - [ ] 3.13 `openspec validate fix-cfapi-whole-file-single-read --strict` — без
-  ошибок и предупреждений (дельта содержит только ADDED-требования — от
-  архивации невлитых дельт не зависит).
-- [ ] 3.14 **Документация**: `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
-  раздел Limits. (а) В пункте «When the whole-file request has already been
-  answered and the application …» после фрагмента «(1) after each completed
-  request the platform asks again for a part of its range, and the requests
-  still in flight when the last cancelled request is answered are rejected by
-  the platform (`CfExecute: HRESULT 0x8007018e`, `FETCH_JOB … phase=failed`) —
-  the data is already on disk, and later reads, memory-mapped views and edits
-  of these ranges are served from disk without a request to the engine» перед
-  «;» вставить (английский, как документ): «; neither the explicit requests of
-  the whole-file task nor these repeated requests read the object storage
-  again — for 60 seconds after the last held request the engine answers them
-  from its in-memory copy of the file (`FETCH_WHOLE_LANE … post=<bytes> end=ok`
-  in the serve log)». (б) Новым пунктом списка после того же пункта (перед «A
-  file deleted or moved while the engine still watches its landing …»):
-  «- A cold file opened with a whole-file request is read from the object
-  storage once: while the request is answered and until the file is hydrated,
-  the engine keeps the file in memory (up to 256 MiB per file and 256 MiB for
-  all files together) and serves from that copy the explicit requests of the
-  whole-file task, the requests repeated by the platform after a held
-  cancellation and a repeated edit of the same file. The copy is never written
-  to disk; it is released when the file is hydrated, or 60 seconds after the
-  last request when the application closed the file before that. A file larger
-  than 256 MiB is read twice except for its last 256 MiB: the part that did not
-  fit the memory is requested from the storage again by the explicit requests.
-  The serve log shows one `FETCH_WHOLE_LANE` line per file with the bytes read
-  from the storage (`store=`), served from memory (`lane=`, `post=`) and
-  dropped from memory (`evicted=`). A continuation of an interrupted
-  hydration (see above) reads the storage again once the copy is released.»
-  Числа 256 МиБ — по решению задачи 0.8; при ином потолке заменить в тексте.
-  Проверка: `grep -c "FETCH_WHOLE_LANE" docs/en/deployment/agio-drive-antivirus-exclusion.md`
-  — 2; `git diff <база> --stat -- docs/` — только этот файл.
+  ошибок; INFO о порядке архивации невлитых дельт (write-cold-placeholder →
+  resume → … → этот change) допустим.
 
 ## Group 4. Стенд-гейты приёмки (Windows 26300, Defender исключён)
 
-Прод-сборка линии с change под приложением (Info-лог). Замена бинарника и
-рестарт — оркестратор. Порог времени `T_max(S) = max(10 с, S / 1.6 МиБ/с)`:
-16 МиБ → 10 с; 64 МиБ → 40 с; 256 МиБ → 160 с; 1 ГиБ → 640 с. Значения `size`:
-4 МиБ = 4194304, 16 МиБ = 16777216, 64 МиБ = 67108864, 256 МиБ = 268435456,
-1 ГиБ = 1073741824. Критерий однократного чтения — поля записи
-`FETCH_WHOLE_LANE` за окно шага (она появляется при разрушении накопителя: не
-позднее 60 с после `FETCH_WHOLE_FILE … result=ok`, если было удержание):
-класс `size ≤ wholeFileLaneFileCap` — `store == size`, `evicted=0`; класс
-`size > wholeFileLaneFileCap` — `store == 2 × size − wholeFileLaneFileCap`,
-`evicted == size − wholeFileLaneFileCap`. Второй критерий — счёт GET стора по
-файлу в `--verbose` (рецепт X0): один GET на блок 4 МиБ.
+Прод-сборка линии с change под приложением; замена бинарника и рестарт —
+оркестратор. Info-лог — обычные прогоны; счёт GET (рецепт X0: `GET
+chunks/0/<id/1024>/<id>_<blockIdx>_4194304` — один GET на блок 4 МиБ),
+`FETCH_JOB`, `CANCEL_FETCH_DATA` и `FETCH_WHOLE_EARLY` — только в
+`serve --verbose`. Критерий одного чтения — GET по чанку файла за операцию равны
+числу блоков 4 МиБ (64 МиБ — 16, 256 МиБ — 64, 512 МиБ — 128, 1 ГиБ — 256,
+допуск +2) и `HYDRATE_SUMMARY … jobs=0 result=ok`. Время — Flush операции
+(mmap — `map=`); пороги — измерения фаз C/D (design.md «Стенд-эксперименты»,
+X-A) с запасом. Для каждого шага сохраняются вывод скрипта и кусок
+`--verbose`-журнала.
 
-- [ ] 4.1 **G0 — гейты V2 без регрессии**: `gates-wholefile.ps1` (W1, W2a,
-  W2b, W3, W4, W5a, W5b, W6, H1, H2) — все PASS; для W1, W2a, W2b —
-  `FETCH_WHOLE_LANE` с `store == size`, `evicted=0`.
-- [ ] 4.2 **G1 — правка холодного 4 МиБ** (W1): `Flush` ≤ 5 с, правка
-  сохранена, `FETCH_WHOLE_FILE … result=ok`, `FETCH_WHOLE_LANE …
-  size=4194304 store=4194304 evicted=0 end=ok`.
-- [ ] 4.3 **G2 — правка холодных 16 и 64 МиБ**: `write-hang-observe.ps1
-  -FileMiB 16|64`; `Flush` ≤ `T_max(S)`, правка сохранена, `store == size`,
-  `evicted=0`.
-- [ ] 4.4 **G3 — seq-mmap 16 МиБ ×3 и 64 МиБ**: `mmap-matrix.ps1 -SizesMiB
-  16 -Flags 1048576`, `-SizesMiB 64 -Flags 1048576 -TimeoutSec 90`; время ≤
-  `T_max(S)`, без 426, `alloc == size`, `store == size`.
-- [ ] 4.5 **G4 — повторная правка после отмены требования (K25)**:
-  `gates-wholefile2.ps1 -Only W5k` (холодный 256 МиБ, редактор убит на 12 с —
-  в фазе ответа требования, повторная правка через 20 с). Оба `Check` — PASS;
-  по файлу эпизода одна строка `FETCH_WHOLE_LANE … size=268435456
-  store=268435456 evicted=0 end=ok` (первое требование — `end` этой же строки:
-  накопитель переиспользован); Flush повторной правки ≤ 45 с (база v8 — 60,4 с;
-  ожидание по оценке 15–25 с, число записать); записей `FETCH_WHOLE_RESUME …
-  event=armed|trigger` по файлу нет.
-- [ ] 4.6 **G5 — прерванная гидратация (W5ka, форма S1)**:
-  `gates-wholefile2.ps1 -Only W5ka`. `Check` 1 и 2 — PASS, как на v8 (Flush
-  ≤ 160 с, `allocEnd` 256 МиБ); `event=cancel-held` ≥ 1, `FETCH_WHOLE_FILE …
-  result=ok` ×1, продолжения нет; по файлу одна строка `FETCH_WHOLE_LANE …
-  store=268435456 evicted=0 end=ok` (Info, в пределах 60 с после `result=ok`);
-  `FETCH_AV_STALL` по файлу — 0 (F1). Один прогон W5ka на ручном serve
-  `--verbose`: число `GET chunks/…` по файлу за эпизод (первая правка +
-  удержанные джобы + повторные запросы + повторная правка) = 64 — повторные
-  запросы K20 хранилище не читают.
-- [ ] 4.7 **G6 — seq-mmap 256 МиБ**: `mmap-matrix.ps1 -SizesMiB 256 -Flags
-  1048576 -TimeoutSec 240`; время ≤ `T_max(S)`, без 426, `alloc == size`,
-  `FETCH_WHOLE_FILE … result=ok`, `store == size`.
-- [ ] 4.8 **G7 — правка холодного 1 ГиБ (класс крупнее потолка)**:
-  `write-hang-observe.ps1 -FileMiB 1024 -MaxSec 900`; `store == 2147483648 −
-  wholeFileLaneFileCap`, `evicted == 1073741824 − wholeFileLaneFileCap`.
-  Исход операции — по X-D (задача 0.8): положительный — первая попытка без
-  ошибки платформы; отрицательный — как W2 V2: либо первая попытка без
-  ошибки, либо ошибка таймаута при гидратированном файле (`FETCH_WHOLE_FILE …
-  result=ok`) и успешная повторная правка.
-- [ ] 4.9 **G8 — рабочее mmap без ложной гидратации** (W5a/W5b):
+- [ ] 4.1 **G0 — подготовка**: тест-файлы 4, 16, 48, 64, 96, 128, 160, 256,
+  512, 1024 МиБ и 100 файлов по 1 МиБ записаны через sync root и
+  дегидратированы (`alloc=0` перед шагом); сборка change установлена; журнал `--verbose`-сеанса сохраняется от
+  старта до `stop-manual.ps1`.
+- [ ] 4.2 **G1 — гейты линии без регрессии**: `gates-wholefile.ps1` (W1, W2a,
+  W2b, W3, W4, W5a, W5b, W6, H1, H2) — все PASS; ожидания, построенные на
+  порядке «задача после ответа» (`result=skip` у читателей, явные задания,
+  повторное чтение), — по 4.13–4.15.
+- [ ] 4.3 **G2 — правка холодного 64 МиБ (W2c)**:
+  `write-hang-observe.ps1 -FileMiB 64`; Flush ≤ 6 с, SHA256 match, 16 GET,
+  `FETCH_WHOLE_FILE … result=ok waited=0ms` ×1, `HYDRATE_SUMMARY … jobs=0
+  result=ok`.
+- [ ] 4.4 **G3 — правка холодных 48 / 96 / 128 / 160 МиБ (W2s)**: Flush ≤
+  5,5 / 10,5 / 14,5 / 17 с; 12 / 24 / 32 / 40 GET; SHA256 match.
+- [ ] 4.5 **G4 — правка холодного 256 МиБ**:
+  `write-hang-observe.ps1 -FileMiB 256`; Flush ≤ 25 с; 64 GET.
+- [ ] 4.6 **G5 — правка холодного 512 МиБ**:
+  `write-hang-observe.ps1 -FileMiB 512`; Flush ≤ 55 с; 128 GET; первая попытка
+  без ошибки.
+- [ ] 4.7 **G6 — правка холодного 1024 МиБ**:
+  `write-hang-observe.ps1 -FileMiB 1024 -MaxSec 900`; первая попытка без
+  ошибки; Flush ≤ 100 с; GET ≤ 258 при 256 блоках (база 257); лишние сверх 256
+  — локализовать по журналу, результат записать в design.md (O10).
+- [ ] 4.8 **G7 — mmap 1024 МиБ с `FILE_FLAG_SEQUENTIAL_SCAN`**:
+  `mmap-matrix.ps1 -SizesMiB 1024 -Flags 1048576 -TimeoutSec 900`; `map` ≤
+  135 с, без ошибки 426, `alloc` после равен 1 ГиБ, GET ≤ 258.
+- [ ] 4.9 **G8 — W5k 256 МиБ (уход потребителя)**:
+  `gates-wholefile2.ps1 -Only W5k` (редактор убит на 12 с, `alloc` 128 МиБ;
+  повторная правка — после дозагрузки файла): оба `Check` PASS;
+  `CANCEL_FETCH_DATA` по файлу — 0; требование `phase=completed`; `alloc` равен
+  256 МиБ; Flush повторной правки ≤ 1 с; 64 GET за эпизод; `FETCH_WHOLE_FILE …
+  result=ok` ×1; `FETCH_WHOLE_RESUME … event=armed|trigger` и `FETCH_AV_STALL`
+  по файлу нет.
+- [ ] 4.10 **G9 — W5k 1024 МиБ**: тот же сценарий на 1 ГиБ: требование
+  `phase=completed` за ≤ 100 с (не `failed 0x8007018e`), `result=ok`, `alloc`
+  равен 1 ГиБ, Flush повторной правки после дозагрузки ≤ 1 с.
+- [ ] 4.11 **G10 — W6e, 100 правок холодных 1 МиБ**: все без ошибки,
+  гидратированы 100/100, одна запись `result=ok` на файл, max Flush ≤ 1,2 с;
+  ни одной `result=drop`.
+- [ ] 4.12 **G11 — читатели**: W7c seq-mmap 64 МиБ (`mmap-matrix.ps1
+  -SizesMiB 64 -Flags 1048576 -TimeoutSec 90`; PASS по лимиту скрипта, база
+  6 321 мс); W8s2 ReadFile 1 МиБ с `FILE_FLAG_SEQUENTIAL_SCAN` (PASS, ≤ 2 с,
+  после ответа файл гидратирован — `result=ok`); W8s1 range-чтение 64 КиБ
+  холодных 16 МиБ (путь вне требования) — ≤ 1 000 мс; известное отклонение K26
+  (1 042 мс на линии), выброс 1 403 мс в спайке — прогон на сборке линии и на
+  сборке change, числа записать; к порядку не относится.
+- [ ] 4.13 **G12 — рабочее mmap (W9, W5a/W5b), переформулирован**:
   `mmap-matrix.ps1 -SizesMiB 16,256 -Flags 0 -TimeoutSec 120`; время ≤ база +
-  1 с (16 МиБ — 1.5 с, 256 МиБ — 25.9 с), ни одной записи `FETCH_WHOLE_FILE …
-  result=ok|err` и `HYDRATE_SUMMARY` по файлу (в `--verbose` —
-  `FETCH_WHOLE_LANE … lane=0 post=0 end=skip`, без отсрочки).
-- [ ] 4.10 **G9 — вне требования**: чтение 64 КиБ холодного 1 ГиБ —
-  ranged-джобы, свободное место тома уменьшилось менее чем на четверть, ни
-  одной `FETCH_WHOLE_LANE`; CLI-гидрация H1/H2 (`ab-hydrate-test.ps1`) без
-  изменений; `clouddrive hash` после правки изменился (выгрузка доведена).
-- [ ] 4.11 **G10 — нет шторма, утечки и роста памяти**: 100 правок холодных
-  файлов ≤ 16 МиБ подряд — одна `FETCH_WHOLE_LANE` на файл, ни одной
-  `result=drop`; рабочая группа serve и число горутин (`[progress] queue:`/
-  HandleCount) через 60 с после последней задачи — в пределах ±10 % от замера
-  до серии. Память при 256 МиБ (X-M на реальной сборке): пик PrivateBytes
-  serve за правку ≤ база + 2 × 256 МиБ + 64 МиБ и возврат к базе + 64 МиБ в
-  пределах 120 с после строки `FETCH_WHOLE_LANE`; иначе — потолок понижается
-  по решению 0.8 (одна константа, текст задачи 3.14) и G2–G6 повторяются.
-- [ ] 4.12 **G11 — регрессии продолжения и F1**:
-  `gates-wholefile2.ps1 -Only W2c,W7c,W8s1,W8s2,W9,W3r`, s12, s11 и головы
-  W5kaM/W5kaL/W5kaR — как на v8 (K26: W8s1 1042 мс при лимите 1000 — известное
-  отклонение порога, поведением не считается); `FETCH_AV_STALL` только по
-  настоящим парам S12, clause `avStall=0` PASS; по файлам без удержания строк
-  `FETCH_WHOLE_LANE` с отсрочкой нет (`post=0`).
+  1 с (1,5 с / 25,9 с); на файл одна запись `FETCH_WHOLE_FILE … result=ok` и
+  `HYDRATE_SUMMARY … jobs=0` (прежде гейт требовал отсутствия гидратации
+  движком; в новом порядке требование приходит и выдаёт запрос).
+- [ ] 4.14 **G13 — регрессии продолжения и F1**:
+  `gates-wholefile2.ps1 -Only W2c,W7c,W8s1,W8s2,W9,W3r`, s11, s12 и головы
+  W5kaM/W5kaL/W5kaR. Ожидания под новый порядок: сценарии, не построенные на
+  отмене неявного требования по уходу потребителя, — исходы линии;
+  `FETCH_AV_STALL` только по настоящим парам S12 (clause `avStall=0` PASS);
+  сценарии на отмене по уходу (первое требование `failed 0x8007018e`,
+  `event=cancel-held`, `event=armed|trigger`) в новом порядке не
+  воспроизводятся (X-A: `CANCEL_FETCH_DATA` 0, `jobs=0`) — их `Check`
+  заменяются на W5k (4.9) и удаление сразу после ответа (4.15); перечень
+  заменённых `Check` — в отчёте гейта (O11).
+- [ ] 4.15 **G14 — отказные сценарии**: S12p (удаление во время гидратации) —
+  PASS, `FETCH_AV_STALL` нет; delwatch (удаление сразу после ответа) — PASS
+  (4/0); E1b — `dead-edit-probe2.ps1` (правка «мёртвого» плейсхолдера 8 МиБ,
+  объекта нет в хранилище): `FETCH_JOB … phase=failed status=0xc0000034` за
+  < 1 с, `HYDRATE_SUMMARY … result=err` за < 1 с, `FETCH_WHOLE_FILE …
+  result=err` ×1 на попытку, явных колбэков (`flags=0x2`) 0, `CANCEL_FETCH_DATA`
+  0, плейсхолдер без изменений (`attrs 0x00401620`, `alloc=0`), залипшего
+  состояния и метки «битый» нет; S12a/S12b не воспроизводятся (4.14).
+- [ ] 4.16 **G15 — рукопожатие** (все размеры 4.3–4.8 в `--verbose`): на
+  каждое требование `FETCH_WHOLE_EARLY … event=issued`, `waited ≤ 1000 мс`;
+  `event=timeout`, `event=stopped`, `event=declined` — 0; `result=ok` ×1 на
+  файл; `result=skip` и `result=drop` — 0; у первой порции `FETCH_JOB …
+  session=on`; предупреждений watchdog/first-byte — 0; каждая
+  `HYDRATE_SUMMARY` по требованию — `jobs=0`. Распределение `waited` — число
+  для O9 (запас 50 мс).
+- [ ] 4.17 **G16 — память serve**: шаг 256 МиБ с замером private bytes
+  (рецепт X-M, база A3): плато после правки ≤ база + 463 МиБ (пик линии;
+  удержания данных нет), к началу следующего шага — возврат к базе, как в A3;
+  рабочая группа serve и число горутин через 60 с после последней задачи — в
+  пределах ±10 % от замера до серии.
+- [ ] 4.18 **G17 — вне требования и сборка `nowholefile`**: чтение 64 КиБ
+  холодного 1 ГиБ — ranged-джобы, ни одного `FETCH_WHOLE_EARLY`; CLI-гидрация
+  H1/H2 (`ab-hydrate-test.ps1`) без изменений; `clouddrive hash` после правки
+  изменился (выгрузка доведена); тест-сборка `nowholefile` — гейт S10 как на
+  линии (`FETCH_WHOLE_FILE … result=drop reason=disabled-by-build-tag`).
 
 ## Definition of Done
 
@@ -587,28 +689,33 @@ cancelHoldJob/resumeStore (fetch_wholefile_test.go), widenJob
 - [ ] `GOWORK=off CGO_ENABLED=0 go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -count=1 ./pkg/cfapi/ ./pkg/cfprovider/` — зелёные.
 - [ ] DET, EVT, OFF, RACE — зелёные; gofmt по LF-копиям изменённых `.go`-файлов — пусто.
 - [ ] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база> ./pkg/cfapi/... ./pkg/cfprovider/...` — без замечаний.
-- [ ] Существующие тесты зелёные без правок (fetch_test.go, fetch_run_test.go,
-  fetch_diagnostics_test.go, fetchagg_test.go, fetch_onthefly_test.go,
-  fetch_widen_test.go, fetch_lanes*_test.go, hydrate_explicit_test.go,
-  fetch_broken_test.go, fetch_wholefile_test.go, fetch_wholefile_off_test.go,
-  avstall_test.go, avstall_land_test.go, events_apply_test.go,
-  pkg/cfapi/*_test.go); `git diff -- '*_test.go'` — пусто, новый файл один,
-  с лицензионным заголовком и `//go:build windows`.
+- [ ] Существующие тесты зелёные; правки тестовых файлов — только строка
+  харнесса в fetch_test.go, комментарии в fetch_wholefile_test.go и
+  добавленные тесты в fetch_wholefile_off_test.go и hydrate_explicit_test.go
+  (3.4); новый файл один (`fetch_wholefile_early_test.go`), с лицензионным
+  заголовком, `//go:build windows` и `// mutate_test_job_number: 70`.
 - [ ] Мутации m1–m25 дают красные тесты из списка группы 2.
-- [ ] На пути ответа FETCH_DATA нет синхронных state-запросов при открытом
-  накопителе (тест 2.20); воркеры FETCH_DATA не вызывают
-  `CfHydratePlaceholder` (3.10); детектор AV-stall и удержание отмены не
-  изменены (3.11); переключателя спайка в линии нет (3.10).
-- [ ] Память: сумма удержаний накопителей ≤ `wholeFileLaneBudget`, после задач
-  и отсрочек `used` реестра равен 0 (тесты 2.3, 2.7, 2.8, 2.23, гейт 4.11).
-- [ ] Исходы стенд-экспериментов группы 0 записаны в design.md; потолок и
-  отсрочка приняты (задача 0.8); гейты G0–G11 пройдены на прод-сборке.
+- [ ] Горутина воркера FETCH_DATA не вызывает `Hydrate`,
+  `CfHydratePlaceholder`, `StandardInfoOf`, `StatOf` (3.9); единственное
+  блокирующее ожидание на пути ответа — `gate.await()` не дольше 2,05 с перед
+  первым `TransferData` с данными (тесты 2.4, 2.5); детектор AV-stall и
+  удержание отмены не изменены (3.10); переключателя спайка в линии нет (3.10).
+- [ ] Реестр задач: после задач `wholeFileInflight` пуст; отозванная задача
+  платформу не вызывает; один владелец файла (тесты 2.2, 2.7, 2.10, 2.13).
+- [ ] Исходы группы 0 сохранены в design.md («Стенд-эксперименты»); гейты
+  G0–G17 пройдены на прод-сборке (группа 4).
 - [ ] `openspec validate fix-cfapi-whole-file-single-read --strict` — без
-  ошибок и предупреждений.
+  ошибок.
 
 ## Workflow follow-up
 
-- Архивация change — после реализации и гейтов; дельта содержит только
-  ADDED-требования и не зависит от архивации невлитых дельт V2, резюма и F1.
-- При положительном X-A (задача 0.8) — вопрос владельцу об отдельном change
-  «конвейер» для файлов крупнее потолка (design.md «Rejected Contours», F6).
+- Архивация change — после реализации и гейтов. Дельта содержит MODIFIED- и
+  REMOVED-требования к заголовкам дельт `fix-cfapi-write-cold-placeholder` и
+  `fix-cfapi-whole-file-resume`: порядок архивации — write-cold-placeholder →
+  resume → … → этот change (иначе `openspec validate` сообщает об изменении
+  несуществующего требования).
+- По исходам гейтов закрываются O9 (запас 50 мс — распределение `waited` и
+  `jobs`), O10 (лишние 1–2 GET на 1 ГиБ), O11 (замена ожиданий скриптов
+  W5ka-голов и S12a/S12b) — design.md «Open Questions».
+- Накопитель блоков и конвейер отдельными change не открываются (X-M, X-A:
+  design.md «Rejected Contours»).
