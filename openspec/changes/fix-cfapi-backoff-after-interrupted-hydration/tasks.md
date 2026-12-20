@@ -430,6 +430,15 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
       №2 — вне этого change: платформа не выдаёт новое требование «весь
       файл», данные ranged-запросов повторной правки доставляются, но не
       сажаются; заведён change `fix-cfapi-whole-file-resume`.
+      Результат (int2k, v7 1.5.0+20261220.0865c9d2, 02:39–02:41, FileID
+      126980): журнальная часть выполнена — «consumer gone mark set» ×8,
+      «rejected outcome neutralized» ×5 по числу терминалов phase=failed
+      hresult=0x8007018e, queue wait 0s у джоб повторной правки,
+      timeout-отмен 0; Check 2 FAIL — Flush 89 697 мс «The operation was
+      canceled», allocEnd 151 191 552. Корень не в backoff: после первого
+      принятого ответа на отмену платформа отвергает трансферы соседних явных
+      джоб (RC-3, change fix-cfapi-whole-file-resume, итерация 3); исход на
+      сборке v8 — в задаче 10.1 этого change.
 - [x] 5.2 **G-B2 — W5k** (`-Only W5k`): оба Check — PASS, как прежде; за
       записью `CANCEL_FETCH_DATA … match=stale` (остаток порционной доставки)
       следует `FETCH_BACKOFF … consumer gone mark set (cancel age=≈11…ms
@@ -446,7 +455,7 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
       Результат (int2i, `int2c-int2i-pinmix-223229.log`, 27 с): PASS
       12/12, критерии G-R7 без изменений (9 джоб `session=off explicit=1
       phase=completed`, 7,2 с); записей `FETCH_BACKOFF` по файлу нет.
-- [ ] 5.4 **G-B4 — S11 и полный S12** (S12a/S12b/S12p): критерии без
+- [x] 5.4 **G-B4 — S11 и полный S12** (S12a/S12b/S12p): критерии без
       изменений; ложных `FETCH_AV_STALL` нет.
       Результат (int2i, v5): s11 PASS 2/3 — шаги и гидратация без событий;
       третий Check («status: AV stall none») красный из-за персистентного
@@ -459,6 +468,11 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
       — есть и на v3), из-за него же третий Check S11; не связано с паузой
       backoff; кандидат — итерация 6 av-scan-stall (guard path-gone для
       основы A).
+      Результат (int2k, v7 1.5.0+20261220.0865c9d2, часть B): s11 PASS 3/0
+      (03:26:00–03:26:57, gates/int2c-int2k-s11-032600.log); s12 PASS 9/0
+      (S12a/S12b/S12p, 03:06–03:25, gates/int2c-int2k-s12-030625.log). Ложных
+      FETCH_AV_STALL нет, «status → none» зелёный: ложное событие основы A
+      закрыто итерацией 6 change fix-cfapi-av-scan-stall (s12p6 PASS 3/0).
 - [x] 5.5 **G-B5 (опционально)** — W5ka с поздним закрытием (пауза скрипта
       после ответа монолита 20 с вместо 4 с): те же критерии, в записи
       отметки `age=≈20000ms`. Не выполнялся — отметить с причиной.

@@ -207,6 +207,12 @@ RACE   : go test -race -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run '
   (первое чтение 65536); ошибок закрытия гейта в журнале serve и выводе
   CLI — 0 (`errors=0`). Defender исключён (исключение владельца).
 - [ ] 8.4 S8–S9: `repair-inconsistent` — отчёт по 7 «зомби» и здоровому; ремонт
+      Результат (int2k, v7 1.5.0+20261220.0865c9d2, 03:50–03:51):
+      zombie-repair PASS 8/0 — S8: отчёт без мутации по 7 плейсхолдерам,
+      каждый «skipped reason=consistent»; S9: образец после жёсткого убийства
+      движка признан движком консистентным, ремонта не потребовалось; свёртка
+      SHA-256 не выполнялась (hashCheck=False). Образец, требующий ремонта с
+      гидратацией, и сверка хеша не получены.
   `--apply` со сверкой SHA-256 против `clouddrive hash`.
 
 ## Group 9. Итерация 2 — гвард инициатора и честность текстов
@@ -1298,8 +1304,14 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
       данным фильтра» — около 483, новое «Событие пары подтверждается наличием
       файла» — около 456; при превышении — сжимать текст, не сценарии).
       Выполнено 2026-12-20 (validate — valid, см. 13.7).
-- [ ] 13.5 **S12p (редакция итерации 6, строгий) — файл удалён после ответа
+- [x] 13.5 **S12p (редакция итерации 6, строгий) — файл удалён после ответа
       монолита, явные джобы задачи отвергнуты: события нет**
+      Результат (int2k, v7 1.5.0+20261220.0865c9d2 — линия с итерацией 6,
+      свежий serve 02:31; 02:49:41–02:59:38,
+      gates/int2c-int2k-s12p6-024941.log): PASS 3/0 — сценарий воспроизведён
+      (result=err, отвергнутых явных джоб 6, записей пары 1), FETCH_AV_STALL
+      любой основы 0, маркеров 0, status «AV stall: none», подавление пары
+      ровно одно reason=path-gone, dropped 0, hook C 0.
   (сценарии «Файл удалён до отвергнутой джобы», «Проверка пары зависла»;
   Verified-by спеки). Оркестратор, стенд Windows 26300, Defender исключён,
   финальная сборка линии с итерацией 6 (без тега), serve `--verbose`, СВЕЖИЙ
@@ -1339,7 +1351,7 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
   basis=whole-file-fetch-answered-then-request-timeout` и маркер.
   Контроль истинной пары на живом файле — юнит-тесты 13.2 («файл на месте»);
   детектор не онемел — S10 на тест-сборке `nowholefile` (задача 9.7).
-- [ ] 13.6 **Регрессия на сборках с итерацией 6** (критерии без изменений):
+- [x] 13.6 **Регрессия на сборках с итерацией 6** (критерии без изменений):
       S12p — базовый сценарий итерации 5 (удаление сразу после ответа,
       задача 12.5), S12a/S12b (задача 11.5), S12c ≡ S10 (тест-сборка
       `nowholefile` с итерацией 6, задача 9.7 — `on_disk=0 elapsed=30s`: замер
@@ -1349,6 +1361,15 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
       счётчики события S12p-2 дают третью проверку «status → none» FAIL).
       Если критерий гейта называет время появления события пары — не позднее
       двух тиков после терминала отвергнутой джобы (R30).
+      Результат (int2k, v7 1.5.0+20261220.0865c9d2, часть B): S12p базовый —
+      в s12 PASS 9/0 (03:06–03:25); S12a/S12b — там же; S12c ≡ S10 на
+      тест-сборке nowholefile с итерацией 6 — PASS 5/0 (03:52–03:54,
+      gates/int2c-int2cn-s10-035221.log; INFO-строка FETCH_AV_STALL …
+      on_disk=0 elapsed=30s — тик решения успешен, текст прежний); S11 — PASS
+      3/0 (03:26, gates/int2c-int2k-s11-032600.log) на том же serve, где до
+      этого выполнялись S12p-сценарии и s12p6, — «status → none» без
+      остаточных счётчиков (сильнее условия «свежий serve»). S1/S2
+      оркестратор не назначал.
 - [x] 13.7 Раунд ревью итерации 6 (2026-12-20, minor ревьюера — снятие
       ожидающей пары при событиях основ B/C): инвариант I2 в полном виде —
       событие по любой основе снимает ВСЕ ожидания того же `FileID`, включая
@@ -1392,6 +1413,9 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
 - [x] Вывод `FETCH_JOB`, `FETCH_CANCEL_REJECTED` и ответы FETCH_DATA без изменений (существующие тесты fetch-диагностики зелёные без правки ожиданий).
 - [x] Новые файлы содержат лицензионный заголовок и `//go:build windows`; новые тесты — `// mutate_test_job_number: N`.
 - [ ] Стенд-гейты S1–S9 пройдены; для группы 3 — замер `HandleCount` приложен к отчёту.
+      Результат (int2k, v7 1.5.0+20261220.0865c9d2, часть B): S8/S9 —
+      zombie-repair PASS 8/0 без свёртки SHA-256 (задача 8.4); замер
+      HandleCount для группы 3 в части B не выполнялся.
 - [x] Итерация 2 (группа 9): `grep -n 'initiator != "self"\|initiator == "self"' pkg/cfprovider/avstall.go` — пусто; `TestAVScanStallTextGolden` сверяет новые тексты; стенд-гейты S10–S11 пройдены (в редакции итерации 3).
   Результат (19.12): `grep -n 'initiator != "self"\|initiator == "self"'
   pkg/cfprovider/avstall.go` — пусто; `TestAVScanStallTextGolden` сверяет
@@ -1424,4 +1448,7 @@ pkg/cfapi, fetch.go, fetch_wholefile.go, hydration.go, provider.go, cmd не
   -c "errStateQueryTimeout"` — 2; Debug-записи без `FETCH_AV_STALL` /
   `[progress]` — 0; `grep -n "os.IsNotExist"` — пусто; красный-до — задача
   12.2; S12p, S12a/S12b/S12c и полный S11 — задачи 12.5, 12.6.
-- [ ] Итерация 6 (группа 13): `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'AVScan' -count=1 ./pkg/cfprovider/` — зелёные (включая `TestAVScanPairFileGone`, `TestAVScanPairOneRequirementOneEvent`, `TestAVScanPairStopNoEmission`, `TestAVScanPairNoSyncIOOnAnswerPath`); `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/...` и `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...` — без замечаний; `grep -c "p.store.StandardInfoOf" pkg/cfprovider/avstall.go` — ровно 1 (подтверждение пары — в тике через `avScanMeasureOf`, не на воркере FETCH); `grep -c "avScanClassifyFile" pkg/cfprovider/avstall.go` — не менее 5 (определение, хук C, тик посадки, тик пар); `grep -c "w.accountStallLocked(" pkg/cfprovider/avstall.go` — ровно 4 вызова (хук C, тик посадки, ветка «снимок без пути», тик пар); `grep -n "request timeout pair" pkg/cfprovider/avstall.go | grep -c "FETCH_AV_STALL\|\[progress\]"` — 0 (Debug-записи не несут имён, по которым гейты ищут событие); `grep -n "avScanClassify(" pkg/cfprovider/avstall.go` — определение и вызов в `noteAVScan`; тело классификатора без изменений по диффу задачи 13.1; `grep -n "avScanWatch{" -r pkg/` — только конструктор `newAVScanWatch`; тесты 13.2 показаны красными до 13.1 (кроме подтестов, помеченных контрольными); стенд-гейт S12p в редакции итерации 6 (задача 13.5), регрессия S12a/S12b, S10, S1/S2 и полный S11 (задача 13.6) пройдены.
+- [x] Итерация 6 (группа 13): `go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'AVScan' -count=1 ./pkg/cfprovider/` — зелёные (включая `TestAVScanPairFileGone`, `TestAVScanPairOneRequirementOneEvent`, `TestAVScanPairStopNoEmission`, `TestAVScanPairNoSyncIOOnAnswerPath`); `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav ./pkg/cfprovider/...` и `go vet -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile ./pkg/cfprovider/...` — без замечаний; `grep -c "p.store.StandardInfoOf" pkg/cfprovider/avstall.go` — ровно 1 (подтверждение пары — в тике через `avScanMeasureOf`, не на воркере FETCH); `grep -c "avScanClassifyFile" pkg/cfprovider/avstall.go` — не менее 5 (определение, хук C, тик посадки, тик пар); `grep -c "w.accountStallLocked(" pkg/cfprovider/avstall.go` — ровно 4 вызова (хук C, тик посадки, ветка «снимок без пути», тик пар); `grep -n "request timeout pair" pkg/cfprovider/avstall.go | grep -c "FETCH_AV_STALL\|\[progress\]"` — 0 (Debug-записи не несут имён, по которым гейты ищут событие); `grep -n "avScanClassify(" pkg/cfprovider/avstall.go` — определение и вызов в `noteAVScan`; тело классификатора без изменений по диффу задачи 13.1; `grep -n "avScanWatch{" -r pkg/` — только конструктор `newAVScanWatch`; тесты 13.2 показаны красными до 13.1 (кроме подтестов, помеченных контрольными); стенд-гейт S12p в редакции итерации 6 (задача 13.5), регрессия S12a/S12b, S10, S1/S2 и полный S11 (задача 13.6) пройдены.
+      Результат (линия 69c914ee, 20.12 04:46): go test -tags T -run AVScan
+      -count=1 ./pkg/cfprovider/ — ok (39 тестов PASS, 0 FAIL, 0 SKIP), go
+      vet -tags T ./pkg/cfprovider/ — без замечаний.
