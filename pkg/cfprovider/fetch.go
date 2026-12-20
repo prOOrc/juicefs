@@ -581,6 +581,12 @@ func (p *Provider) serveFetchJob(ctx context.Context, job *cfapi.FetchDataJob, r
 	logger.Debugf("FETCH_DATA: transferKey=%d requestKey=%d fileID=%d off=%d len=%d optional=%d+%d flags=%#x initiator=%s conn=%d path=%q",
 		job.TransferKey, job.RequestKey, job.FileID, job.RequiredOffset, job.RequiredLength,
 		job.OptionalOffset, job.OptionalLength, job.Flags, p.initiatorOf(job.ConnectionKey), job.ConnectionKey.Internal, job.Path)
+	// Диапазон продолжения в отметку — на СТАРТЕ задания (change
+	// fix-cfapi-whole-file-resume, итерация 3, design.md D25): явные запросы
+	// платформы над ещё летящими заданиями серии приходят раньше их ответов,
+	// когда задача продолжения уже в работе; запись до ответа — их диапазоны
+	// не теряются. Одна короткая критическая секция, без I/O.
+	p.recordWholeFileResumeRange(job)
 	started := time.Now()
 	// Маркер фазы «чтение backend» (change cfapi-delete-fetch-terminal,
 	// задача 1.1): границы фаз для локализации park-point (design.md) —
@@ -1363,15 +1369,31 @@ func (p *Provider) readFetch(ctx context.Context, job *cfapi.FetchDataJob, diag 
 func (p *Provider) readFetchPortioned(mctx meta.Context, job *cfapi.FetchDataJob, diag *fetchDiag, f fetchFile, path string, buf []byte, release func(), yld func() bool, run *fetchRun) (cfapi.NTStatus, []byte, int64, int64, func()) {
 	readStart := time.Now()
 	delivered := int64(0)
+	// Удержание отмены (change fix-cfapi-whole-file-resume, итерация 3,
+	// design.md D20): одна Debug-запись event=cancel-held на джобу при
+	// первом удержании.
+	held := false
 	for delivered < job.RequiredLength {
 		// Отмена — между порциями (C4): текущая порция доводится до конца,
 		// следующей доставки нет. Отмена сильнее уступки: ответ статусом
-		// отмены — штатный терминал.
+		// отмены — штатный терминал. Исключение (design.md D20): явная джоба
+		// файла с задачей «весь файл» в работе и моложе предела удержания не
+		// отвечает отменой — разрыв transferKey платформой сделал бы
+		// соседние джобы фантомами; джоба доставляет до полного покрытия,
+		// терминал — обычный completed. Запись FETCH_CANCEL (и diag.cancel)
+		// не делается — детектор AV-stall видит неотменённую джобу (D21).
 		if job.Cancel.Load() {
-			logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
-			diag.cancel.Store(true)
-			logger.Debugf("%s", fetchCancelText(job))
-			return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+			if p.holdWholeFileCancel(job) {
+				if !held {
+					held = true
+					logger.Debugf("%s", fetchWholeResumeHoldText(job.FileID, job.FileSize, job.RequiredOffset, job.RequiredLength, delivered))
+				}
+			} else {
+				logger.Debugf("FETCH_DATA fileID=%d: canceled after %d of %d bytes", job.FileID, delivered, job.RequiredLength)
+				diag.cancel.Store(true)
+				logger.Debugf("%s", fetchCancelText(job))
+				return cfapi.StatusCloudFileRequestCanceled, nil, delivered, delivered, release
+			}
 		}
 		// Abandon перед передачей порции и перед sub-Pread (design.md
 		// «Changes»): часы истекли — чтение прекращается, ответ отмены

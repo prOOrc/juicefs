@@ -415,40 +415,84 @@ func hydrationSummaryText(path string, size int64, ranges int, dur time.Duration
 // ошибка отменяет соседние поддиапазоны; ошибка возвращается вызывающему
 // БЕЗ какого-либо чтения через sync root (чтение гидратации выполняет
 // revalidate — данные уже валидны, fetch'ей нет). Ровно одна
-// HYDRATE_SUMMARY-запись на поток (T7).
+// HYDRATE_SUMMARY-запись на поток (T7). Общее тело потока (сессия, веер,
+// сводка) — hydrateExplicit (change fix-cfapi-whole-file-resume, итерация 3,
+// design.md D27).
 func (s *osStore) Hydrate(path string) error {
-	start := time.Now()
 	fanout := s.fanout
 	if fanout < 1 {
 		fanout = hydrationFanoutOf(DefaultFetchWorkers)
 	}
 	size, serr := s.sizeOf(path)
+	switch {
+	case serr != nil:
+		return s.hydrateExplicit(path, 0, fmt.Errorf("placeholder size %s: %w", path, serr), 0, nil, [2]int64{})
+	case size <= 0:
+		// Пустой диапазон [0, 0): гидратировать нечего (покрытие тривиально).
+		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{})
+	}
+	onDisk, fileKey, ferr := s.onDiskOf(path)
+	if ferr == nil && onDisk >= size {
+		// Полностью гидратирован — FETCH_DATA-джобов не будет (спека
+		// «Уже полностью гидратированный плейсхолдер»).
+		logger.Debugf("hydrate %s: already hydrated (on-disk %d >= %d)", path, onDisk, size)
+		return s.hydrateExplicit(path, size, nil, 0, nil, [2]int64{})
+	}
+	if ferr != nil {
+		// STANDARD-запрос недоступен (не плейсхолдер/отказ): гидратация
+		// продолжается БЕЗ сессии — fetch'и пойдут монолитом.
+		logger.Debugf("hydrate %s: placeholder info unavailable: %v; hydrating without session", path, ferr)
+		fileKey = 0
+	}
+	return s.hydrateExplicit(path, size, nil, fileKey, splitRanges(size, fanout, hydrationBlock), [2]int64{0, size})
+}
+
+// HydrateRanges — явная гидратация заданных поддиапазонов плейсхолдера
+// (change fix-cfapi-whole-file-resume, итерация 3, design.md D27): задача
+// продолжения гидрирует записанные диапазоны вместо веера на весь файл.
+// Сессия явной гидратации на [первый.начало, последний.конец), веер по
+// переданным диапазонам (без splitRanges), та же HYDRATE_SUMMARY
+// (ranges=len(rngs), size — логический размер). Пустой список — без
+// сессии, без веера и без записей.
+func (s *osStore) HydrateRanges(path string, rngs [][2]int64) error {
+	if len(rngs) == 0 {
+		return nil
+	}
+	size, serr := s.sizeOf(path)
+	if serr != nil {
+		// Та же обёртка отказа замера размера, что у Hydrate: ошибка потока
+		// с причиной и путём (сводка result=err собирается в hydrateExplicit).
+		serr = fmt.Errorf("placeholder size %s: %w", path, serr)
+	}
+	var fileKey int64
+	if serr == nil {
+		if _, fk, ferr := s.onDiskOf(path); ferr == nil {
+			fileKey = fk
+		}
+	}
+	return s.hydrateExplicit(path, size, serr, fileKey, rngs, [2]int64{rngs[0][0], rngs[len(rngs)-1][1]})
+}
+
+// hydrateExplicit — общий поток явной гидратации (design.md итерации 3,
+// D27): сессия fileKey на sessRange (fileKey 0 — без сессии), веер
+// hydrateRanges по rngs, снятие сессии, ровно одна HYDRATE_SUMMARY (T7).
+// sizeErr — отказ предшествующих запросов потока (замер размера у Hydrate и
+// HydrateRanges); пустой rngs — веера нет (покрытие тривиально либо веер
+// уже выполнен вызывающим решением «уже гидратирован»).
+func (s *osStore) hydrateExplicit(path string, size int64, sizeErr error, fileKey int64, rngs [][2]int64, sessRange [2]int64) error {
+	start := time.Now()
 	var sess *hydrationSession
 	ranges := 0
 	var herr error
-	var fileKey int64
 	switch {
-	case serr != nil:
-		herr = fmt.Errorf("placeholder size %s: %w", path, serr)
-	case size <= 0:
-		// Пустой диапазон [0, 0): гидратировать нечего (покрытие тривиально).
+	case sizeErr != nil:
+		herr = sizeErr
+	case len(rngs) == 0:
+		// Гидратировать нечего (покрытие тривиально).
 	default:
-		onDisk, fk, ferr := s.onDiskOf(path)
-		fileKey = fk
-		if ferr == nil && onDisk >= size {
-			// Полностью гидратирован — FETCH_DATA-джобов не будет (спека
-			// «Уже полностью гидратированный плейсхолдер»).
-			logger.Debugf("hydrate %s: already hydrated (on-disk %d >= %d)", path, onDisk, size)
-			break
-		}
-		rngs := splitRanges(size, fanout, hydrationBlock)
 		ranges = len(rngs)
-		if ferr != nil {
-			// STANDARD-запрос недоступен (не плейсхолдер/отказ): гидратация
-			// продолжается БЕЗ сессии — fetch'и пойдут монолитом.
-			logger.Debugf("hydrate %s: placeholder info unavailable: %v; hydrating without session", path, ferr)
-		} else if fileKey != 0 && s.sessions != nil {
-			sess = s.sessions.add(fileKey, 0, size, hydrationBlock)
+		if fileKey != 0 && s.sessions != nil {
+			sess = s.sessions.add(fileKey, sessRange[0], sessRange[1], hydrationBlock)
 		}
 		herr = s.hydrateRanges(path, rngs)
 	}
@@ -477,7 +521,8 @@ func (s *osStore) Hydrate(path string) error {
 // hydrateRanges — параллельная явная гидратация поддиапазонов (дизайн C3):
 // errgroup с коротким замыканием — первая ошибка отменяет соседей (горутины,
 // не начавшие вызов платформы, пропускают его), Wait возвращает первую
-// ошибку; вызывающий (Hydrate) возвращает её БЕЗ чтения через sync root.
+// ошибку; вызывающий (hydrateExplicit — потоки Hydrate и HydrateRanges)
+// возвращает её БЕЗ чтения через sync root.
 func (s *osStore) hydrateRanges(path string, rngs [][2]int64) error {
 	if len(rngs) == 0 {
 		return nil

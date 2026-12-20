@@ -42,7 +42,7 @@
 
 ### Requirement: Продолжение прерванного требования весь файл
 
-Задача «весь файл» с отказом `Hydrate` по коду отмены SHALL ставить файлу отметку «требование прервано»: размер файла, база `OnDiskDataSize` после отказа, момент. Пока отметка жива, успешный неявный ranged-ответ SHALL ставить задачу продолжения: посадка — отличие первого замера от базы; задача без `Hydrate` SHALL переназначить базу последним замером, момент не меняя. Отметку SHALL снимать успех задачи, отказ без кода отмены, отказ замера, удаление или замена файла, `Stop` и срок 10 минут.
+Задача «весь файл» с отказом `Hydrate` по коду отмены SHALL ставить файлу отметку «требование прервано»: размер, база `OnDiskDataSize` после отказа, момент. Пока отметка жива, успешный неявный ranged-ответ SHALL ставить задачу продолжения: посадка — отличие первого замера от базы; задача без `Hydrate` SHALL переназначить базу, момент не меняя. Отметку SHALL снимать успех задачи без `event=partial`, отказ без кода отмены, отказ замера, удаление или замена файла, `Stop` и срок 10 минут.
 
 #### Scenario: Отметка по прерванной гидратации
 - **WHEN** задача «весь файл» файла F завершила `Hydrate` ошибкой, код которой входит в таблицу кодов отмены (`0x8007018e` либо другой код `avScanHydrateAbortCodes`), и замер `OnDiskDataSize` после отказа успешен
@@ -93,7 +93,7 @@
 
 #### Scenario: Посадки нет
 - **WHEN** все пять замеров наблюдения задачи продолжения файла F дали `OnDiskDataSize`, равный базовому, и базовый меньше размера файла
-- **THEN** до пятого замера `Hydrate` не вызван, на пятом замере `Hydrate` вызван ровно один раз
+- **THEN** до пятого замера гидратация хранилища не вызвана, на пятом замере вызвана ровно один раз
 - **AND** в логе одна запись `FETCH_WHOLE_FILE` с `result=ok` и `waited=1000ms` и одна `HYDRATE_SUMMARY` с `result=ok`
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeTriggeredByRangedAnswer [НОВЫЙ ТЕСТ]
 
@@ -103,7 +103,7 @@
 - **Verified-by**: openspec/changes/fix-cfapi-whole-file-resume/tasks.md::5.12 (G-R10) [СТЕНД-ГЕЙТ]
 
 #### Scenario: Исход продолжения
-- **WHEN** задача продолжения файла F завершила `Hydrate` успешно
+- **WHEN** задача продолжения файла F завершила гидратацию успешно и замер `OnDiskDataSize` не меньше размера файла
 - **THEN** отметка F снята
 - **AND WHEN** задача продолжения завершила `Hydrate` ошибкой с кодом отмены
 - **THEN** отметка F поставлена заново с новым базовым замером, в логе ещё одна Debug-запись `event=armed`
@@ -186,7 +186,7 @@
 
 #### Scenario: Диагностика FETCH_WHOLE_RESUME
 - **WHEN** отметка файла F поставлена либо не поставлена из-за отказа замера либо задача продолжения F поставлена
-- **THEN** в логе по одной Debug-записи `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=<замер> event=<armed|unarmed|trigger>` на событие; для `unarmed` — с `reason=measure-failed`
+- **THEN** в логе по одной Debug-записи `FETCH_WHOLE_RESUME` на событие: `event=<armed|unarmed|trigger|partial>` — с `fileID=<F> size=<размер> onDisk=<замер>`, `event=cancel-held` — с `fileID=<F> size=<размер> off=<off> len=<len> delivered=<d>`; для `unarmed` — с `reason=measure-failed`
 - **AND WHEN** задача продолжения F переназначила базу отметки
 - **THEN** отдельных записей нет; новая база видна в `onDisk=` следующей записи `event=trigger`
 - **AND** запись `FETCH_WHOLE_FILE` задачи продолжения имеет прежний формат и уровни; новых маркеров `[progress]` нет; форматы `FETCH_WHOLE_FILE`, `HYDRATE_SUMMARY`, `FETCH_JOB`, `CANCEL_FETCH_DATA`, `FETCH_BACKOFF` не изменились
@@ -208,3 +208,66 @@
 - **THEN** задача не поставлена, в логе одна Debug-запись `FETCH_WHOLE_FILE … result=drop reason=disabled-by-build-tag`, записи `event=trigger` нет
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_off_test.go::TestFetchWholeFileResumeDisabledByBuildTag [НОВЫЙ ТЕСТ]
 - **Verified-by**: pkg/cfprovider/fetch_wholefile_off_test.go::TestFetchWholeFileResumeRangedAnswerDroppedByBuildTag [НОВЫЙ ТЕСТ]
+
+### Requirement: Уход потребителя не прерывает явную гидратацию требования
+
+Явная джоба файла с задачей «весь файл» в работе и возрастом меньше предела удержания SHALL доставляться до конца несмотря на отмену: ответа отменой между порциями нет, терминал — как у неотменённой джобы, Debug-запись `event=cancel-held` одна на джобу. По достижении предела, без задачи файла, для неявной джобы и в сборке `nowholefile` отмена SHALL отвечаться немедленно по действующему правилу.
+
+#### Scenario: Отмена удержана
+- **WHEN** у файла F в работе задача «весь файл», явной джобе F возраста 3 секунды выставлен флаг отмены после доставки 8 МиБ из 44,7 МиБ
+- **THEN** на следующей границе порций джоба продолжает чтение и доставку до полного покрытия и завершается успешно без ответа отмены; в логе одна Debug-запись `FETCH_WHOLE_RESUME fileID=<F> size=<размер> event=cancel-held off=<off> len=<len> delivered=8388608`, записи `FETCH_CANCEL` по джобе нет
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileCancelHeldForWholeFileTask [НОВЫЙ ТЕСТ]
+
+#### Scenario: Предел возраста
+- **WHEN** возраст отменённой явной джобы файла F с задачей «весь файл» достиг предела удержания (50 секунд — таймаут фильтра минус запас)
+- **THEN** джоба ответлена `StatusCloudFileRequestCanceled` на остаток по действующему правилу, записи `event=cancel-held` нет
+- **AND WHEN** отмена пришла джобе возраста не меньше 60 секунд (таймаут фильтра)
+- **THEN** удержания нет
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileCancelHeldDeadline [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestWholeFileCancelHold [НОВЫЙ ТЕСТ]
+
+#### Scenario: Отмена не удерживается
+- **WHEN** флаг отмены выставлен явной джобе файла F без задачи «весь файл», либо неявной джобе файла с задачей «весь файл», либо джобе с нулевым `FileID` или нулевым моментом постановки
+- **THEN** отмена отвечена `StatusCloudFileRequestCanceled` немедленно, записей `event=cancel-held` нет
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileCancelNotHeldWithoutTask [НОВЫЙ ТЕСТ]
+
+#### Scenario: Сборка без гидратации требования
+- **WHEN** в сборке с тегом `nowholefile` явной джобе выставлен флаг отмены
+- **THEN** отмена отвечена немедленно, записей `event=cancel-held` и `FETCH_WHOLE_RESUME` нет
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_off_test.go::TestFetchWholeFileCancelNotHeldByBuildTag [НОВЫЙ ТЕСТ]
+
+#### Scenario: Прерванная правка холодного плейсхолдера
+- **WHEN** в стенд-сценарии W5ka редактор убит через 4 секунды после ответа монолита холодного плейсхолдера 256 МиБ, а повторная правка начинается через 20 секунд после убийства
+- **THEN** записи `event=cancel-held` не меньше одной, все явные джобы первого эпизода завершены успешно, в первом эпизоде одна запись `FETCH_WHOLE_FILE` с `result=ok`, записей `event=armed` и `FETCH_AV_STALL` нет; Flush повторной правки — не дольше 160 секунд без ошибки, `allocEnd` равен 256 МиБ
+- **Verified-by**: openspec/changes/fix-cfapi-whole-file-resume/tasks.md::10.1 (G-R1) [СТЕНД-ГЕЙТ]
+
+### Requirement: Задача продолжения гидрирует диапазоны продолжения
+
+Задача продолжения, дошедшая до гидратации, SHALL гидрировать явной гидратацией только записанные диапазоны продолжения — диапазоны неявных ranged-заданий файла с живой отметкой, записываемые на старте задания, не более 16 со слиянием пересекающихся, — а не весь файл; `HYDRATE_SUMMARY` сохраняет формат. После успеха при `OnDiskDataSize` меньше размера файла отметка SHALL остаться с переназначенной базой и записью `event=partial`, иначе — снята.
+
+#### Scenario: Диапазон записывается на старте задания
+- **WHEN** неявное ranged-задание файла F с живой отметкой (не требование «весь файл», тот же размер, без флага explicit) взято в работу
+- **THEN** диапазон задания записан в отметку до ответа задания; счётчики `StandardInfoOf`, `StatOf` и `Hydrate` хранилища не выросли
+- **AND WHEN** отметки нет, срок истёк либо размер файла отличен от размера отметки
+- **THEN** диапазон не записан
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeRangeRecordedAtJobStart [НОВЫЙ ТЕСТ]
+
+#### Scenario: Слияние и ёмкость
+- **WHEN** в отметку записываются пересекающиеся, смежные и далёкие диапазоны, а затем семнадцатый далёкий диапазон
+- **THEN** пересекающиеся и смежные слиты в один, порядок по началу, семнадцатый не записан
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestWholeFileResumeRanges [НОВЫЙ ТЕСТ]
+
+#### Scenario: Гидратация только диапазонов продолжения
+- **WHEN** задача продолжения файла F с записанными диапазонами дошла до гидратации
+- **THEN** хранилище с `HydrateRanges` получило ровно записанные диапазоны, гидратация всего файла не вызвана, `HYDRATE_SUMMARY` несёт `ranges=` равным числу диапазонов
+- **AND WHEN** хранилище не имеет `HydrateRanges`
+- **THEN** вызвана прежняя гидратация всего файла
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumeHydratesContinuationRangesOnly [НОВЫЙ ТЕСТ]
+- **Verified-by**: pkg/cfprovider/hydrate_explicit_test.go::TestOsStoreHydrateRanges [НОВЫЙ ТЕСТ]
+
+#### Scenario: Частичная посадка
+- **WHEN** гидратация задачи продолжения файла F успешна и замер `OnDiskDataSize` меньше размера файла
+- **THEN** отметка F сохранена с базой, равной замеру, и прежним моментом; в логе одна Debug-запись `FETCH_WHOLE_RESUME fileID=<F> size=<размер> onDisk=<замер> event=partial`, затем `FETCH_WHOLE_FILE` с `result=ok`
+- **AND WHEN** замер не меньше размера файла
+- **THEN** отметка F снята, записи `event=partial` нет
+- **Verified-by**: pkg/cfprovider/fetch_wholefile_test.go::TestFetchWholeFileResumePartialKeepsMark [НОВЫЙ ТЕСТ]

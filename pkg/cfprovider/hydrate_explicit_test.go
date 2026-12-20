@@ -337,3 +337,143 @@ func TestHydrationSummaryLog(t *testing.T) {
 		t.Errorf("summary ошибки без err=текста: %s", errLines[0])
 	}
 }
+
+// TestOsStoreHydrateRanges — спека «Гидратация только диапазонов
+// продолжения» (change fix-cfapi-whole-file-resume, итерация 3, design.md
+// D27): HydrateRanges вызывает hydratePlaceholder ровно для переданных
+// диапазонов (без splitRanges), сессия открыта в момент вызовов и снята,
+// HYDRATE_SUMMARY с ranges=len(rngs) и result=ok; пустой список — ни одного
+// вызова и ни одной записи; отказ диапазона — result=err, ошибка до
+// вызывающего; отказ замера размера — result=err с обёрткой
+// `placeholder size <path>:` (как у Hydrate), ни одного вызова.
+func TestOsStoreHydrateRanges(t *testing.T) {
+	rangesEq := func(got, want [][2]int64) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	t.Run("веер по переданным диапазонам", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: 96 << 20, onDisk: 0, fileKey: 4250}
+		s, reg := newExplicitStore(h)
+		const path = `Z:\nonexistent\sync-root\ranges.mov`
+		rngs := [][2]int64{{8 << 20, 24 << 20}, {64 << 20, 80 << 20}}
+
+		if err := s.HydrateRanges(path, rngs); err != nil {
+			t.Fatalf("HydrateRanges: %v", err)
+		}
+		calls := h.recordedCalls()
+		// Порядок завершения горутин веера недетерминирован — сортируем копию.
+		sorted := append([][2]int64(nil), calls...)
+		for i := 1; i < len(sorted); i++ {
+			for j := i; j > 0 && sorted[j][0] < sorted[j-1][0]; j-- {
+				sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+			}
+		}
+		if !rangesEq(sorted, rngs) {
+			t.Fatalf("вызовы = %v, ожидается ровно %v (без splitRanges)", sorted, rngs)
+		}
+		// Сессия открыта в момент каждого вызова (порционная доставка).
+		for i, in := range h.recordedInSession() {
+			if !in {
+				t.Errorf("вызов %d вне сессии явной гидратации", i)
+			}
+		}
+		// Сессия снята после потока.
+		if reg.lookup(4250, 8<<20) != nil {
+			t.Error("сессия не снята после HydrateRanges")
+		}
+		// HYDRATE_SUMMARY того же формата: ranges = число переданных.
+		ok := fetchLines(hook, "HYDRATE_SUMMARY", "path="+path)
+		if len(ok) != 1 {
+			t.Fatalf("HYDRATE_SUMMARY записей = %d, ожидается 1: %v", len(ok), fetchLines(hook, "HYDRATE_SUMMARY"))
+		}
+		for _, key := range []string{"size=100663296", "ranges=2", "jobs=0", "restarts=0", "widening=na", "result=ok"} {
+			if !strings.Contains(ok[0], key) {
+				t.Errorf("summary без %q: %s", key, ok[0])
+			}
+		}
+	})
+
+	t.Run("пустой список", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: 96 << 20, onDisk: 0, fileKey: 4251}
+		s, _ := newExplicitStore(h)
+		const path = `Z:\nonexistent\sync-root\ranges-empty.mov`
+
+		if err := s.HydrateRanges(path, nil); err != nil {
+			t.Fatalf("HydrateRanges(nil) = %v, ожидается nil", err)
+		}
+		if n := len(h.recordedCalls()); n != 0 {
+			t.Errorf("вызовов hydratePlaceholder = %d, ожидается 0", n)
+		}
+		if n := len(fetchLines(hook, "HYDRATE_SUMMARY", "path="+path)); n != 0 {
+			t.Errorf("HYDRATE_SUMMARY записей = %d, ожидается 0 (пустой список — без записей)", n)
+		}
+	})
+
+	t.Run("отказ диапазона", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: 96 << 20, onDisk: 0, fileKey: 4252, callErr: errors.New("fake: range rejected")}
+		s, reg := newExplicitStore(h)
+		const path = `Z:\nonexistent\sync-root\ranges-err.mov`
+
+		err := s.HydrateRanges(path, [][2]int64{{0, 16 << 20}, {32 << 20, 48 << 20}})
+		if err == nil {
+			t.Fatal("отказ hydratePlaceholder не дошёл до вызывающего")
+		}
+		if !strings.Contains(err.Error(), "fake: range rejected") {
+			t.Errorf("ошибка %v не содержит причины диапазона", err)
+		}
+		if len(h.recordedCalls()) == 0 {
+			t.Error("вызовов гидратации нет")
+		}
+		if reg.lookup(4252, 0) != nil {
+			t.Error("сессия не снята после отказа")
+		}
+		errLines := fetchLines(hook, "HYDRATE_SUMMARY", "path="+path)
+		if len(errLines) != 1 || !strings.Contains(errLines[0], "ranges=2") || !strings.Contains(errLines[0], "result=err") {
+			t.Fatalf("summary отказа = %v, ожидается одна запись ranges=2 result=err", errLines)
+		}
+		if !strings.Contains(errLines[0], "fake: range rejected") {
+			t.Errorf("summary отказа без err=текста: %s", errLines[0])
+		}
+	})
+
+	// Отказ замера размера (та же обёртка, что у Hydrate): ошибка с причиной
+	// и путём до вызывающего, веера нет, ровно одна запись result=err.
+	t.Run("отказ замера размера", func(t *testing.T) {
+		hook := diagHook(t)
+		h := &hydrateHooks{size: 96 << 20, onDisk: 0, fileKey: 4253, sizeErr: errors.New("fake: lstat failed")}
+		s, reg := newExplicitStore(h)
+		const path = `Z:\nonexistent\sync-root\ranges-sizeerr.mov`
+
+		err := s.HydrateRanges(path, [][2]int64{{0, 16 << 20}, {32 << 20, 48 << 20}})
+		if err == nil {
+			t.Fatal("отказ замера размера не дошёл до вызывающего")
+		}
+		if !strings.Contains(err.Error(), "placeholder size "+path+":") || !strings.Contains(err.Error(), "fake: lstat failed") {
+			t.Errorf("ошибка %v не содержит обёртки placeholder size и причины", err)
+		}
+		if n := len(h.recordedCalls()); n != 0 {
+			t.Errorf("вызовов hydratePlaceholder = %d, ожидается 0 (веер не начинался)", n)
+		}
+		if reg.lookup(4253, 0) != nil {
+			t.Error("сессия открыта для потока без веера")
+		}
+		errLines := fetchLines(hook, "HYDRATE_SUMMARY", "path="+path)
+		if len(errLines) != 1 || !strings.Contains(errLines[0], "result=err") {
+			t.Fatalf("summary отказа размера = %v, ожидается ровно одна запись result=err", errLines)
+		}
+		if !strings.Contains(errLines[0], "fake: lstat failed") {
+			t.Errorf("summary отказа без err=текста: %s", errLines[0])
+		}
+	})
+}
