@@ -408,7 +408,7 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
 и разбор журнала — design.md «Stand Gates». Красный-до зафиксирован прогоном
 19.12 на `929ac8c1` (`serve-int2e.log.err` :13404-13411, :13437).
 
-- [ ] 5.1 **G-B1 — W5ka** (`gates-wholefile2.ps1 -Only W5ka`): Check 2 —
+- [x] 5.1 **G-B1 — W5ka** (`gates-wholefile2.ps1 -Only W5ka`): Check 2 —
       PASS (Flush ≤ T_max 160 с без ошибки, `allocEnd == 256 MiB`); по журналу
       движка: `FETCH_BACKOFF fileID=<id>: consumer gone mark set (cancel
       age=…ms flags=0x0)` ≥ 1; `FETCH_BACKOFF fileID=<id>: rejected outcome
@@ -439,6 +439,26 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
       принятого ответа на отмену платформа отвергает трансферы соседних явных
       джоб (RC-3, change fix-cfapi-whole-file-resume, итерация 3); исход на
       сборке v8 — в задаче 10.1 этого change.
+      Результат на сборке с итерацией 3 resume (20.12 04:41-04:44, v8
+      1.5.0+20261220.69c914ee, W5ka x2: FileID 132098, 132100,
+      gates/int2c-int2kx-w5ka3-044118.log и …-044251.log): Check 2 PASS x2 -
+      Flush 12 302 и 12 162 мс, allocEnd 256 МиБ; «consumer gone mark set
+      (cancel age=3100-3900 мс flags=0x0)» x4 на эпизод; queue wait 0s у всех
+      джоб повторной правки (7 из 7, иных записей нет); CANCEL_FETCH_DATA …
+      class=timeout по ключу файла - 0; «dropped canceled job from low lane»
+      файла - 0; серий «[progress] queue … low=N active=0» нет
+      (paused=false). Отступление от буквального критерия: терминалов
+      «phase=failed … hresult=0x8007018e» у явных джоб 0 (удержание отмены -
+      все завершились успешно), поэтому записей «rejected outcome
+      neutralized» нет. Отвергнутые после ответа последнему удержанному -
+      повторные запросы платформы (2-3 на эпизод, design.md
+      fix-cfapi-whole-file-resume K20): они ставятся в очередь позже отметки
+      и нейтрализации не подлежат (fetch_lanes.go:168-177), по коду серия
+      backoff файла получает 2-3 исхода (пауза 4-8 с); для полностью
+      посаженного файла последствий не наблюдено (tail check: чтение, mmap и
+      правка без единого FETCH_DATA, Flush 1-7 мс). Классификация повторных
+      запросов - follow-up F1 (детектор AV-stall и backoff), change
+      fix-cfapi-avstall-reject-after-hold.
 - [x] 5.2 **G-B2 — W5k** (`-Only W5k`): оба Check — PASS, как прежде; за
       записью `CANCEL_FETCH_DATA … match=stale` (остаток порционной доставки)
       следует `FETCH_BACKOFF … consumer gone mark set (cancel age=≈11…ms
@@ -512,18 +532,18 @@ agio-drive runbook — `docs/en/deployment/agio-drive-antivirus-exclusion.md`,
 - [x] `golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=<база change> ./pkg/cfapi/... ./pkg/cfprovider/...` — без новых замечаний по диффу change.
   Результат: `0 issues` (`--new-from-rev=e4c13966`, оба набора тегов).
 - [x] Существующие тесты зелёные без правки ожиданий: `TestFetchLanesBackoff*`,
+  Результат: зелёные; правки существующих тестов — только пять строк
+  присваивания часов через хелпер (задача 2.16), ожидания без изменений.
       `TestFetchOutcomeOf`, `TestFetchBrokenTerminalReleasesLaneBackoff`,
       `TestFetchLanesLegacyMode`, `TestFetchLanesStartStop100`, все
       `TestDispatcherCancel*`, `TestDispatcherCancelLogFields`.
-  Результат: зелёные; правки существующих тестов — только пять строк
-  присваивания часов через хелпер (задача 2.16), ожидания без изменений.
 - [x] Задачи 3.1-3.4 (сверка границ и grep-критерии) выполнены.
   Результат: выполнены.
 - [x] `openspec validate fix-cfapi-backoff-after-interrupted-hydration --strict` —
-      без предупреждений о длине тел (оба тела ≤ 500 символов); запускает
-      оркестратор.
   Результат (19.12 22:19): valid (INFO о MODIFIED-заголовке вне SoT —
   снимается архивацией базового change раньше).
+      без предупреждений о длине тел (оба тела ≤ 500 символов); запускает
+      оркестратор.
 
 ## Workflow follow-up
 
