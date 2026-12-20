@@ -211,3 +211,54 @@ func TestFetchWholeFileCancelHeldMarkNotSetByBuildTag(t *testing.T) {
 		t.Errorf("записей cancel held = %d, ожидается 0", n)
 	}
 }
+
+// TestFetchWholeFileEarlyDisabledByBuildTag — спека «Сборка без гидратации
+// требования» (задача 2.23 change fix-cfapi-whole-file-single-read): при
+// любом сроке ожидания ранняя задача не ставится, ожидания и записей
+// FETCH_WHOLE_EARLY нет, после ответа — Debug-запись
+// result=drop reason=disabled-by-build-tag (порядок линии без задач).
+func TestFetchWholeFileEarlyDisabledByBuildTag(t *testing.T) {
+	cases := []struct {
+		name string
+		wait time.Duration
+	}{
+		{"предел по умолчанию", DefaultWholeFileIssueWait},
+		{"иное положительное значение", 500 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, backend, store, idx, _ := newFetchTestProvider(t)
+			// Срок ожидания положительный: тег сборки сильнее настройки.
+			p.wholeFileIssueWait = tc.wait
+			const size = int64(1 << 20)
+			backend.files["/early-off.bin"] = patternBytes(int(size))
+			if err := idx.Put(120, "/early-off.bin"); err != nil {
+				t.Fatalf("idx put: %v", err)
+			}
+			path := filepath.Join(p.root, "early-off.bin")
+			hook := wholeFileLogCapture(t)
+
+			handleFetchData(context.Background(), p, wholeFileJob(120, size, path))
+
+			if n := hook.count("FETCH_WHOLE_EARLY"); n != 0 {
+				t.Errorf("записей FETCH_WHOLE_EARLY = %d, ожидается 0", n)
+			}
+			if n := len(p.wholeFileCh); n != 0 {
+				t.Errorf("задач в wholeFileCh = %d, ожидается 0 (ранняя задача не ставится)", n)
+			}
+			if wholeFileInflightHolds(p, 120) {
+				t.Error("файл числится в работе — ранняя задача поставлена в сборке nowholefile")
+			}
+			calls := store.transferCalls()
+			if len(calls) != 1 || calls[0].status != cfapi.StatusSuccess || len(calls[0].data) != int(size) {
+				t.Fatalf("ответ джобы: %+v, ожидается один успешный с данными", calls)
+			}
+			if n := hook.count("result=drop reason=disabled-by-build-tag"); n != 1 {
+				t.Errorf("записей result=drop reason=disabled-by-build-tag = %d, ожидается 1", n)
+			}
+			if levels := wholeFileLogLevels(hook, "result=drop"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+				t.Errorf("уровень записи drop = %v, ожидается [Debug]", levels)
+			}
+		})
+	}
+}

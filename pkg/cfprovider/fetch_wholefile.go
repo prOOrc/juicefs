@@ -34,8 +34,10 @@ package cfprovider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
@@ -89,6 +91,43 @@ const (
 	wholeFileCancelHeldTTL = fetchConsumerGoneTTL
 )
 
+const (
+	// DefaultWholeFileIssueWait — предел ожидания уведомления «запрос
+	// гидратации выдан» перед первым TransferData с данными (change
+	// fix-cfapi-whole-file-single-read). Задержка выдачи на стенде —
+	// миллисекунды (X-A: сессия открыта раньше первой порции, прочитанной за
+	// 0,74–1,13 с); предел выше неё на три порядка и ниже дедлайна первого
+	// байта (DefaultFetchFirstByteTimeout, 30 с). Значение по умолчанию — поле
+	// Provider wholeFileIssueWait; 0 — ранний порядок выключен (тесты порядка
+	// линии).
+	DefaultWholeFileIssueWait = 2 * time.Second
+	// wholeFileIssueGrace — задержка первого TransferData после уведомления.
+	// Уведомление ставится до входа в syscall CfHydratePlaceholder, а первый
+	// TransferData — другой syscall из другой горутины; запас на обработку
+	// запроса фильтром — инженерный (не измерение): проигранная гонка стоит
+	// повторного чтения первой порции (K5).
+	wholeFileIssueGrace = 50 * time.Millisecond
+)
+
+// События записи FETCH_WHOLE_EARLY (change fix-cfapi-whole-file-single-read):
+// issued — запрос выдан до первого TransferData; timeout — срок ожидания
+// истёк; done — задача завершилась без выдачи (файл уже гидратирован, отказ
+// до вызова платформы); stopped — отменён контекст задания (Stop, abandon);
+// dedup — повторное требование разделило живую раннюю задачу; declined —
+// постановка отклонена (reason=inflight|size-mismatch|queue-full);
+// withdrawn — два смысла: у исполнителя — задача отозвана до вызова
+// платформы (ключа waited нет); у ожидающего требования — ожидание
+// прервано отзывом задачи другим ждущим (с фактическим waited=<мс>).
+const (
+	wholeFileEarlyIssued    = "issued"
+	wholeFileEarlyTimeout   = "timeout"
+	wholeFileEarlyDone      = "done"
+	wholeFileEarlyStopped   = "stopped"
+	wholeFileEarlyDedup     = "dedup"
+	wholeFileEarlyDeclined  = "declined"
+	wholeFileEarlyWithdrawn = "withdrawn"
+)
+
 // wholeFileTask — задача явной гидратации файла по требованию «весь файл».
 type wholeFileTask struct {
 	fileID uint64
@@ -108,6 +147,12 @@ type wholeFileTask struct {
 	// (hydrateWholeFileRanges), не весь файл. Копия среза отметки на момент
 	// постановки; пустой — задача продолжения старой разметки (веер).
 	ranges [][2]int64
+	// handshake — запись реестра этой задачи (change
+	// fix-cfapi-whole-file-single-read): для ранней задачи — рукопожатие
+	// «запрос выдан» с путём ответа, для задачи отката и продолжения — только
+	// identity записи (снятие с учёта по identity). nil — литералы тестов и
+	// задачи, поставленные до change (снятие по ключу).
+	handshake *wholeFileHandshake
 }
 
 // wholeFileInterrupt — отметка «требование прервано» файла (change
@@ -272,6 +317,338 @@ func (p *Provider) recordWholeFileResumeRange(job *cfapi.FetchDataJob) {
 	p.wholeFileInterrupted[job.FileID] = m
 }
 
+// wholeFileHandshake — запись реестра задач файла в работе и рукопожатие
+// раннего порядка (реализует hydrateGate веера гидратации): для ранней
+// задачи — переход «запрос гидратации выдан» между исполнителем и путём
+// ответа; для задачи отката и продолжения — только identity записи (снятие
+// по identity не задевает чужую задачу файла). mu — листовой замок: под ним
+// других замков нет; единственное вложение линии — wholeFileMu → mu
+// (startWholeFileEarlyHydration читает состояние записи под реестром).
+type wholeFileHandshake struct {
+	fileID     uint64
+	size       int64 // FileSize постановки: чужой размер — не тот файл
+	early      bool  // задача раннего порядка (запрос до ответа)
+	mu         sync.Mutex
+	issuedFlag bool          // вход в CfHydratePlaceholder состоялся (метод issued() — имя интерфейса hydrateGate)
+	done       bool          // задача завершилась
+	err        error         // исход Hydrate (имеет смысл при done)
+	withdrawn  bool          // путь ответа перестал ждать до выдачи
+	resolved   chan struct{} // закрывается при первом переходе из ожидания
+	// closeEvent — какое событие закрыло resolved (issued|done|withdrawn),
+	// присваивается в той же критической секции, что и close: различение
+	// по факту закрытия, а не по текущему состоянию — снимок состояния
+	// после закрытия мог бы увидеть отзыв, случившийся позже (claim
+	// завершённой задачи ставит withdrawn, канал не закрывая). Пусто —
+	// канал ещё не закрыт.
+	closeEvent string
+}
+
+func newWholeFileHandshake(fileID uint64, size int64, early bool) *wholeFileHandshake {
+	return &wholeFileHandshake{fileID: fileID, size: size, early: early, resolved: make(chan struct{})}
+}
+
+func (h *wholeFileHandshake) resolvedCh() <-chan struct{} { return h.resolved }
+
+// tryIssue — вход исполнителя в вызов платформы первым поддиапазоном веера
+// (последняя инструкция перед вызовом; hydrateGate). Ошибка
+// errWholeFileWithdrawn — задача отозвана до выдачи, вызов не делать.
+// Проверка отзыва и отметка выдачи атомарны: после отметки отзыв невозможен,
+// отозванная задача платформу не вызывает. Канал ожидания закрывается с
+// пометкой события issued — тот же замок, атомарно с close.
+func (h *wholeFileHandshake) tryIssue() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.withdrawn {
+		return errWholeFileWithdrawn
+	}
+	if !h.issuedFlag {
+		h.issuedFlag = true
+		if !h.done {
+			h.closeEvent = wholeFileEarlyIssued
+			close(h.resolved) // единственный переход из ожидания
+		}
+	}
+	return nil
+}
+
+// wholeFileHandshakeState — снимок рукопожатия для решений пути ответа.
+type wholeFileHandshakeState struct {
+	issued, done, withdrawn bool
+	err                     error
+}
+
+// issued — вход в вызов состоялся (hydrateGate).
+func (h *wholeFileHandshake) issued() bool { return h.outcome().issued }
+
+// outcome — снимок состояния под замком (без изменения).
+func (h *wholeFileHandshake) outcome() wholeFileHandshakeState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return wholeFileHandshakeState{issued: h.issuedFlag, done: h.done, withdrawn: h.withdrawn, err: h.err}
+}
+
+// closedEvent — событие, закрывшее канал resolved (issued|done|withdrawn);
+// пусто — канал ещё не закрыт. Это факт закрытия, а не текущее состояние:
+// после закрытия finish состояние может дополниться отзывом (claim
+// завершённой задачи ставит withdrawn, канал не закрывая).
+func (h *wholeFileHandshake) closedEvent() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closeEvent
+}
+
+// finish — задача завершилась (исход Hydrate). Первый вызов выигрывает;
+// канал ожидания он закрывает (без выдачи и отзыва) с пометкой события
+// done — тот же замок, атомарно с close.
+func (h *wholeFileHandshake) finish(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.done {
+		return
+	}
+	h.done, h.err = true, err
+	if !h.issuedFlag && !h.withdrawn {
+		h.closeEvent = wholeFileEarlyDone
+		close(h.resolved)
+	}
+}
+
+// claim — решение пути ответа: true — запрос выдан (в любой момент до сих
+// пор), задача владеет файлом; false — задача отозвана (признак, разблокировка
+// ждущих, снятие с реестра по identity) либо уже завершена без выдачи.
+// Идемпотентен. Отзыв первого ждущего закрывает канал ожидания с пометкой
+// события withdrawn — тот же замок, атомарно с close; отзыв завершённой
+// задачи (после finish) канал уже не закрывает.
+func (h *wholeFileHandshake) claim(p *Provider) bool {
+	h.mu.Lock()
+	if h.issuedFlag {
+		h.mu.Unlock()
+		return true
+	}
+	first := !h.done && !h.withdrawn
+	h.withdrawn = true
+	if first {
+		h.closeEvent = wholeFileEarlyWithdrawn
+		close(h.resolved)
+	}
+	h.mu.Unlock()
+	if first {
+		p.releaseWholeFileHandshake(h.fileID, h)
+	}
+	return false
+}
+
+// wholeFileGate — ожидание выдачи на пути ответа требования: одно на
+// выполнение задания, nil-safe (nil — ранней задачи нет, ожидания нет).
+type wholeFileGate struct {
+	p       *Provider
+	hs      *wholeFileHandshake
+	ctx     context.Context // jctx задания: Stop и abandon прерывают ожидание
+	path    string          // путь плейсхолдера для записи
+	awaited bool            // ожидание выполнено — повторные вызовы мгновенны
+	issued  bool            // запрос выдан — порядок «до ответа»
+}
+
+// startWholeFileEarlyHydration — ранняя задача требования «весь файл» до
+// чтения backend (вызов в serveFetchJob после блока widening). Гварды те же,
+// что у постановки после ответа. nil — ранней задачи нет: вне скоупа, тег
+// сборки nowholefile, срок ожидания 0, путь не раскрыт, очередь полна, файл
+// занят задачей иного рода. Без I/O.
+func (p *Provider) startWholeFileEarlyHydration(job *cfapi.FetchDataJob, sess *hydrationSession, ctx context.Context, broken bool) *wholeFileGate {
+	if p.wholeFileIssueWait <= 0 || !wholeFileHydrationEnabled() {
+		return nil // порядок линии: срок 0 (тесты), сборка nowholefile
+	}
+	if sess != nil || broken || job.Cancel.Load() || job.FileID == 0 || !wholeFileRequirement(job) {
+		return nil
+	}
+	path := p.onTheFlyPathOf(job)
+	if path == "" {
+		return nil // без записи, как у постановки после ответа
+	}
+	hs, event, reason := p.enqueueWholeFileEarlyTask(job, path)
+	if event != "" {
+		p.logWholeFileEarly(job.FileID, path, job.FileSize, event, reason, -1)
+	}
+	if hs == nil {
+		return nil
+	}
+	return &wholeFileGate{p: p, hs: hs, ctx: ctx, path: path}
+}
+
+// enqueueWholeFileEarlyTask — постановка ранней задачи под wholeFileMu:
+// повторное требование того же файла и размера разделяет рукопожатие живой
+// ранней задачи (event=dedup, новая задача не ставится); запись отозванной
+// ранней задачи заменяется (отозванная платформу не вызывает, её позднее
+// снятие — no-op по identity); задача иного рода, завершающаяся задача или
+// иной размер — declined reason=inflight|size-mismatch; очередь полна —
+// declined reason=queue-full (запись FETCH_WHOLE_FILE result=drop не пишется).
+func (p *Provider) enqueueWholeFileEarlyTask(job *cfapi.FetchDataJob, path string) (*wholeFileHandshake, string, string) {
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	if cur := p.wholeFileInflight[job.FileID]; cur != nil {
+		st := cur.outcome()
+		switch {
+		case st.withdrawn:
+			// Запись заменяется новой (ниже).
+		case cur.early && !st.done && cur.size == job.FileSize:
+			return cur, wholeFileEarlyDedup, ""
+		default:
+			if cur.size != job.FileSize {
+				return nil, wholeFileEarlyDeclined, "size-mismatch"
+			}
+			return nil, wholeFileEarlyDeclined, "inflight"
+		}
+	}
+	hs := newWholeFileHandshake(job.FileID, job.FileSize, true)
+	select {
+	case p.wholeFileCh <- wholeFileTask{fileID: job.FileID, path: path, size: job.FileSize, handshake: hs}:
+		if p.wholeFileInflight == nil { // карта создаётся лениво — как в линии
+			p.wholeFileInflight = make(map[uint64]*wholeFileHandshake)
+		}
+		p.wholeFileInflight[job.FileID] = hs
+		// Как у постановки после ответа (F1): новый эпизод закрывает отметку
+		// «отмена удержана» — только при успешной постановке.
+		delete(p.wholeFileCancelHeld, job.FileID)
+		return hs, "", ""
+	default:
+		return nil, wholeFileEarlyDeclined, "queue-full"
+	}
+}
+
+// awaitWholeFileIssued — ожидание уведомления: select по каналу рукопожатия,
+// таймеру p.clock (wholeFileIssueWait) и ctx.Done(). Возвращает (waited,
+// event): сигнал и issued → issued; сигнал без выдачи — по событию,
+// закрывшему канал (closedEvent, зафиксирован при close): withdrawn — канал
+// закрыл отзыв (требование с дедуп-рукопожатием, отозванное первым ждущим),
+// done — закрыло завершение задачи без вызова платформы; пусто — защитно
+// done; таймер → timeout; контекст → stopped. waited — по часам провайдера.
+func (p *Provider) awaitWholeFileIssued(ctx context.Context, hs *wholeFileHandshake) (time.Duration, string) {
+	start := p.clock.Now()
+	timer := p.clock.NewTimer(p.wholeFileIssueWait)
+	defer timer.Stop()
+	event := wholeFileEarlyIssued
+	select {
+	case <-hs.resolvedCh():
+		if !hs.issued() {
+			event = hs.closedEvent()
+			if event == "" {
+				event = wholeFileEarlyDone // защитно: канал закрыт без пометки события
+			}
+		}
+	case <-timer.Fired():
+		event = wholeFileEarlyTimeout
+	case <-ctx.Done():
+		event = wholeFileEarlyStopped
+	}
+	return p.clock.Now().Sub(start), event
+}
+
+// awaitWholeFileIssueGrace — задержка после уведомления (wholeFileIssueGrace).
+func (p *Provider) awaitWholeFileIssueGrace(ctx context.Context) {
+	timer := p.clock.NewTimer(wholeFileIssueGrace)
+	defer timer.Stop()
+	select {
+	case <-timer.Fired():
+	case <-ctx.Done():
+	}
+}
+
+// await — ждать выдачи не дольше wholeFileIssueWait; выдан — ещё
+// wholeFileIssueGrace. true — запрос выдан. Без I/O.
+func (g *wholeFileGate) await() bool {
+	if g == nil {
+		return false
+	}
+	if !g.awaited {
+		g.awaited = true
+		waited, event := g.p.awaitWholeFileIssued(g.ctx, g.hs)
+		if g.hs.claim(g.p) {
+			// Выдан — в том числе в момент таймаута/остановки: select выбрал
+			// таймер, а отметка состоялась чуть раньше; отзыв не состоялся.
+			event = wholeFileEarlyIssued
+			g.issued = true
+			g.p.awaitWholeFileIssueGrace(g.ctx)
+		}
+		g.p.logWholeFileEarly(g.hs.fileID, g.path, g.hs.size, event, "", waited)
+	}
+	return g.issued
+}
+
+// release — путь ответа покинут без await (ответ без данных, отказ,
+// уступка): выдачи не было — отзыв ранней задачи.
+func (g *wholeFileGate) release() {
+	if g == nil || g.issued {
+		return
+	}
+	g.hs.claim(g.p)
+}
+
+// finishWholeFileEarly — решение в ветке после успешного ответа, по
+// состоянию рукопожатия (не по снимку ожидания). true — ранняя задача владеет
+// гидратацией файла, постановка после ответа не нужна; false — порядок линии
+// (задача отозвана либо завершена без выдачи, либо ранняя гидратация
+// отказала до конца ответа: регистрация снята, задача отката свободна).
+func (p *Provider) finishWholeFileEarly(job *cfapi.FetchDataJob, gate *wholeFileGate) bool {
+	if gate == nil {
+		return false
+	}
+	st := gate.hs.outcome()
+	if !st.issued {
+		// Задача не владеет файлом (отозвана либо завершилась без выдачи):
+		// запись может ещё числиться в реестре — при done && !issued её
+		// снимает только отложенный wholeFileDone исполнителя, и в окне между
+		// finish() задачи и её wholeFileDone постановка отката видела бы файл
+		// занятым и молча не ставила задачу. Снятие по identity идемпотентно:
+		// когда запись уже снята отзывом или заменена — no-op.
+		p.releaseWholeFileHandshake(job.FileID, gate.hs)
+		return false
+	}
+	if st.done && st.err != nil {
+		p.releaseWholeFileHandshake(job.FileID, gate.hs)
+		return false
+	}
+	return true
+}
+
+// releaseWholeFileHandshake — снятие записи реестра по identity (отзыв,
+// отказ ранней задачи до конца ответа); nil-карта после Stop — no-op.
+func (p *Provider) releaseWholeFileHandshake(fileID uint64, hs *wholeFileHandshake) {
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	if p.wholeFileInflight == nil || hs == nil {
+		return
+	}
+	if cur := p.wholeFileInflight[fileID]; cur == hs {
+		delete(p.wholeFileInflight, fileID)
+	}
+}
+
+// logWholeFileEarly — единственная запись FETCH_WHOLE_EARLY: timeout — Info
+// (одно чтение для файла потеряно — порядок линии), прочее — Debug.
+func (p *Provider) logWholeFileEarly(fileID uint64, path string, size int64, event, reason string, waited time.Duration) {
+	if event == wholeFileEarlyTimeout {
+		logger.Infof("%s", fetchWholeFileEarlyText(fileID, path, size, event, reason, waited))
+		return
+	}
+	logger.Debugf("%s", fetchWholeFileEarlyText(fileID, path, size, event, reason, waited))
+}
+
+// fetchWholeFileEarlyText — единственная запись FETCH_WHOLE_EARLY (Debug):
+// событие рукопожатия на пути ответа. reason — только для declined;
+// waited < 0 — ключа waited нет: dedup, declined и withdrawn исполнителя
+// (задача отозвана до вызова платформы); withdrawn ожидающего требования
+// (канал закрыт отзывом задачи другим ждущим) — с фактическим waited=<мс>.
+func fetchWholeFileEarlyText(fileID uint64, path string, size int64, event, reason string, waited time.Duration) string {
+	text := fmt.Sprintf("FETCH_WHOLE_EARLY fileID=%d path=%s size=%d event=%s", fileID, path, size, event)
+	if reason != "" {
+		text += " reason=" + reason
+	}
+	if waited >= 0 {
+		text += fmt.Sprintf(" waited=%dms", waited.Milliseconds())
+	}
+	return text
+}
+
 // scheduleWholeFileHydration — постановка задачи после успешного ответа:
 // неблокирующе, не более одной задачи на FileID одновременно. Возврат false —
 // задача не поставлена (гидратация отключена тегом сборки nowholefile, путь
@@ -315,6 +692,12 @@ func (p *Provider) scheduleWholeFileResume(job *cfapi.FetchDataJob, m wholeFileI
 // продолжения, design.md итерации 3, D25). Возврат false — задача не
 // поставлена (путь не раскрыт, задача файла уже в работе, очередь полна); на
 // ответ джобы не влияет никак.
+//
+// Под wholeFileMu создаётся запись newWholeFileHandshake(job.FileID,
+// job.FileSize, false) (change fix-cfapi-whole-file-single-read) — она идёт
+// в задаче (handshake) и в реестр вместо struct{}. Ранняя задача ставится
+// только через enqueueWholeFileEarlyTask: её отказ пишется записью
+// FETCH_WHOLE_EARLY event=declined, а не result=drop.
 func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int64, ranges [][2]int64) bool {
 	if p.wholeFileCh == nil {
 		return false
@@ -333,12 +716,13 @@ func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int6
 		task.resume, task.onDiskBase = true, onDiskBase
 		task.ranges = append([][2]int64(nil), ranges...)
 	}
+	task.handshake = newWholeFileHandshake(job.FileID, job.FileSize, false)
 	select {
 	case p.wholeFileCh <- task:
 		if p.wholeFileInflight == nil {
-			p.wholeFileInflight = make(map[uint64]struct{})
+			p.wholeFileInflight = make(map[uint64]*wholeFileHandshake)
 		}
-		p.wholeFileInflight[job.FileID] = struct{}{}
+		p.wholeFileInflight[job.FileID] = task.handshake
 		// Новое требование платформы «весь файл» (change
 		// fix-cfapi-avstall-reject-after-hold, design.md D2): прежний эпизод
 		// удержания закрыт — его отметка снята, в той же критической секции,
@@ -355,11 +739,20 @@ func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int6
 }
 
 // wholeFileDone — снятие задачи с учёта (любой исход): следующее требование
-// того же файла ставится заново.
-func (p *Provider) wholeFileDone(fileID uint64) {
+// того же файла ставится заново. Снятие по identity (change
+// fix-cfapi-whole-file-single-read): запись удаляется, только если реестр
+// всё ещё указывает на hs задачи; hs == nil — как прежде (по ключу):
+// литералы тестов и задачи, поставленные до change.
+func (p *Provider) wholeFileDone(fileID uint64, hs *wholeFileHandshake) {
 	p.wholeFileMu.Lock()
-	delete(p.wholeFileInflight, fileID)
-	p.wholeFileMu.Unlock()
+	defer p.wholeFileMu.Unlock()
+	if hs == nil {
+		delete(p.wholeFileInflight, fileID)
+		return
+	}
+	if cur := p.wholeFileInflight[fileID]; cur == hs {
+		delete(p.wholeFileInflight, fileID)
+	}
 }
 
 // armWholeFileInterrupted — постановка отметки после отказа Hydrate с кодом
@@ -606,9 +999,15 @@ func (p *Provider) hydrateWholeFileRanges(t wholeFileTask) error {
 // гидратирует только их (design.md итерации 3, D26). Одна строка
 // FETCH_WHOLE_FILE на задачу: result=skip (Debug), result=ok (Info),
 // result=err (Warn). Отмена явных джоб и ошибка backend — ошибка Hydrate:
-// задача снята с учёта.
+// задача снята с учёта. Ранняя задача (change
+// fix-cfapi-whole-file-single-read) dispatched в runWholeFileEarlyHydrate —
+// без наблюдения посадки.
 func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, t wholeFileTask) {
-	defer p.wholeFileDone(t.fileID)
+	defer p.wholeFileDone(t.fileID, t.handshake)
+	if t.handshake != nil && t.handshake.early {
+		p.runWholeFileEarlyHydrate(ctx, stop, t)
+		return
+	}
 	start := time.Now()
 	switch p.wholeFileSettle(ctx, stop, t) {
 	case wholeFileSettleStopped:
@@ -628,6 +1027,16 @@ func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, 
 		err = p.store.Hydrate(t.path)
 	}
 	dur := time.Since(hydrateStart)
+	p.concludeWholeFileHydrate(t, waited, dur, err)
+}
+
+// concludeWholeFileHydrate — общий хвост задачи «весь файл» (чистый перенос
+// из runWholeFileHydrate, change fix-cfapi-whole-file-single-read): одна
+// строка FETCH_WHOLE_FILE по исходу, хук детектора после записи result=err,
+// отметка продолжения по коду, ветка partial задачи продолжения. Вызывается
+// задачей отката/продолжения и ранней задачей — тексты и порядок без
+// изменений.
+func (p *Provider) concludeWholeFileHydrate(t wholeFileTask, waited, dur time.Duration, err error) {
 	if err != nil {
 		logger.Warnf("%s", fetchWholeFileText(t.fileID, t.path, t.size, "err", waited, dur, err.Error()))
 		// Детектор AV-stall, основа C (change fix-cfapi-av-scan-stall,
@@ -672,6 +1081,55 @@ func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, 
 		p.clearWholeFileInterrupted(t.fileID)
 	}
 	logger.Infof("%s", fetchWholeFileText(t.fileID, t.path, t.size, "ok", waited, dur, ""))
+}
+
+// runWholeFileEarlyHydrate — выдача запроса гидратации исполнителем вне пула
+// FETCH (change fix-cfapi-whole-file-single-read). Без наблюдения посадки:
+// до ответа сажать нечего.
+func (p *Provider) runWholeFileEarlyHydrate(ctx context.Context, stop chan struct{}, t wholeFileTask) {
+	hs := t.handshake
+	select {
+	case <-ctx.Done():
+		hs.finish(nil) // Stop до взятия задачи: без Hydrate
+		return
+	case <-stop:
+		hs.finish(nil)
+		return
+	default:
+	}
+	if st := hs.outcome(); st.withdrawn {
+		// Отозвана, пока ждала исполнителя: Hydrate (его запросы состояния)
+		// не вызывается. Страховка от гонки с отзывом — tryIssue в веере.
+		hs.finish(nil)
+		p.logWholeFileEarly(t.fileID, t.path, t.size, wholeFileEarlyWithdrawn, "", -1)
+		return
+	}
+	hydrateStart := time.Now()
+	err := p.hydrateWholeFileIssued(t.path, hs)
+	dur := time.Since(hydrateStart)
+	hs.finish(err)
+	if errors.Is(err, errWholeFileWithdrawn) {
+		// Отозвана между взятием задачи и вызовом платформы: вызова не было.
+		p.logWholeFileEarly(t.fileID, t.path, t.size, wholeFileEarlyWithdrawn, "", -1)
+		return
+	}
+	p.concludeWholeFileHydrate(t, 0, dur, err)
+}
+
+// hydrateWholeFileIssued — Hydrate с рукопожатием: хранилище с HydrateIssued
+// — оно (вход в вызов — внутри веера, последней инструкцией перед
+// CfHydratePlaceholder); хранилище без метода (тестовые фейки) — вход
+// оформляется перед вызовом Hydrate, как в спайке.
+func (p *Provider) hydrateWholeFileIssued(path string, gate hydrateGate) error {
+	if hs, ok := p.store.(interface {
+		HydrateIssued(path string, gate hydrateGate) error
+	}); ok {
+		return hs.HydrateIssued(path, gate)
+	}
+	if err := gate.tryIssue(); err != nil {
+		return err
+	}
+	return p.store.Hydrate(path)
 }
 
 // fetchWholeFileText — единственная запись FETCH_WHOLE_FILE — одна строка на

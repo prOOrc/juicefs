@@ -11,8 +11,12 @@ root, but only one of them is caused by the scanner:
   `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` the platform streams the
   engine's answer and keeps no data on disk; the operation waits out two
   60-second timeouts and fails (60–121 s, error 426). This reproduces with
-  the antivirus excluded. It is fixed in the engine: the engine hydrates the
-  whole-file request itself (`FETCH_WHOLE_FILE` in the serve log).
+  the antivirus excluded. It is fixed in the engine: the engine issues the
+  hydration request before the first portion of the answer (a fan of
+  `CfHydratePlaceholder` sub-range calls, the first one from offset 0);
+  the Cloud Files filter (cldflt) then plants the bytes of the answer
+  itself — one backend read per whole-file demand (one GET per 4 MiB
+  block; `FETCH_WHOLE_FILE` in the serve log).
 - **Antivirus scan on open** (caused by the scanner). With real-time scanning
   active on the sync root, every open of a placeholder triggers a scan that
   issues the same whole-file request. **Exclude the sync root path from
@@ -53,6 +57,12 @@ small ranged request that is rejected with `0x8007018e`. Only then does the
 operation return. With the antivirus excluded and no engine hydration, the
 platform may issue no further callback at all after the answer: the
 operation fails after about 120 s (error 426) and the allocation stays 0.
+With the whole-file fix, the hydration request is issued before the answer:
+early task → session → `CfHydratePlaceholder`; the answer path waits for
+the request to be issued before its first `TransferData` (up to 2 s). If
+the request is not issued in time (executors busy, queue full), the engine
+keeps the previous order: a task after the answer observes the landing and
+hydrates.
 
 The engine cannot see the consumer: it sees the kernel request range and
 the on-disk data size only. It reports `FETCH_AV_STALL` (the name is kept
@@ -149,8 +159,21 @@ The exclusion is recommended for two reasons:
   neutralized` per rejected request. A consumer that closes the file 45
   seconds or more after the requests were issued is not recognized: the
   next open waits out the file pause.
-- When the whole-file hydration is interrupted by the consumer, the platform
-  re-opens the file with ranged requests instead of a new whole-file request,
+- **Whole-file demand (2026-12-20).** Hydration started by a whole-file
+  demand completes even after the consumer goes away (editor killed, handle
+  closed): cldflt does not cancel the transfer, the file finishes
+  downloading in the background (256 MiB — about 12 s; 1 GiB — up to about
+  2 min), and the next open or edit reads no backend. The serve log shows
+  `FETCH_WHOLE_FILE … result=ok waited=0ms` and
+  `HYDRATE_SUMMARY … jobs=0 result=ok`; `--verbose` adds
+  `FETCH_WHOLE_EARLY … event=issued`. A `FETCH_WHOLE_EARLY … event=timeout`
+  line (Info level, visible without `--verbose`) means the file was read
+  twice (previous order).
+- This applies when the whole-file task runs *after* the answer (the
+  fallback order above) or to explicit hydration sessions; on the early
+  order explicit callbacks do not occur. When the whole-file hydration is
+  interrupted by the consumer, the platform re-opens the file with ranged
+  requests instead of a new whole-file request,
   and the data of these requests is not written to disk. The engine
   recognizes the continuation: the interrupted file is marked, and a
   successfully answered ranged request of that file schedules the whole-file
@@ -167,12 +190,15 @@ The exclusion is recommended for two reasons:
   The mark lives 10 minutes from the interruption and is not kept across an
   engine restart: a re-open after the mark has expired or after a restart
   fails with a platform timeout as before.
-- When the whole-file request has already been answered and the application
-  that requested it is closed or killed while the platform's explicit
-  requests for the same file are still in flight, the platform cancels these
-  requests. The engine does not answer such a cancellation: an explicit
-  request of a file with a whole-file task in flight that was issued less
-  than 50 seconds ago keeps delivering its portions until it completes, so
+- The same applies to explicit request cancellation. A whole-file demand
+  cancelled by the consumer leaving does not occur in the early order: cldflt
+  does not cancel the transfer. When the whole-file request has already been
+  answered and the application that requested it is closed or killed while
+  the platform's explicit requests for the same file are still in flight,
+  the platform cancels these requests. The engine does not answer such a
+  cancellation: an explicit request of a file with a whole-file task in
+  flight that was issued less than 50 seconds ago keeps delivering its
+  portions until it completes, so
   the data of the whole file lands and the next open of the file waits for
   these requests to finish (tens of seconds for a 256 MiB file) instead of
   failing with a platform timeout after 60 seconds. The verbose serve log

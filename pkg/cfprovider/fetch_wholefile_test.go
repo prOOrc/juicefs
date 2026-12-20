@@ -318,6 +318,7 @@ func TestWholeFileLanding(t *testing.T) {
 // ответа в wholeFileCh одна задача, записи FETCH_WHOLE_FILE при постановке
 // нет; без запущенных исполнителей Hydrate не вызван и замеры не начаты;
 // после ручного запуска исполнителя появляются замеры и Hydrate.
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileSchedulesExplicitHydration(t *testing.T) {
 	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
@@ -380,6 +381,7 @@ func TestFetchWholeFileSchedulesExplicitHydration(t *testing.T) {
 // TestFetchWholeFileSettleReaderLanded — спека «Читатель посадил данные»:
 // первый замер OnDiskDataSize == FileSize → задача завершена без Hydrate,
 // один замер, запись result=skip уровнем Debug с waited= и dur=0ms.
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileSettleReaderLanded(t *testing.T) {
 	p, _, store, _, _ := newFetchTestProvider(t)
 	fc := newFakeClock(time.Now())
@@ -453,6 +455,7 @@ func TestFetchWholeFileSettleReaderLanding(t *testing.T) {
 // TestFetchWholeFileSettleNoLanding — спеки «Посадки нет», «Файл был
 // частично гидратирован», «Отказ STANDARD-запроса»: Hydrate вызван ровно
 // один раз и не раньше wholeFileSettleMax на часах (кроме отказа запроса).
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileSettleNoLanding(t *testing.T) {
 	const size = int64(4 << 20)
 	cases := []struct {
@@ -565,6 +568,7 @@ func TestFetchWholeFileSettleStop(t *testing.T) {
 
 // TestFetchWholeFileSingleFlight — спека «Дедупликация»: десять требований
 // подряд → одна задача, один Hydrate, ровно одна запись FETCH_WHOLE_FILE.
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileSingleFlight(t *testing.T) {
 	requireWholeFileHydration(t)
 	p, _, store, _, _ := newFetchTestProvider(t)
@@ -610,6 +614,7 @@ func TestFetchWholeFileSingleFlight(t *testing.T) {
 // TestFetchWholeFileNotScheduledOutsideScope — спека «Вне области
 // действия»: активная сессия явной гидратации, флаг explicit, метка «битый»,
 // отмена, ответ отвергнут CfExecute — задача не ставится.
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileNotScheduledOutsideScope(t *testing.T) {
 	const size = int64(4 << 20)
 	cases := []struct {
@@ -708,6 +713,7 @@ func TestFetchWholeFileNotScheduledOutsideScope(t *testing.T) {
 // Hydrate не выросли. Размер задания меньше AVScanMonolithFloor, чтобы
 // наблюдение детектора AV-stall (его StatOf после ответа — действующее
 // поведение линии) не подмешивалось в счётчики.
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileNoSyncIOOnAnswerPath(t *testing.T) {
 	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
@@ -738,6 +744,7 @@ func TestFetchWholeFileNoSyncIOOnAnswerPath(t *testing.T) {
 // TestFetchWholeFileQueueFullDrops — спека «Очередь полна»: канал заполнен
 // на wholeFileQueueCap → отказ без блокировки, inflight файла не занят,
 // ответ джобы возвращён, одна Debug-запись result=drop reason=queue-full.
+// Срок ожидания 0: проверяет откат/порядок линии (change fix-cfapi-whole-file-single-read).
 func TestFetchWholeFileQueueFullDrops(t *testing.T) {
 	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
