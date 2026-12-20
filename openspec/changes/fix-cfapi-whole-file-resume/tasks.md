@@ -39,6 +39,22 @@ an existing test rather than scattering new cases»), тест сборки `now
 закрыты новыми задачами (1.4 → 1.10, 1.2 → 1.11, 2.5 → 2.24, 2.7 → 2.19,
 2.9 → 2.23, 2.10 → 2.28, 2.12 → 2.29, 2.13 → 2.26, 2.16 → 2.27, 2.6 → 2.25).
 
+**Статус на итерацию 3 (20.12, вердикт после G-R1 FAIL на v7 `0865c9d2`).**
+Итерация 2 реализована, ревью APPROVED, влита в линию (`0865c9d2`): задачи
+1.1-1.11, 2.1-2.31, 3.x, 4.1-4.3 — исполнены и перепроверке не подлежат; их
+тексты ниже сохранены как есть. Гейт 5.1 (G-R1) — FAIL: предпосылка итерации 2
+ложна для формы продолжения B (тот же transferKey) — веер `osStore.Hydrate`
+попадает на «фантомные» диапазоны и висит 121 с (design.md «Итерация 3»,
+K1-K12). Итерация 3: группы 7 (эксперименты), 8 (код), 9 (тесты), 10 (стенд);
+решения D20-D29; спека — два новых ADDED-требования и правка действующего
+ADDED. Отклонение от правила «файлы не правятся» итерации 1-2: в итерации 3
+правится `pkg/cfprovider/hydration.go` (только добавление `HydrateRanges` и
+выделение общего внутреннего метода без изменения поведения `Hydrate`).
+Владение файлами итерации 3: `fetch_wholefile.go` — задачи 8.1, 8.3, 8.4,
+8.6; `fetch.go` — 8.2 и вызов записи диапазона (8.3); `hydration.go` — 8.5;
+тесты — `fetch_wholefile_test.go`, `fetch_wholefile_off_test.go`,
+`hydrate_explicit_test.go` (группа 9).
+
 Команды проверки (общие):
 
 ```text
@@ -49,7 +65,7 @@ DET   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -run 'WholeFi
 RACE  : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav -race -gcflags=all=-d=checkptr=0 -run 'WholeFileResume|WholeFileInterrupted|FetchWholeFileStop|FetchWholeFileSingleFlight|FetchWholeFileHydrateErrorReleases|FetchLanesStartStop100' -count=3 ./pkg/cfprovider/
 OFF   : go test -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav,nowholefile -run 'WholeFile' -count=1 ./pkg/cfprovider/
 GOFMT : gofmt -l pkg/cfprovider/fetch_wholefile.go pkg/cfprovider/fetch.go pkg/cfprovider/provider.go pkg/cfprovider/events_apply.go pkg/cfprovider/fetch_wholefile_test.go pkg/cfprovider/fetch_wholefile_off_test.go
-LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=2c26169c ./pkg/cfapi/... ./pkg/cfprovider/...
+LINT  : golangci-lint run --build-tags cfapionly,nosqlite,nogspt,nogateway,nowebdav --new-from-rev=2c26169c ./pkg/cfapi/... ./pkg/cfprovider/... (для итерации 3 база диффа — 0865c9d2)
 ```
 
 RACE — с `-gcflags=all=-d=checkptr=0` (дословный `-race` падает до запуска
@@ -612,6 +628,333 @@ the docs»).
       нет; `alloc` после — размер файла; повторная правка без ошибки и без
       новых `event=trigger` по файлу.
 
+RACE — итерация 3: `-run 'WholeFileCancel|WholeFileResumeRanges|WholeFileResumePartial|WholeFileResumeRangeRecorded|WholeFileResumeHydrates'`;
+GOFMT/LINT — дополнительно `pkg/cfprovider/hydration.go`,
+`pkg/cfprovider/hydrate_explicit_test.go`.
+
+## Group 7. Итерация 3 — решающие эксперименты (оркестратор, стенд; design.md I3.9)
+
+Сборка v8 = линия `0865c9d2` + группы 8-9. Красный-до — архивный прогон
+int2k (`serve-int2k.log.err` :6873-7235). Ничего из группы 7 не блокирует
+начало групп 8-9: V1 и V2 от исходов экспериментов не зависят.
+
+- [x] 7.1 **Э1 — W5kaD (целостность фантомных диапазонов; готов).** Сборка v5
+      `64b58a1c` (веер движка не мешает). W5ka до убийства редактора; сразу
+      после `FETCH_WHOLE_FILE … result=err` чужой процесс читает `[96 МиБ,
+      +64 КиБ)` и `[200 МиБ, +64 КиБ)` с md5 против эталона
+      (`System.Random(seed).NextBytes`); зафиксировать код Win32-ошибки
+      `CreateFile` (включая пробу с `FILE_FLAG_OPEN_REPARSE_POINT`),
+      `FETCH_DATA` по файлу, `alloc` до/после. Повторить после повторной
+      правки (+30 с) и через 3 мин. Исход — один из H6-a..d — в design.md
+      I3.3 (H6) и Risks R20. md5 неверен — эскалация P0 немедленно.
+      Э1 выполнен 20.12 04:07–04:17 на v5 `64b58a1c` без change (гейт
+      `w5dad`, W5kaD ×2 эпизода; `gates/int2c-int2kx-w5dad-040802.log`,
+      журнал движка `serve-e1b-v5.log.err`). Исход H6 → d: чтение 64 КиБ
+      внутри фантомного диапазона — до движка 0 `FETCH_DATA`, ошибка
+      платформы через 60,9 с («The cloud operation was not completed before
+      the time-out period expired»); mmap — «map failed 426» через 85,6 с;
+      Flush правки отменён через 60,4 с; 5 из 5 обслуженных чтений с верным
+      md5 (целостность не нарушена в наблюдённых случаях); во 2-м эпизоде
+      форма A (новые ключи): mmap сажает файл за 19 с, Flush 1 мс. Факты
+      K13–K18 в design.md I3.9; H4 (недетерминизм форм), H6, R20 обновлены;
+      Э1-a закрыт отрицательно (чтение фантома не даёт FETCH_DATA → V3-R
+      нежизнеспособен). Первый прогон 03:56 недействителен (дефект скрипта
+      `$F`/`$f`, исправлен).
+- [ ] 7.2 **Э2 — спайк S2 (ответ CANCELED вместо FAILED), опционально.**
+      v7 + правка в `readFetchPortioned` (fetch.go:1447-1452): при
+      `hresultOfErr(transferErr)` равном `0x8007018e` возвращать
+      `cfapi.StatusCloudFileRequestCanceled` вместо `StatusInternalError`.
+      W5ka. Ожидание H7: множество продолжения не меняется. Изменилось —
+      V3-A рабочий (≈10 строк), сообщить архитектору.
+- [ ] 7.3 **Э3 — гидрация кусками 8 МиБ по фантомам (без сборки).** v5, W5ka
+      до `result=err`; повторная правка; через 30 с — `clouddrive hydrate
+      <файл>` (`RunHydrate`). Снять offsets явных колбэков, точку
+      зависания (`state=stall`), `alloc` до/после. Ожидание H5: зависание на
+      первом фантомном куске. Колбэки по фантомам и `state=ok` — V3-B
+      рабочий (отдельная задача).
+- [ ] 7.4 **Э3b — частота форм продолжения (без сборки).** W5ka на v5 ×3,
+      гидрация через +5 с после правки; сосчитать повторы с тем же и с новым
+      transferKey. Форма A в большинстве — V2 не критична; записать в H4.
+- [ ] 7.5 **Э7 — срок состояния платформы (без сборки).** v5, W5ka до
+      `result=err`; повторная правка, ranged-джобы дослужены; 3 и 15 мин без
+      потребителей; повторная правка + чтение фантома с md5. В O1.
+- [ ] 7.6 **Э5 — спайк Z, только при исходе O-B гейта 10.1.** Хендл
+      `CfOpenFileWithOplock` → `WriteFile` 1 МиБ по смещению фантома из
+      backend; `FETCH_DATA`, `alloc`, md5. Положительный исход —
+      предварительный отдельный change (Z: 400-600 строк, design.md I3.4).
+- [ ] 7.7 Результаты 7.1-7.6 — в design.md (I3.3 H4-H7, H9, H10; Risks
+      R14, R20; O1) и в этот раздел; непросроченные — отметить с причиной.
+
+## Group 8. Итерация 3 — код (design.md I3.5, I3.7; D20-D29)
+
+Один коммит с группой 9. Код — по эскизам design.md I3.7; имена — оттуда.
+
+- [x] 8.1 **Удержание отмены — предикаты.** `pkg/cfprovider/fetch_wholefile.go`:
+      константы `wholeFileCancelHoldMax` (= `fetchFilterIOTimeout` − 10 с),
+      `wholeFileResumeRangesMax` (16); чистый `wholeFileCancelHold(explicit,
+      age)`; `(p *Provider) holdWholeFileCancel(job)` (чтение
+      `wholeFileInflight` под `wholeFileMu`, без I/O); чистая сборка
+      `fetchWholeResumeHoldText`. Проверка: BUILD, VET; DET — тест 9.1/9.2
+      зелёные.
+      **Результат (2026-12-20):** `fetchFilterIOTimeout` — константа времени
+      (fetch_lanes.go:125, 60 с); константы, предикат, метод и сборка текста
+      — по эскизу design.md I3.7 дословно; BUILD/VET ok, DET 9.1 зелёный.
+- [x] 8.2 **Удержание отмены — ветка.** `pkg/cfprovider/fetch.go`,
+      `readFetchPortioned` (:1370-1375): при `job.Cancel.Load()` и
+      `holdWholeFileCancel(job)` — не отвечать отменой, продолжать цикл;
+      Debug-запись `FETCH_WHOLE_RESUME … event=cancel-held` ровно одна на
+      джобу (локальный флаг `held`); иначе — прежняя ветка без изменений.
+      `fetch_lanes.go`, `fetch_run.go`, `avstall.go` не трогать.
+      Проверка: DET 9.3-9.6 зелёные; RACE.
+      **Результат (2026-12-20):** ветка по эскизу; комментарий дополнен
+      (diag.cancel и FETCH_CANCEL не пишутся — D21); DET 9.3-9.5 зелёные,
+      RACE (count=3) ok.
+- [x] 8.3 **Диапазоны продолжения.** `wholeFileInterrupt.ranges [][2]int64`;
+      чистая `addResumeRange` (слияние пересекающихся и смежных, порядок по
+      началу, ёмкость 16); `(p *Provider) recordWholeFileResumeRange(job)` —
+      одна критическая секция, проверки `wholeFileResumeJob`, срока и размера;
+      вызов на старте задания в `serveFetchJob` сразу после Debug-строки
+      `FETCH_DATA:` (:581); задача продолжения несёт копию `ranges`
+      (`enqueueWholeFileTask`/`scheduleWholeFileResume`). Срез отметки не
+      мутирует на месте — только замена. Проверка: DET 9.7, 9.8 зелёные;
+      счётчики `StandardInfoOf`/`StatOf`/`Hydrate` на пути ответа не выросли.
+      **Результат (2026-12-20):** `enqueueWholeFileTask` получил третий
+      параметр `ranges [][2]int64` (V2-вызовы — nil); копия —
+      `append([][2]int64(nil), ranges...)`; DET 9.7, 9.8 зелёные, счётчики
+      не растут.
+- [x] 8.4 **Гидратация диапазонов.** `(p *Provider) hydrateWholeFileRanges(t)`
+      через необязательную возможность хранилища (`HydrateRanges(path, rngs)
+      error`), откат на `store.Hydrate(t.path)`; ветка в
+      `runWholeFileHydrate`: `t.resume && len(t.ranges) > 0` → диапазоны,
+      иначе прежний вызов. Проверка: DET 9.9 зелёный.
+      **Результат (2026-12-20):** по эскизу; DET 9.9 зелёный (оба подтеста).
+- [x] 8.5 **`osStore.HydrateRanges`.** `pkg/cfprovider/hydration.go`:
+      экспортируемый `HydrateRanges(path string, rngs [][2]int64) error`
+      (пустой список — `nil` без записей); общий внутренний метод сессии,
+      веера и `HYDRATE_SUMMARY` того же формата; `Hydrate` — поведение
+      дословно прежнее (существующие тесты `hydrate_explicit_test.go` без
+      правок). Проверка: DET 9.10 зелёный; TEST зелёный.
+      **Результат (2026-12-20):** тело `Hydrate` выделяется в
+      `hydrateExplicit(path, size, sizeErr, fileKey, rngs, sessRange)` (к
+      эскизу добавлены sizeErr/fileKey/sessRange — иначе не выразить отказ
+      sizeOf и диапазон сессии [первый.начало, последний.конец) без дублирования
+      сводки); порядок и содержание записей `Hydrate` прежние,
+      `hydrate_explicit_test.go` — без правок; DET 9.10 зелёный, TEST
+      зелёный. `dur=` в `HYDRATE_SUMMARY` считается от входа в
+      `hydrateExplicit` и не включает время `sizeOf`/`onDiskOf` (формат и
+      остальные поля записей не изменились — ревью раунда 2).
+- [x] 8.6 **Частичная посадка.** `runWholeFileHydrate`: после успеха задачи
+      продолжения — замер `wholeFileOnDisk`; `onDisk < t.size` →
+      `rebaseWholeFileInterrupted` + Debug `event=partial`, отметка жива;
+      иначе — прежнее снятие. Задачи V2 — без изменений. Проверка: DET 9.11
+      зелёный.
+      **Результат (2026-12-20):** по эскизу; отказ замера (ok=false) —
+      прежнее снятие (ветка else); DET 9.11 зелёный. Семантика D28
+      противоречит ожиданиям двух тестов итерации 2
+      (`TestFetchWholeFileResumeTriggeredByRangedAnswer`,
+      `TestFetchWholeFileResumeRebasedThenHydrate` — успех при замере меньше
+      размера теперь оставляет отметку с записью partial): их хвосты
+      переписаны на новую семантику (спека «Частичная посадка»).
+- [x] 8.7 **Сверка границ.** `git diff --stat 0865c9d2 -- pkg/cfapi pkg/meta
+      pkg/fs pkg/cfprovider/avstall.go pkg/cfprovider/fetch_lanes.go
+      pkg/cfprovider/fetch_run.go pkg/cfprovider/fetch_diagnostics.go` —
+      пусто; `grep -n` по диффу: форматы `FETCH_WHOLE_FILE`,
+      `HYDRATE_SUMMARY`, `FETCH_JOB`, `CANCEL_FETCH_DATA`, `FETCH_BACKOFF` не
+      изменены (golden-тесты `TestFetchWholeFileTextGolden` и тесты
+      диагностики зелёные без правок ожиданий).
+      **Результат (2026-12-20):** diff по чужим файлам пуст; изменены только
+      шесть файлов (fetch.go, fetch_wholefile.go, hydration.go + три
+      тестовых); форматы не тронуты, golden-тесты зелёные.
+- [x] 8.8 **`nowholefile`.** Сборка с тегом зелёная; OFF зелёный; тест 9.6 —
+      удержание невозможно (нет задач «весь файл»).
+      **Результат (2026-12-20):** BUILD/VET с `,nowholefile` ok; OFF — 23
+      PASS / 29 SKIP / 0 FAIL, оба `…ByBuildTag` зелёные.
+
+## Group 9. Итерация 3 — тесты (design.md I3.8)
+
+Порядок «красного-до»: 8.1-8.3 (скелет) → группа 9 (DET — красные по списку
+9.12) → 8.4-8.6 → DET, RACE, OFF зелёные.
+
+- [x] 9.1 `TestWholeFileCancelHold` [НОВЫЙ ТЕСТ] (`fetch_wholefile_test.go`):
+      таблица — явная/молодая → true; неявная; возраст = предел; возраст >
+      предела; отрицательный → false. Красный-до: функция отсутствует.
+      **Результат (2026-12-20):** добавлен (+ литерал предела и случай
+      возраста 0); красный-до — «функция отсутствует, не компилируется»
+      (текстом); зелёный PASS.
+- [x] 9.2 `TestFetchWholeFileCancelHeldForWholeFileTask` [НОВЫЙ ТЕСТ]:
+      задача «весь файл» в работе, явная джоба с флагом отмены после первой
+      порции — доставлена до конца, `StatusSuccess`, ответа отмены нет,
+      `event=cancel-held` ×1, `FETCH_CANCEL` нет. Красный-до: ответ отменой.
+      **Результат (2026-12-20):** добавлен; файл 24 МиБ (порции 8+8+8 —
+      вторая граница после отмены нужна мутации m30); красный-до FAIL
+      (ответов 2 — порция + отмена); зелёный PASS (3 порции, дословная
+      запись, phase=completed).
+- [x] 9.3 `TestFetchWholeFileCancelHeldDeadline` [НОВЫЙ ТЕСТ]: возраст ≥
+      предела → `StatusCloudFileRequestCanceled` на остаток, записи нет.
+      Красный-до: зелёный и до правки (страховка); мутация m28 по design.md
+      I3.8 убивается `TestWholeFileCancelHold` (9.1), не этим тестом
+      (формулировка выправлена по ревью раунда 3).
+      **Результат (2026-12-20):** добавлен; зелёный и в красном прогоне
+      (страховка). По design.md I3.8 мутация m28 (`age < max` → `age <= max`)
+      убивается тестом `TestWholeFileCancelHold` (9.1 — таблица границы
+      возраста), не этим тестом.
+- [x] 9.4 `TestFetchWholeFileCancelNotHeldWithoutTask` [НОВЫЙ ТЕСТ]: без
+      задачи файла; неявная джоба с задачей; `FileID` 0; нулевой `QueuedAt` —
+      отмена немедленно. Красный-до: как 9.3.
+      **Результат (2026-12-20):** добавлен (4 подтеста); зелёный и в красном
+      прогоне; убивает m29.
+- [x] 9.5 `TestWholeFileResumeHoldText` [НОВЫЙ ТЕСТ]: дословный формат
+      записи. Красный-до: функция отсутствует.
+      **Результат (2026-12-20):** добавлен; красный-до — «функция
+      отсутствует» (текстом); зелёный PASS.
+- [x] 9.6 `TestFetchWholeFileCancelNotHeldByBuildTag` [НОВЫЙ ТЕСТ]
+      (`fetch_wholefile_off_test.go`): в сборке `nowholefile` отмена
+      немедленная, записей `cancel-held` нет.
+      **Результат (2026-12-20):** добавлен; OFF зелёный (отмена немедленная,
+      cancel-held ×0, FETCH_WHOLE_RESUME ×0).
+- [x] 9.7 `TestWholeFileResumeRanges` [НОВЫЙ ТЕСТ]: `addResumeRange` —
+      слияние пересекающихся и смежных, порядок, ёмкость 16 (17-й далёкий не
+      записан), пустой список. Красный-до: функция отсутствует.
+      **Результат (2026-12-20):** добавлен (+ литерал ёмкости и слияние в
+      полный список); красный-до — «функция отсутствует» (текстом); зелёный
+      PASS.
+- [x] 9.8 `TestFetchWholeFileResumeRangeRecordedAtJobStart` [НОВЫЙ ТЕСТ]:
+      диапазон в отметке до ответа ranged-задания; без отметки, с истёкшим
+      сроком, с иным размером — не записан; счётчики STANDARD/Stat/Hydrate на
+      пути ответа не выросли. Красный-до: отметка без диапазонов.
+      **Результат (2026-12-20):** добавлен (5 подтестов, включая запись при
+      отвергнутом ответе — доказательство «на старте»); красный-до FAIL
+      (диапазоны []); зелёный PASS.
+- [x] 9.9 `TestFetchWholeFileResumeHydratesContinuationRangesOnly` [НОВЫЙ
+      ТЕСТ]: хранилище с `HydrateRanges` получило ровно записанные
+      диапазоны, `Hydrate` не вызван; хранилище без метода — `Hydrate(path)`.
+      Красный-до: вызван `Hydrate` всего файла.
+      **Результат (2026-12-20):** добавлен + помощник `rangesStore`
+      (обёртка `resumeStore`) и `resumeTaskWithRanges`; красный-до FAIL
+      (HydrateRanges не вызван); зелёный PASS (оба подтеста).
+- [x] 9.10 `TestOsStoreHydrateRanges` [НОВЫЙ ТЕСТ]
+      (`hydrate_explicit_test.go`): хук `hydratePlaceholder` вызван ровно
+      для переданных диапазонов; пустой список — ни одного вызова;
+      `HYDRATE_SUMMARY ranges=<n> result=ok`; ошибка диапазона —
+      `result=err` и ошибка до вызывающего (короткое замыкание веера —
+      свойство общего `hydrateRanges`; юнитами не утверждается ни для
+      `Hydrate`, ни для `HydrateRanges`; правка формулировки по ревью
+      раундов 2-3). Красный-до: метод
+      отсутствует.
+      **Результат (2026-12-20):** добавлен (4 подтеста — веер, пустой
+      список, отказ диапазона, отказ замера размера); красный-до — «метод
+      отсутствует, пакет не компилируется» (текстом); зелёный PASS;
+      существующие тесты файла — без правок.
+- [x] 9.11 `TestFetchWholeFileResumePartialKeepsMark` [НОВЫЙ ТЕСТ]: успех +
+      on-disk < размера — отметка жива, база = замеру, момент прежний,
+      `event=partial` ×1; on-disk ≥ размера — снята. Красный-до: отметка
+      снята в обоих случаях.
+      **Результат (2026-12-20):** добавлен (2 подтеста, порядок partial →
+      result=ok); красный-до FAIL (частичная посадка — отметка снята);
+      зелёный PASS.
+- [x] 9.12 **Прогон DET до встраивания (8.4-8.6)** — красные ровно: 9.2, 9.8,
+      9.9, 9.11; 9.1, 9.5, 9.7, 9.10 — красные по отсутствию функций после
+      8.1-8.3/8.5 соответственно; 9.3, 9.4, 9.6 — зелёные (страховка).
+      Зафиксировать вывод.
+      **Результат (2026-12-20):** красный прогон (скелет 8.1 + 8.3 без
+      интеграционных вызовов, группа 9 без 9.10): **79 PASS / 4 FAIL** —
+      ровно 9.2 (ответов 2 вместо 3), 9.8 (диапазоны [], 2 подтеста), 9.9
+      (HydrateRanges не вызван), 9.11 (отметка снята частичной посадкой);
+      9.1, 9.3, 9.4, 9.5, 9.7 зелёные (страховка/чистые функции); 9.10 в
+      прогоне не участвовала (не компилировалась до 8.5). После 8.2-8.6 —
+      DET зелёный.
+- [x] 9.13 **Мутации (design.md I3.8)**: m27-m35 — каждая убита указанным
+      в design.md I3.8 тестом (m28 — `TestWholeFileCancelHold`); вывод
+      зафиксировать. Существующие тесты — без правки ожиданий, кроме двух
+      тестов итерации 2, чьи хвосты переписаны по D28 (задача 8.6).
+      **Результат (2026-12-20):** все девять убиты и откачены: m27
+      (предикат false) → FAIL 9.2; m28 (`<`→`<=`) → FAIL 9.1; m29 (busy не
+      проверяется) → FAIL 9.4; m30 (запись на каждой границе) → FAIL 9.2
+      (записей 2); m31 (без слияния) → FAIL 9.7; m32 (`>=`→`>`) → FAIL 9.7;
+      m33 (всегда store.Hydrate) → FAIL 9.9; m34 (partial снимает отметку) →
+      FAIL 9.11; m35 (вызов убран) → FAIL 9.8. Требование «существующие
+      тесты — без правки ожиданий» НЕ распространяется на два теста
+      итерации 2, переписанных под семантику D28 (см. 8.6):
+      `TestFetchWholeFileResumeTriggeredByRangedAnswer` и
+      `TestFetchWholeFileResumeRebasedThenHydrate` (ревью раунда 2).
+- [x] 9.14 DET, RACE (с дополненным `-run`), OFF, TEST — зелёные; GOFMT по
+      шести изменённым файлам — пусто.
+      **Результат (2026-12-20):** DET 83 PASS (топ-уровень) / 147 подтестов /
+      0 FAIL; RACE ×3 (`-run 'TestWholeFile|TestFetchWholeFile'`) ok; OFF —
+      PASS, TEST (`./pkg/cfapi/ ./pkg/cfprovider/`) — ok (первый прогон —
+      FAIL таймингового `TestEventsStartupStaleMarkOlderThanInterval`,
+      изолированно ×3 и повторным полным прогоном — зелёный; к change не
+      относится — события не затронуты); GOFMT по шести изменённым .go —
+      пусто (по LF-копиям); golangci-lint `--new-from-rev=0865c9d2` —
+      0 issues.
+      **Результат раунда 2 (2026-12-20, правки по ревью):** переходный
+      подтест «удержана на границе — отменена на следующей» в
+      `TestFetchWholeFileCancelHeldDeadline` (мутация-засечка
+      `held || p.holdWholeFileCancel(job)` — красная, откатена); D21-утверждения
+      в 9.2 («canceled after» ×0, «cause=filter-cancel» ×0; мутация
+      `diag.cancel.Store(true)` в ветке удержания НЕ наблюдаема — читатели
+      поля: fetchCauseOf (только фазы canceled/failed FETCH_JOB) и
+      av.cancelled (только stall-ветка avScanClassify при hrFail) — на
+      терминале completed мертвы; ближайшая наблюдаемая мутация «отменная
+      диагностика в ветке удержания» (diag.cancel + FETCH_CANCEL) убита
+      проверкой FETCH_CANCEL ×0); обёртка ошибки sizeOf в `HydrateRanges`
+      та же, что у `Hydrate`; guard вырожденного диапазона в
+      `addResumeRange` + два случая в 9.7; подтесты «срок истёк»/«размер
+      иной» 9.8 переведены на `transferFailStore` с проверкой
+      `len(m.ranges) == 0` (мутации снятия проверок срока/размера больше
+      не маскируются удалением отметки); устаревшие комментарии приведены к
+      D28/новой реальности; DET/OFF/RACE(count=1)/gofmt/lint — зелёные.
+      **Результат раунда 3 (2026-12-20, правки по повторному ревью):**
+      9.2 реструктурирован в подтесты «удержана до конца» / «удержана, затем
+      ошибка чтения» — одиночная мутация `diag.cancel.Store(true)` в ветке
+      удержания теперь НАБЛЮДАЕМА и убита: на failed-терминале после ошибки
+      чтения порции 2 она даёт `cause=filter-cancel` в FETCH_JOB
+      (fetch_diagnostics.go:123 через fetchCauseOf), подтест красный
+      (FAIL «записей cause=filter-cancel = 1»), откатена; подтест
+      `TestOsStoreHydrateRanges/отказ замера размера` — обёртка
+      `placeholder size <path>:` в ошибке, веера нет, ровно одна
+      HYDRATE_SUMMARY result=err; запасы переходного подтеста 9.3
+      расширены (500 мс до предела, сон 700 мс, `-count=20` зелёный);
+      формулировки 9.3/9.10/9.13 выправлены (m28 — тест 9.1; короткое
+      замыкание веера юнитами не утверждается); продакшен-код не менялся.
+
+## Group 10. Итерация 3 — стенд (Windows 26300; design.md I3.10)
+
+- [ ] 10.1 **G-R1 — W5ka на v8** (`gates-wholefile2.ps1 -Only W5ka`): Check 2
+      PASS — Flush ≤ 160 с без ошибки, `allocEnd == 256 МиБ`. Форма S1
+      (ожидаемая): `FETCH_WHOLE_RESUME … event=cancel-held` ≥ 1; все явные
+      джобы первого эпизода `phase=completed … status=0x0`;
+      `FETCH_WHOLE_FILE fileID=<id> … result=ok` ×1 в первом эпизоде;
+      `event=armed` — 0; `FETCH_AV_STALL` — 0; после повторной правки
+      ranged-заданий `flags=0x0` по файлу нет. Форма S2 (допустимая):
+      `cancel-held` ≥ 1, часть явных джоб `phase=failed`, `result=err`,
+      `armed` ×1, `trigger` ×1, `FETCH_WHOLE_FILE … result=ok` без
+      `event=partial`, файл на диске целиком. Иное — O-B: `result=ok` +
+      `event=partial`, `allocEnd` < 256 МиБ — гейт FAIL, дерево решений
+      design.md I3.9. Скрипт гейта: Check 1 блока W5ka допускает обе формы
+      первого эпизода (`result=ok` либо `result=err` + `av-stall: whole-file
+      hydration canceled`).
+- [ ] 10.2 **G-R1-tag** — сборка `nowholefile`, W5ka: отмена отвечается
+      немедленно, `cancel-held` — 0, `FETCH_WHOLE_RESUME` — 0.
+- [ ] 10.3 **G-R2, G-R3, G-R4, G-R5** — критерии без изменений; `cancel-held`
+      по файлам гейтов — 0 (отмен явных джоб задачи «весь файл» там нет);
+      `FETCH_WHOLE_RESUME` — как в итерации 2.
+- [ ] 10.4 **G-R6 / G-R7 / G-R10** — как 5.6, 5.7, 5.12; часть B — после
+      исправления regex скриптов оркестратором (в выводе итерации 3 не
+      учитывались). При `result=ok` — `HYDRATE_SUMMARY … ranges=` равно числу
+      записанных диапазонов.
+- [x] 10.5 **G-R11** — исход Э1 (7.1) зафиксирован в design.md H6/R20.
+      Исход Э1 записан в design.md: I3.9 (факты K13–K18 и выводы по дереву
+      решений), I3.3 H6 → d, H4 (недетерминизм подтверждён, различитель не
+      найден), I3.11 R20 переписан как риск доступности (60–86 с на обращение
+      к фантомному диапазону), целостность в наблюдённых случаях не нарушена.
+- [ ] 10.6 **G-R12** — исход Э7 (7.5) в design.md O1.
+- [ ] 10.7 **G-R13** (опционально) — W5ka на v8 с повторным убийством
+      редактора во время гидратации продолжения: `cancel-held` во втором
+      эпизоде, третья правка успешна.
+- [ ] 10.8 Результаты — в tasks.md (этот раздел) и design.md I3.10; исход
+      G-R1 — оркестратору для решения Q1/Q3 (design.md I3.13).
+
 ## Definition of Done
 
 - [ ] `CGO_ENABLED=0 go build -tags cfapionly,nosqlite,nogspt,nogateway,nowebdav .` — успех (сборка с `,nowholefile` — тоже).
@@ -625,10 +968,15 @@ the docs»).
       `TestFetchWholeFile*`, `TestFetchWholeFileTextGolden`,
       `fetch_wholefile_off_test.go`, `fetch_wholefile_on_test.go`,
       `TestFetchLanesBackoff*`, `TestServeFetchJobNotifiesAVScan`,
-      `TestAVScan*`.
+      `TestAVScan*` — кроме двух тестов итерации 2, переписанных под
+      семантику D28 в итерации 3 (`…ResumeTriggeredByRangedAnswer`,
+      `…ResumeRebasedThenHydrate` — см. 8.6; ревью раунда 2).
 - [ ] Задачи 3.1-3.4, 3.6, 3.7 (сверка границ и grep-критерии) выполнены.
 - [ ] Задачи итерации 2 (1.9-1.11, 2.19-2.31, 4.3) выполнены; мутации
   m19-m26 убиты (design.md «Testing»).
+- [ ] Задачи итерации 3 (8.1-8.8, 9.1-9.14, 7.1, 7.3-7.5, 7.7, 10.1-10.4)
+  выполнены; красный-до зафиксирован по 9.12 и архивным прогоном int2k;
+  мутации m27-m35 убиты; G-R1 — PASS в форме S1 или S2.
 - [ ] `openspec validate fix-cfapi-whole-file-resume --strict` — без
   предупреждений о длине тел (оба тела ≤ 500 символов; ADDED — 493 после
   правки итерации 2); запускает оркестратор.
@@ -644,7 +992,11 @@ the docs»).
   `fix-cfapi-whole-file-single-read` — в любом порядке относительно настоящего
   (заголовки дельт не пересекаются), второй архивированный сверяет тела своих
   MODIFIED с SoT.
-- Задача 0.1 (G-R0) исполнена 20.12 с положительным исходом (раздел Group 0).
+- Задача 0.1 (G-R0) исполнена 20.12 с положительным исходом (раздел Group 0);
+  выводы из неё перечитаны итерацией 3 (design.md O4): форма A без фантомов,
+  положительный исход не переносится на форму B.
+- Итерация 3: группы 7-10; после кодера (8, 9) — ревью, стенд 10.1, затем
+  решение по дереву design.md I3.9; Q1-Q3 (I3.13) — владельцу до merge.
 - Итерация 2 (правка дизайна по ревью 20.12): после задач кодера 1.9-1.11 и
   2.19-2.31 — повторное ревью тем же списком замечаний итерации 1 (база
   отметки; `unarmed` и прежняя отметка; пауза полос; пробелы тестов 4a-4e;

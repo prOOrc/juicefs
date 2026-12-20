@@ -35,6 +35,7 @@ package cfprovider
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/cfapi"
@@ -70,6 +71,16 @@ const (
 	// диапазоны через ~100 с); значение равно fetchBackoffIdleTTL («файл
 	// зажил заново»). Свыше срока продолжение не распознаётся — docs, Limits.
 	wholeFileResumeTTL = 10 * time.Minute
+	// wholeFileCancelHoldMax — предел возраста явной джобы, до которого её
+	// отмена удерживается (change fix-cfapi-whole-file-resume, итерация 3,
+	// design.md D20): таймаут фильтра минус запас на ответ отменой, который
+	// платформа обязана принять. Отмена по таймауту фильтра (возраст ≥
+	// fetchFilterIOTimeout) старше предела и удержания не даёт.
+	wholeFileCancelHoldMax = fetchFilterIOTimeout - 10*time.Second
+	// wholeFileResumeRangesMax — ёмкость списка диапазонов продолжения
+	// отметки (design.md D25): не более 16 записей со слиянием пересекающихся
+	// и смежных; список полон — новые диапазоны не записываются.
+	wholeFileResumeRangesMax = 16
 )
 
 // wholeFileTask — задача явной гидратации файла по требованию «весь файл».
@@ -85,6 +96,12 @@ type wholeFileTask struct {
 	// onDiskBase — базовый замер OnDiskDataSize отметки «требование
 	// прервано»; имеет смысл только при resume.
 	onDiskBase int64
+	// ranges — диапазоны продолжения, записанные отметкой на стартах
+	// ranged-заданий файла (change fix-cfapi-whole-file-resume, итерация 3,
+	// design.md D25/D26); задача продолжения гидрирует только их
+	// (hydrateWholeFileRanges), не весь файл. Копия среза отметки на момент
+	// постановки; пустой — задача продолжения старой разметки (веер).
+	ranges [][2]int64
 }
 
 // wholeFileInterrupt — отметка «требование прервано» файла (change
@@ -96,6 +113,11 @@ type wholeFileInterrupt struct {
 	size   int64     // FileSize прерванной задачи: чужой размер — не продолжение
 	onDisk int64     // базовый замер OnDiskDataSize после отказа Hydrate
 	at     time.Time // момент постановки (часы провайдера); срок wholeFileResumeTTL
+	// ranges — диапазоны продолжения (design.md D25, итерация 3): на старте
+	// ranged-задания файла с живой отметкой диапазон задания дописывается
+	// сюда (addResumeRange — слияние, ёмкость wholeFileResumeRangesMax);
+	// срез заменяется целиком, на месте не мутирует.
+	ranges [][2]int64
 }
 
 // wholeFileSettleVerdict — исход наблюдения посадки данных.
@@ -146,9 +168,102 @@ func wholeFileResumeLanded(onDisk, base int64) bool {
 // fetchWholeFileResumeText — Debug-запись продолжения (design.md D6), одна на
 // событие: armed — отметка поставлена; trigger — задача продолжения поставлена;
 // unarmed — отмена опознана, но базовый замер не удался (дополняется
-// reason=measure-failed). Путь файла не входит.
+// reason=measure-failed); partial — гидратация продолжения успехом с частичной
+// посадкой (design.md итерации 3, D28). Путь файла не входит.
 func fetchWholeFileResumeText(fileID uint64, size, onDisk int64, event string) string {
 	return fmt.Sprintf("FETCH_WHOLE_RESUME fileID=%d size=%d onDisk=%d event=%s", fileID, size, onDisk, event)
+}
+
+// wholeFileCancelHold — чистый предикат удержания отмены (change
+// fix-cfapi-whole-file-resume, итерация 3, design.md D20): явная джоба
+// моложе предела wholeFileCancelHoldMax. Отрицательный возраст (некорректный
+// момент постановки) удержания не даёт.
+func wholeFileCancelHold(explicit bool, age time.Duration) bool {
+	return explicit && age >= 0 && age < wholeFileCancelHoldMax
+}
+
+// holdWholeFileCancel — удерживать ли отмену джобы (design.md D20): явная
+// гидратация и файл с задачей «весь файл» в работе (запись в
+// wholeFileInflight — жива до отложенного wholeFileDone задачи). Только
+// чтение карты под wholeFileMu и часы, без I/O — вызывается с пути ответа
+// (readFetchPortioned, граница порций). В сборке nowholefile задач «весь
+// файл» нет (design.md D23) — карта пуста и предикат ложен всегда.
+func (p *Provider) holdWholeFileCancel(job *cfapi.FetchDataJob) bool {
+	if job.FileID == 0 || job.QueuedAt.IsZero() {
+		return false
+	}
+	explicit := job.Flags&cfapi.CallbackFetchDataFlagExplicitHydration != 0
+	if !wholeFileCancelHold(explicit, time.Since(job.QueuedAt)) {
+		return false
+	}
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	_, busy := p.wholeFileInflight[job.FileID]
+	return busy
+}
+
+// fetchWholeResumeHoldText — Debug-запись удержания отмены (design.md D20,
+// D22), одна на джобу при первом удержании: префикс FETCH_WHOLE_RESUME,
+// формат прочих записей (FETCH_JOB, FETCH_CANCEL, FETCH_DATA,
+// CANCEL_FETCH_DATA, FETCH_BACKOFF) не меняет.
+func fetchWholeResumeHoldText(fileID uint64, size, off, length, delivered int64) string {
+	return fmt.Sprintf("FETCH_WHOLE_RESUME fileID=%d size=%d event=cancel-held off=%d len=%d delivered=%d",
+		fileID, size, off, length, delivered)
+}
+
+// addResumeRange — чистое добавление диапазона [off, end) в список
+// продолжения (design.md D25): пересекающиеся и смежные диапазоны сливаются,
+// порядок — по началу; ёмкость wholeFileResumeRangesMax — новый (не
+// сливающийся) диапазон в полный список не записывается, слив возможен
+// всегда. Вырожденный диапазон (end <= off — пустое задание) покрытия не
+// несёт и список не меняет. Входной срез не мутируется.
+func addResumeRange(rngs [][2]int64, off, end int64) [][2]int64 {
+	if end <= off {
+		return rngs
+	}
+	out := make([][2]int64, 0, len(rngs)+1)
+	lo, hi, added := off, end, false
+	for _, r := range rngs {
+		if r[1] < lo || r[0] > hi { // без контакта
+			out = append(out, r)
+			continue
+		}
+		if r[0] < lo {
+			lo = r[0]
+		}
+		if r[1] > hi {
+			hi = r[1]
+		}
+		added = true
+	}
+	if !added && len(out) >= wholeFileResumeRangesMax {
+		return rngs
+	}
+	out = append(out, [2]int64{lo, hi})
+	sort.Slice(out, func(i, j int) bool { return out[i][0] < out[j][0] })
+	return out
+}
+
+// recordWholeFileResumeRange — запись диапазона продолжения на СТАРТЕ
+// ranged-задания файла с живой отметкой (design.md D25, итерация 3):
+// заявки явных запросов платформы над ещё летящими заданиями серии приходят
+// раньше ответов, когда задача продолжения уже в работе и дедуп отбросил бы
+// повторный триггер. Отметки нет, срок истёк или размер файла иной — ничего
+// не записывает. Одна короткая критическая секция, без I/O — вызывается с
+// пути ответа (serveFetchJob, сразу после Debug-строки FETCH_DATA:).
+func (p *Provider) recordWholeFileResumeRange(job *cfapi.FetchDataJob) {
+	if !wholeFileResumeJob(job) {
+		return
+	}
+	now := p.clock.Now()
+	p.wholeFileMu.Lock()
+	defer p.wholeFileMu.Unlock()
+	m, ok := p.wholeFileInterrupted[job.FileID]
+	if !ok || !now.Before(m.at.Add(wholeFileResumeTTL)) || m.size != job.FileSize {
+		return
+	}
+	m.ranges = addResumeRange(m.ranges, job.RequiredOffset, job.RequiredOffset+job.RequiredLength)
+	p.wholeFileInterrupted[job.FileID] = m
 }
 
 // scheduleWholeFileHydration — постановка задачи после успешного ответа:
@@ -165,20 +280,22 @@ func (p *Provider) scheduleWholeFileHydration(job *cfapi.FetchDataJob) bool {
 		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, p.onTheFlyPathOf(job), job.FileSize, "disabled-by-build-tag"))
 		return false
 	}
-	return p.enqueueWholeFileTask(job, -1)
+	return p.enqueueWholeFileTask(job, -1, nil)
 }
 
 // scheduleWholeFileResume — постановка задачи продолжения прерванного
 // требования (change fix-cfapi-whole-file-resume, design.md D1, D5): та же
-// очередь, дедуп и ёмкость, задача с базовым замером отметки m. true — задача
-// поставлена, Debug event=trigger; false — отказ постановки по правилам
+// очередь, дедуп и ёмкость, задача с базовым замером отметки m и копией её
+// диапазонов продолжения (design.md итерации 3, D25/D26 — срез отметки не
+// мутирует на месте, копия на момент постановки). true — задача поставлена,
+// Debug event=trigger; false — отказ постановки по правилам
 // enqueueWholeFileTask (его запись drop).
 func (p *Provider) scheduleWholeFileResume(job *cfapi.FetchDataJob, m wholeFileInterrupt) bool {
 	if !wholeFileHydrationEnabled() {
 		logger.Debugf("%s", fetchWholeFileDropText(job.FileID, p.onTheFlyPathOf(job), job.FileSize, "disabled-by-build-tag"))
 		return false
 	}
-	if !p.enqueueWholeFileTask(job, m.onDisk) {
+	if !p.enqueueWholeFileTask(job, m.onDisk, m.ranges) {
 		return false
 	}
 	logger.Debugf("%s", fetchWholeFileResumeText(job.FileID, job.FileSize, m.onDisk, "trigger"))
@@ -188,10 +305,11 @@ func (p *Provider) scheduleWholeFileResume(job *cfapi.FetchDataJob, m wholeFileI
 // enqueueWholeFileTask — общая постановка задачи «весь файл» (тело прежней
 // scheduleWholeFileHydration без проверки тега сборки): неблокирующе, не более
 // одной задачи на FileID одновременно. onDiskBase < 0 — задача V2; иначе —
-// задача продолжения с этим базовым замером. Возврат false — задача не
+// задача продолжения с этим базовым замером и копией среза ranges (диапазоны
+// продолжения, design.md итерации 3, D25). Возврат false — задача не
 // поставлена (путь не раскрыт, задача файла уже в работе, очередь полна); на
 // ответ джобы не влияет никак.
-func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int64) bool {
+func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int64, ranges [][2]int64) bool {
 	if p.wholeFileCh == nil {
 		return false
 	}
@@ -207,6 +325,7 @@ func (p *Provider) enqueueWholeFileTask(job *cfapi.FetchDataJob, onDiskBase int6
 	task := wholeFileTask{fileID: job.FileID, path: path, size: job.FileSize}
 	if onDiskBase >= 0 {
 		task.resume, task.onDiskBase = true, onDiskBase
+		task.ranges = append([][2]int64(nil), ranges...)
 	}
 	select {
 	case p.wholeFileCh <- task:
@@ -403,12 +522,28 @@ func (p *Provider) wholeFileOnDisk(path string) (int64, bool) {
 	return info.OnDiskDataSize, true
 }
 
+// hydrateWholeFileRanges — гидратация записанных диапазонов продолжения
+// (change fix-cfapi-whole-file-resume, итерация 3, design.md D26): хранилище
+// с возможностью HydrateRanges — только они (диапазонов фантомных в списке
+// нет — зависания веера на них не будет); хранилище без метода (тестовые
+// фейки) — откат на прежний веер Hydrate всего файла.
+func (p *Provider) hydrateWholeFileRanges(t wholeFileTask) error {
+	if rh, ok := p.store.(interface {
+		HydrateRanges(path string, rngs [][2]int64) error
+	}); ok {
+		return rh.HydrateRanges(t.path, t.ranges)
+	}
+	return p.store.Hydrate(t.path)
+}
+
 // runWholeFileHydrate — задача: наблюдение посадки, затем явная гидратация
 // файла вне пула FETCH существующим примитивом osStore.Hydrate (хендл
 // CfOpenFileWithOplock, сессия явной гидратации, сводка HYDRATE_SUMMARY, no-op
-// для гидратированного). Одна строка FETCH_WHOLE_FILE на задачу: result=skip
-// (Debug), result=ok (Info), result=err (Warn). Отмена явных джоб и ошибка
-// backend — ошибка Hydrate: задача снята с учёта.
+// для гидратированного); задача продолжения с записанными диапазонами
+// гидратирует только их (design.md итерации 3, D26). Одна строка
+// FETCH_WHOLE_FILE на задачу: result=skip (Debug), result=ok (Info),
+// result=err (Warn). Отмена явных джоб и ошибка backend — ошибка Hydrate:
+// задача снята с учёта.
 func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, t wholeFileTask) {
 	defer p.wholeFileDone(t.fileID)
 	start := time.Now()
@@ -421,7 +556,14 @@ func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, 
 	}
 	waited := time.Since(start)
 	hydrateStart := time.Now()
-	err := p.store.Hydrate(t.path)
+	// Продолжение с записанными диапазонами — гидратация только их (D26);
+	// прочие задачи — прежний веер на весь файл.
+	var err error
+	if t.resume && len(t.ranges) > 0 {
+		err = p.hydrateWholeFileRanges(t)
+	} else {
+		err = p.store.Hydrate(t.path)
+	}
 	dur := time.Since(hydrateStart)
 	if err != nil {
 		logger.Warnf("%s", fetchWholeFileText(t.fileID, t.path, t.size, "err", waited, dur, err.Error()))
@@ -449,9 +591,23 @@ func (p *Provider) runWholeFileHydrate(ctx context.Context, stop chan struct{}, 
 		}
 		return
 	}
-	// Файл гидратирован — продолжение не нужно (change
-	// fix-cfapi-whole-file-resume, design.md D4).
-	p.clearWholeFileInterrupted(t.fileID)
+	// Исход задачи продолжения (change fix-cfapi-whole-file-resume,
+	// итерация 3, design.md D28): успех с замером OnDiskDataSize меньше
+	// размера — частичная посадка: отметка ОСТАЁТСЯ (успех её не снимает) с
+	// пересчитанной базой и прежним моментом, Debug event=partial; замер не
+	// меньше размера либо отказ замера — прежнее снятие (продолжение не
+	// нужно либо состояние файла неизвестно). Задачи V2 снимают отметку без
+	// замера — как прежде (D4).
+	if t.resume {
+		if onDisk, ok := p.wholeFileOnDisk(t.path); ok && onDisk < t.size {
+			p.rebaseWholeFileInterrupted(t.fileID, t.size, onDisk)
+			logger.Debugf("%s", fetchWholeFileResumeText(t.fileID, t.size, onDisk, "partial"))
+		} else {
+			p.clearWholeFileInterrupted(t.fileID)
+		}
+	} else {
+		p.clearWholeFileInterrupted(t.fileID)
+	}
 	logger.Infof("%s", fetchWholeFileText(t.fileID, t.path, t.size, "ok", waited, dur, ""))
 }
 

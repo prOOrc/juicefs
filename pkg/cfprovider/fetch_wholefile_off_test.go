@@ -112,3 +112,50 @@ func TestFetchWholeFileResumeRangedAnswerDroppedByBuildTag(t *testing.T) {
 		t.Errorf("записей event=trigger = %d, ожидается 0", n)
 	}
 }
+
+// TestFetchWholeFileCancelNotHeldByBuildTag — спека «Сборка без гидратации
+// требования» (change fix-cfapi-whole-file-resume, итерация 3, design.md
+// D23): задач «весь файл» в этой сборке нет — удержание отмены невозможно,
+// отмена явной джобы отвечается немедленно по действующему правилу, записей
+// event=cancel-held и FETCH_WHOLE_RESUME нет.
+func TestFetchWholeFileCancelNotHeldByBuildTag(t *testing.T) {
+	p, backend, store, idx, _ := newFetchTestProvider(t)
+	const size = int64(24 << 20) // три порции hydrationPortion
+	backend.files["/held-off.bin"] = patternBytes(int(size))
+	if err := idx.Put(110, "/held-off.bin"); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	path := filepath.Join(p.root, "held-off.bin")
+	hook := wholeFileLogCapture(t)
+	job := fetchJob(110, 0, size)
+	job.FileSize = size
+	job.Path = path
+	job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+	job.QueuedAt = time.Now().Add(-3 * time.Second)
+	backend.mu.Lock()
+	backend.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if call == 1 {
+				job.Cancel.Store(true)
+			}
+		}
+	}
+	backend.mu.Unlock()
+
+	handleFetchData(context.Background(), p, job)
+
+	// Порция 1 доставлена, остаток покрыт немедленным ответом отмены.
+	calls := store.transferCalls()
+	if len(calls) != 2 || calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+		t.Fatalf("ответы %+v, ожидается порция 1 + немедленный ответ отмены", calls)
+	}
+	if calls[1].offset != hydrationPortion || calls[1].length != size-hydrationPortion {
+		t.Errorf("ответ отмены: [%d,+%d), ожидается остаток [%d,+%d)", calls[1].offset, calls[1].length, hydrationPortion, size-hydrationPortion)
+	}
+	if n := hook.count("event=cancel-held"); n != 0 {
+		t.Errorf("записей event=cancel-held = %d, ожидается 0", n)
+	}
+	if n := hook.count("FETCH_WHOLE_RESUME"); n != 0 {
+		t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 0", n)
+	}
+}

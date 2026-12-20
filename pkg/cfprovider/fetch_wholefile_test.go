@@ -1615,7 +1615,9 @@ func TestFetchWholeFileInterruptedNotArmed(t *testing.T) {
 // успешному ranged-ответу», «Посадки нет», «Нет синхронного I/O на пути
 // ответа»: успешный ответ ranged-задания файла с отметкой ставит одну задачу
 // продолжения (без I/O на пути ответа); пять замеров равны базе → Hydrate
-// ровно один раз с waited=1000ms; успех снимает отметку.
+// ровно один раз с waited=1000ms; успех с частичной посадкой (замер меньше
+// размера) отметку СОХРАНЯЕТ с пересчитанной базой и записью event=partial
+// (design.md итерации 3, D28).
 func TestFetchWholeFileResumeTriggeredByRangedAnswer(t *testing.T) {
 	requireWholeFileHydration(t)
 	p, backend, store, idx, _ := newFetchTestProvider(t)
@@ -1688,9 +1690,22 @@ func TestFetchWholeFileResumeTriggeredByRangedAnswer(t *testing.T) {
 	if levels := wholeFileLogLevels(hook, "result=ok"); len(levels) != 1 || levels[0] != logrus.InfoLevel {
 		t.Errorf("уровень записи ok = %v, ожидается [Info]", levels)
 	}
-	// Успех снял отметку.
-	if _, live := p.wholeFileInterruptedLive(102, size); live {
-		t.Error("отметка не снята успехом задачи продолжения")
+	// Частичная посадка (design.md итерации 3, D28 — правка семантики
+	// итерации 2): успех с замером OnDiskDataSize 65536 меньше размера —
+	// отметка ОСТАЁТСЯ с пересчитанной базой (момент прежний) и одной
+	// Debug-записью event=partial перед result=ok.
+	if n := hook.count("event=partial"); n != 1 {
+		t.Errorf("записей event=partial = %d, ожидается 1", n)
+	}
+	m3, live := p.wholeFileInterruptedLive(102, size)
+	if !live {
+		t.Fatal("отметка снята успехом с частичной посадкой, ожидается сохранена")
+	}
+	if m3.onDisk != 65536 {
+		t.Errorf("база отметки после partial = %d, ожидается 65536 (замер)", m3.onDisk)
+	}
+	if !m3.at.Equal(m.at) {
+		t.Errorf("момент отметки после partial = %v, ожидается прежний %v", m3.at, m.at)
 	}
 }
 
@@ -1826,8 +1841,14 @@ func TestFetchWholeFileResumeRebasedThenHydrate(t *testing.T) {
 	if n := hook.count("event=trigger"); n != 2 {
 		t.Errorf("записей event=trigger = %d, ожидается 2", n)
 	}
-	if n := hook.count("FETCH_WHOLE_RESUME"); n != 2 {
-		t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 2 (отдельной записи пересчёта базы нет)", n)
+	// Частичная посадка (design.md итерации 3, D28 — правка семантики
+	// итерации 2): успех задачи 2 с замером 131072 меньше размера — отметка
+	// ОСТАЁТСЯ с пересчитанной базой, одна Debug-запись event=partial.
+	if n := hook.count("event=partial"); n != 1 {
+		t.Errorf("записей event=partial = %d, ожидается 1", n)
+	}
+	if n := hook.count("FETCH_WHOLE_RESUME"); n != 3 {
+		t.Errorf("записей FETCH_WHOLE_RESUME = %d, ожидается 3 (trigger ×2 + partial)", n)
 	}
 	triggers := wholeFileLogRecords(hook, "event=trigger")
 	if len(triggers) != 2 || !strings.Contains(triggers[1], "onDisk=131072") {
@@ -1837,8 +1858,12 @@ func TestFetchWholeFileResumeRebasedThenHydrate(t *testing.T) {
 	if len(okRecords) != 1 {
 		t.Errorf("записей result=ok = %d, ожидается 1", len(okRecords))
 	}
-	if _, live := p.wholeFileInterruptedLive(104, size); live {
-		t.Error("отметка не снята успехом задачи 2")
+	m2, live := p.wholeFileInterruptedLive(104, size)
+	if !live {
+		t.Fatal("отметка снята успехом задачи 2 с частичной посадкой, ожидается сохранена")
+	}
+	if m2.onDisk != 131072 || !m2.at.Equal(m0.at) {
+		t.Errorf("отметка после partial = %+v, ожидается база 131072 и прежний момент %v", m2, m0.at)
 	}
 }
 
@@ -2831,4 +2856,880 @@ func TestFetchWholeFileResumeKeepsLaneBackoff(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("явная джоба не взята после истечения паузы")
 	}
+}
+
+// --- Итерация 3 (change fix-cfapi-whole-file-resume, design.md I3.5) ---
+// V1 — удержание отмены явной гидратации требования (D20-D23); V2 —
+// диапазоны продолжения и гидратация только их (D25-D29).
+
+// TestWholeFileCancelHold — таблица чистого предиката удержания отмены
+// (спека «Предел возраста», «Отмена не удерживается»): явная и молодая —
+// true, включая возраст 0; неявная, возраст = предел, больше предела и
+// отрицательный — false. Заодно литерал предела: таймаут фильтра минус 10 с.
+func TestWholeFileCancelHold(t *testing.T) {
+	if wholeFileCancelHoldMax != fetchFilterIOTimeout-10*time.Second {
+		t.Errorf("wholeFileCancelHoldMax = %s, ожидается %s", wholeFileCancelHoldMax, fetchFilterIOTimeout-10*time.Second)
+	}
+	cases := []struct {
+		name     string
+		explicit bool
+		age      time.Duration
+		want     bool
+	}{
+		{"явная молодая", true, 3 * time.Second, true},
+		{"явная в момент постановки", true, 0, true},
+		{"неявная", false, 3 * time.Second, false},
+		{"возраст равен пределу", true, wholeFileCancelHoldMax, false},
+		{"возраст больше предела", true, wholeFileCancelHoldMax + time.Millisecond, false},
+		{"отрицательный возраст", true, -time.Second, false},
+	}
+	for _, tc := range cases {
+		if got := wholeFileCancelHold(tc.explicit, tc.age); got != tc.want {
+			t.Errorf("%s: wholeFileCancelHold(%v, %s) = %v, ожидается %v", tc.name, tc.explicit, tc.age, got, tc.want)
+		}
+	}
+}
+
+// TestWholeFileResumeHoldText — дословный формат записи удержания отмены
+// (спека «Диагностика FETCH_WHOLE_RESUME», event=cancel-held).
+func TestWholeFileResumeHoldText(t *testing.T) {
+	got := fetchWholeResumeHoldText(101, 1048576, 53129216, 36347904, 8388608)
+	want := "FETCH_WHOLE_RESUME fileID=101 size=1048576 event=cancel-held off=53129216 len=36347904 delivered=8388608"
+	if got != want {
+		t.Errorf("запись удержания:\n got %q\nwant %q", got, want)
+	}
+	for _, forbidden := range []string{"FETCH_AV_STALL", "[progress]", "fetch-watchdog", "fetch-first-byte"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("запись удержания содержит %q", forbidden)
+		}
+	}
+}
+
+// TestWholeFileResumeRanges — чистая addResumeRange (спека «Слияние и
+// ёмкость»): слияние пересекающихся и смежных, порядок по началу, ёмкость
+// wholeFileResumeRangesMax (17-й далёкий не записан), пустой список;
+// слияние в полный список возможно (ёмкость ограничивает только новые).
+func TestWholeFileResumeRanges(t *testing.T) {
+	if wholeFileResumeRangesMax != 16 {
+		t.Errorf("wholeFileResumeRangesMax = %d, ожидается 16", wholeFileResumeRangesMax)
+	}
+	// Пустой список.
+	if got := addResumeRange(nil, 100, 200); len(got) != 1 || got[0] != [2]int64{100, 200} {
+		t.Errorf("addResumeRange(nil) = %v, ожидается [[100,200)]", got)
+	}
+	// Пересекающиеся слиты в один.
+	got := addResumeRange([][2]int64{{0, 10}, {20, 30}}, 25, 40)
+	if len(got) != 2 || got[0] != [2]int64{0, 10} || got[1] != [2]int64{20, 40} {
+		t.Errorf("пересечение: got %v, ожидается [[0,10) [20,40)]", got)
+	}
+	// Смежные слиты в один.
+	got = addResumeRange([][2]int64{{0, 10}}, 10, 20)
+	if len(got) != 1 || got[0] != [2]int64{0, 20} {
+		t.Errorf("смежные: got %v, ожидается [[0,20)]", got)
+	}
+	// Смежные с другой стороны.
+	got = addResumeRange([][2]int64{{10, 20}}, 0, 10)
+	if len(got) != 1 || got[0] != [2]int64{0, 20} {
+		t.Errorf("смежные слева: got %v, ожидается [[0,20)]", got)
+	}
+	// Порядок по началу.
+	got = addResumeRange([][2]int64{{100, 200}}, 0, 50)
+	if len(got) != 2 || got[0] != [2]int64{0, 50} || got[1] != [2]int64{100, 200} {
+		t.Errorf("порядок: got %v, ожидается [[0,50) [100,200)]", got)
+	}
+	// Ёмкость: 16 далёких диапазонов, 17-й далёкий не записан.
+	var full [][2]int64
+	for i := 0; i < wholeFileResumeRangesMax; i++ {
+		full = addResumeRange(full, int64(i*100), int64(i*100+10))
+	}
+	if len(full) != wholeFileResumeRangesMax {
+		t.Fatalf("после %d записей len = %d, ожидается %d", wholeFileResumeRangesMax, len(full), wholeFileResumeRangesMax)
+	}
+	got = addResumeRange(full, 100000, 100010)
+	if len(got) != wholeFileResumeRangesMax || !slicesEqualRanges(got, full) {
+		t.Errorf("17-й далёкий: len = %d, ожидается без изменений (%d): %v → %v", len(got), wholeFileResumeRangesMax, full, got)
+	}
+	// Слияние в полный список возможно: касание [5,15) и [96,200) сливает
+	// соседей, число записей не растёт сверх ёмкости.
+	got = addResumeRange(full, 5, 15)
+	if len(got) != wholeFileResumeRangesMax || got[0] != [2]int64{0, 15} {
+		t.Errorf("слияние в полный список: got %v, ожидается %d записей с первой [0,15)", got, wholeFileResumeRangesMax)
+	}
+	// Вырожденный диапазон (end <= off) покрытия не несёт — список не меняется.
+	got = addResumeRange([][2]int64{{0, 10}}, 20, 20)
+	if len(got) != 1 || got[0] != [2]int64{0, 10} {
+		t.Errorf("вырожденный [20,20): got %v, ожидается без изменений [[0,10)]", got)
+	}
+	if got := addResumeRange(nil, 5, 5); len(got) != 0 {
+		t.Errorf("вырожденный [5,5) в пустом списке: got %v, ожидается пусто", got)
+	}
+}
+
+// slicesEqualRanges — поэлементное сравнение списков диапазонов.
+func slicesEqualRanges(a, b [][2]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// cancelHoldJob — джоба задачи «весь файл» (24 МиБ — порции 8+8+8 МиБ) с
+// файлом в backend и индексе, моментом постановки и флагом explicit по
+// заданию; флаг отмены выставляется после первого чтения backend. path —
+// ЛОКАЛЬНЫЙ путь плейсхолдера, rel — путь в backend.
+func cancelHoldJob(t *testing.T, p *Provider, backend *fakeFetchBackend, idx *Index, fileID uint64, size int64, path, rel string, queuedAt time.Time, explicit bool) *cfapi.FetchDataJob {
+	t.Helper()
+	backend.files[rel] = patternBytes(int(size))
+	if err := idx.Put(fileID, rel); err != nil {
+		t.Fatalf("idx put: %v", err)
+	}
+	job := fetchJob(fileID, 0, size)
+	job.FileSize = size
+	job.Path = path
+	if explicit {
+		job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+	}
+	job.QueuedAt = queuedAt
+	backend.mu.Lock()
+	backend.fileHook = func(f *fakeFetchFile) {
+		f.onRead = func(call int, off int64) {
+			if call == 1 {
+				// Отмена приходит во время первой порции: проверка между
+				// порциями увидит флаг на границе после порции 1.
+				job.Cancel.Store(true)
+			}
+		}
+	}
+	backend.mu.Unlock()
+	return job
+}
+
+// TestFetchWholeFileCancelHeldForWholeFileTask — спека «Отмена удержана»:
+// у файла задача «весь файл» в работе, явной джобе возраста 3 с выставлен
+// флаг отмены после первой порции — джоба доставлена до конца (три порции
+// 8 МиБ, ответа отмены нет), терминал как у неотменённой джобы; одна
+// Debug-запись event=cancel-held с delivered=8388608, записи FETCH_CANCEL нет.
+// Удержание не маскирует отказ чтения backend: джоба, удержанная на границе
+// и упёршаяся в ошибку чтения, отвечает отказом с терминалом failed БЕЗ
+// признака filter-cancel (design.md D21 — diag.cancel не взводится).
+func TestFetchWholeFileCancelHeldForWholeFileTask(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(24 << 20) // три порции hydrationPortion
+
+	t.Run("удержана до конца", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held.bin")
+		// Задача «весь файл» в работе: постановка регистрирует файл в inflight.
+		if !p.scheduleWholeFileHydration(wholeFileJob(110, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		hook := wholeFileLogCapture(t)
+		job := cancelHoldJob(t, p, backend, idx, 110, size, path, "/held.bin", time.Now().Add(-3*time.Second), true)
+
+		handleFetchData(context.Background(), p, job)
+
+		// Доставлена до конца: три успешные порции, ответа отмены нет.
+		calls := store.transferCalls()
+		if len(calls) != 3 {
+			t.Fatalf("ответов TRANSFER_DATA = %d, ожидается 3 (порции 8+8+8 МиБ, удержание довело джобу)", len(calls))
+		}
+		for i, c := range calls {
+			if c.status != cfapi.StatusSuccess {
+				t.Errorf("порция %d: status = %#x, ожидается SUCCESS (ответа отмены нет)", i, uint32(c.status))
+			}
+			if c.offset != int64(i)*hydrationPortion || c.length != hydrationPortion {
+				t.Errorf("порция %d: [%d,+%d), ожидается [%d,+%d)", i, c.offset, c.length, int64(i)*hydrationPortion, hydrationPortion)
+			}
+		}
+		// Одна Debug-запись удержания с дословными полями.
+		held := wholeFileLogRecords(hook, "event=cancel-held")
+		if len(held) != 1 {
+			t.Fatalf("записей event=cancel-held = %d (%v), ожидается 1", len(held), held)
+		}
+		want := "FETCH_WHOLE_RESUME fileID=110 size=25165824 event=cancel-held off=0 len=25165824 delivered=8388608"
+		if held[0] != want {
+			t.Errorf("запись удержания:\n got %q\nwant %q", held[0], want)
+		}
+		if levels := wholeFileLogLevels(hook, "event=cancel-held"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+			t.Errorf("уровень записи удержания = %v, ожидается [Debug]", levels)
+		}
+		// Записи FETCH_CANCEL нет (ветка отмены не взята).
+		if n := hook.count("FETCH_CANCEL"); n != 0 {
+			t.Errorf("записей FETCH_CANCEL = %d, ожидается 0", n)
+		}
+		// Отменной диагностики нет вовсе (design.md D21): ни строки «canceled
+		// after», ни признака filter-cancel в терминальной записи — удержанная
+		// джоба неотличима от неотменённой.
+		if n := hook.count("canceled after"); n != 0 {
+			t.Errorf("записей canceled after = %d, ожидается 0", n)
+		}
+		if n := hook.count("cause=filter-cancel"); n != 0 {
+			t.Errorf("записей cause=filter-cancel = %d, ожидается 0", n)
+		}
+		// Терминал как у неотменённой джобы: FETCH_JOB phase=completed.
+		if n := hook.count("phase=completed"); n < 1 {
+			t.Errorf("записей FETCH_JOB phase=completed = %d, ожидается не меньше 1", n)
+		}
+		if n := hook.count("phase=canceled"); n != 0 {
+			t.Errorf("записей phase=canceled = %d, ожидается 0", n)
+		}
+	})
+
+	// Ошибка чтения backend после удержания (design.md D20/D21): удержанная
+	// джоба не обязана доставлять любой ценой — отказ чтения отвечает
+	// действующим правилом, терминал failed, diag.cancel не взведён (признак
+	// filter-cancel на failed-записи отличил бы отказ чтения от отмены).
+	t.Run("удержана, затем ошибка чтения", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-err.bin")
+		if !p.scheduleWholeFileHydration(wholeFileJob(110, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		hook := wholeFileLogCapture(t)
+		job := fetchJob(110, 0, size)
+		job.FileSize = size
+		job.Path = path
+		job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+		job.QueuedAt = time.Now().Add(-3 * time.Second)
+		backend.files["/held-err.bin"] = patternBytes(int(size))
+		if err := idx.Put(110, "/held-err.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		backend.mu.Lock()
+		backend.fileHook = func(f *fakeFetchFile) {
+			f.onRead = func(call int, off int64) {
+				if call == 1 {
+					// Отмена во время первой порции: граница после порции 1
+					// удерживает (возраст моложе предела).
+					job.Cancel.Store(true)
+				}
+				if call == 2 {
+					// Порция 2 упирается в отказ backend — действующий путь
+					// ошибки чтения (design.md D20, поток B).
+					f.readErr = errFake("fake: read error")
+				}
+			}
+		}
+		backend.mu.Unlock()
+
+		handleFetchData(context.Background(), p, job)
+
+		// Порция 1 доставлена, остаток покрыт ответом отказа (не отмены).
+		calls := store.transferCalls()
+		if len(calls) != 2 {
+			t.Fatalf("ответов TRANSFER_DATA = %d, ожидается 2 (порция 1 + ответ отказа на остаток)", len(calls))
+		}
+		if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion {
+			t.Errorf("порция 1: status=%#x [%d,+%d)", uint32(calls[0].status), calls[0].offset, calls[0].length)
+		}
+		if calls[1].status == cfapi.StatusSuccess || calls[1].status == cfapi.StatusCloudFileRequestCanceled {
+			t.Errorf("ответ отказа: status=%#x, ожидается отказ чтения (не SUCCESS и не CANCELED)", uint32(calls[1].status))
+		}
+		if calls[1].offset != hydrationPortion || calls[1].length != size-hydrationPortion {
+			t.Errorf("ответ отказа: [%d,+%d), ожидается остаток [%d,+%d)", calls[1].offset, calls[1].length, hydrationPortion, size-hydrationPortion)
+		}
+		// Удержание на первой границе зафиксировано.
+		if n := hook.count("event=cancel-held"); n != 1 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 1", n)
+		}
+		// Отказ чтения дошёл до джобы, ветка отмены не взята.
+		if n := hook.count("read error after"); n < 1 {
+			t.Errorf("записей read error after = %d, ожидается не меньше 1", n)
+		}
+		if n := hook.count("canceled after"); n != 0 {
+			t.Errorf("записей canceled after = %d, ожидается 0 (ветка отмены не взята)", n)
+		}
+		if n := hook.count("FETCH_CANCEL"); n != 0 {
+			t.Errorf("записей FETCH_CANCEL = %d, ожидается 0", n)
+		}
+		// Терминал failed без признака отмены: diag.cancel не взведён
+		// (иначе cause=filter-cancel появился бы на failed-записи).
+		if n := hook.count("phase=failed"); n < 1 {
+			t.Errorf("записей phase=failed = %d, ожидается не меньше 1", n)
+		}
+		if n := hook.count("cause=filter-cancel"); n != 0 {
+			t.Errorf("записей cause=filter-cancel = %d, ожидается 0 (diag.cancel не взведён, design.md D21)", n)
+		}
+	})
+}
+
+// TestFetchWholeFileCancelHeldDeadline — спека «Предел возраста»: возраст
+// джобы достиг предела удержания — отмена отвечается
+// StatusCloudFileRequestCanceled на остаток по действующему правилу, записи
+// event=cancel-held нет; джоба, удержанная на одной границе порций, отвечает
+// отменой на следующей границе после истечения предела (design.md D20).
+func TestFetchWholeFileCancelHeldDeadline(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(24 << 20)
+
+	t.Run("возраст за пределом — отмена немедленно", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-late.bin")
+		if !p.scheduleWholeFileHydration(wholeFileJob(111, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		hook := wholeFileLogCapture(t)
+		job := cancelHoldJob(t, p, backend, idx, 111, size, path, "/held-late.bin", time.Now().Add(-wholeFileCancelHoldMax-time.Second), true)
+
+		handleFetchData(context.Background(), p, job)
+
+		// Порция 1 доставлена, остаток покрыт ответом отмены (действующее правило).
+		calls := store.transferCalls()
+		if len(calls) != 2 {
+			t.Fatalf("ответов TRANSFER_DATA = %d, ожидается 2 (порция 1 + ответ отмены на остаток)", len(calls))
+		}
+		if calls[0].status != cfapi.StatusSuccess || calls[0].offset != 0 || calls[0].length != hydrationPortion {
+			t.Errorf("порция 1: status=%#x [%d,+%d)", uint32(calls[0].status), calls[0].offset, calls[0].length)
+		}
+		if calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+			t.Errorf("status = %#x, ожидается CLOUD_FILE_REQUEST_CANCELED", uint32(calls[1].status))
+		}
+		if calls[1].offset != hydrationPortion || calls[1].length != size-hydrationPortion || len(calls[1].data) != 0 {
+			t.Errorf("ответ отмены: [%d,+%d) data=%d, ожидается остаток [%d,+%d) без данных",
+				calls[1].offset, calls[1].length, len(calls[1].data), hydrationPortion, size-hydrationPortion)
+		}
+		if n := hook.count("event=cancel-held"); n != 0 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 0 (возраст за пределом)", n)
+		}
+	})
+
+	// Переход удержания в отмену (design.md D20): джоба моложе предела на
+	// 500 мс — на границе после порции 1 отмена удерживается; чтение порции
+	// 2 длится 700 мс — к следующей границе возраст переходит предел, и
+	// отмена отвечается на остаток. Читатели диагностических записей видят
+	// обе фазы: cancel-held ×1 и терминал canceled. Запасы широкие, чтобы
+	// паузы загруженного хоста не переходили стенку до удержания.
+	t.Run("удержана на границе — отменена на следующей", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-transition.bin")
+		if !p.scheduleWholeFileHydration(wholeFileJob(121, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		hook := wholeFileLogCapture(t)
+		backend.files["/held-transition.bin"] = patternBytes(int(size))
+		if err := idx.Put(121, "/held-transition.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		job := fetchJob(121, 0, size)
+		job.FileSize = size
+		job.Path = path
+		job.Flags = cfapi.CallbackFetchDataFlagExplicitHydration
+		job.QueuedAt = time.Now().Add(-(wholeFileCancelHoldMax - 500*time.Millisecond))
+		backend.mu.Lock()
+		backend.fileHook = func(f *fakeFetchFile) {
+			f.onRead = func(call int, off int64) {
+				if call == 1 {
+					// Отмена приходит во время первой порции: первая граница
+					// видит флаг при возрасте моложе предела — удержание.
+					job.Cancel.Store(true)
+				}
+				if call == 2 {
+					// Порция 2 читается 700 мс: ко второй границе возраст
+					// переходит предел — удержание больше не даётся.
+					time.Sleep(700 * time.Millisecond)
+				}
+			}
+		}
+		backend.mu.Unlock()
+
+		handleFetchData(context.Background(), p, job)
+
+		// Две порции доставлены, остаток покрыт ответом отмены.
+		calls := store.transferCalls()
+		if len(calls) != 3 {
+			t.Fatalf("ответов TRANSFER_DATA = %d, ожидается 3 (порции 1-2 + ответ отмены на остаток)", len(calls))
+		}
+		if calls[0].status != cfapi.StatusSuccess || calls[1].status != cfapi.StatusSuccess {
+			t.Errorf("порции 1-2: status %#x/%#x, ожидается SUCCESS", uint32(calls[0].status), uint32(calls[1].status))
+		}
+		if calls[2].status != cfapi.StatusCloudFileRequestCanceled ||
+			calls[2].offset != 2*hydrationPortion || calls[2].length != size-2*hydrationPortion || len(calls[2].data) != 0 {
+			t.Errorf("ответ отмены: status=%#x [%d,+%d) data=%d, ожидается остаток [%d,+%d) без данных",
+				uint32(calls[2].status), calls[2].offset, calls[2].length, len(calls[2].data), 2*hydrationPortion, size-2*hydrationPortion)
+		}
+		// Удержание зафиксировано один раз — на первой границе.
+		if n := hook.count("event=cancel-held"); n != 1 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 1", n)
+		}
+		// Терминал canceled по действующему правилу.
+		if n := hook.count("phase=canceled"); n < 1 {
+			t.Errorf("записей phase=canceled = %d, ожидается не меньше 1", n)
+		}
+	})
+}
+
+// TestFetchWholeFileCancelNotHeldWithoutTask — спека «Отмена не
+// удерживается»: без задачи «весь файл», для неявной джобы с задачей, при
+// нулевом FileID и нулевом моменте постановки отмена отвечается немедленно,
+// записей event=cancel-held нет.
+func TestFetchWholeFileCancelNotHeldWithoutTask(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(24 << 20)
+
+	t.Run("без задачи файла", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-none.bin")
+		hook := wholeFileLogCapture(t)
+		job := cancelHoldJob(t, p, backend, idx, 112, size, path, "/held-none.bin", time.Now().Add(-3*time.Second), true)
+
+		handleFetchData(context.Background(), p, job)
+
+		calls := store.transferCalls()
+		if len(calls) != 2 || calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+			t.Fatalf("ответы %+v, ожидается порция 1 + ответ отмены", calls)
+		}
+		if n := hook.count("event=cancel-held"); n != 0 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 0", n)
+		}
+	})
+
+	t.Run("неявная джоба с задачей", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-implicit.bin")
+		if !p.scheduleWholeFileHydration(wholeFileJob(113, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		hook := wholeFileLogCapture(t)
+		job := cancelHoldJob(t, p, backend, idx, 113, size, path, "/held-implicit.bin", time.Now().Add(-3*time.Second), false)
+
+		handleFetchData(context.Background(), p, job)
+
+		calls := store.transferCalls()
+		if len(calls) != 2 || calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+			t.Fatalf("ответы %+v, ожидается порция 1 + ответ отмены", calls)
+		}
+		if n := hook.count("event=cancel-held"); n != 0 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 0 (джоба неявная)", n)
+		}
+	})
+
+	t.Run("нулевой FileID", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-noid.bin")
+		hook := wholeFileLogCapture(t)
+		job := cancelHoldJob(t, p, backend, idx, 0, size, path, "/held-noid.bin", time.Now().Add(-3*time.Second), true)
+
+		handleFetchData(context.Background(), p, job)
+
+		calls := store.transferCalls()
+		if len(calls) != 2 || calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+			t.Fatalf("ответы %+v, ожидается порция 1 + ответ отмены", calls)
+		}
+		if n := hook.count("event=cancel-held"); n != 0 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 0 (FileID 0)", n)
+		}
+	})
+
+	t.Run("нулевой момент постановки", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		path := filepath.Join(p.root, "held-noq.bin")
+		if !p.scheduleWholeFileHydration(wholeFileJob(114, size, path)) {
+			t.Fatal("задача «весь файл» не поставлена")
+		}
+		hook := wholeFileLogCapture(t)
+		job := cancelHoldJob(t, p, backend, idx, 114, size, path, "/held-noq.bin", time.Time{}, true)
+
+		handleFetchData(context.Background(), p, job)
+
+		calls := store.transferCalls()
+		if len(calls) != 2 || calls[1].status != cfapi.StatusCloudFileRequestCanceled {
+			t.Fatalf("ответы %+v, ожидается порция 1 + ответ отмены", calls)
+		}
+		if n := hook.count("event=cancel-held"); n != 0 {
+			t.Errorf("записей event=cancel-held = %d, ожидается 0 (QueuedAt нулевой)", n)
+		}
+	})
+}
+
+// TestFetchWholeFileResumeRangeRecordedAtJobStart — спека «Диапазон
+// записывается на старте задания»: на старте ranged-задания файла с живой
+// отметкой диапазон дописан в отметку — в том числе при отвергнутом ответе
+// (запись на старте, не по ответу); без отметки, с истёкшим сроком и с чужим
+// размером диапазон не записан; на пути ответа счётчики StandardInfoOf,
+// StatOf и Hydrate не выросли.
+func TestFetchWholeFileResumeRangeRecordedAtJobStart(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(1 << 20)
+
+	t.Run("успешный ответ — диапазон записан", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rr.bin"] = patternBytes(int(size))
+		if err := idx.Put(115, "/rr.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rr.bin")
+		resumeArmMark(t, p, store, 115, size, path, 65536)
+		stdBase := standardOfCallsSnapshot(store)
+		store.mu.Lock()
+		statBase := store.statOfCalls
+		store.mu.Unlock()
+		hydrateBase := len(store.hydrateCalls())
+
+		handleFetchData(context.Background(), p, resumeRangedJob(115, size, path))
+
+		// Диапазон задания в отметке.
+		p.wholeFileMu.Lock()
+		m := p.wholeFileInterrupted[115]
+		p.wholeFileMu.Unlock()
+		if len(m.ranges) != 1 || m.ranges[0] != [2]int64{65536, 131072} {
+			t.Fatalf("диапазоны отметки = %v, ожидается [[65536,131072)]", m.ranges)
+		}
+		// Задача продолжения поставлена — счётчики I/O на пути ответа не выросли.
+		if n := len(p.wholeFileCh); n != 1 {
+			t.Fatalf("задач в wholeFileCh = %d, ожидается 1", n)
+		}
+		wholeFileDrain(t, p)
+		if n := standardOfCallsSnapshot(store); n != stdBase {
+			t.Errorf("StandardInfoOf на пути ответа: %d → %d, ожидается без роста", stdBase, n)
+		}
+		store.mu.Lock()
+		statNow := store.statOfCalls
+		store.mu.Unlock()
+		if statNow != statBase {
+			t.Errorf("StatOf на пути ответа: %d → %d, ожидается без роста", statBase, statNow)
+		}
+		if n := len(store.hydrateCalls()); n != hydrateBase {
+			t.Errorf("Hydrate на пути ответа: %d → %d, ожидается без роста", hydrateBase, n)
+		}
+	})
+
+	t.Run("отвергнутый ответ — диапазон записан на старте", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rrfail.bin"] = patternBytes(int(size))
+		if err := idx.Put(115, "/rrfail.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rrfail.bin")
+		resumeArmMark(t, p, store, 115, size, path, 65536)
+		hook := wholeFileLogCapture(t)
+
+		p.store = &transferFailStore{fakeStore: store}
+		handleFetchData(context.Background(), p, resumeRangedJob(115, size, path))
+
+		// Ответ отвергнут — задачи продолжения нет, но диапазон записан
+		// на старте задания.
+		if n := len(p.wholeFileCh); n != 0 {
+			t.Errorf("задач в wholeFileCh = %d, ожидается 0 (ответ отвергнут)", n)
+		}
+		if n := hook.count("event=trigger"); n != 0 {
+			t.Errorf("записей event=trigger = %d, ожидается 0", n)
+		}
+		p.wholeFileMu.Lock()
+		m := p.wholeFileInterrupted[115]
+		p.wholeFileMu.Unlock()
+		if len(m.ranges) != 1 || m.ranges[0] != [2]int64{65536, 131072} {
+			t.Fatalf("диапазоны отметки = %v, ожидается [[65536,131072)] (запись на старте)", m.ranges)
+		}
+	})
+
+	t.Run("без отметки", func(t *testing.T) {
+		p, backend, _, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rrnone.bin"] = patternBytes(int(size))
+		if err := idx.Put(116, "/rrnone.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rrnone.bin")
+
+		handleFetchData(context.Background(), p, resumeRangedJob(116, size, path))
+
+		p.wholeFileMu.Lock()
+		left := len(p.wholeFileInterrupted)
+		p.wholeFileMu.Unlock()
+		if left != 0 {
+			t.Errorf("записей отметок = %d, ожидается 0 (диапазон не записан)", left)
+		}
+	})
+
+	t.Run("срок истёк", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rrttl.bin"] = patternBytes(int(size))
+		if err := idx.Put(116, "/rrttl.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rrttl.bin")
+		resumeArmMark(t, p, store, 116, size, path, 65536)
+		fc.advance(wholeFileResumeTTL)
+		// Ответ отвергнут CfExecute: триггера нет и отметка НЕ снимается
+		// пост-ответом — проверка срока ведётся по списку диапазонов записи
+		// (иначе удаление отметки успешным ответом маскирует мутацию
+		// проверки срока в recordWholeFileResumeRange).
+		p.store = &transferFailStore{fakeStore: store}
+
+		handleFetchData(context.Background(), p, resumeRangedJob(116, size, path))
+
+		if n := len(p.wholeFileCh); n != 0 {
+			t.Errorf("задач в wholeFileCh = %d, ожидается 0 (ответ отвергнут)", n)
+		}
+		p.wholeFileMu.Lock()
+		m, ok := p.wholeFileInterrupted[116]
+		p.wholeFileMu.Unlock()
+		if !ok {
+			t.Fatal("отметка исчезла — ответ обязан быть отвергнут (transferFailStore)")
+		}
+		if len(m.ranges) != 0 {
+			t.Errorf("диапазоны отметки = %v, ожидается пусто (срок истёк, диапазон не записан)", m.ranges)
+		}
+	})
+
+	t.Run("размер иной", func(t *testing.T) {
+		p, backend, store, idx, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		backend.files["/rrsize.bin"] = patternBytes(int(size))
+		if err := idx.Put(116, "/rrsize.bin"); err != nil {
+			t.Fatalf("idx put: %v", err)
+		}
+		path := filepath.Join(p.root, "rrsize.bin")
+		resumeArmMark(t, p, store, 116, size, path, 65536)
+		// Отвергнутый ответ — как в «срок истёк»: запись отметки жива,
+		// проверка размера — по пустому списку диапазонов.
+		p.store = &transferFailStore{fakeStore: store}
+
+		job := resumeRangedJob(116, size, path)
+		job.FileSize = size + 4096
+		handleFetchData(context.Background(), p, job)
+
+		if n := len(p.wholeFileCh); n != 0 {
+			t.Errorf("задач в wholeFileCh = %d, ожидается 0 (ответ отвергнут)", n)
+		}
+		p.wholeFileMu.Lock()
+		m, ok := p.wholeFileInterrupted[116]
+		p.wholeFileMu.Unlock()
+		if !ok {
+			t.Fatal("отметка исчезла — ответ обязан быть отвергнут (transferFailStore)")
+		}
+		if len(m.ranges) != 0 {
+			t.Errorf("диапазоны отметки = %v, ожидается пусто (чужой размер, диапазон не записан)", m.ranges)
+		}
+	})
+}
+
+// rangesStore — обёртка resumeStore с возможностью HydrateRanges (итерация 3,
+// design.md D26/D27): хранилище с методом — задача продолжения зовёт его
+// вместо веера; записывает полученные диапазоны, сажает заданный
+// OnDiskDataSize и возвращает заданную ошибку. Hydrate считает вызовы через
+// resumeStore — проверка «веер не вызван».
+type rangesStore struct {
+	*resumeStore
+	mu        sync.Mutex
+	rngCalls  [][2]int64 // полученные диапазоны (копия аргумента)
+	rngCnt    int        // число вызовов HydrateRanges
+	rngErr    error      // ответ HydrateRanges
+	rngOnDisk int64      // OnDiskDataSize, который сажает HydrateRanges (< 0 — не меняет)
+}
+
+func (s *rangesStore) HydrateRanges(path string, rngs [][2]int64) error {
+	s.mu.Lock()
+	s.rngCnt++
+	calls := append([][2]int64(nil), rngs...)
+	onDisk, hErr := s.rngOnDisk, s.rngErr
+	s.mu.Unlock()
+	if onDisk >= 0 {
+		wholeFileOnDiskSet(s.fakeStore, path, onDisk)
+	}
+	s.mu.Lock()
+	s.rngCalls = calls
+	s.mu.Unlock()
+	return hErr
+}
+
+// rangeCallsSnapshot — снимок диапазонов последнего вызова HydrateRanges.
+func (s *rangesStore) rangeCallsSnapshot() [][2]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][2]int64(nil), s.rngCalls...)
+}
+
+// rangeCount — число вызовов HydrateRanges.
+func (s *rangesStore) rangeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rngCnt
+}
+
+// resumeTaskWithRanges — задача продолжения с диапазонами отметки: отметка
+// файла ставится с базой, диапазон ranged-задания записан
+// recordWholeFileResumeRange, задача поставлена scheduleWholeFileResume
+// (копия диапазонов отметки). Возвращает поставленную задачу.
+func resumeTaskWithRanges(t *testing.T, p *Provider, store *fakeStore, fileID uint64, size int64, path string, base int64) wholeFileTask {
+	t.Helper()
+	resumeArmMark(t, p, store, fileID, size, path, base)
+	job := resumeRangedJob(fileID, size, path)
+	p.recordWholeFileResumeRange(job)
+	p.wholeFileMu.Lock()
+	m := p.wholeFileInterrupted[fileID]
+	p.wholeFileMu.Unlock()
+	if !p.scheduleWholeFileResume(job, m) {
+		t.Fatal("задача продолжения не поставлена")
+	}
+	return wholeFileDrain(t, p)
+}
+
+// TestFetchWholeFileResumeHydratesContinuationRangesOnly — спека
+// «Гидратация только диапазонов продолжения»: задача продолжения с
+// записанными диапазонами зовёт HydrateRanges ровно с ними, веер Hydrate
+// всего файла не вызван; хранилище без метода — прежний Hydrate(path).
+func TestFetchWholeFileResumeHydratesContinuationRangesOnly(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(1 << 20)
+
+	t.Run("хранилище с HydrateRanges", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "ranges.bin")
+		wholeFileStoreSet(store, path, 0) // посадки нет — задача дойдёт до гидратации
+		task := resumeTaskWithRanges(t, p, store, 117, size, path, 65536)
+		if !task.resume || len(task.ranges) != 1 || task.ranges[0] != [2]int64{65536, 131072} {
+			t.Fatalf("задача %+v без диапазонов продолжения", task)
+		}
+		rs := &rangesStore{resumeStore: &resumeStore{fakeStore: store}, rngOnDisk: size}
+		p.store = rs
+		hook := wholeFileLogCapture(t)
+
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+		waitFor(t, func() bool { return rs.rangeCount() == 1 })
+		wholeFileWaitDone(t, done)
+
+		if got := rs.rangeCallsSnapshot(); len(got) != 1 || got[0] != [2]int64{65536, 131072} {
+			t.Errorf("HydrateRanges получил %v, ожидается [[65536,131072)]", got)
+		}
+		if n := rs.hydrateCount(); n != 0 {
+			t.Errorf("Hydrate вызван %d раз, ожидается 0 (только диапазоны)", n)
+		}
+		if n := hook.count("result=ok"); n != 1 {
+			t.Errorf("записей result=ok = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("хранилище без HydrateRanges", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "ranges-fb.bin")
+		wholeFileStoreSet(store, path, 0)
+		task := resumeTaskWithRanges(t, p, store, 118, size, path, 65536)
+		rs := &resumeStore{fakeStore: store, onDisk: size}
+		p.store = rs
+
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+		waitFor(t, func() bool { return rs.hydrateCount() == 1 })
+		wholeFileWaitDone(t, done)
+
+		if got := rs.hydrateCalls(); len(got) != 1 || got[0] != path {
+			t.Errorf("Hydrate вызван %v, ожидается [%s] (откат на веер)", got, path)
+		}
+	})
+}
+
+// TestFetchWholeFileResumePartialKeepsMark — спека «Частичная посадка»
+// (design.md итерации 3, D28): успех задачи продолжения с замером меньше
+// размера — отметка ОСТАЁТСЯ с пересчитанной базой (момент прежний), одна
+// Debug-запись event=partial перед result=ok; замер не меньше размера —
+// отметка снята, записи partial нет.
+func TestFetchWholeFileResumePartialKeepsMark(t *testing.T) {
+	requireWholeFileHydration(t)
+	const size = int64(1 << 20)
+
+	t.Run("частичная посадка — отметка остаётся", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "partial.bin")
+		wholeFileStoreSet(store, path, 0)
+		task := resumeTaskWithRanges(t, p, store, 119, size, path, 65536)
+		m0 := p.wholeFileInterrupted[119]
+		// Hydrate сажает 131072 — меньше размера: частичная посадка.
+		rs := &resumeStore{fakeStore: store, onDisk: 131072}
+		p.store = rs
+		hook := wholeFileLogCapture(t)
+
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+		waitFor(t, func() bool { return rs.hydrateCount() == 1 })
+		wholeFileWaitDone(t, done)
+
+		m, ok := p.wholeFileInterruptedLive(119, size)
+		if !ok {
+			t.Fatal("отметка снята успехом с частичной посадкой, ожидается сохранена")
+		}
+		if m.onDisk != 131072 {
+			t.Errorf("база отметки после partial = %d, ожидается 131072 (замер после гидратации)", m.onDisk)
+		}
+		if !m.at.Equal(m0.at) {
+			t.Errorf("момент отметки после partial = %v, ожидается прежний %v", m.at, m0.at)
+		}
+		partial := wholeFileLogRecords(hook, "event=partial")
+		if len(partial) != 1 {
+			t.Fatalf("записей event=partial = %d (%v), ожидается 1", len(partial), partial)
+		}
+		want := "FETCH_WHOLE_RESUME fileID=119 size=1048576 onDisk=131072 event=partial"
+		if partial[0] != want {
+			t.Errorf("запись partial:\n got %q\nwant %q", partial[0], want)
+		}
+		if levels := wholeFileLogLevels(hook, "event=partial"); len(levels) != 1 || levels[0] != logrus.DebugLevel {
+			t.Errorf("уровень записи partial = %v, ожидается [Debug]", levels)
+		}
+		// partial перед result=ok (спека «Частичная посадка»).
+		hook.mu.Lock()
+		iPartial, iOk := -1, -1
+		for i, msg := range hook.messages {
+			if strings.Contains(msg, "event=partial") && iPartial < 0 {
+				iPartial = i
+			}
+			if strings.Contains(msg, "result=ok") && iOk < 0 {
+				iOk = i
+			}
+		}
+		hook.mu.Unlock()
+		if iPartial < 0 || iOk < 0 || iPartial >= iOk {
+			t.Errorf("порядок записей нарушен: partial=%d ok=%d, ожидается partial раньше", iPartial, iOk)
+		}
+		if n := hook.count("result=ok"); n != 1 {
+			t.Errorf("записей result=ok = %d, ожидается 1", n)
+		}
+	})
+
+	t.Run("полная посадка — отметка снята", func(t *testing.T) {
+		p, _, store, _, _ := newFetchTestProvider(t)
+		fc := newFakeClock(time.Now())
+		p.clock = fc
+		path := filepath.Join(p.root, "partial-full.bin")
+		wholeFileStoreSet(store, path, 0)
+		task := resumeTaskWithRanges(t, p, store, 120, size, path, 65536)
+		// Hydrate сажает весь размер — замер не меньше размера.
+		rs := &resumeStore{fakeStore: store, onDisk: size}
+		p.store = rs
+		hook := wholeFileLogCapture(t)
+
+		done := wholeFileRunAsync(p, context.Background(), make(chan struct{}), task)
+		wholeFileTickPerMeasure(t, fc, store, 0, wholeFileSettleTicks)
+		waitFor(t, func() bool { return rs.hydrateCount() == 1 })
+		wholeFileWaitDone(t, done)
+
+		if _, live := p.wholeFileInterruptedLive(120, size); live {
+			t.Error("отметка жива после полной посадки, ожидается снята")
+		}
+		if n := hook.count("event=partial"); n != 0 {
+			t.Errorf("записей event=partial = %d, ожидается 0", n)
+		}
+		if n := hook.count("result=ok"); n != 1 {
+			t.Errorf("записей result=ok = %d, ожидается 1", n)
+		}
+	})
 }
