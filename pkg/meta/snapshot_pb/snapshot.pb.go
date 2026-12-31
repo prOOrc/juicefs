@@ -22,10 +22,14 @@
 // The protocol evolves additively only: existing field numbers never change
 // meaning, new fields and messages are appended.
 //
-// Global registration guard: generated files self-register into the protobuf
-// global registry at init, and two .proto files with the same file name or
-// the same package linked into one binary panic at init. Within this
-// repository the file name (snapshot.proto) and the package
+// Global registration guard: generated files normally self-register into the
+// protobuf global registry at init, and two .proto files with the same file
+// name or the same package linked into one binary panic at init. This mirror
+// is linked into the agio-platform binary together with the platform's own
+// copy of the same contract, so file_snapshot_proto_init below registers into
+// private registries instead of protoregistry.GlobalFiles/GlobalTypes (kept
+// across regenerations by the post-processing step in generate.sh). Within
+// this repository the file name (snapshot.proto) and the package
 // (agio.drive.metasnapshot.v1) are unique — never reuse either name in
 // another proto here and never copy this proto into this repository again.
 
@@ -39,6 +43,7 @@ package snapshot_pb
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
+	protoregistry "google.golang.org/protobuf/reflect/protoregistry"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
 	sync "sync"
@@ -474,12 +479,25 @@ func file_snapshot_proto_init() {
 			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
+			// Mirror copy of an agio-platform proto (see the file header): register
+			// the descriptor into private registries instead of protoregistry
+			// globals. The platform binary links both copies of the same contract;
+			// a second global registration panics with a name conflict. Wire
+			// contract is unchanged.
+			FileRegistry: file_snapshot_proto_localFiles,
 		},
 		GoTypes:           file_snapshot_proto_goTypes,
 		DependencyIndexes: file_snapshot_proto_depIdxs,
 		MessageInfos:      file_snapshot_proto_msgTypes,
+		TypeRegistry:      file_snapshot_proto_localTypes,
 	}.Build()
 	File_snapshot_proto = out.File
 	file_snapshot_proto_goTypes = nil
 	file_snapshot_proto_depIdxs = nil
 }
+
+// Private registries for the mirrored descriptor: see file_snapshot_proto_init.
+var (
+	file_snapshot_proto_localFiles = new(protoregistry.Files)
+	file_snapshot_proto_localTypes = new(protoregistry.Types)
+)
