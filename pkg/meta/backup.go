@@ -26,8 +26,6 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 const (
@@ -76,25 +74,19 @@ var SegType2Name = map[int]string{
 
 var errBakEOF = fmt.Errorf("reach backup EOF")
 
+// getMessageFromType returns a fresh message for a backup segment type. The
+// Go types are used directly instead of a protoregistry.GlobalTypes lookup:
+// pkg/meta/pb registers its descriptors into private registries (see
+// pkg/meta/proto_mirrors_postprocess.sh) because the agio-platform binary
+// links this package alongside the platform's own minimal mirror of the same
+// `pb` proto package, and a second global registration panics at init.
 func getMessageFromType(typ int) (proto.Message, error) {
-	var name protoreflect.FullName
 	if typ == segTypeFormat {
-		name = proto.MessageName(&pb.Format{})
+		return &pb.Format{}, nil
 	} else if typ < segTypeMax {
-		name = proto.MessageName(&pb.Batch{})
+		return &pb.Batch{}, nil
 	}
-	if name == "" {
-		return nil, fmt.Errorf("unknown message type %d", typ)
-	}
-	return createMessageByName(name)
-}
-
-func createMessageByName(name protoreflect.FullName) (proto.Message, error) {
-	typ, err := protoregistry.GlobalTypes.FindMessageByName(name)
-	if err != nil {
-		return nil, fmt.Errorf("failed to find message %s's type: %v", name, err)
-	}
-	return typ.New().Interface(), nil
+	return nil, fmt.Errorf("unknown message type %d", typ)
 }
 
 // BakFormat: BakSegment... + BakEOS + BakFooter

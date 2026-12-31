@@ -8,6 +8,7 @@ package pb
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
+	protoregistry "google.golang.org/protobuf/reflect/protoregistry"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
 	sync "sync"
@@ -1434,13 +1435,27 @@ func file_backup_proto_init() {
 			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
+			// Core meta protocol: register the descriptor into private registries
+			// instead of protoregistry globals. The agio-platform binary links this
+			// package alongside the platform's own minimal mirror of the same `pb`
+			// proto package (internal/drive/infrastructure/metaproxy/pb), and a
+			// second global registration panics with a name conflict. Wire contract
+			// is unchanged.
+			FileRegistry: file_backup_proto_localFiles,
 		},
 		GoTypes:           file_backup_proto_goTypes,
 		DependencyIndexes: file_backup_proto_depIdxs,
 		EnumInfos:         file_backup_proto_enumTypes,
 		MessageInfos:      file_backup_proto_msgTypes,
+		TypeRegistry:      file_backup_proto_localTypes,
 	}.Build()
 	File_backup_proto = out.File
 	file_backup_proto_goTypes = nil
 	file_backup_proto_depIdxs = nil
 }
+
+// Private registries for the mirrored descriptor: see file_backup_proto_init.
+var (
+	file_backup_proto_localFiles = new(protoregistry.Files)
+	file_backup_proto_localTypes = new(protoregistry.Types)
+)
